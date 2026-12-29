@@ -3006,3 +3006,68 @@ test "gate1: foreign element, foreign surface, and pub export widget typecheckin
     let bad_w_tag = tc_check_one("module G1.BadWidget\nlevel L1\nrealm client\npub type S = | A\npub type U = | Go\npub type Sm = | Err(Text)\npub fn ou(s: S, m: U) -> (S, Array(Never)) = (s, [])\npub fn os(s: S, m: Sm) -> (S, Array(Never)) = (s, [])\npub fn od(d: Text) -> Sm = Err(d)\npub view v(s: S) -> View(U) content { Flow } = { div() { \"x\" } }\npub machine M { state: S, ui_msg: U, server_msg: Sm, cmd: Never, init: A, on_ui: ou, on_server: os }\npub export app A { machine: M, view: v, on_defect: od }\npub export widget BadW {\n  tag: \"NoHyphen\",\n  app: A,\n}\n")
     assert tc_has_diag(bad_w_tag, "InvalidCustomElementTag")
 }
+
+test "gate2 phase 6e: auth Policy, remote fn HTTP/SSE rules, route uniqueness, and OpenAPI 3.1" {
+    // 1. Valid shared auth + HTTP POST/GET/DELETE + SSE Stream(r, T) + server impl with explicit principal
+    let api_src: str = "module G2.Api\nlevel L1\nrealm shared\npub struct FacilitatorPrincipal { id: Text }\npub struct CreatePoll { title: Text }\npub struct Poll { id: Int, title: Text }\npub struct RoomEvent { seq: Int }\npub error Unauthorized = | MissingToken | Expired\npub error PollErr = | InvalidTitle | NotFound\npub auth Facilitator -> FacilitatorPrincipal fails Unauthorized\npub auth Admin fails Unauthorized\npub remote fn create_poll(input: CreatePoll) -> Poll\n  fails { PollErr, Unauthorized }\n  http POST \"/api/polls\"\n  auth Facilitator\n  status { ok: 201, PollErr.InvalidTitle: 400, NotFound: 404, Unauthorized: 401 }\n  idempotent false\npub remote fn get_poll(id: Int) -> Poll\n  fails { PollErr }\n  http GET \"/api/polls/{id}\"\n  auth public\n  status { ok: 200, PollErr: 404 }\npub remote fn delete_poll(id: Int) -> Unit\n  fails { PollErr, Unauthorized }\n  http DELETE \"/api/polls/{id}\"\n  auth Facilitator\n  status { ok: 204, PollErr: 404, Unauthorized: 401 }\npub remote fn stream_room(scope: Scope(r), id: Int) -> Stream(r, RoomEvent)\n  fails { PollErr }\n  http GET \"/api/rooms/{id}/events\"\n  auth public\n  status { PollErr: 404 }\n"
+    let srv_src: str = "module G2.Srv\nlevel L1\nrealm server\nimport G2.Api\n@auth_verifier(Api.Facilitator)\npub fn verify_fac(tok: Text) -> Api.FacilitatorPrincipal fails Api.Unauthorized = Api.FacilitatorPrincipal { id: tok }\npub remote fn create_poll(fac: Api.FacilitatorPrincipal, input: Api.CreatePoll) -> Api.Poll fails { Api.PollErr, Api.Unauthorized } = Api.Poll { id: 1, title: input.title }\npub remote fn get_poll(id: Int) -> Api.Poll fails { Api.PollErr } = Api.Poll { id: id, title: \"ok\" }\npub remote fn delete_poll(fac: Api.FacilitatorPrincipal, id: Int) -> Unit fails { Api.PollErr, Api.Unauthorized } = ()\npub remote fn stream_room(scope: Scope(r), id: Int) -> Stream(r, Api.RoomEvent) fails { Api.PollErr } = fail Api.PollErr.NotFound\n"
+    let r_ok = check_files(["src/G2/Api.tt", "src/G2/Srv.tt"], [api_src, srv_src])
+    assert r_ok.env.diagnostics.len() == 0u64
+
+    // OpenAPI 3.1 emission checks
+    let oa: str = dump_openapi_json(r_ok)
+    assert oa.contains("\"/api/polls\"")
+    assert oa.contains("\"/api/polls/{id}\"")
+    assert oa.contains("\"/api/rooms/{id}/events\"")
+    assert oa.contains("\"securitySchemes\":{\"Facilitator\"")
+    assert oa.contains("\"text/event-stream\"")
+    assert oa.contains("\"201\"") && oa.contains("\"204\"") && oa.contains("\"401\"")
+
+    // 2. MissingRemoteAuth
+    let n_no_auth = tc_check_one("module G2.NoAuth\nlevel L1\nrealm shared\npub remote fn ping() -> Int\n  http GET \"/api/ping\"\n")
+    assert tc_has_diag(n_no_auth, "MissingRemoteAuth")
+
+    // 3. MissingAuthFailureError
+    let n_no_err = tc_check_one("module G2.NoAuthErr\nlevel L1\nrealm shared\npub struct AdminUser { id: Text }\npub error Unauth = | Denied\npub auth Admin -> AdminUser fails Unauth\npub remote fn secret_op() -> Int\n  http GET \"/api/secret\"\n  auth Admin\n")
+    assert tc_has_diag(n_no_err, "MissingAuthFailureError")
+
+    // 4. DuplicatePathParam / UnknownPathParam / InvalidPathParamType
+    let n_dup_pp = tc_check_one("module G2.DupPP\nlevel L1\nrealm shared\npub remote fn f(id: Int) -> Int\n  http GET \"/api/{id}/{id}\"\n  auth public\n")
+    assert tc_has_diag(n_dup_pp, "DuplicatePathParam")
+    let n_unk_pp = tc_check_one("module G2.UnkPP\nlevel L1\nrealm shared\npub remote fn f(id: Int) -> Int\n  http GET \"/api/{other}\"\n  auth public\n")
+    assert tc_has_diag(n_unk_pp, "UnknownPathParam")
+    let n_bad_pp = tc_check_one("module G2.BadPP\nlevel L1\nrealm shared\npub struct Obj { x: Int }\npub remote fn f(o: Obj) -> Int\n  http GET \"/api/{o}\"\n  auth public\n")
+    assert tc_has_diag(n_bad_pp, "InvalidPathParamType")
+
+    // 5. Status validation: 204 non-Unit, unmapped error, duplicate status, ambiguous bare variant
+    let n_204 = tc_check_one("module G2.Bad204\nlevel L1\nrealm shared\npub remote fn f() -> Int\n  http DELETE \"/api/x\"\n  auth public\n  status { ok: 204 }\n")
+    assert tc_has_diag(n_204, "InvalidHttpStatus")
+    let n_unmap = tc_check_one("module G2.Unmap\nlevel L1\nrealm shared\npub error E = | A | B\npub remote fn f() -> Int\n  fails E\n  http GET \"/api/x\"\n  auth public\n  status { A: 400 }\n")
+    assert tc_has_diag(n_unmap, "UnmappedRemoteErrorStatus")
+    let n_amb = tc_check_one("module G2.Amb\nlevel L1\nrealm shared\npub error E1 = | Clash\npub error E2 = | Clash\npub remote fn f() -> Int\n  fails { E1, E2 }\n  http GET \"/api/x\"\n  auth public\n  status { Clash: 400 }\n")
+    assert tc_has_diag(n_amb, "AmbiguousRemoteErrorStatus")
+
+    // 6. RFC 9110 GET/HEAD safety: Write, NonIdempotent, idempotent false
+    let n_get_w = tc_check_one("module G2.GetW\nlevel L1\nrealm shared\npub remote fn f() -> Int\n  uses { Write }\n  http GET \"/api/x\"\n  auth public\n")
+    assert tc_has_diag(n_get_w, "HttpReadMethodEffectForbidden")
+    let n_get_ni = tc_check_one("module G2.GetNI\nlevel L1\nrealm shared\npub remote fn f() -> Int\n  http GET \"/api/x\"\n  auth public\n  idempotent false\n")
+    assert tc_has_diag(n_get_ni, "HttpReadMethodEffectForbidden")
+
+    // 7. SSE Stream(r, T) rules + SecretInRemoteSignature
+    let n_sse_post = tc_check_one("module G2.SsePost\nlevel L1\nrealm shared\npub struct Ev { n: Int }\npub remote fn f(scope: Scope(r)) -> Stream(r, Ev)\n  http POST \"/api/ev\"\n  auth public\n")
+    assert tc_has_diag(n_sse_post, "SseRequiresGet")
+    let n_sse_unb = tc_check_one("module G2.SseUnb\nlevel L1\nrealm shared\npub struct Ev { n: Int }\npub remote fn f() -> Stream(r, Ev)\n  http GET \"/api/ev\"\n  auth public\n")
+    assert tc_has_diag(n_sse_unb, "UnboundStreamRegion")
+    let n_sec = tc_check_one("module G2.SecRem\nlevel L1\nrealm shared\npub remote fn f(tok: Secret(Text)) -> Int\n  http POST \"/api/sec\"\n  auth public\n")
+    assert tc_has_diag(n_sec, "SecretInRemoteSignature")
+
+    // 8. AmbiguousHttpRoute collision `/polls/{id}` vs `/polls/{slug}`
+    let n_amb_rt = tc_check_one("module G2.AmbRt\nlevel L1\nrealm shared\npub remote fn a(id: Int) -> Int\n  http GET \"/api/polls/{id}\"\n  auth public\npub remote fn b(slug: Text) -> Int\n  http GET \"/api/polls/{slug}\"\n  auth public\n")
+    assert tc_has_diag(n_amb_rt, "AmbiguousHttpRoute")
+
+    // 9. MissingAuthVerifier when assembling server routes without verifier
+    let api_m: str = "module G2.MvApi\nlevel L1\nrealm shared\npub struct UserPrincipal { id: Text }\npub error Unauth = | No\npub auth User -> UserPrincipal fails Unauth\npub remote fn me() -> Int\n  fails Unauth\n  http GET \"/api/me\"\n  auth User\n  status { Unauth: 401 }\n"
+    let srv_m: str = "module G2.MvSrv\nlevel L1\nrealm server\nimport G2.MvApi\npub fn serve(routes: { me: fn(MvApi.UserPrincipal) -> Int fails MvApi.Unauth }, auth: {}) -> Int = 0\npub remote fn me(u: MvApi.UserPrincipal) -> Int fails MvApi.Unauth = 1\npub fn boot() -> Int = serve(routes: { me: me }, auth: {})\n"
+    let n_mv = check_files(["src/G2/MvApi.tt", "src/G2/MvSrv.tt"], [api_m, srv_m])
+    assert tc_has_diag(n_mv, "MissingAuthVerifier")
+}

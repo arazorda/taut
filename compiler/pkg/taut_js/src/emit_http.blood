@@ -1,0 +1,783 @@
+namespace taut_js
+
+// Phase 6E (`SPEC_V3_4_DRAFT.md` §C.4) — HTTP/SSE Fetch Server Route Descriptors
+// (`__tautHttpRoutes`) and Typed HTTP/SSE Client Stubs (`fetch` / `_taut_sse_client.mjs`).
+
+fn http_scalar_coerce_js(env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId, expr_js: view str, depth: u32) -> str {
+    if depth > 6u32 { return expr_js.to_owned() }
+    match env.pool.kind(ty) {
+        taut_typecheck.TypeKind.Int | taut_typecheck.TypeKind.Int32 | taut_typecheck.TypeKind.WrapInt32 => {
+            "(typeof ${expr_js} === \"string\" && /^-?\\d+$/.test(${expr_js}) ? Number(${expr_js}) : ${expr_js})"
+        },
+        taut_typecheck.TypeKind.Bool => {
+            "(${expr_js} === \"true\" ? true : (${expr_js} === \"false\" ? false : ${expr_js}))"
+        },
+        taut_typecheck.TypeKind.Domain { def, .. } => {
+            match env.domain_by_def.get_view(def.raw) {
+                Option.Some(idx_v) => http_scalar_coerce_js(env, env.domains[idx_v.to_u64()].base_ty, expr_js, depth + 1u32),
+                Option.None => expr_js.to_owned(),
+            }
+        },
+        taut_typecheck.TypeKind.Opaque { def, args } => {
+            if args.len == 0u32 {
+                match env.opaque_by_def.get_view(def.raw) {
+                    Option.Some(idx_v) => {
+                        let op: view taut_typecheck.OpaqueInfo = env.opaques[idx_v.to_u64()]
+                        if !op.is_foreign {
+                            return http_scalar_coerce_js(env, op.base_ty, expr_js, depth + 1u32)
+                        }
+                    },
+                    Option.None => {},
+                }
+            }
+            expr_js.to_owned()
+        },
+        _ => expr_js.to_owned(),
+    }
+}
+
+fn http_is_struct_or_record(env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId) -> bool {
+    match env.pool.kind(ty) {
+        taut_typecheck.TypeKind.Struct { .. } => true,
+        taut_typecheck.TypeKind.Record { .. } => true,
+        _ => false,
+    }
+}
+
+fn http_unwrap_option_ty(env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId) -> Option<taut_typecheck.TypeId> {
+    match env.pool.kind(ty) {
+        taut_typecheck.TypeKind.Adt { def, args, .. } => {
+            if args.len == 1u32 {
+                let dnm: view str = env.pool.def_name(def)
+                if dnm == "Core.Option.Option" || dnm == "Option" || dnm.ends_with(".Option") {
+                    return Option.Some(env.pool.id_at(args, 0u32))
+                }
+            }
+            Option.None
+        },
+        _ => Option.None,
+    }
+}
+
+fn emit_http_status_map_obj_js(mut out: std.bytes.Bytes, env: taut_typecheck.TypeEnv, finfo: view taut_typecheck.FnInfo) {
+    out.push_str("Object.freeze({")
+    let emitted: std.Set<str> = std.Set.new()
+    let first: bool = true
+    // Variant-level entries first (take precedence over type-level).
+    let si: u64 = 0u64
+    while si < finfo.remote_status_entries.len() {
+        let se: view taut_typecheck.RemoteStatusInfo = finfo.remote_status_entries[si]
+        if !se.is_ok && se.variant_name.len() > 0u64 {
+            if !emitted.contains(se.variant_name.clone()) {
+                let _ = emitted.insert(se.variant_name.clone())
+                if !first { out.push_str(", ") }
+                first = false
+                out.push_str("${fg_json_str(se.variant_name)}: ${se.code}")
+            }
+        }
+        si = si + 1u64
+    }
+    // Type-level entries expand to all unmapped variants of that error type + the error type name itself.
+    let si2: u64 = 0u64
+    while si2 < finfo.remote_status_entries.len() {
+        let se: view taut_typecheck.RemoteStatusInfo = finfo.remote_status_entries[si2]
+        if !se.is_ok && se.variant_name.len() == 0u64 {
+            if se.error_def.raw != taut_typecheck.NO_DEF {
+                match env.error_by_def.get_view(se.error_def.raw) {
+                    Option.Some(eidx_v) => {
+                        let einfo: view taut_typecheck.ErrorInfo = env.errors[eidx_v.to_u64()]
+                        if !emitted.contains(einfo.name.clone()) {
+                            let _ = emitted.insert(einfo.name.clone())
+                            if !first { out.push_str(", ") }
+                            first = false
+                            out.push_str("${fg_json_str(einfo.name)}: ${se.code}")
+                        }
+                        let vi: u64 = 0u64
+                        while vi < einfo.variants.len() {
+                            let vn: view str = einfo.variants[vi].name
+                            if !emitted.contains(vn.to_owned()) {
+                                let _ = emitted.insert(vn.to_owned())
+                                if !first { out.push_str(", ") }
+                                first = false
+                                out.push_str("${fg_json_str(vn)}: ${se.code}")
+                            }
+                            vi = vi + 1u64
+                        }
+                    },
+                    Option.None => {},
+                }
+            } else if se.error_path.len() > 0u64 && !emitted.contains(se.error_path.clone()) {
+                let _ = emitted.insert(se.error_path.clone())
+                if !first { out.push_str(", ") }
+                first = false
+                out.push_str("${fg_json_str(se.error_path)}: ${se.code}")
+            }
+        }
+        si2 = si2 + 1u64
+    }
+    out.push_str("})")
+}
+
+fn emit_http_url_builder_js(
+    mut out: std.bytes.Bytes,
+    env: taut_typecheck.TypeEnv,
+    finfo: view taut_typecheck.FnInfo,
+    path_set: std.Set<str>,
+    query_indices: [u64],
+    base_expr: view str,
+) {
+    out.push_str("  let _url = (${base_expr}) + ${fg_json_str(finfo.remote_http_path)};\n")
+    let ppi: u64 = 0u64
+    while ppi < finfo.remote_path_params.len() {
+        let pnm: view str = finfo.remote_path_params[ppi]
+        let pmang: str = mangle_js_ident(pnm)
+        let needle: str = "{${pnm}}"
+        out.push_str("  _url = _url.replace(${fg_json_str(needle)}, encodeURIComponent(String(${pmang})));\n")
+        ppi = ppi + 1u64
+    }
+    if query_indices.len() > 0u64 {
+        out.push_str("  const _qs = new URLSearchParams();\n")
+        let qi: u64 = 0u64
+        while qi < query_indices.len() {
+            let pidx: u64 = query_indices[qi]
+            let pnm: view str = finfo.param_names[pidx]
+            let pmang: str = mangle_js_ident(pnm)
+            match http_unwrap_option_ty(env, finfo.param_types[pidx]) {
+                Option.Some(_) => {
+                    out.push_str("  if (${pmang} !== undefined && ${pmang} !== null) {\n")
+                    out.push_str("    const _qv = (typeof ${pmang} === \"object\" && ${pmang}.tag === \"Some\") ? ${pmang}._0 : ${pmang};\n")
+                    out.push_str("    if (_qv !== undefined && _qv !== null && !(typeof ${pmang} === \"object\" && ${pmang}.tag === \"None\")) _qs.set(${fg_json_str(pnm)}, String(_qv));\n")
+                    out.push_str("  }\n")
+                },
+                Option.None => {
+                    out.push_str("  _qs.set(${fg_json_str(pnm)}, String(${pmang}));\n")
+                },
+            }
+            qi = qi + 1u64
+        }
+        out.push_str("  const _qstr = _qs.toString();\n")
+        out.push_str("  if (_qstr) _url += (_url.includes(\"?\") ? \"&\" : \"?\") + _qstr;\n")
+    }
+    let _ = path_set
+}
+
+/// Emits a Fetch-compatible HTTP/SSE route descriptor (`<name>_route`) in `<Mod>.mjs`,
+/// collected into `export const __tautHttpRoutes = Object.freeze([...])` for `_taut_http_server.mjs`.
+@inline(never)
+pub fn emit_http_route_descriptor(
+    mut ctx: JsEmitCtx,
+    env: taut_typecheck.TypeEnv,
+    finfo: view taut_typecheck.FnInfo,
+    mname: view str,
+    mprefix: view str,
+    raw_sym: view str,
+    is_async_fn: bool,
+    mut pub_exports: Vec<str>,
+    mut route_syms: Vec<str>,
+) {
+    ctx.uses_rpc_runtime = true
+    let r_sym: str = "${finfo.name}_route"
+    let qname: str = "${mname}.${finfo.name}"
+    let contract_qname: Option<str> = find_shared_remote_contract_qname(env, ctx.mod_idx, finfo.name)
+    let primary_name: str = match contract_qname {
+        .Some(cn) => cn,
+        .None => qname.clone(),
+    }
+    let method_str: str = taut_syntax.HttpMethod.as_str(finfo.remote_http_method)
+    let has_principal: bool = finfo.has_remote_auth && !finfo.remote_auth_is_public && finfo.remote_auth_policy_idx != taut_typecheck.NO_DEF
+    let principal_skip: i32 = if has_principal { 0i32 } else { -1i32 }
+    let scope_skip: i32 = finfo.remote_scope_param_idx
+    let auth_short: str = if has_principal {
+        env.auths[finfo.remote_auth_policy_idx.to_u64()].name.clone()
+    } else {
+        ""
+    }
+    let is_query_method: bool = finfo.remote_http_method == taut_syntax.HttpMethod.Get
+        || finfo.remote_http_method == taut_syntax.HttpMethod.Head
+        || finfo.remote_http_method == taut_syntax.HttpMethod.Delete
+
+    let path_set: std.Set<str> = std.Set.new()
+    let ppi: u64 = 0u64
+    while ppi < finfo.remote_path_params.len() {
+        let _ = path_set.insert(finfo.remote_path_params[ppi].clone())
+        ppi = ppi + 1u64
+    }
+    let path_indices: Vec<u64> = Vec.new()
+    let query_indices: Vec<u64> = Vec.new()
+    let body_indices: Vec<u64> = Vec.new()
+    let pi: u64 = 0u64
+    while pi < finfo.param_names.len() {
+        if pi.to_i32() != principal_skip && pi.to_i32() != scope_skip {
+            if path_set.contains(finfo.param_names[pi].clone()) {
+                path_indices.push(pi)
+            } else if is_query_method {
+                query_indices.push(pi)
+            } else {
+                body_indices.push(pi)
+            }
+        }
+        pi = pi + 1u64
+    }
+    let body_mode: view str = if body_indices.len() == 0u64 {
+        "none"
+    } else if body_indices.len() == 1u64 && http_is_struct_or_record(env, finfo.param_types[body_indices[0u64]]) {
+        "single"
+    } else {
+        "object"
+    }
+
+    let hns: str = "${mprefix}$$http$$${finfo.name}"
+    let fg: FacadeGen = FacadeGen.new(env, ctx.mod_name, mprefix, hns, ctx.mod_idx, ctx.runtime_check_specs)
+    let needs_budget: bool = false
+    let bi_chk: u64 = 0u64
+    while bi_chk < finfo.param_types.len() {
+        if bi_chk.to_i32() != principal_skip && bi_chk.to_i32() != scope_skip {
+            if fg_needs_budget(env, finfo.param_types[bi_chk], 0u32) { needs_budget = true; break }
+        }
+        bi_chk = bi_chk + 1u64
+    }
+    let budget_js: view str = if needs_budget { "_b" } else { "null" }
+
+    let rb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048u64)
+    rb.push_str("export const ${r_sym} = Object.freeze({\n")
+    rb.push_str("  name: ${fg_json_str(primary_name)},\n")
+    rb.push_str("  method: ${fg_json_str(method_str)},\n")
+    rb.push_str("  path: ${fg_json_str(finfo.remote_http_path)},\n")
+    rb.push_str("  pathParams: Object.freeze([")
+    let i_pp: u64 = 0u64
+    while i_pp < finfo.remote_path_params.len() {
+        if i_pp > 0u64 { rb.push_str(", ") }
+        rb.push_str(fg_json_str(finfo.remote_path_params[i_pp]))
+        i_pp = i_pp + 1u64
+    }
+    rb.push_str("]),\n")
+    rb.push_str("  queryParams: Object.freeze([")
+    let i_qp: u64 = 0u64
+    while i_qp < query_indices.len() {
+        if i_qp > 0u64 { rb.push_str(", ") }
+        rb.push_str(fg_json_str(finfo.param_names[query_indices[i_qp]]))
+        i_qp = i_qp + 1u64
+    }
+    rb.push_str("]),\n")
+    rb.push_str("  bodyMode: ${fg_json_str(body_mode)},\n")
+    rb.push_str("  bodyParamNames: Object.freeze([")
+    let i_bp: u64 = 0u64
+    while i_bp < body_indices.len() {
+        if i_bp > 0u64 { rb.push_str(", ") }
+        rb.push_str(fg_json_str(finfo.param_names[body_indices[i_bp]]))
+        i_bp = i_bp + 1u64
+    }
+    rb.push_str("]),\n")
+    if has_principal {
+        rb.push_str("  auth: ${fg_json_str(auth_short)},\n")
+        rb.push_str("  authPolicy: ${fg_json_str(finfo.remote_auth_policy_qname)},\n")
+    } else {
+        rb.push_str("  auth: null,\n")
+        rb.push_str("  authPolicy: \"public\",\n")
+    }
+    rb.push_str("  idempotent: ${if finfo.remote_idempotent { "true" } else { "false" }},\n")
+    rb.push_str("  isStream: ${if finfo.remote_is_stream { "true" } else { "false" }},\n")
+    rb.push_str("  okStatus: ${finfo.remote_ok_status},\n")
+    rb.push_str("  statusMap: ")
+    emit_http_status_map_obj_js(mut rb, env, finfo)
+    rb.push_str(",\n")
+
+    // decodeParams(rawParams)
+    rb.push_str("  decodeParams(raw) {\n")
+    if path_indices.len() == 0u64 {
+        rb.push_str("    return { ok: true, value: {} };\n")
+    } else {
+        rb.push_str("    if (!raw || typeof raw !== \"object\") return { ok: false, error: { kind: \"DecodeError\", message: \"missing path params\", path: [] } };\n")
+        rb.push_str("    try {\n")
+        if needs_budget { rb.push_str("      const _b = new _Budget();\n") }
+        rb.push_str("      const _out = {};\n")
+        let j: u64 = 0u64
+        while j < path_indices.len() {
+            let pidx: u64 = path_indices[j]
+            let pnm: view str = finfo.param_names[pidx]
+            let pk: str = fg_json_str(pnm)
+            let pty: taut_typecheck.TypeId = finfo.param_types[pidx]
+            rb.push_str("      if (!Object.hasOwn(raw, ${pk})) return { ok: false, error: { kind: \"DecodeError\", message: \"missing path param\", path: [${pk}] } };\n")
+            let coerced: str = http_scalar_coerce_js(env, pty, "raw[${pk}]", 0u32)
+            let in_e: str = fg_emit_ingress_call(mut fg, env, pty, coerced, "0", budget_js, "false")
+            let gd: str = fg_ingress_fail_guard(env, fg.pool, pty, "_dp${j}")
+            rb.push_str("      const _dp${j} = ${in_e};\n")
+            rb.push_str("      if (${gd}) return { ok: false, error: { kind: \"DecodeError\", message: \"invalid path param\", path: [${pk}] } };\n")
+            rb.push_str("      _out[${pk}] = _dp${j};\n")
+            j = j + 1u64
+        }
+        rb.push_str("      return { ok: true, value: _out };\n")
+        rb.push_str("    } catch { return { ok: false, error: { kind: \"DecodeError\", message: \"invalid path params\", path: [] } }; }\n")
+    }
+    rb.push_str("  },\n")
+
+    // decodeQuery(rawQuery)
+    rb.push_str("  decodeQuery(raw) {\n")
+    if query_indices.len() == 0u64 {
+        rb.push_str("    return { ok: true, value: {} };\n")
+    } else {
+        rb.push_str("    const _src = (raw && typeof raw === \"object\") ? raw : {};\n")
+        rb.push_str("    try {\n")
+        if needs_budget { rb.push_str("      const _b = new _Budget();\n") }
+        rb.push_str("      const _out = {};\n")
+        let j: u64 = 0u64
+        while j < query_indices.len() {
+            let pidx: u64 = query_indices[j]
+            let pnm: view str = finfo.param_names[pidx]
+            let pk: str = fg_json_str(pnm)
+            let pty: taut_typecheck.TypeId = finfo.param_types[pidx]
+            match http_unwrap_option_ty(env, pty) {
+                Option.Some(inner_t) => {
+                    let coerced: str = http_scalar_coerce_js(env, inner_t, "_src[${pk}]", 0u32)
+                    let in_e: str = fg_emit_ingress_call(mut fg, env, inner_t, coerced, "0", budget_js, "false")
+                    let gd: str = fg_ingress_fail_guard(env, fg.pool, inner_t, "_dq${j}")
+                    rb.push_str("      if (!Object.hasOwn(_src, ${pk}) || _src[${pk}] === undefined || _src[${pk}] === null) {\n")
+                    rb.push_str("        _out[${pk}] = Object.freeze({ tag: \"None\" });\n")
+                    rb.push_str("      } else {\n")
+                    rb.push_str("        const _dq${j} = ${in_e};\n")
+                    rb.push_str("        if (${gd}) return { ok: false, error: { kind: \"DecodeError\", message: \"invalid query param\", path: [${pk}] } };\n")
+                    rb.push_str("        _out[${pk}] = Object.freeze({ tag: \"Some\", _0: _dq${j} });\n")
+                    rb.push_str("      }\n")
+                },
+                Option.None => {
+                    let coerced: str = http_scalar_coerce_js(env, pty, "_src[${pk}]", 0u32)
+                    let in_e: str = fg_emit_ingress_call(mut fg, env, pty, coerced, "0", budget_js, "false")
+                    let gd: str = fg_ingress_fail_guard(env, fg.pool, pty, "_dq${j}")
+                    rb.push_str("      if (!Object.hasOwn(_src, ${pk}) || _src[${pk}] === undefined) return { ok: false, error: { kind: \"DecodeError\", message: \"missing query param\", path: [${pk}] } };\n")
+                    rb.push_str("      const _dq${j} = ${in_e};\n")
+                    rb.push_str("      if (${gd}) return { ok: false, error: { kind: \"DecodeError\", message: \"invalid query param\", path: [${pk}] } };\n")
+                    rb.push_str("      _out[${pk}] = _dq${j};\n")
+                },
+            }
+            j = j + 1u64
+        }
+        rb.push_str("      return { ok: true, value: _out };\n")
+        rb.push_str("    } catch { return { ok: false, error: { kind: \"DecodeError\", message: \"invalid query params\", path: [] } }; }\n")
+    }
+    rb.push_str("  },\n")
+
+    // decodeBody(rawBody)
+    rb.push_str("  decodeBody(raw) {\n")
+    if body_indices.len() == 0u64 {
+        rb.push_str("    return { ok: true, value: {} };\n")
+    } else if body_mode == "single" {
+        let pidx: u64 = body_indices[0u64]
+        let pnm: view str = finfo.param_names[pidx]
+        let pk: str = fg_json_str(pnm)
+        let pty: taut_typecheck.TypeId = finfo.param_types[pidx]
+        rb.push_str("    try {\n")
+        if needs_budget { rb.push_str("      const _b = new _Budget();\n") }
+        let in_e: str = fg_emit_ingress_call(mut fg, env, pty, "raw", "0", budget_js, "false")
+        let gd: str = fg_ingress_fail_guard(env, fg.pool, pty, "_db0")
+        rb.push_str("      const _db0 = ${in_e};\n")
+        rb.push_str("      if (${gd}) return { ok: false, error: { kind: \"DecodeError\", message: \"invalid request body\", path: [] } };\n")
+        rb.push_str("      return { ok: true, value: { ${pk}: _db0 } };\n")
+        rb.push_str("    } catch { return { ok: false, error: { kind: \"DecodeError\", message: \"invalid request body\", path: [] } }; }\n")
+    } else {
+        rb.push_str("    if (!raw || typeof raw !== \"object\" || Array.isArray(raw)) return { ok: false, error: { kind: \"DecodeError\", message: \"expected JSON object body\", path: [] } };\n")
+        rb.push_str("    try {\n")
+        rb.push_str("      const _pr = Object.getPrototypeOf(raw);\n")
+        rb.push_str("      if (_pr !== Object.prototype && _pr !== null) return { ok: false, error: { kind: \"DecodeError\", message: \"invalid body prototype\", path: [] } };\n")
+        rb.push_str("      if (Object.hasOwn(raw, \"__proto__\")) return { ok: false, error: { kind: \"DecodeError\", message: \"forbidden key\", path: [\"__proto__\"] } };\n")
+        rb.push_str("      if (Object.keys(raw).length !== ${body_indices.len()}) return { ok: false, error: { kind: \"DecodeError\", message: \"unexpected body keys\", path: [] } };\n")
+        if needs_budget { rb.push_str("      const _b = new _Budget();\n") }
+        rb.push_str("      const _out = {};\n")
+        let j: u64 = 0u64
+        while j < body_indices.len() {
+            let pidx: u64 = body_indices[j]
+            let pnm: view str = finfo.param_names[pidx]
+            let pk: str = fg_json_str(pnm)
+            let pty: taut_typecheck.TypeId = finfo.param_types[pidx]
+            rb.push_str("      if (!Object.hasOwn(raw, ${pk})) return { ok: false, error: { kind: \"DecodeError\", message: \"missing body field\", path: [${pk}] } };\n")
+            let in_e: str = fg_emit_ingress_call(mut fg, env, pty, "raw[${pk}]", "0", budget_js, "false")
+            let gd: str = fg_ingress_fail_guard(env, fg.pool, pty, "_db${j}")
+            rb.push_str("      const _db${j} = ${in_e};\n")
+            rb.push_str("      if (${gd}) return { ok: false, error: { kind: \"DecodeError\", message: \"invalid body field\", path: [${pk}] } };\n")
+            rb.push_str("      _out[${pk}] = _db${j};\n")
+            j = j + 1u64
+        }
+        rb.push_str("      return { ok: true, value: _out };\n")
+        rb.push_str("    } catch { return { ok: false, error: { kind: \"DecodeError\", message: \"invalid request body\", path: [] } }; }\n")
+    }
+    rb.push_str("  },\n")
+
+    // encodeResponse(val)
+    let resp_ty: taut_typecheck.TypeId = if finfo.remote_is_stream { finfo.remote_stream_elem_ty } else { finfo.ret_type }
+    let eg_resp: str = fg_emit_egress_call(mut fg, env, resp_ty, "val")
+    rb.push_str("  encodeResponse(val) {\n")
+    rb.push_str("    return ${eg_resp};\n")
+    rb.push_str("  },\n")
+
+    // encodeError(err)
+    rb.push_str("  encodeError(err) {\n")
+    if finfo.fails_defs.len() > 0u64 {
+        let err_eg: str = emit_error_egress_js(mut fg, env, finfo.fails_defs.view_of(), "err")
+        rb.push_str("    const _ew = (() => {\n${err_eg}    })();\n")
+        rb.push_str("    const _eo = _ew.error;\n")
+    } else {
+        rb.push_str("    const _eo = err;\n")
+    }
+    rb.push_str("    const _rawTag = (err && typeof err === \"object\" && typeof err.tag === \"string\") ? err.tag : (typeof err === \"string\" ? err : \"\");\n")
+    rb.push_str("    const _tag = (_eo && typeof _eo === \"object\" && typeof _eo.tag === \"string\") ? _eo.tag : (_rawTag || (typeof _eo === \"string\" ? _eo : \"\"));\n")
+    rb.push_str("    const _msg = (_eo && typeof _eo === \"object\" && typeof _eo.message === \"string\") ? _eo.message : \"\";\n")
+    rb.push_str("    const _kind = (_eo && typeof _eo === \"object\" && typeof _eo.kind === \"string\") ? _eo.kind : \"\";\n")
+    rb.push_str("    const _kindShort = _kind.includes(\".\") ? _kind.slice(_kind.lastIndexOf(\".\") + 1) : _kind;\n")
+    rb.push_str("    const _st = ${r_sym}.statusMap[_tag] ?? ${r_sym}.statusMap[_msg] ?? ${r_sym}.statusMap[_kind] ?? ${r_sym}.statusMap[_kindShort] ?? 400;\n")
+    rb.push_str("    return { status: _st, error: _eo };\n")
+    rb.push_str("  },\n")
+
+    // handler({ params, query, body, principal, ctx, scope, signal })
+    rb.push_str("  async handler(_rcx = {}) {\n")
+    rb.push_str("    const _dp = ${r_sym}.decodeParams(_rcx.params ?? {});\n")
+    rb.push_str("    if (!_dp.ok) return { ok: false, status: 422, error: _dp.error };\n")
+    rb.push_str("    const _dq = ${r_sym}.decodeQuery(_rcx.query ?? {});\n")
+    rb.push_str("    if (!_dq.ok) return { ok: false, status: 422, error: _dq.error };\n")
+    rb.push_str("    const _db = ${r_sym}.decodeBody(_rcx.body);\n")
+    rb.push_str("    if (!_db.ok) return { ok: false, status: 422, error: _db.error };\n")
+    rb.push_str("    const _res = await ${raw_sym}(")
+    let need_comma: bool = false
+    if is_async_fn {
+        rb.push_str("_rcx.ctx ?? null")
+        need_comma = true
+    }
+    let ai: u64 = 0u64
+    while ai < finfo.param_names.len() {
+        if need_comma { rb.push_str(", ") }
+        need_comma = true
+        if ai.to_i32() == principal_skip {
+            rb.push_str("_rcx.principal")
+        } else if ai.to_i32() == scope_skip {
+            rb.push_str("_rcx.scope ?? null")
+        } else {
+            let pnm: view str = finfo.param_names[ai]
+            let pk: str = fg_json_str(pnm)
+            if path_set.contains(pnm.to_owned()) {
+                rb.push_str("_dp.value[${pk}]")
+            } else if is_query_method {
+                rb.push_str("_dq.value[${pk}]")
+            } else {
+                rb.push_str("_db.value[${pk}]")
+            }
+        }
+        ai = ai + 1u64
+    }
+    rb.push_str(");\n")
+    rb.push_str("    if (_res instanceof _Fail) {\n")
+    rb.push_str("      const _enc = ${r_sym}.encodeError(_res.error);\n")
+    rb.push_str("      return { ok: false, status: _enc.status, error: _enc.error };\n")
+    rb.push_str("    }\n")
+    if finfo.remote_is_stream {
+        rb.push_str("    return { ok: true, status: 200, isStream: true, stream: _res, encodeEvent: ${r_sym}.encodeResponse };\n")
+    } else if finfo.remote_ok_status == 204u32 {
+        rb.push_str("    return { ok: true, status: 204, value: undefined };\n")
+    } else {
+        rb.push_str("    return { ok: true, status: ${finfo.remote_ok_status}, value: ${r_sym}.encodeResponse(_res) };\n")
+    }
+    rb.push_str("  },\n});\n\n")
+
+    if fg.uses_ui_runtime { ctx.uses_ui_runtime = true }
+    fg_emit_map_rt_once(mut ctx, fg)
+    let hi: u64 = 0u64
+    while hi < fg.ingress_fns.len() {
+        ctx.emit_str(fg.ingress_fns[hi])
+        hi = hi + 1u64
+    }
+    let ei: u64 = 0u64
+    while ei < fg.egress_fns.len() {
+        ctx.emit_str(fg.egress_fns[ei])
+        ei = ei + 1u64
+    }
+    ctx.out.push_bytes(rb.view_of())
+    pub_exports.push(r_sym.clone())
+    route_syms.push(r_sym)
+}
+
+/// Emits typed HTTP (`fetch`) or SSE (`_taut_sse_client.mjs`) client stubs for a `realm shared`
+/// HTTP `remote fn` contract in both `_internal/<Mod>.mjs` and `<Mod>.mjs`.
+@inline(never)
+pub fn emit_http_client_stub(
+    mut ctx: JsEmitCtx,
+    env: taut_typecheck.TypeEnv,
+    finfo: view taut_typecheck.FnInfo,
+    mprefix: view str,
+    mname: view str,
+    mut internal_exports: Vec<str>,
+    mut pub_exports: Vec<str>,
+    mut pub_ctx: JsEmitCtx,
+    mut uses_sse_int: bool,
+    mut uses_sse_pub: bool,
+) {
+    ctx.uses_rpc_runtime = true
+    pub_ctx.uses_rpc_runtime = true
+    if finfo.remote_is_stream {
+        uses_sse_int = true
+        if finfo.is_pub || finfo.is_export { uses_sse_pub = true }
+    }
+    let raw_sym: str = "_fn$$${mprefix}$$${finfo.name}$$raw"
+    let pub_sym: str = mangle_js_ident(finfo.name)
+    let meta_sym: str = "${finfo.name}_http"
+    let qname: str = "${mname}.${finfo.name}"
+    let method_str: str = taut_syntax.HttpMethod.as_str(finfo.remote_http_method)
+    let has_principal: bool = finfo.has_remote_auth && !finfo.remote_auth_is_public && finfo.remote_auth_policy_idx != taut_typecheck.NO_DEF
+    let auth_short: str = if has_principal { env.auths[finfo.remote_auth_policy_idx.to_u64()].name.clone() } else { "" }
+    let scope_skip: i32 = finfo.remote_scope_param_idx
+    let is_query_method: bool = finfo.remote_http_method == taut_syntax.HttpMethod.Get
+        || finfo.remote_http_method == taut_syntax.HttpMethod.Head
+        || finfo.remote_http_method == taut_syntax.HttpMethod.Delete
+
+    let path_set: std.Set<str> = std.Set.new()
+    let ppi: u64 = 0u64
+    while ppi < finfo.remote_path_params.len() {
+        let _ = path_set.insert(finfo.remote_path_params[ppi].clone())
+        ppi = ppi + 1u64
+    }
+    let query_indices: Vec<u64> = Vec.new()
+    let body_indices: Vec<u64> = Vec.new()
+    let pi: u64 = 0u64
+    while pi < finfo.param_names.len() {
+        if pi.to_i32() != scope_skip && !path_set.contains(finfo.param_names[pi].clone()) {
+            if is_query_method { query_indices.push(pi) } else { body_indices.push(pi) }
+        }
+        pi = pi + 1u64
+    }
+    let body_mode: view str = if body_indices.len() == 0u64 {
+        "none"
+    } else if body_indices.len() == 1u64 && http_is_struct_or_record(env, finfo.param_types[body_indices[0u64]]) {
+        "single"
+    } else {
+        "object"
+    }
+
+    let meta_b = std.bytes.Bytes.new()
+    meta_b.push_str("export const ${meta_sym} = Object.freeze({\n")
+    meta_b.push_str("  name: ${fg_json_str(qname)},\n")
+    meta_b.push_str("  method: ${fg_json_str(method_str)},\n")
+    meta_b.push_str("  path: ${fg_json_str(finfo.remote_http_path)},\n")
+    if has_principal {
+        meta_b.push_str("  auth: ${fg_json_str(auth_short)},\n")
+        meta_b.push_str("  authPolicy: ${fg_json_str(finfo.remote_auth_policy_qname)},\n")
+    } else {
+        meta_b.push_str("  auth: null,\n")
+        meta_b.push_str("  authPolicy: \"public\",\n")
+    }
+    meta_b.push_str("  idempotent: ${if finfo.remote_idempotent { "true" } else { "false" }},\n")
+    meta_b.push_str("  isStream: ${if finfo.remote_is_stream { "true" } else { "false" }},\n")
+    meta_b.push_str("  okStatus: ${finfo.remote_ok_status},\n")
+    meta_b.push_str("  statusMap: ")
+    emit_http_status_map_obj_js(mut meta_b, env, finfo)
+    meta_b.push_str(",\n});\n")
+    let meta_js: str = try { std.bytes.Bytes.into_str(move meta_b)? } catch { _ => "" }
+
+    let resp_ty: taut_typecheck.TypeId = if finfo.remote_is_stream { finfo.remote_stream_elem_ty } else { finfo.ret_type }
+    let hns: str = "${mprefix}$$httpstub$$${finfo.name}"
+    let fg: FacadeGen = FacadeGen.new(env, ctx.mod_name, mprefix, hns, ctx.mod_idx, ctx.runtime_check_specs)
+    internal_exports.push(raw_sym.clone())
+    let needs_budget: bool = fg_needs_budget(env, resp_ty, 0u32) || finfo.fails_defs.len() > 0u64
+    let budget_js: view str = if needs_budget { "_b" } else { "null" }
+
+    let sb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1536u64)
+    sb.push_str(meta_js)
+    if finfo.remote_is_stream {
+        sb.push_str("export function ${raw_sym}(_ctx")
+        pi = 0u64
+        while pi < finfo.param_names.len() {
+            sb.push_str(", ${mangle_js_ident(finfo.param_names[pi])}")
+            pi = pi + 1u64
+        }
+        sb.push_str(", _opts = {}) {\n")
+        emit_http_url_builder_js(mut sb, env, finfo, path_set.clone(), query_indices.view_of(), "_opts.baseUrl ?? globalThis.__tautHttpBaseUrl ?? \"\"")
+        let in_ev: str = fg_emit_ingress_call(mut fg, env, resp_ty, "_rawEv", "0", budget_js, "false")
+        let ev_gd: str = fg_ingress_fail_guard(env, fg.pool, resp_ty, "_dev")
+        sb.push_str("  return _sse_subscribeSse({\n")
+        sb.push_str("    url: _url,\n")
+        sb.push_str("    headers: _opts.headers ?? globalThis.__tautHttpHeaders ?? {},\n")
+        sb.push_str("    key: _opts.key ?? ${fg_json_str(qname)},\n")
+        sb.push_str("    sourceId: _opts.sourceId ?? _url,\n")
+        sb.push_str("    fetchImpl: _opts.fetch ?? globalThis.__tautHttpFetch ?? globalThis.fetch,\n")
+        sb.push_str("    onEvent: (_rawEv, _meta) => {\n")
+        if needs_budget { sb.push_str("      const _b = new _Budget();\n") }
+        sb.push_str("      const _dev = ${in_ev};\n")
+        sb.push_str("      if (${ev_gd}) {\n")
+        sb.push_str("        if (_opts.onError) _opts.onError(new _rpc_TautDefect(\"InvalidResponse\", ${fg_json_str(qname)}));\n")
+        sb.push_str("        return;\n")
+        sb.push_str("      }\n")
+        sb.push_str("      if (_opts.onEvent) _opts.onEvent(_dev, _meta);\n")
+        sb.push_str("    },\n")
+        sb.push_str("    onError: _opts.onError,\n")
+        sb.push_str("    onOpen: _opts.onOpen,\n")
+        sb.push_str("    revision: _opts.revision,\n")
+        sb.push_str("    backoffMs: _opts.backoffMs,\n")
+        sb.push_str("  });\n}\n\n")
+    } else {
+        sb.push_str("export async function ${raw_sym}(_ctx")
+        pi = 0u64
+        while pi < finfo.param_names.len() {
+            sb.push_str(", ${mangle_js_ident(finfo.param_names[pi])}")
+            pi = pi + 1u64
+        }
+        sb.push_str(", _opts = {}) {\n")
+        emit_http_url_builder_js(mut sb, env, finfo, path_set.clone(), query_indices.view_of(), "_opts.baseUrl ?? globalThis.__tautHttpBaseUrl ?? \"\"")
+        sb.push_str("  const _fetchFn = _opts.fetch ?? globalThis.__tautHttpFetch ?? globalThis.fetch;\n")
+        sb.push_str("  const _hdrs = Object.assign({}, globalThis.__tautHttpHeaders ?? {}, _opts.headers ?? {});\n")
+        sb.push_str("  const _init = { method: ${fg_json_str(method_str)}, headers: _hdrs, signal: _opts.signal ?? _ctx?.signal };\n")
+        if body_indices.len() > 0u64 {
+            sb.push_str("  _hdrs[\"content-type\"] = \"application/json\";\n")
+            if body_mode == "single" {
+                let bpidx: u64 = body_indices[0u64]
+                let eg_b: str = fg_emit_egress_call(mut fg, env, finfo.param_types[bpidx], mangle_js_ident(finfo.param_names[bpidx]))
+                sb.push_str("  _init.body = JSON.stringify(${eg_b});\n")
+            } else {
+                sb.push_str("  _init.body = JSON.stringify({")
+                let bi: u64 = 0u64
+                while bi < body_indices.len() {
+                    if bi > 0u64 { sb.push_str(", ") }
+                    let bpidx: u64 = body_indices[bi]
+                    let pnm: view str = finfo.param_names[bpidx]
+                    let eg_b: str = fg_emit_egress_call(mut fg, env, finfo.param_types[bpidx], mangle_js_ident(pnm))
+                    sb.push_str("${fg_json_str(pnm)}: ${eg_b}")
+                    bi = bi + 1u64
+                }
+                sb.push_str("});\n")
+            }
+        }
+        sb.push_str("  const _res = await _fetchFn(_url, _init);\n")
+        if needs_budget { sb.push_str("  const _b = new _Budget();\n") }
+        sb.push_str("  if (_res.status === ${finfo.remote_ok_status}) {\n")
+        if finfo.remote_ok_status == 204u32 {
+            sb.push_str("    return undefined;\n")
+        } else {
+            let in_ret: str = fg_emit_ingress_call(mut fg, env, finfo.ret_type, "_wire", "0", budget_js, "false")
+            let ret_gd: str = fg_ingress_fail_guard(env, fg.pool, finfo.ret_type, "_dr")
+            sb.push_str("    const _wire = await _res.json();\n")
+            sb.push_str("    const _dr = ${in_ret};\n")
+            sb.push_str("    if (${ret_gd}) throw new _rpc_TautDefect(\"InvalidResponse\", ${fg_json_str(qname)});\n")
+            sb.push_str("    return _dr;\n")
+        }
+        sb.push_str("  }\n")
+        sb.push_str("  let _errBody = null;\n")
+        sb.push_str("  try { _errBody = await _res.json(); } catch {}\n")
+        sb.push_str("  const _errObj = _errBody?.error ?? _errBody;\n")
+        if finfo.fails_defs.len() > 0u64 {
+            sb.push_str(emit_error_ingress_js(mut fg, env, finfo.fails_defs.view_of(), "_errObj", budget_js))
+        }
+        sb.push_str("  throw new _rpc_TautDefect(\"RemoteError\", \"HTTP \" + _res.status + \" from \" + ${fg_json_str(qname)});\n")
+        sb.push_str("}\n\n")
+    }
+
+    if fg.uses_ui_runtime { ctx.uses_ui_runtime = true }
+    fg_emit_map_rt_once(mut ctx, fg)
+    let ii: u64 = 0u64
+    while ii < fg.ingress_fns.len() { ctx.emit_str(fg.ingress_fns[ii]); ii = ii + 1u64 }
+    let ei: u64 = 0u64
+    while ei < fg.egress_fns.len() { ctx.emit_str(fg.egress_fns[ei]); ei = ei + 1u64 }
+    ctx.out.push_bytes(sb.view_of())
+
+    // Public facade export in `<Mod>.mjs`
+    if finfo.is_pub || finfo.is_export {
+        let fg_pub: FacadeGen = FacadeGen.new(env, pub_ctx.mod_name, mprefix, "${mprefix}$$httpstubpub$$${finfo.name}", pub_ctx.mod_idx, pub_ctx.runtime_check_specs)
+        let pb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+        pb.push_str(meta_js)
+        let pub_needs_budget: bool = fg_needs_budget(env, resp_ty, 0u32)
+        let pub_budget_js: view str = if pub_needs_budget { "_b" } else { "null" }
+        if finfo.remote_is_stream {
+            pb.push_str("export function ${pub_sym}(")
+            pi = 0u64
+            let need_c: bool = false
+            while pi < finfo.param_names.len() {
+                if pi.to_i32() != scope_skip {
+                    if need_c { pb.push_str(", ") }
+                    need_c = true
+                    pb.push_str(mangle_js_ident(finfo.param_names[pi]))
+                }
+                pi = pi + 1u64
+            }
+            if need_c { pb.push_str(", ") }
+            pb.push_str("opts = {}) {\n")
+            emit_http_url_builder_js(mut pb, env, finfo, path_set.clone(), query_indices.view_of(), "opts.baseUrl ?? globalThis.__tautHttpBaseUrl ?? \"\"")
+            let pin_ev: str = fg_emit_ingress_call(mut fg_pub, env, resp_ty, "_rawEv", "0", pub_budget_js, "false")
+            let pev_gd: str = fg_ingress_fail_guard(env, fg_pub.pool, resp_ty, "_dev")
+            let peg_ev: str = fg_emit_egress_call(mut fg_pub, env, resp_ty, "_dev")
+            pb.push_str("  return _sse_subscribeSse({\n")
+            pb.push_str("    url: _url,\n")
+            pb.push_str("    headers: opts.headers ?? globalThis.__tautHttpHeaders ?? {},\n")
+            pb.push_str("    key: opts.key ?? ${fg_json_str(qname)},\n")
+            pb.push_str("    sourceId: opts.sourceId ?? _url,\n")
+            pb.push_str("    fetchImpl: opts.fetch ?? globalThis.__tautHttpFetch ?? globalThis.fetch,\n")
+            pb.push_str("    onEvent: (_rawEv, _meta) => {\n")
+            if pub_needs_budget { pb.push_str("      const _b = new _Budget();\n") }
+            pb.push_str("      const _dev = ${pin_ev};\n")
+            pb.push_str("      if (${pev_gd}) {\n")
+            pb.push_str("        if (opts.onError) opts.onError(new _rpc_TautDefect(\"InvalidResponse\", ${fg_json_str(qname)}));\n")
+            pb.push_str("        return;\n")
+            pb.push_str("      }\n")
+            pb.push_str("      if (opts.onEvent) opts.onEvent(${peg_ev}, _meta);\n")
+            pb.push_str("    },\n")
+            pb.push_str("    onError: opts.onError,\n")
+            pb.push_str("    onOpen: opts.onOpen,\n")
+            pb.push_str("    revision: opts.revision,\n")
+            pb.push_str("    backoffMs: opts.backoffMs,\n")
+            pb.push_str("  });\n}\n")
+        } else {
+            pb.push_str("export async function ${pub_sym}(")
+            pi = 0u64
+            while pi < finfo.param_names.len() {
+                if pi > 0u64 { pb.push_str(", ") }
+                pb.push_str(mangle_js_ident(finfo.param_names[pi]))
+                pi = pi + 1u64
+            }
+            if finfo.param_names.len() > 0u64 { pb.push_str(", ") }
+            pb.push_str("opts = {}) {\n")
+            emit_http_url_builder_js(mut pb, env, finfo, path_set, query_indices.view_of(), "opts.baseUrl ?? globalThis.__tautHttpBaseUrl ?? \"\"")
+            pb.push_str("  const _fetchFn = opts.fetch ?? globalThis.__tautHttpFetch ?? globalThis.fetch;\n")
+            pb.push_str("  const _hdrs = Object.assign({}, globalThis.__tautHttpHeaders ?? {}, opts.headers ?? {});\n")
+            pb.push_str("  const _init = { method: ${fg_json_str(method_str)}, headers: _hdrs, signal: opts.signal };\n")
+            if body_indices.len() > 0u64 {
+                pb.push_str("  _hdrs[\"content-type\"] = \"application/json\";\n")
+                if body_mode == "single" {
+                    let bpidx: u64 = body_indices[0u64]
+                    pb.push_str("  _init.body = JSON.stringify(${mangle_js_ident(finfo.param_names[bpidx])});\n")
+                } else {
+                    pb.push_str("  _init.body = JSON.stringify({")
+                    let bi: u64 = 0u64
+                    while bi < body_indices.len() {
+                        if bi > 0u64 { pb.push_str(", ") }
+                        let pnm: view str = finfo.param_names[body_indices[bi]]
+                        pb.push_str("${fg_json_str(pnm)}: ${mangle_js_ident(pnm)}")
+                        bi = bi + 1u64
+                    }
+                    pb.push_str("});\n")
+                }
+            }
+            pb.push_str("  const _res = await _fetchFn(_url, _init);\n")
+            pb.push_str("  if (_res.status === ${finfo.remote_ok_status}) {\n")
+            if finfo.remote_ok_status == 204u32 {
+                pb.push_str("    return undefined;\n")
+            } else {
+                if pub_needs_budget { pb.push_str("    const _b = new _Budget();\n") }
+                let pin_ret: str = fg_emit_ingress_call(mut fg_pub, env, finfo.ret_type, "_wire", "0", pub_budget_js, "false")
+                let pret_gd: str = fg_ingress_fail_guard(env, fg_pub.pool, finfo.ret_type, "_dr")
+                let peg_ret: str = fg_emit_egress_call(mut fg_pub, env, finfo.ret_type, "_dr")
+                pb.push_str("    const _wire = await _res.json();\n")
+                pb.push_str("    const _dr = ${pin_ret};\n")
+                pb.push_str("    if (${pret_gd}) throw new _rpc_TautDefect(\"InvalidResponse\", ${fg_json_str(qname)});\n")
+                pb.push_str("    return ${peg_ret};\n")
+            }
+            pb.push_str("  }\n")
+            pb.push_str("  let _errBody = null;\n")
+            pb.push_str("  try { _errBody = await _res.json(); } catch {}\n")
+            pb.push_str("  const _err = new Error(\"HTTP \" + _res.status + \" from \" + ${fg_json_str(qname)});\n")
+            pb.push_str("  _err.status = _res.status;\n")
+            pb.push_str("  _err.error = _errBody?.error ?? _errBody;\n")
+            pb.push_str("  throw _err;\n}\n")
+        }
+        if fg_pub.uses_ui_runtime { pub_ctx.uses_ui_runtime = true }
+        fg_emit_map_rt_once(mut pub_ctx, fg_pub)
+        let pii: u64 = 0u64
+        while pii < fg_pub.ingress_fns.len() { pub_ctx.emit_str(fg_pub.ingress_fns[pii]); pii = pii + 1u64 }
+        let pei: u64 = 0u64
+        while pei < fg_pub.egress_fns.len() { pub_ctx.emit_str(fg_pub.egress_fns[pei]); pei = pei + 1u64 }
+        pub_ctx.out.push_bytes(pb.view_of())
+        pub_exports.push(meta_sym)
+        pub_exports.push(pub_sym)
+    }
+}

@@ -2002,3 +2002,75 @@ pub export widget FullWidget {
     assert dom_rt.contains("defineWidget=")
     assert !dom_rt.contains("react") && !dom_rt.contains("React")
 }
+
+test "gate2 phase 6e: HTTP/SSE route descriptors (__tautHttpRoutes) and typed client stubs" {
+    let api_src = r#"module G2Http.Api
+level L1
+realm shared
+
+pub struct FacilitatorPrincipal { id: Text }
+pub struct CreatePoll { title: Text }
+pub struct Poll { id: Int, title: Text }
+pub struct RoomEvent { seq: Int }
+pub error Unauthorized = | MissingToken
+pub error PollErr = | InvalidTitle | NotFound
+
+pub auth Facilitator -> FacilitatorPrincipal fails Unauthorized
+
+pub remote fn create_poll(input: CreatePoll) -> Poll
+  fails { PollErr, Unauthorized }
+  http POST "/api/polls"
+  auth Facilitator
+  status { ok: 201, PollErr.InvalidTitle: 400, NotFound: 404, Unauthorized: 401 }
+  idempotent false
+
+pub remote fn get_poll(id: Int) -> Poll
+  fails { PollErr }
+  http GET "/api/polls/{id}"
+  auth public
+  status { ok: 200, PollErr: 404 }
+
+pub remote fn stream_room(scope: Scope(r), id: Int) -> Stream(r, RoomEvent)
+  fails { PollErr }
+  http GET "/api/rooms/{id}/events"
+  auth public
+  status { PollErr: 404 }
+"#
+    let srv_src = r#"module G2Http.Srv
+level L1
+realm server
+import G2Http.Api
+
+@auth_verifier(Api.Facilitator)
+pub fn verify_fac(tok: Text) -> Api.FacilitatorPrincipal fails Api.Unauthorized = Api.FacilitatorPrincipal { id: tok }
+
+pub remote fn create_poll(fac: Api.FacilitatorPrincipal, input: Api.CreatePoll) -> Api.Poll
+  fails { Api.PollErr, Api.Unauthorized }
+= Api.Poll { id: 1, title: input.title }
+
+pub remote fn get_poll(id: Int) -> Api.Poll
+  fails { Api.PollErr }
+= Api.Poll { id: id, title: "ok" }
+
+pub remote fn stream_room(scope: Scope(r), id: Int) -> Stream(r, Api.RoomEvent)
+  fails { Api.PollErr }
+= fail Api.PollErr.NotFound
+"#
+    let built = build_js_files(["src/G2Http/Api.tt", "src/G2Http/Srv.tt"], [api_src, srv_src], false)
+    assert built.ok && built.diagnostics.len() == 0u64
+    let api_pub = bytes_to_str_lossy(built.files[0].js)
+    let api_int = bytes_to_str_lossy(built.files[0].internal_js)
+    let srv_pub = bytes_to_str_lossy(built.files[1].js)
+    assert api_pub.contains("export const create_poll_http = Object.freeze({")
+    assert api_pub.contains("export const stream_room_http = Object.freeze({")
+    assert api_pub.contains("import { subscribeSse as _sse_subscribeSse } from \"./_taut_sse_client.mjs\";")
+    assert api_int.contains("import { subscribeSse as _sse_subscribeSse } from \"../_taut_sse_client.mjs\";")
+    assert srv_pub.contains("export const create_poll_route = Object.freeze({")
+    assert srv_pub.contains("export const get_poll_route = Object.freeze({")
+    assert srv_pub.contains("export const stream_room_route = Object.freeze({")
+    assert srv_pub.contains("export const __tautHttpRoutes = Object.freeze([")
+    assert srv_pub.contains("export const __tautAuthVerifiers = Object.freeze({")
+    assert srv_pub.contains("auth: \"Facilitator\"")
+    assert srv_pub.contains("okStatus: 201")
+    assert srv_pub.contains("isStream: true")
+}

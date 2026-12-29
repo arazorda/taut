@@ -2205,9 +2205,9 @@ pub fn check_files_reuse_asts(
     if env.diagnostics.len() > 0u64 {
         return (TypecheckResult { env, reports }, parsed_asts, path_to_ast)
     }
-    // Phase 3B post-registration pass: validate all `remote fn` wire-serializability (after all
-    // forward-declared error/struct/adt/opaque payloads are registered) + shared<->server parity.
-    check_all_remote_contracts(mut env)
+    // Phase 3B / Phase 6E post-registration pass: validate all `remote fn` HTTP/auth/status/SSE
+    // contracts, wire-serializability, shared<->server parity, route uniqueness, and auth verifiers.
+    check_all_remote_contracts_v34(mut env, parsed_asts.view_of(), path_to_ast)
     // Check each module reusing the already-parsed `Ast`s from `taut_core.resolve_files` (1× total parse!).
     let closed_tbl: ClosedSumTable = compute_closed_sum_fixpoint(env.pool, env.payloads)
     let mi: u64 = 0u64
@@ -4330,5 +4330,1188 @@ fn bind_var_bounds_from_ty(
             bind_var_bounds_from_ty(pool, ret, want_name, bits, mut where_bounds)
         },
         _ => {},
+    }
+}
+
+// ============================================================================
+// Phase 6E — SPEC v3.4 §C `remote fn` HTTP/Auth/Status/Idempotent/SSE Validation
+// ============================================================================
+
+fn is_path_scalar_ty(env: TypeEnv, ty: TypeId, depth: u32) -> bool {
+    if depth > 8u32 { return false }
+    match env.pool.kind(ty) {
+        TypeKind.Text | TypeKind.Int | TypeKind.Int32 | TypeKind.WrapInt32 | TypeKind.BigInt | TypeKind.Bool => true,
+        TypeKind.Domain { def, .. } => {
+            match env.domain_by_def.get_view(def.raw) {
+                Option.Some(idx_v) => is_path_scalar_ty(env, env.domains[idx_v.to_u64()].base_ty, depth + 1u32),
+                Option.None => false,
+            }
+        },
+        TypeKind.Opaque { def, args } => {
+            if args.len != 0u32 { return false }
+            if env.auth_principal_defs.contains(def.raw) { return false }
+            if def.raw == env.url_def.raw || def.raw == env.class_list_def.raw { return false }
+            let dnm: view str = env.pool.def_name(def)
+            if dnm == "Uuid" || dnm.ends_with(".Uuid") { return true }
+            match env.opaque_by_def.get_view(def.raw) {
+                Option.Some(idx_v) => {
+                    let op: view OpaqueInfo = env.opaques[idx_v.to_u64()]
+                    if op.is_foreign { false } else { is_path_scalar_ty(env, op.base_ty, depth + 1u32) }
+                },
+                Option.None => false,
+            }
+        },
+        _ => false,
+    }
+}
+
+fn is_query_param_ty(env: TypeEnv, ty: TypeId) -> bool {
+    if is_path_scalar_ty(env, ty, 0u32) { return true }
+    match env.pool.kind(ty) {
+        TypeKind.Adt { def, args, .. } => {
+            if args.len == 1u32 {
+                let dnm: view str = env.pool.def_name(def)
+                if dnm == "Core.Option.Option" || dnm == "Option" || dnm.ends_with(".Option") {
+                    return is_path_scalar_ty(env, env.pool.id_at(args, 0u32), 0u32)
+                }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+fn is_ident_char_u8(b: u8, first: bool) -> bool {
+    let is_alpha: bool = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+    if first { is_alpha } else { is_alpha || (b >= 48u8 && b <= 57u8) }
+}
+
+/// Validates HTTP path template literal and returns `(extracted_param_names, normalized_route_path)`.
+@inline(never)
+fn parse_and_validate_http_path(
+    mut env: TypeEnv,
+    mpath: view str,
+    sp: taut_syntax.NodeSpan,
+    fname: view str,
+    raw_path: view str,
+) -> (Vec<str>, str) {
+    let pparams: Vec<str> = Vec.new()
+    let seen: std.Set<str> = std.Set.new()
+    let norm = std.bytes.Bytes.new()
+    if raw_path.len() == 0u64 || raw_path.byte(0u64) != 47u8 {
+        env.push_diag("InvalidHttpPath", mpath, sp.line, sp.col, "HTTP path '${raw_path}' on remote fn '${fname}' must start with '/'")
+        return (pparams, raw_path.to_owned())
+    }
+    let eff_len: u64 = raw_path.len()
+    while eff_len > 1u64 && raw_path.byte(eff_len - 1u64) == 47u8 {
+        eff_len = eff_len - 1u64
+    }
+    let pos: u64 = 0u64
+    while pos < eff_len {
+        let b: u8 = raw_path.byte(pos)
+        if b == 123u8 {
+            // `{ident}` placeholder
+            let start: u64 = pos + 1u64
+            let end: u64 = start
+            while end < eff_len && raw_path.byte(end) != 125u8 && raw_path.byte(end) != 47u8 && raw_path.byte(end) != 123u8 {
+                end = end + 1u64
+            }
+            if end >= eff_len || raw_path.byte(end) != 125u8 || end == start {
+                env.push_diag("InvalidHttpPath", mpath, sp.line, sp.col, "Malformed path parameter placeholder in HTTP path '${raw_path}' on remote fn '${fname}'")
+                return (pparams, raw_path.to_owned())
+            }
+            let pname: str = raw_path[start..end].clone()
+            let valid_id: bool = true
+            let ci: u64 = 0u64
+            while ci < pname.len() {
+                if !is_ident_char_u8(pname.byte(ci), ci == 0u64) { valid_id = false; break }
+                ci = ci + 1u64
+            }
+            if !valid_id {
+                env.push_diag("InvalidHttpPath", mpath, sp.line, sp.col, "Invalid path parameter name '{${pname}}' in HTTP path '${raw_path}'")
+            } else if seen.contains(pname.clone()) {
+                env.push_diag("DuplicatePathParam", mpath, sp.line, sp.col, "Duplicate path parameter '{${pname}}' in HTTP path '${raw_path}' on remote fn '${fname}'")
+            } else {
+                let _ = seen.insert(pname.clone())
+                pparams.push(pname)
+            }
+            norm.push_str("{*}")
+            pos = end + 1u64
+        } else if b == 125u8 {
+            env.push_diag("InvalidHttpPath", mpath, sp.line, sp.col, "Unmatched '}' in HTTP path '${raw_path}' on remote fn '${fname}'")
+            pos = pos + 1u64
+        } else {
+            norm.push_byte(b)
+            pos = pos + 1u64
+        }
+    }
+    let norm_s: str = try { std.bytes.Bytes.into_str(move norm)? } catch { _ => raw_path.to_owned() }
+    (pparams, norm_s)
+}
+
+fn fn_has_non_public_auth(env: TypeEnv, fidx: u64) -> bool {
+    env.fns[fidx].has_remote_auth && !env.fns[fidx].remote_auth_is_public && env.fns[fidx].remote_auth_policy_idx != NO_DEF
+}
+
+fn mod_or_imports_have_auth(env: TypeEnv, mod_idx: u64) -> bool {
+    if env.modules[mod_idx].auth_ids.len() > 0u64 { return true }
+    let ii: u64 = 0u64
+    while ii < env.modules[mod_idx].imports.len() {
+        let imp: view str = env.modules[mod_idx].imports[ii]
+        match env.mod_name_to_idx.get_view(imp.to_owned()) {
+            Option.Some(v) => {
+                if env.modules[v.to_u64()].auth_ids.len() > 0u64 { return true }
+            },
+            Option.None => {},
+        }
+        ii = ii + 1u64
+    }
+    false
+}
+
+@inline(never)
+fn remote_fn_sig_mismatch_v34(env: TypeEnv, stub_idx: u64, im_idx: u64) -> Option<str> {
+    let stub_has_principal: bool = fn_has_non_public_auth(env, stub_idx)
+    let param_offset: u64 = if stub_has_principal { 1u64 } else { 0u64 }
+    if env.fns[im_idx].param_types.len() != env.fns[stub_idx].param_types.len() + param_offset {
+        if stub_has_principal {
+            return Option.Some("server impl of non-public auth remote fn must take 'principal: PrincipalType' as explicit first parameter")
+        }
+        return Option.Some("parameter count mismatch")
+    }
+    if stub_has_principal {
+        let aidx: u64 = env.fns[stub_idx].remote_auth_policy_idx.to_u64()
+        let want_pty: TypeId = env.auths[aidx].principal_ty
+        if !type_eq_strict(env.pool, want_pty, env.fns[im_idx].param_types[0u64]) {
+            return Option.Some("first parameter type must match auth policy principal type")
+        }
+    }
+    let pk: u64 = 0u64
+    while pk < env.fns[stub_idx].param_types.len() {
+        if env.fns[stub_idx].param_names[pk] != env.fns[im_idx].param_names[pk + param_offset] {
+            return Option.Some("parameter name mismatch at index ${pk}")
+        }
+        if !type_eq_strict(env.pool, env.fns[stub_idx].param_types[pk], env.fns[im_idx].param_types[pk + param_offset]) {
+            return Option.Some("parameter type mismatch for '${env.fns[stub_idx].param_names[pk]}'")
+        }
+        pk = pk + 1u64
+    }
+    if !type_eq_strict(env.pool, env.fns[stub_idx].ret_type, env.fns[im_idx].ret_type) {
+        return Option.Some("return type mismatch")
+    }
+    if env.fns[stub_idx].fails_defs.len() != env.fns[im_idx].fails_defs.len() {
+        return Option.Some("'fails' error set mismatch")
+    }
+    let fk: u64 = 0u64
+    while fk < env.fns[stub_idx].fails_defs.len() {
+        let sd: DefId = env.fns[stub_idx].fails_defs[fk]
+        let found_d: bool = false
+        let fk2: u64 = 0u64
+        while fk2 < env.fns[im_idx].fails_defs.len() {
+            if env.fns[im_idx].fails_defs[fk2].raw == sd.raw {
+                found_d = true
+                break
+            }
+            fk2 = fk2 + 1u64
+        }
+        if !found_d {
+            return Option.Some("'fails' error set mismatch")
+        }
+        fk = fk + 1u64
+    }
+    let ui1: u64 = 0u64
+    while ui1 < env.fns[stub_idx].uses_names.len() {
+        let u: view str = env.fns[stub_idx].uses_names[ui1]
+        if u != "Async" {
+            let found_u: bool = false
+            let ui2: u64 = 0u64
+            while ui2 < env.fns[im_idx].uses_names.len() {
+                if env.fns[im_idx].uses_names[ui2] == u { found_u = true; break }
+                ui2 = ui2 + 1u64
+            }
+            if !found_u {
+                return Option.Some("'uses' capability '${u}' missing on server implementation")
+            }
+        }
+        ui1 = ui1 + 1u64
+    }
+    let im_mod: u32 = env.fns[im_idx].mod_idx
+    let ui3: u64 = 0u64
+    while ui3 < env.fns[im_idx].uses_names.len() {
+        let u: view str = env.fns[im_idx].uses_names[ui3]
+        if u != "Async" && !is_server_only_cap(env, im_mod, u) {
+            let found_s: bool = false
+            let ui4: u64 = 0u64
+            while ui4 < env.fns[stub_idx].uses_names.len() {
+                if env.fns[stub_idx].uses_names[ui4] == u { found_s = true; break }
+                ui4 = ui4 + 1u64
+            }
+            if !found_s {
+                return Option.Some("'uses' wire-visible capability '${u}' missing on shared stub")
+            }
+        }
+        ui3 = ui3 + 1u64
+    }
+    // If server impl also explicitly declares http/auth/idempotent, verify parity with shared stub.
+    if env.fns[im_idx].has_remote_http && env.fns[stub_idx].has_remote_http {
+        if env.fns[im_idx].remote_http_method != env.fns[stub_idx].remote_http_method
+            || env.fns[im_idx].remote_http_path != env.fns[stub_idx].remote_http_path
+        {
+            return Option.Some("'http' route mismatch with shared contract")
+        }
+    }
+    if env.fns[im_idx].has_remote_auth && env.fns[stub_idx].has_remote_auth {
+        if env.fns[im_idx].remote_auth_is_public != env.fns[stub_idx].remote_auth_is_public
+            || env.fns[im_idx].remote_auth_policy_qname != env.fns[stub_idx].remote_auth_policy_qname
+        {
+            return Option.Some("'auth' policy mismatch with shared contract")
+        }
+    }
+    if env.fns[im_idx].has_remote_idempotent && env.fns[stub_idx].has_remote_idempotent {
+        if env.fns[im_idx].remote_idempotent != env.fns[stub_idx].remote_idempotent {
+            return Option.Some("'idempotent' clause mismatch with shared contract")
+        }
+    }
+    Option.None
+}
+
+@inline(never)
+fn inherit_remote_meta_from_stub(mut env: TypeEnv, stub_idx: u64, im_idx: u64) {
+    if !env.fns[im_idx].has_remote_http && env.fns[stub_idx].has_remote_http {
+        env.fns[im_idx].has_remote_http = true
+        env.fns[im_idx].remote_http_method = env.fns[stub_idx].remote_http_method
+        env.fns[im_idx].remote_http_path = env.fns[stub_idx].remote_http_path.clone()
+    }
+    if !env.fns[im_idx].has_remote_auth && env.fns[stub_idx].has_remote_auth {
+        env.fns[im_idx].has_remote_auth = true
+        env.fns[im_idx].remote_auth_is_public = env.fns[stub_idx].remote_auth_is_public
+        env.fns[im_idx].remote_auth_policy_idx = env.fns[stub_idx].remote_auth_policy_idx
+        env.fns[im_idx].remote_auth_policy_qname = env.fns[stub_idx].remote_auth_policy_qname.clone()
+    }
+    if !env.fns[im_idx].has_remote_status && env.fns[stub_idx].has_remote_status {
+        env.fns[im_idx].has_remote_status = true
+        env.fns[im_idx].remote_ok_status = env.fns[stub_idx].remote_ok_status
+        let cloned: Vec<RemoteStatusInfo> = Vec.with_capacity(env.fns[stub_idx].remote_status_entries.len())
+        let si: u64 = 0u64
+        while si < env.fns[stub_idx].remote_status_entries.len() {
+            let e: view RemoteStatusInfo = env.fns[stub_idx].remote_status_entries[si]
+            cloned.push(RemoteStatusInfo {
+                is_ok: e.is_ok,
+                error_path: e.error_path.clone(),
+                error_def: e.error_def,
+                variant_name: e.variant_name.clone(),
+                code: e.code,
+                span: e.span,
+            })
+            si = si + 1u64
+        }
+        env.fns[im_idx].remote_status_entries = cloned
+    }
+    if !env.fns[im_idx].has_remote_idempotent {
+        env.fns[im_idx].has_remote_idempotent = env.fns[stub_idx].has_remote_idempotent
+        env.fns[im_idx].remote_idempotent = env.fns[stub_idx].remote_idempotent
+    }
+}
+
+fn error_matches_type_path(env: TypeEnv, edef: DefId, path_str: view str) -> bool {
+    match env.error_by_def.get_view(edef.raw) {
+        Option.Some(eidx_v) => {
+            let einfo: view ErrorInfo = env.errors[eidx_v.to_u64()]
+            let mname: view str = env.modules[einfo.mod_idx.to_u64()].name
+            let leaf: view str = taut_core.module_leaf_name(mname)
+            path_str == einfo.name
+                || path_str == "${leaf}.${einfo.name}"
+                || path_str == "${mname}.${einfo.name}"
+        },
+        Option.None => false,
+    }
+}
+
+@inline(never)
+fn validate_remote_status_map(mut env: TypeEnv, fi: u64, mpath: view str) {
+    let fname: str = env.fns[fi].name.clone()
+    let fsp: taut_syntax.NodeSpan = env.fns[fi].span
+    let is_stream: bool = env.fns[fi].remote_is_stream
+    let rty: TypeId = env.fns[fi].ret_type
+    let fdefs: Vec<DefId> = Vec.with_capacity(env.fns[fi].fails_defs.len())
+    let fdi: u64 = 0u64
+    while fdi < env.fns[fi].fails_defs.len() {
+        fdefs.push(env.fns[fi].fails_defs[fdi])
+        fdi = fdi + 1u64
+    }
+    let n_entries: u64 = env.fns[fi].remote_status_entries.len()
+    let seen_ok: bool = false
+    let mapped_types: std.Set<u32> = std.Set.new()
+    let mapped_variants: std.Set<str> = std.Set.new()
+    let ei: u64 = 0u64
+    while ei < n_entries {
+        let is_ok: bool = env.fns[fi].remote_status_entries[ei].is_ok
+        let code: u32 = env.fns[fi].remote_status_entries[ei].code
+        let epath: str = env.fns[fi].remote_status_entries[ei].error_path.clone()
+        let esp: taut_syntax.NodeSpan = env.fns[fi].remote_status_entries[ei].span
+        if is_ok {
+            if seen_ok {
+                env.push_diag("DuplicateRemoteErrorStatus", mpath, esp.line, esp.col, "Duplicate 'ok' status entry on remote fn '${fname}'")
+            }
+            seen_ok = true
+            if code != 200u32 && code != 201u32 && code != 204u32 {
+                env.push_diag("InvalidHttpStatus", mpath, esp.line, esp.col, "Invalid 'ok' HTTP status ${code} on remote fn '${fname}' (must be 200, 201, or 204)")
+            } else if code == 204u32 {
+                let is_unit: bool = !is_stream && match env.pool.kind(rty) {
+                    TypeKind.Unit => true,
+                    _ => false,
+                }
+                if !is_unit {
+                    env.push_diag("InvalidHttpStatus", mpath, esp.line, esp.col, "HTTP status 204 on remote fn '${fname}' is only allowed when return type is Unit")
+                }
+            }
+        } else {
+            if code < 400u32 || code > 599u32 {
+                env.push_diag("InvalidHttpStatus", mpath, esp.line, esp.col, "Invalid error HTTP status ${code} for '${epath}' on remote fn '${fname}' (must be 400..=599)")
+            }
+            // Try matching error type directly (`Err`, `Mod.Err`, `Pkg.Mod.Err`)
+            let matched_type_def: Option<DefId> = Option.None
+            let ti: u64 = 0u64
+            while ti < fdefs.len() {
+                if error_matches_type_path(env, fdefs[ti], epath) {
+                    matched_type_def = Option.Some(fdefs[ti])
+                    break
+                }
+                ti = ti + 1u64
+            }
+            match matched_type_def {
+                Option.Some(edef) => {
+                    if mapped_types.contains(edef.raw) {
+                        env.push_diag("DuplicateRemoteErrorStatus", mpath, esp.line, esp.col, "Duplicate status mapping for error type '${epath}' on remote fn '${fname}'")
+                    } else {
+                        let _ = mapped_types.insert(edef.raw)
+                    }
+                    env.fns[fi].remote_status_entries[ei].error_def = edef
+                    env.fns[fi].remote_status_entries[ei].variant_name = ""
+                },
+                Option.None => {
+                    // Try matching qualified variant (`Err.Var`, `Mod.Err.Var`) or bare variant (`Var`)
+                    let last_dot: i64 = -1i64
+                    let ci: u64 = 0u64
+                    while ci < epath.len() {
+                        if epath.byte(ci) == 46u8 { last_dot = ci.to_i64() }
+                        ci = ci + 1u64
+                    }
+                    let var_matches: Vec<(DefId, str)> = Vec.new()
+                    if last_dot >= 0i64 {
+                        let prefix: str = epath[0u64..last_dot.to_u64()]
+                        let vname: str = epath[(last_dot.to_u64() + 1u64)..epath.len()]
+                        let ki: u64 = 0u64
+                        while ki < fdefs.len() {
+                            if error_matches_type_path(env, fdefs[ki], prefix) {
+                                match env.error_by_def.get_view(fdefs[ki].raw) {
+                                    Option.Some(eidx_v) => {
+                                        let einfo: view ErrorInfo = env.errors[eidx_v.to_u64()]
+                                        let vi: u64 = 0u64
+                                        while vi < einfo.variants.len() {
+                                            if einfo.variants[vi].name == vname {
+                                                var_matches.push((fdefs[ki], vname.clone()))
+                                                break
+                                            }
+                                            vi = vi + 1u64
+                                        }
+                                    },
+                                    Option.None => {},
+                                }
+                            }
+                            ki = ki + 1u64
+                        }
+                    } else {
+                        // Bare variant name across all `fails` error types
+                        let ki: u64 = 0u64
+                        while ki < fdefs.len() {
+                            match env.error_by_def.get_view(fdefs[ki].raw) {
+                                Option.Some(eidx_v) => {
+                                    let einfo: view ErrorInfo = env.errors[eidx_v.to_u64()]
+                                    let vi: u64 = 0u64
+                                    while vi < einfo.variants.len() {
+                                        if einfo.variants[vi].name == epath {
+                                            var_matches.push((fdefs[ki], epath.clone()))
+                                            break
+                                        }
+                                        vi = vi + 1u64
+                                    }
+                                },
+                                Option.None => {},
+                            }
+                            ki = ki + 1u64
+                        }
+                    }
+                    if var_matches.len() == 0u64 {
+                        env.push_diag("InvalidHttpStatus", mpath, esp.line, esp.col, "Status entry '${epath}' does not match any declared 'fails' error or variant on remote fn '${fname}'")
+                    } else if var_matches.len() > 1u64 {
+                        env.push_diag("AmbiguousRemoteErrorStatus", mpath, esp.line, esp.col, "Ambiguous bare error variant '${epath}' in status clause on remote fn '${fname}' — qualify with ErrorType.${epath}")
+                    } else {
+                        let mdef: DefId = var_matches[0u64].0
+                        let mvar: str = var_matches[0u64].1.clone()
+                        let vkey: str = "${mdef.raw}:${mvar}"
+                        if mapped_variants.contains(vkey.clone()) {
+                            env.push_diag("DuplicateRemoteErrorStatus", mpath, esp.line, esp.col, "Duplicate status mapping for error variant '${epath}' on remote fn '${fname}'")
+                        } else {
+                            let _ = mapped_variants.insert(vkey)
+                        }
+                        env.fns[fi].remote_status_entries[ei].error_def = mdef
+                        env.fns[fi].remote_status_entries[ei].variant_name = mvar
+                    }
+                },
+            }
+        }
+        ei = ei + 1u64
+    }
+    // Check exhaustiveness: every variant of every declared `fails` error must be mapped.
+    let ki2: u64 = 0u64
+    while ki2 < fdefs.len() {
+        let edef: DefId = fdefs[ki2]
+        if !mapped_types.contains(edef.raw) {
+            match env.error_by_def.get_view(edef.raw) {
+                Option.Some(eidx_v) => {
+                    let ename: str = env.errors[eidx_v.to_u64()].name.clone()
+                    let vnames: Vec<str> = Vec.with_capacity(env.errors[eidx_v.to_u64()].variants.len())
+                    let vi: u64 = 0u64
+                    while vi < env.errors[eidx_v.to_u64()].variants.len() {
+                        vnames.push(env.errors[eidx_v.to_u64()].variants[vi].name.clone())
+                        vi = vi + 1u64
+                    }
+                    let vi2: u64 = 0u64
+                    while vi2 < vnames.len() {
+                        let vkey: str = "${edef.raw}:${vnames[vi2]}"
+                        if !mapped_variants.contains(vkey) {
+                            env.push_diag("UnmappedRemoteErrorStatus", mpath, fsp.line, fsp.col, "Unmapped error variant '${ename}.${vnames[vi2]}' in 'status' clause on remote fn '${fname}'")
+                        }
+                        vi2 = vi2 + 1u64
+                    }
+                },
+                Option.None => {},
+            }
+        }
+        ki2 = ki2 + 1u64
+    }
+}
+
+@inline(never)
+fn check_v34_remote_wire_ty(
+    mut env: TypeEnv,
+    ty: TypeId,
+    mpath: view str,
+    sp: taut_syntax.NodeSpan,
+    label: view str,
+) {
+    if contains_secret(env.pool, env.payloads, ty) {
+        env.push_diag("SecretInRemoteSignature", mpath, sp.line, sp.col, "Secret value is forbidden in ${label}")
+        return
+    }
+    let elig: SchemaEligibility = check_schema_eligibility_full(
+        env,
+        ty,
+        SchemaMode.StandardWire,
+        env.auth_principal_defs,
+        env.derived_schema_opaques,
+    )
+    match elig {
+        SchemaEligibility.Eligible => {},
+        SchemaEligibility.ForbiddenSecret(_) => {
+            env.push_diag("SecretInRemoteSignature", mpath, sp.line, sp.col, "Secret value is forbidden in ${label}")
+        },
+        SchemaEligibility.ForbiddenTrustedType(lbl) => {
+            env.push_diag("SchemaForbiddenType", mpath, sp.line, sp.col, "Non-wire/trusted type '${lbl}' is forbidden in ${label}")
+        },
+        SchemaEligibility.ForbiddenNonWire(lbl) => {
+            if lbl == "Fn" || lbl == "View" {
+                env.push_diag("SecretInRemoteSignature", mpath, sp.line, sp.col, "Non-wire type '${lbl}' is forbidden in ${label}")
+            } else {
+                env.push_diag("SchemaForbiddenType", mpath, sp.line, sp.col, "Non-wire type '${lbl}' is forbidden in ${label}")
+            }
+        },
+        SchemaEligibility.OpaqueMissingDeriveSchema(lbl) => {
+            // Opaque types wrapping wire-safe base types are permitted in remote fn signatures
+            // when not auth principals / trusted sinks (already checked above); verify base wire safety.
+            let _ = check_wire_serializable_ty(mut env, ty, mpath, sp, label)
+            let _ = lbl
+        },
+        SchemaEligibility.MissingGenericArg(lbl) => {
+            env.push_diag("WireIncompatible", mpath, sp.line, sp.col, "Unbounded generic type '${lbl}' is forbidden in ${label}")
+        },
+    }
+}
+
+fn fn_uses_write_or_non_idem(env: TypeEnv, fidx: u64) -> Option<str> {
+    let ui: u64 = 0u64
+    while ui < env.fns[fidx].uses_names.len() {
+        let u: view str = env.fns[fidx].uses_names[ui]
+        if u == "Write" || u == "NonIdempotent" {
+            return Option.Some(u.to_owned())
+        }
+        ui = ui + 1u64
+    }
+    Option.None
+}
+
+fn validate_auth_verifier_sig(
+    mut env: TypeEnv,
+    policy_idx: u64,
+    verifier_fidx: u64,
+    mpath: view str,
+    sp: taut_syntax.NodeSpan,
+) -> bool {
+    let ok: bool = true
+    let pname: str = env.auths[policy_idx].name.clone()
+    let want_pty: TypeId = env.auths[policy_idx].principal_ty
+    let vret: TypeId = env.fns[verifier_fidx].ret_type
+    if !type_eq_strict(env.pool, want_pty, vret) {
+        env.push_diag("MissingAuthVerifier", mpath, sp.line, sp.col, "Auth verifier '${env.fns[verifier_fidx].name}' for policy '${pname}' must return the policy's principal type")
+        ok = false
+    }
+    let afi: u64 = 0u64
+    while afi < env.auths[policy_idx].fails_defs.len() {
+        let need_def: DefId = env.auths[policy_idx].fails_defs[afi]
+        let found_e: bool = false
+        let vfi: u64 = 0u64
+        while vfi < env.fns[verifier_fidx].fails_defs.len() {
+            if env.fns[verifier_fidx].fails_defs[vfi].raw == need_def.raw { found_e = true; break }
+            vfi = vfi + 1u64
+        }
+        if !found_e {
+            env.push_diag("MissingAuthVerifier", mpath, sp.line, sp.col, "Auth verifier '${env.fns[verifier_fidx].name}' for policy '${pname}' must declare the policy's failure error in 'fails'")
+            ok = false
+        }
+        afi = afi + 1u64
+    }
+    ok
+}
+
+fn resolve_expr_fn_idx(env: TypeEnv, mod_idx: u32, ast: taut_syntax.Ast, eid: u32) -> Option<u32> {
+    if eid == taut_syntax.NO_ID { return Option.None }
+    match ast.exprs[eid.to_u64()].kind {
+        taut_syntax.ExprKind.Var { name } => {
+            let segs: Vec<str> = Vec.new()
+            segs.push(ast.idents[name.to_u64()].name.clone())
+            let lk: SymbolLookup = resolve_symbol_path(env, mod_idx, segs)
+            if lk.found && !lk.is_private && lk.kind == DECL_KIND_FN { Option.Some(lk.idx) } else { Option.None }
+        },
+        taut_syntax.ExprKind.PathExpr { path } => {
+            let segs: Vec<str> = path_to_segs(ast, path)
+            let lk: SymbolLookup = resolve_symbol_path(env, mod_idx, segs)
+            if lk.found && !lk.is_private && lk.kind == DECL_KIND_FN { Option.Some(lk.idx) } else { Option.None }
+        },
+        _ => Option.None,
+    }
+}
+
+fn collect_routes_from_expr(env: TypeEnv, mod_idx: u32, ast: taut_syntax.Ast, eid: u32, mut out: Vec<u32>) {
+    if eid == taut_syntax.NO_ID { return }
+    match ast.exprs[eid.to_u64()].kind {
+        taut_syntax.ExprKind.Array { elems } => {
+            let i: u32 = 0u32
+            while i < elems.len {
+                match resolve_expr_fn_idx(env, mod_idx, ast, ast.id_pool[(elems.start + i).to_u64()]) {
+                    Option.Some(fi) => out.push(fi),
+                    Option.None => {},
+                }
+                i = i + 1u32
+            }
+        },
+        taut_syntax.ExprKind.RecordLit { fields, .. } => {
+            let i: u32 = 0u32
+            while i < fields.len {
+                let f_init: view taut_syntax.FieldInit = ast.field_inits[(fields.start + i).to_u64()]
+                match resolve_expr_fn_idx(env, mod_idx, ast, f_init.value) {
+                    Option.Some(fi) => out.push(fi),
+                    Option.None => {},
+                }
+                i = i + 1u32
+            }
+        },
+        taut_syntax.ExprKind.Tuple { elems } => {
+            let i: u32 = 0u32
+            while i < elems.len {
+                match resolve_expr_fn_idx(env, mod_idx, ast, ast.id_pool[(elems.start + i).to_u64()]) {
+                    Option.Some(fi) => out.push(fi),
+                    Option.None => {},
+                }
+                i = i + 1u32
+            }
+        },
+        _ => {
+            match resolve_expr_fn_idx(env, mod_idx, ast, eid) {
+                Option.Some(fi) => out.push(fi),
+                Option.None => {},
+            }
+        },
+    }
+}
+
+fn is_router_serve_callee(ast: taut_syntax.Ast, callee_eid: u32) -> bool {
+    if callee_eid == taut_syntax.NO_ID { return false }
+    match ast.exprs[callee_eid.to_u64()].kind {
+        taut_syntax.ExprKind.Var { name } => {
+            let nm: view str = ast.idents[name.to_u64()].name
+            nm == "serve" || nm == "serve_http" || nm == "create_http_handler" || nm == "bind_routes"
+        },
+        taut_syntax.ExprKind.PathExpr { path } => {
+            let p: view taut_syntax.Path = ast.paths[path.to_u64()]
+            if p.segs.len == 0u32 { return false }
+            let last: view str = ast.idents[(p.segs.start + p.segs.len - 1u32).to_u64()].name
+            last == "serve" || last == "serve_http" || last == "create_http_handler" || last == "create_handler" || last == "bind_routes"
+        },
+        taut_syntax.ExprKind.Field { field, .. } => {
+            let last: view str = ast.idents[field.to_u64()].name
+            last == "serve" || last == "serve_http" || last == "create_http_handler" || last == "create_handler" || last == "bind_routes"
+        },
+        _ => false,
+    }
+}
+
+@inline(never)
+fn check_router_auth_bindings(
+    mut env: TypeEnv,
+    mod_idx: u32,
+    mpath: view str,
+    ast: taut_syntax.Ast,
+) {
+    // 1. Validate `@auth_verifier(Policy)` functions in this server module + check GET/HEAD safety.
+    let mod_has_verifier_attr: bool = false
+    let fi_m: u64 = 0u64
+    while fi_m < env.modules[mod_idx.to_u64()].fn_ids.len() {
+        let fidx: u64 = env.modules[mod_idx.to_u64()].fn_ids[fi_m].to_u64()
+        if env.fns[fidx].auth_verifier_policy_idx != NO_DEF {
+            mod_has_verifier_attr = true
+            let pidx: u64 = env.fns[fidx].auth_verifier_policy_idx.to_u64()
+            let fsp: taut_syntax.NodeSpan = env.fns[fidx].span
+            let _ = validate_auth_verifier_sig(mut env, pidx, fidx, mpath, fsp)
+            // Check RFC 9110 GET/HEAD safety if any GET/HEAD route uses this policy.
+            match fn_uses_write_or_non_idem(env, fidx) {
+                Option.Some(bad_eff) => {
+                    let pqnm: str = env.fns[fidx].auth_verifier_policy_qname.clone()
+                    let rfi: u64 = 0u64
+                    while rfi < env.fns.len() {
+                        if env.fns[rfi].is_remote && env.fns[rfi].has_remote_http
+                            && (env.fns[rfi].remote_http_method == taut_syntax.HttpMethod.Get
+                                || env.fns[rfi].remote_http_method == taut_syntax.HttpMethod.Head)
+                            && env.fns[rfi].remote_auth_policy_qname == pqnm
+                        {
+                            env.push_diag("HttpReadMethodEffectForbidden", mpath, fsp.line, fsp.col, "Auth verifier '${env.fns[fidx].name}' used by GET/HEAD route '${env.fns[rfi].name}' cannot use '${bad_eff}'")
+                            break
+                        }
+                        rfi = rfi + 1u64
+                    }
+                },
+                Option.None => {},
+            }
+        }
+        fi_m = fi_m + 1u64
+    }
+
+    // 2. Scan server expressions for router assembly calls (`Http.serve`, `HttpServer.serve`, `serve`, `create_http_handler`, `bind_routes`).
+    let ei: u64 = 0u64
+    while ei < ast.exprs.len() {
+        match ast.exprs[ei].kind {
+            taut_syntax.ExprKind.Call { callee, args, .. } => {
+                if is_router_serve_callee(ast, callee) {
+                    let call_sp: taut_syntax.NodeSpan = ast.exprs[ei].span
+                    let route_fns: Vec<u32> = Vec.new()
+                    let verifier_map: std.Map<str, u32> = std.Map.new()
+                    let ai: u32 = 0u32
+                    while ai < args.len {
+                        let ca: view taut_syntax.CallArg = ast.call_args[(args.start + ai).to_u64()]
+                        let lbl: str = if ca.kind == 1u8 && ca.label != taut_syntax.NO_ID {
+                            ast.idents[ca.label.to_u64()].name.clone()
+                        } else {
+                            ""
+                        }
+                        if lbl == "routes" || (lbl.len() == 0u64 && ai == 0u32) {
+                            collect_routes_from_expr(env, mod_idx, ast, ca.value, mut route_fns)
+                        } else if lbl == "auth" || lbl == "verifiers" || lbl == "auth_verifiers" || (lbl.len() == 0u64 && ai == 1u32) {
+                            match ast.exprs[ca.value.to_u64()].kind {
+                                taut_syntax.ExprKind.RecordLit { fields, .. } => {
+                                    let rfi: u32 = 0u32
+                                    while rfi < fields.len {
+                                        let fin: view taut_syntax.FieldInit = ast.field_inits[(fields.start + rfi).to_u64()]
+                                        let fnm: str = ast.idents[fin.name.to_u64()].name.clone()
+                                        match resolve_expr_fn_idx(env, mod_idx, ast, fin.value) {
+                                            Option.Some(vfidx) => verifier_map.insert(fnm, vfidx),
+                                            Option.None => {},
+                                        }
+                                        rfi = rfi + 1u32
+                                    }
+                                },
+                                _ => {},
+                            }
+                        }
+                        ai = ai + 1u32
+                    }
+                    // If no explicit routes were extracted from the call, check all HTTP remote fns in this server module.
+                    if route_fns.len() == 0u64 {
+                        let mf: u64 = 0u64
+                        while mf < env.modules[mod_idx.to_u64()].fn_ids.len() {
+                            let fidx: u32 = env.modules[mod_idx.to_u64()].fn_ids[mf]
+                            if env.fns[fidx.to_u64()].is_remote && env.fns[fidx.to_u64()].has_remote_http {
+                                route_fns.push(fidx)
+                            }
+                            mf = mf + 1u64
+                        }
+                    }
+                    let ri: u64 = 0u64
+                    while ri < route_fns.len() {
+                        let ridx: u64 = route_fns[ri].to_u64()
+                        if fn_has_non_public_auth(env, ridx) {
+                            let pidx: u64 = env.fns[ridx].remote_auth_policy_idx.to_u64()
+                            let pname: str = env.auths[pidx].name.clone()
+                            let pqnm: str = env.fns[ridx].remote_auth_policy_qname.clone()
+                            let bound_v: Option<u32> = match verifier_map.get_view(pname.clone()) {
+                                Option.Some(v) => Option.Some(v),
+                                Option.None => match env.auth_verifier_bindings.get_view(pqnm.clone()) {
+                                    Option.Some(v) => Option.Some(v),
+                                    Option.None => Option.None,
+                                },
+                            }
+                            match bound_v {
+                                Option.None => {
+                                    env.push_diag("MissingAuthVerifier", mpath, call_sp.line, call_sp.col, "Route '${env.fns[ridx].name}' requires auth verifier for policy '${pname}'")
+                                },
+                                Option.Some(vfidx) => {
+                                    env.auth_verifier_bindings.insert(pqnm.clone(), vfidx)
+                                    let _ = validate_auth_verifier_sig(mut env, pidx, vfidx.to_u64(), mpath, call_sp)
+                                    if env.fns[ridx].has_remote_http
+                                        && (env.fns[ridx].remote_http_method == taut_syntax.HttpMethod.Get
+                                            || env.fns[ridx].remote_http_method == taut_syntax.HttpMethod.Head)
+                                    {
+                                        match fn_uses_write_or_non_idem(env, vfidx.to_u64()) {
+                                            Option.Some(bad_eff) => {
+                                                env.push_diag("HttpReadMethodEffectForbidden", mpath, call_sp.line, call_sp.col, "Auth verifier '${env.fns[vfidx.to_u64()].name}' bound to GET/HEAD route '${env.fns[ridx].name}' cannot use '${bad_eff}'")
+                                            },
+                                            Option.None => {},
+                                        }
+                                    }
+                                },
+                            }
+                        }
+                        ri = ri + 1u64
+                    }
+                }
+            },
+            _ => {},
+        }
+        ei = ei + 1u64
+    }
+
+    // 3. If this server module declared `@auth_verifier(...)` (opting into in-Taut verifier binding),
+    // verify every non-public auth policy referenced by HTTP remote fns in this module has a verifier.
+    if mod_has_verifier_attr {
+        let mf2: u64 = 0u64
+        while mf2 < env.modules[mod_idx.to_u64()].fn_ids.len() {
+            let ridx: u64 = env.modules[mod_idx.to_u64()].fn_ids[mf2].to_u64()
+            if env.fns[ridx].is_remote && env.fns[ridx].has_remote_http && fn_has_non_public_auth(env, ridx) {
+                let pqnm: str = env.fns[ridx].remote_auth_policy_qname.clone()
+                if !env.auth_verifier_bindings.contains(pqnm) {
+                    let pname: str = env.auths[env.fns[ridx].remote_auth_policy_idx.to_u64()].name.clone()
+                    let rsp: taut_syntax.NodeSpan = env.fns[ridx].span
+                    env.push_diag("MissingAuthVerifier", mpath, rsp.line, rsp.col, "Server route '${env.fns[ridx].name}' requires '@auth_verifier(${pname})' binding for policy '${pname}'")
+                }
+            }
+            mf2 = mf2 + 1u64
+        }
+    }
+}
+
+/// Full Phase 3B + Phase 6E (`SPEC_V3_4_DRAFT.md` §C.2–§C.3) post-registration validator
+/// for all `remote fn` contracts, HTTP/auth/status/idempotent/SSE rules, route uniqueness,
+/// shared<->server parity (with explicit `principal: PrincipalType`), and auth verifiers.
+@inline(never)
+pub fn check_all_remote_contracts_v34(
+    mut env: TypeEnv,
+    asts: [taut_syntax.Ast],
+    path_to_ast: std.Map<str, u64>,
+) {
+    env.remote_contract_bindings = std.Map.new()
+
+    // Step 1: Bind every `realm server` `remote fn` strictly to directly imported `realm shared` stubs,
+    // inheriting shared HTTP/auth/status/idempotent metadata onto bound server impls.
+    let bound_by_contract: std.Map<str, str> = std.Map.new()
+    let imported_shared_mods: std.Set<u64> = std.Set.new()
+    let smi: u64 = 0u64
+    while smi < env.modules.len() {
+        if env.modules[smi].realm != taut_syntax.Realm.Server {
+            smi = smi + 1u64
+            continue
+        }
+        let s_name: str = env.modules[smi].name.clone()
+        let s_path: str = env.modules[smi].path.clone()
+        let direct_shared: Vec<u64> = Vec.new()
+        let seen_shared: std.Set<u64> = std.Set.new()
+        let ii: u64 = 0u64
+        while ii < env.modules[smi].imports.len() {
+            let imp_name: view str = env.modules[smi].imports[ii]
+            match env.mod_name_to_idx.get_view(imp_name.to_owned()) {
+                Option.Some(v) => {
+                    let sh_mi: u64 = v.to_u64()
+                    if env.modules[sh_mi].realm == taut_syntax.Realm.Shared && !seen_shared.contains(sh_mi) {
+                        let _ = seen_shared.insert(sh_mi)
+                        direct_shared.push(sh_mi)
+                        let _ = imported_shared_mods.insert(sh_mi)
+                    }
+                },
+                Option.None => {},
+            }
+            ii = ii + 1u64
+        }
+        let sfi: u64 = 0u64
+        while sfi < env.modules[smi].fn_ids.len() {
+            let im_idx: u64 = env.modules[smi].fn_ids[sfi].to_u64()
+            if !(env.fns[im_idx].is_remote && !env.fns[im_idx].is_remote_stub) {
+                sfi = sfi + 1u64
+                continue
+            }
+            let rname: str = env.fns[im_idx].name.clone()
+            let im_sp: taut_syntax.NodeSpan = env.fns[im_idx].span
+            let candidates: Vec<u64> = Vec.new()
+            let dsi: u64 = 0u64
+            while dsi < direct_shared.len() {
+                let sh_mi: u64 = direct_shared[dsi]
+                let kfi: u64 = 0u64
+                while kfi < env.modules[sh_mi].fn_ids.len() {
+                    let c_idx: u64 = env.modules[sh_mi].fn_ids[kfi].to_u64()
+                    if env.fns[c_idx].is_remote && env.fns[c_idx].is_remote_stub && env.fns[c_idx].is_pub && env.fns[c_idx].name == rname {
+                        candidates.push(c_idx)
+                    }
+                    kfi = kfi + 1u64
+                }
+                dsi = dsi + 1u64
+            }
+            let chosen_opt: Option<u64> = Option.None
+            if candidates.len() == 1u64 {
+                let stub_idx: u64 = candidates[0u64]
+                match remote_fn_sig_mismatch_v34(env, stub_idx, im_idx) {
+                    Option.Some(reason) => {
+                        let sh_name: str = env.modules[env.fns[stub_idx].mod_idx.to_u64()].name.clone()
+                        env.push_diag("RemoteContractMismatch", s_path, im_sp.line, im_sp.col, "Server 'remote fn ${rname}' does not match shared contract in '${sh_name}': ${reason}")
+                    },
+                    Option.None => {},
+                }
+                chosen_opt = Option.Some(stub_idx)
+            } else if candidates.len() > 1u64 {
+                let exact_matches: Vec<u64> = Vec.new()
+                let ci: u64 = 0u64
+                while ci < candidates.len() {
+                    let stub_idx: u64 = candidates[ci]
+                    if remote_fn_sig_mismatch_v34(env, stub_idx, im_idx) is Option.None {
+                        exact_matches.push(stub_idx)
+                    }
+                    ci = ci + 1u64
+                }
+                if exact_matches.len() == 1u64 {
+                    chosen_opt = Option.Some(exact_matches[0u64])
+                } else if exact_matches.len() > 1u64 {
+                    let m0: str = env.modules[env.fns[exact_matches[0u64]].mod_idx.to_u64()].name.clone()
+                    let m1: str = env.modules[env.fns[exact_matches[1u64]].mod_idx.to_u64()].name.clone()
+                    env.push_diag("AmbiguousRemoteContract", s_path, im_sp.line, im_sp.col, "Server 'remote fn ${rname}' matches multiple imported shared contracts ('${m0}.${rname}', '${m1}.${rname}')")
+                } else {
+                    env.push_diag("RemoteContractMismatch", s_path, im_sp.line, im_sp.col, "Server 'remote fn ${rname}' does not match any of the ${candidates.len()} imported shared contracts")
+                }
+            }
+            match chosen_opt {
+                Option.Some(stub_idx) => {
+                    inherit_remote_meta_from_stub(mut env, stub_idx, im_idx)
+                    let sh_name: str = env.modules[env.fns[stub_idx].mod_idx.to_u64()].name.clone()
+                    let contract_key: str = "${sh_name}.${rname}"
+                    let srv_key: str = "${s_name}.${rname}"
+                    env.remote_contract_bindings.insert(srv_key, contract_key.clone())
+                    match bound_by_contract.get_view(contract_key) {
+                        Option.Some(prev_srv) => {
+                            let prev_s: str = prev_srv.to_owned()
+                            env.push_diag("DuplicateRemoteImpl", s_path, im_sp.line, im_sp.col, "Shared contract '${contract_key}' is already implemented by server module '${prev_s}'")
+                        },
+                        Option.None => {
+                            bound_by_contract.insert(contract_key, s_name.clone())
+                        },
+                    }
+                },
+                Option.None => {},
+            }
+            sfi = sfi + 1u64
+        }
+        smi = smi + 1u64
+    }
+
+    // Step 2: Check MissingRemoteImpl for shared modules imported by server modules.
+    let sh_i: u64 = 0u64
+    while sh_i < env.modules.len() {
+        if !imported_shared_mods.contains(sh_i) {
+            sh_i = sh_i + 1u64
+            continue
+        }
+        let sh_name: str = env.modules[sh_i].name.clone()
+        let sh_path: str = env.modules[sh_i].path.clone()
+        let kfi: u64 = 0u64
+        while kfi < env.modules[sh_i].fn_ids.len() {
+            let stub_idx: u64 = env.modules[sh_i].fn_ids[kfi].to_u64()
+            if env.fns[stub_idx].is_remote && env.fns[stub_idx].is_remote_stub && env.fns[stub_idx].is_pub {
+                let rname: str = env.fns[stub_idx].name.clone()
+                let contract_key: str = "${sh_name}.${rname}"
+                if !bound_by_contract.contains(contract_key) {
+                    let st_sp: taut_syntax.NodeSpan = env.fns[stub_idx].span
+                    env.push_diag("MissingRemoteImpl", sh_path, st_sp.line, st_sp.col, "Shared contract 'pub remote fn ${contract_key}' has no matching server implementation")
+                }
+            }
+            kfi = kfi + 1u64
+        }
+        sh_i = sh_i + 1u64
+    }
+
+    // Step 3: Validate SPEC v3.4 §C rules + wire eligibility + route uniqueness on every `remote fn`.
+    let shared_routes_seen: std.Map<str, str> = std.Map.new()
+    let server_routes_seen: std.Map<str, str> = std.Map.new()
+    let fi: u64 = 0u64
+    while fi < env.fns.len() {
+        if !env.fns[fi].is_remote {
+            fi = fi + 1u64
+            continue
+        }
+        let mod_i: u64 = env.fns[fi].mod_idx.to_u64()
+        let mpath: str = env.modules[mod_i].path.clone()
+        let mrealm: taut_syntax.Realm = env.modules[mod_i].realm
+        let fname: str = env.fns[fi].name.clone()
+        let sp: taut_syntax.NodeSpan = env.fns[fi].span
+        let is_v34: bool = env.fns[fi].has_remote_http
+            || env.fns[fi].has_remote_auth
+            || env.fns[fi].has_remote_status
+            || env.fns[fi].has_remote_idempotent
+            || env.fns[fi].remote_is_stream
+            || mod_or_imports_have_auth(env, mod_i)
+
+        // 3a. Mandatory `auth` clause on v3.4 remote fns (`MissingRemoteAuth`).
+        if is_v34 && !env.fns[fi].has_remote_auth {
+            env.push_diag("MissingRemoteAuth", mpath, sp.line, sp.col, "remote fn '${fname}' must declare 'auth Policy' or 'auth public'")
+        }
+
+        // 3b. Non-public `auth Policy` requires policy's `fails` error(s) in `remote fn` (`MissingAuthFailureError`)
+        //     and explicit `principal: PrincipalType` as first param on bodied server impls.
+        let has_non_pub_auth: bool = fn_has_non_public_auth(env, fi)
+        let principal_skip_idx: i32 = -1i32
+        if has_non_pub_auth {
+            let aidx: u64 = env.fns[fi].remote_auth_policy_idx.to_u64()
+            let aname: str = env.auths[aidx].name.clone()
+            let afi: u64 = 0u64
+            while afi < env.auths[aidx].fails_defs.len() {
+                let need_def: DefId = env.auths[aidx].fails_defs[afi]
+                let found_err: bool = false
+                let fdi: u64 = 0u64
+                while fdi < env.fns[fi].fails_defs.len() {
+                    if env.fns[fi].fails_defs[fdi].raw == need_def.raw { found_err = true; break }
+                    fdi = fdi + 1u64
+                }
+                if !found_err {
+                    let err_nm: str = if afi < env.auths[aidx].fails_names.len() { env.auths[aidx].fails_names[afi].clone() } else { env.pool.def_name(need_def).to_owned() }
+                    env.push_diag("MissingAuthFailureError", mpath, sp.line, sp.col, "remote fn '${fname}' with 'auth ${aname}' must include '${err_nm}' in its 'fails' clause")
+                }
+                afi = afi + 1u64
+            }
+            if !env.fns[fi].is_remote_stub {
+                principal_skip_idx = 0i32
+                let want_pty: TypeId = env.auths[aidx].principal_ty
+                if env.fns[fi].param_types.len() == 0u64 || !type_eq_strict(env.pool, want_pty, env.fns[fi].param_types[0u64]) {
+                    // Avoid duplicate diagnostic if already flagged via bound shared stub mismatch.
+                    let srv_k: str = "${env.modules[mod_i].name}.${fname}"
+                    if !env.remote_contract_bindings.contains(srv_k) {
+                        env.push_diag("RemoteContractMismatch", mpath, sp.line, sp.col, "Server remote fn '${fname}' with 'auth ${aname}' must take principal type as its first parameter")
+                    }
+                }
+            }
+        }
+
+        // 3c. SSE `Stream(r, T)` validation (`SseRequiresGet`, `UnboundStreamRegion`).
+        if env.fns[fi].remote_is_stream {
+            if !env.fns[fi].has_remote_http || env.fns[fi].remote_http_method != taut_syntax.HttpMethod.Get {
+                env.push_diag("SseRequiresGet", mpath, sp.line, sp.col, "SSE streaming remote fn '${fname}' returning Stream(r, T) requires 'http GET'")
+            }
+            let sc_idx: i32 = env.fns[fi].remote_scope_param_idx
+            let st_reg: view str = env.fns[fi].remote_stream_reg
+            let sc_reg: view str = env.fns[fi].remote_scope_reg
+            if sc_idx < 0i32 || st_reg.len() == 0u64 || sc_reg != st_reg {
+                env.push_diag("UnboundStreamRegion", mpath, sp.line, sp.col, "SSE streaming remote fn '${fname}' returning Stream(r, T) requires a matching 'scope: Scope(r)' parameter binding region '${st_reg}'")
+            }
+        }
+
+        // 3d. RFC 9110 `GET`/`HEAD` safety (`HttpReadMethodEffectForbidden`).
+        if env.fns[fi].has_remote_http
+            && (env.fns[fi].remote_http_method == taut_syntax.HttpMethod.Get
+                || env.fns[fi].remote_http_method == taut_syntax.HttpMethod.Head)
+        {
+            match fn_uses_write_or_non_idem(env, fi) {
+                Option.Some(bad_eff) => {
+                    let ms: str = taut_syntax.HttpMethod.as_str(env.fns[fi].remote_http_method)
+                    env.push_diag("HttpReadMethodEffectForbidden", mpath, sp.line, sp.col, "HTTP ${ms} remote fn '${fname}' cannot use '${bad_eff}' (RFC 9110 read-method safety)")
+                },
+                Option.None => {},
+            }
+            if env.fns[fi].has_remote_idempotent && !env.fns[fi].remote_idempotent {
+                let ms: str = taut_syntax.HttpMethod.as_str(env.fns[fi].remote_http_method)
+                env.push_diag("HttpReadMethodEffectForbidden", mpath, sp.line, sp.col, "HTTP ${ms} remote fn '${fname}' cannot declare 'idempotent false'")
+            }
+        }
+
+        // 3e. `http` path template, `{ident}` param validation, query param scalar check, and route uniqueness.
+        let scope_skip_idx: i32 = env.fns[fi].remote_scope_param_idx
+        if env.fns[fi].has_remote_http {
+            let raw_p: str = env.fns[fi].remote_http_path.clone()
+            let (pparams, norm_path) = parse_and_validate_http_path(mut env, mpath, sp, fname, raw_p)
+            let pparam_set: std.Set<str> = std.Set.new()
+            let ppi: u64 = 0u64
+            while ppi < pparams.len() {
+                let ppnm: view str = pparams[ppi]
+                let _ = pparam_set.insert(ppnm.to_owned())
+                let matched_idx: i64 = -1i64
+                let pi_k: u64 = 0u64
+                while pi_k < env.fns[fi].param_names.len() {
+                    if pi_k.to_i32() != principal_skip_idx && pi_k.to_i32() != scope_skip_idx
+                        && env.fns[fi].param_names[pi_k] == ppnm
+                    {
+                        matched_idx = pi_k.to_i64()
+                        break
+                    }
+                    pi_k = pi_k + 1u64
+                }
+                if matched_idx < 0i64 {
+                    env.push_diag("UnknownPathParam", mpath, sp.line, sp.col, "Path parameter '{${ppnm}}' in '${raw_p}' does not match any parameter of remote fn '${fname}'")
+                } else {
+                    let pty: TypeId = env.fns[fi].param_types[matched_idx.to_u64()]
+                    if !is_path_scalar_ty(env, pty, 0u32) {
+                        env.push_diag("InvalidPathParamType", mpath, sp.line, sp.col, "Path parameter '{${ppnm}}' on remote fn '${fname}' must have a scalar codec type (Text, Int, Int32, Bool, Uuid, or scalar domain/opaque)")
+                    }
+                }
+                ppi = ppi + 1u64
+            }
+            env.fns[fi].remote_path_params = pparams
+            // Query parameter validation for GET/HEAD/DELETE.
+            let mth: taut_syntax.HttpMethod = env.fns[fi].remote_http_method
+            if mth == taut_syntax.HttpMethod.Get || mth == taut_syntax.HttpMethod.Head || mth == taut_syntax.HttpMethod.Delete {
+                let qi: u64 = 0u64
+                while qi < env.fns[fi].param_names.len() {
+                    if qi.to_i32() != principal_skip_idx && qi.to_i32() != scope_skip_idx
+                        && !pparam_set.contains(env.fns[fi].param_names[qi].clone())
+                    {
+                        let qty: TypeId = env.fns[fi].param_types[qi]
+                        if !is_query_param_ty(env, qty) {
+                            env.push_diag("InvalidPathParamType", mpath, sp.line, sp.col, "Query parameter '${env.fns[fi].param_names[qi]}' on ${taut_syntax.HttpMethod.as_str(mth)} remote fn '${fname}' must be a scalar or Option(scalar) type")
+                        }
+                    }
+                    qi = qi + 1u64
+                }
+            }
+            // Route uniqueness (`AmbiguousHttpRoute`).
+            let rkey: str = "${taut_syntax.HttpMethod.as_str(mth)} ${norm_path}"
+            let f_qname: str = "${env.modules[mod_i].name}.${fname}"
+            if mrealm == taut_syntax.Realm.Shared {
+                match shared_routes_seen.get_view(rkey.clone()) {
+                    Option.Some(prev_fn) => {
+                        let prev_s: str = prev_fn.to_owned()
+                        env.push_diag("AmbiguousHttpRoute", mpath, sp.line, sp.col, "HTTP route '${taut_syntax.HttpMethod.as_str(mth)} ${raw_p}' on '${fname}' collides with '${prev_s}'")
+                    },
+                    Option.None => shared_routes_seen.insert(rkey, f_qname),
+                }
+            } else if mrealm == taut_syntax.Realm.Server {
+                match server_routes_seen.get_view(rkey.clone()) {
+                    Option.Some(prev_fn) => {
+                        let prev_s: str = prev_fn.to_owned()
+                        env.push_diag("AmbiguousHttpRoute", mpath, sp.line, sp.col, "HTTP route '${taut_syntax.HttpMethod.as_str(mth)} ${raw_p}' on '${fname}' collides with '${prev_s}'")
+                    },
+                    Option.None => server_routes_seen.insert(rkey, f_qname),
+                }
+            }
+        }
+
+        // 3f. Status map exhaustiveness and range checks.
+        if env.fns[fi].has_remote_status || env.fns[fi].has_remote_http {
+            validate_remote_status_map(mut env, fi, mpath)
+        }
+
+        // 3g. Wire-serializability / `<Type>.schema` eligibility checks.
+        let pnames: Vec<str> = Vec.with_capacity(env.fns[fi].param_names.len())
+        let ptys: Vec<TypeId> = Vec.with_capacity(env.fns[fi].param_types.len())
+        let pi: u64 = 0u64
+        while pi < env.fns[fi].param_types.len() {
+            pnames.push(if pi < env.fns[fi].param_names.len() { env.fns[fi].param_names[pi].clone() } else { "" })
+            ptys.push(env.fns[fi].param_types[pi])
+            pi = pi + 1u64
+        }
+        let pj: u64 = 0u64
+        while pj < ptys.len() {
+            if pj.to_i32() != principal_skip_idx && pj.to_i32() != scope_skip_idx {
+                let lbl: str = "remote fn '${fname}' parameter '${pnames[pj]}'"
+                if is_v34 {
+                    check_v34_remote_wire_ty(mut env, ptys[pj], mpath, sp, lbl)
+                } else {
+                    let _ = check_wire_serializable_ty(mut env, ptys[pj], mpath, sp, lbl)
+                }
+            }
+            pj = pj + 1u64
+        }
+        let check_ret_ty: TypeId = if env.fns[fi].remote_is_stream {
+            env.fns[fi].remote_stream_elem_ty
+        } else {
+            env.fns[fi].ret_type
+        }
+        let rlbl: str = if env.fns[fi].remote_is_stream {
+            "SSE remote fn '${fname}' stream element type"
+        } else {
+            "remote fn '${fname}' return type"
+        }
+        if is_v34 {
+            check_v34_remote_wire_ty(mut env, check_ret_ty, mpath, sp, rlbl)
+        } else {
+            let _ = check_wire_serializable_ty(mut env, check_ret_ty, mpath, sp, rlbl)
+        }
+        let fdefs_c: Vec<DefId> = Vec.with_capacity(env.fns[fi].fails_defs.len())
+        let fnames_c: Vec<str> = Vec.with_capacity(env.fns[fi].fails_names.len())
+        let ei_c: u64 = 0u64
+        while ei_c < env.fns[fi].fails_defs.len() { fdefs_c.push(env.fns[fi].fails_defs[ei_c]); ei_c = ei_c + 1u64 }
+        let eni_c: u64 = 0u64
+        while eni_c < env.fns[fi].fails_names.len() { fnames_c.push(env.fns[fi].fails_names[eni_c].clone()); eni_c = eni_c + 1u64 }
+        let ej: u64 = 0u64
+        while ej < fdefs_c.len() {
+            let edef: DefId = fdefs_c[ej]
+            let enm: str = if ej < fnames_c.len() { fnames_c[ej].clone() } else { env.pool.def_name(edef).to_owned() }
+            let e_ptys: Vec<TypeId> = Vec.new()
+            match env.payloads.error_payloads.get_view(edef.raw) {
+                .Some(ps) => {
+                    let pk: u64 = 0u64
+                    while pk < ps.len() { e_ptys.push(ps[pk]); pk = pk + 1u64 }
+                },
+                .None => {},
+            }
+            let elbl: str = "remote fn '${fname}' error '${enm}'"
+            let epk: u64 = 0u64
+            while epk < e_ptys.len() {
+                if is_v34 {
+                    check_v34_remote_wire_ty(mut env, e_ptys[epk], mpath, sp, elbl)
+                } else {
+                    let _ = check_wire_serializable_ty(mut env, e_ptys[epk], mpath, sp, elbl)
+                }
+                epk = epk + 1u64
+            }
+            ej = ej + 1u64
+        }
+        fi = fi + 1u64
+    }
+
+    // Step 4: Validate server auth verifier bindings (`MissingAuthVerifier` & GET/HEAD safety).
+    let mi_v: u64 = 0u64
+    while mi_v < env.modules.len() {
+        if env.modules[mi_v].realm == taut_syntax.Realm.Server {
+            let mp_v: str = env.modules[mi_v].path.clone()
+            match path_to_ast.get_view(mp_v.clone()) {
+                Option.Some(aidx) => {
+                    if aidx < asts.len() {
+                        check_router_auth_bindings(mut env, mi_v.to_u32(), mp_v, asts[aidx])
+                    }
+                },
+                Option.None => {},
+            }
+        }
+        mi_v = mi_v + 1u64
     }
 }

@@ -39,6 +39,8 @@ pub enum BlockReason {
     LayerChanged,
     ViewWitnessChanged,
     WireIncompatible,
+    RemoteSurfaceChanged,
+    AuthVerifierChanged,
 }
 
 pub fn BlockReason.as_str(r: BlockReason) -> str {
@@ -70,6 +72,8 @@ pub fn BlockReason.as_str(r: BlockReason) -> str {
         BlockReason.LayerChanged => "LayerChanged",
         BlockReason.ViewWitnessChanged => "ViewWitnessChanged",
         BlockReason.WireIncompatible => "WireIncompatible",
+        BlockReason.RemoteSurfaceChanged => "RemoteSurfaceChanged",
+        BlockReason.AuthVerifierChanged => "AuthVerifierChanged",
     }
 }
 
@@ -535,6 +539,72 @@ priv fn check_apps_diff(
         }
         oai2 = oai2 + 1u64
     }
+
+    // Check `auth` policy declarations (SPEC v3.4 §C.5: AuthVerifierChanged / TrustIncreased)
+    let naui: u64 = 0u64
+    while naui < nm.auths.len() {
+        let nau = nm.auths[naui]
+        let found_oau: Option<u64> = Option.None
+        let oaui: u64 = 0u64
+        while oaui < om.auths.len() {
+            if om.auths[oaui].name == nau.name { found_oau = Option.Some(oaui); break }
+            oaui = oaui + 1u64
+        }
+        match found_oau {
+            Option.None => {
+                any_blocked = true
+                let rs: Vec<BlockReason> = Vec.new()
+                push_reason(mut rs, BlockReason.AuthVerifierChanged)
+                push_reason(mut rs, BlockReason.TrustIncreased)
+                findings.push(FunctionDiffReport {
+                    module_name: nm.module_name.clone(), fn_name: "auth:${nau.name}", approved: false,
+                    block_reasons: rs, pre_relation: EntailRelation.Unknown, post_relation: EntailRelation.Unknown,
+                    summary: "[BLOCKED — CODEOWNERS APPROVAL REQUIRED] auth policy '${nau.name}' added", total_duration_ms: 0u64,
+                })
+            },
+            Option.Some(oidx) => {
+                let oau = om.auths[oidx]
+                if oau.policy_hash != nau.policy_hash || oau.principal_type != nau.principal_type
+                    || !str_is_subset(nau.fails.view_of(), oau.fails.view_of())
+                    || !str_is_subset(oau.fails.view_of(), nau.fails.view_of())
+                {
+                    any_blocked = true
+                    let rs: Vec<BlockReason> = Vec.new()
+                    push_reason(mut rs, BlockReason.AuthVerifierChanged)
+                    push_reason(mut rs, BlockReason.TrustIncreased)
+                    findings.push(FunctionDiffReport {
+                        module_name: nm.module_name.clone(), fn_name: "auth:${nau.name}", approved: false,
+                        block_reasons: rs, pre_relation: EntailRelation.Unknown, post_relation: EntailRelation.Unknown,
+                        summary: "[BLOCKED — CODEOWNERS APPROVAL REQUIRED] auth policy '${nau.name}' modified", total_duration_ms: 0u64,
+                    })
+                }
+            },
+        }
+        naui = naui + 1u64
+    }
+    let oaui2: u64 = 0u64
+    while oaui2 < om.auths.len() {
+        let oau2 = om.auths[oaui2]
+        let found_nau: bool = false
+        let naui2: u64 = 0u64
+        while naui2 < nm.auths.len() {
+            if nm.auths[naui2].name == oau2.name { found_nau = true; break }
+            naui2 = naui2 + 1u64
+        }
+        if !found_nau {
+            any_blocked = true
+            let rs: Vec<BlockReason> = Vec.new()
+            push_reason(mut rs, BlockReason.AuthVerifierChanged)
+            push_reason(mut rs, BlockReason.TrustIncreased)
+            findings.push(FunctionDiffReport {
+                module_name: om.module_name.clone(), fn_name: "auth:${oau2.name}", approved: false,
+                block_reasons: rs, pre_relation: EntailRelation.Unknown, post_relation: EntailRelation.Unknown,
+                summary: "[BLOCKED — CODEOWNERS APPROVAL REQUIRED] auth policy '${oau2.name}' removed", total_duration_ms: 0u64,
+            })
+        }
+        oaui2 = oaui2 + 1u64
+    }
+
     any_blocked
 }
 
@@ -776,6 +846,31 @@ priv fn check_fn_metadata_blocks(
     if of.is_transparent != nf.is_transparent || of.transparent_body_hash != nf.transparent_body_hash {
         push_reason(mut rs, BlockReason.TrustIncreased)
         push_reason(mut rs, BlockReason.SignatureChanged)
+    }
+    // Phase 6E (SPEC v3.4 §C.5): Remote HTTP/SSE surface, idempotent flag, and auth policy/verifier changes.
+    if of.remote_http_method != nf.remote_http_method
+        || of.remote_http_path != nf.remote_http_path
+        || of.remote_status_map != nf.remote_status_map
+        || of.remote_is_stream != nf.remote_is_stream
+    {
+        push_reason(mut rs, BlockReason.RemoteSurfaceChanged)
+    }
+    if of.remote_has_idempotent != nf.remote_has_idempotent || of.remote_idempotent != nf.remote_idempotent {
+        push_reason(mut rs, BlockReason.RemoteSurfaceChanged)
+        if !of.remote_idempotent && nf.remote_idempotent {
+            push_reason(mut rs, BlockReason.TrustIncreased)
+        }
+    }
+    if of.remote_auth_policy != nf.remote_auth_policy {
+        push_reason(mut rs, BlockReason.RemoteSurfaceChanged)
+        push_reason(mut rs, BlockReason.AuthVerifierChanged)
+        if of.remote_auth_policy.len() > 0u64 && of.remote_auth_policy != "public" && nf.remote_auth_policy == "public" {
+            push_reason(mut rs, BlockReason.TrustIncreased)
+        }
+    }
+    if of.remote_auth_verifier_hash != nf.remote_auth_verifier_hash {
+        push_reason(mut rs, BlockReason.AuthVerifierChanged)
+        push_reason(mut rs, BlockReason.TrustIncreased)
     }
     if of.body_hash != nf.body_hash && nf.determinacy != "Complete" {
         push_reason(mut rs, BlockReason.UnderdeterminedBodyChange)
@@ -1328,8 +1423,21 @@ pub fn diff_project_contracts_with_std(
                             let summary = if approved {
                                 "[AUTO-APPROVED] ${nm.module_name}.${nf.name}: Equivalent (Complete Proved L3)"
                             } else {
+                                let needs_co: bool = false
+                                let ci_co: u64 = 0u64
+                                while ci_co < rs.len() {
+                                    if rs[ci_co] == BlockReason.TrustIncreased || rs[ci_co] == BlockReason.AuthVerifierChanged {
+                                        needs_co = true
+                                        break
+                                    }
+                                    ci_co = ci_co + 1u64
+                                }
                                 let sb = std.bytes.Bytes.new()
-                                sb.push_str("[BLOCKED] ${nm.module_name}.${nf.name}: ")
+                                if needs_co {
+                                    sb.push_str("[BLOCKED — CODEOWNERS APPROVAL REQUIRED] ${nm.module_name}.${nf.name}: ")
+                                } else {
+                                    sb.push_str("[BLOCKED] ${nm.module_name}.${nf.name}: ")
+                                }
                                 let bi: u64 = 0u64
                                 while bi < rs.len() {
                                     if bi > 0u64 { sb.push_str(", ") }

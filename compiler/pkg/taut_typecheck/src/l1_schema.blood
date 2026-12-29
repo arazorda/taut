@@ -244,7 +244,328 @@ pub fn is_schema_ty(pool: TypePool, ty: TypeId) -> bool {
     }
 }
 
-/// Emits OpenAPI 3.1 JSON + `x-taut-invariant` + `Secret` redaction (`writeOnly: true` / `x-taut-secret: true`).
+fn http_method_lower(m: taut_syntax.HttpMethod) -> view str {
+    match m {
+        taut_syntax.HttpMethod.Get => "get",
+        taut_syntax.HttpMethod.Post => "post",
+        taut_syntax.HttpMethod.Put => "put",
+        taut_syntax.HttpMethod.Patch => "patch",
+        taut_syntax.HttpMethod.Delete => "delete",
+        taut_syntax.HttpMethod.Head => "head",
+    }
+}
+
+fn is_struct_or_record_ty(env: TypeEnv, ty: TypeId) -> bool {
+    match env.pool.kind(ty) {
+        TypeKind.Struct { .. } => true,
+        TypeKind.Record { .. } => true,
+        _ => false,
+    }
+}
+
+fn unwrap_option_inner_ty(env: TypeEnv, ty: TypeId) -> Option<TypeId> {
+    match env.pool.kind(ty) {
+        TypeKind.Adt { def, args, .. } => {
+            if args.len == 1u32 {
+                let dnm: view str = env.pool.def_name(def)
+                if dnm == "Core.Option.Option" || dnm == "Option" || dnm.ends_with(".Option") {
+                    return Option.Some(env.pool.id_at(args, 0u32))
+                }
+            }
+            Option.None
+        },
+        _ => Option.None,
+    }
+}
+
+fn emit_error_variant_openapi_schema(mut out: std.bytes.Bytes, env: TypeEnv, v: view VariantInfo) {
+    if v.is_tuple && v.tuple_types.len() > 0u64 {
+        out.push_str("{\"type\":\"object\",\"properties\":{\"tag\":{\"const\":")
+        push_json_str(mut out, v.name)
+        out.push_str("},\"value\":")
+        if v.tuple_types.len() == 1u64 {
+            emit_openapi_type_ref(mut out, env, v.tuple_types[0u64], 0u32)
+        } else {
+            out.push_str("{\"type\":\"array\",\"prefixItems\":[")
+            let ti: u64 = 0u64
+            while ti < v.tuple_types.len() {
+                if ti > 0u64 { out.push_byte(44u8) }
+                emit_openapi_type_ref(mut out, env, v.tuple_types[ti], 0u32)
+                ti = ti + 1u64
+            }
+            out.push_str("]}")
+        }
+        out.push_str("},\"required\":[\"tag\",\"value\"],\"additionalProperties\":false}")
+    } else if v.is_record && v.field_names.len() > 0u64 {
+        out.push_str("{\"type\":\"object\",\"properties\":{\"tag\":{\"const\":")
+        push_json_str(mut out, v.name)
+        out.push_byte(125u8)
+        let fi: u64 = 0u64
+        while fi < v.field_names.len() {
+            out.push_byte(44u8)
+            push_json_str(mut out, v.field_names[fi])
+            out.push_byte(58u8)
+            emit_openapi_type_ref(mut out, env, v.field_types[fi], 0u32)
+            fi = fi + 1u64
+        }
+        out.push_str("},\"required\":[\"tag\"")
+        let rfi: u64 = 0u64
+        while rfi < v.field_names.len() {
+            out.push_byte(44u8)
+            push_json_str(mut out, v.field_names[rfi])
+            rfi = rfi + 1u64
+        }
+        out.push_str("],\"additionalProperties\":false}")
+    } else {
+        out.push_str("{\"type\":\"object\",\"properties\":{\"tag\":{\"const\":")
+        push_json_str(mut out, v.name)
+        out.push_str("}},\"required\":[\"tag\"],\"additionalProperties\":false}")
+    }
+}
+
+fn emit_error_openapi_schema(mut out: std.bytes.Bytes, env: TypeEnv, e: view ErrorInfo) {
+    if e.variants.len() == 1u64 {
+        emit_error_variant_openapi_schema(mut out, env, e.variants[0u64])
+        return
+    }
+    out.push_str("{\"oneOf\":[")
+    let vi: u64 = 0u64
+    while vi < e.variants.len() {
+        if vi > 0u64 { out.push_byte(44u8) }
+        emit_error_variant_openapi_schema(mut out, env, e.variants[vi])
+        vi = vi + 1u64
+    }
+    out.push_str("]}")
+}
+
+@inline(never)
+fn emit_http_remote_operation_openapi(mut out: std.bytes.Bytes, env: TypeEnv, fidx: u32) {
+    let f: view FnInfo = env.fns[fidx.to_u64()]
+    let m: view ModuleEnv = env.modules[f.mod_idx.to_u64()]
+    let op_id: str = "${m.name}.${f.name}"
+    let principal_skip: i32 = if !f.is_remote_stub && f.has_remote_auth && !f.remote_auth_is_public && f.remote_auth_policy_idx != NO_DEF {
+        0i32
+    } else {
+        -1i32
+    }
+    let scope_skip: i32 = f.remote_scope_param_idx
+    let path_set: std.Set<str> = std.Set.new()
+    let ppi: u64 = 0u64
+    while ppi < f.remote_path_params.len() {
+        let _ = path_set.insert(f.remote_path_params[ppi].clone())
+        ppi = ppi + 1u64
+    }
+    let is_query_method: bool = f.remote_http_method == taut_syntax.HttpMethod.Get
+        || f.remote_http_method == taut_syntax.HttpMethod.Head
+        || f.remote_http_method == taut_syntax.HttpMethod.Delete
+
+    out.push_str("{\"operationId\":")
+    push_json_str(mut out, op_id)
+    out.push_str(",\"x-taut-idempotent\":")
+    out.push_str(if f.remote_idempotent { "true" } else { "false" })
+    if f.remote_is_stream {
+        out.push_str(",\"x-taut-stream\":true")
+    }
+    if f.has_remote_auth {
+        out.push_str(",\"security\":")
+        if f.remote_auth_is_public {
+            out.push_str("[]")
+        } else if f.remote_auth_policy_idx != NO_DEF {
+            let pname: view str = env.auths[f.remote_auth_policy_idx.to_u64()].name
+            out.push_str("[{")
+            push_json_str(mut out, pname)
+            out.push_str(":[]}]")
+        } else {
+            out.push_str("[]")
+        }
+    }
+
+    // Collect path, query, and body parameter indices.
+    let param_entries: Vec<(u64, bool)> = Vec.new() // (param_idx, is_path)
+    let body_indices: Vec<u64> = Vec.new()
+    let pi: u64 = 0u64
+    while pi < f.param_names.len() {
+        if pi.to_i32() != principal_skip && pi.to_i32() != scope_skip {
+            if path_set.contains(f.param_names[pi].clone()) {
+                param_entries.push((pi, true))
+            } else if is_query_method {
+                param_entries.push((pi, false))
+            } else {
+                body_indices.push(pi)
+            }
+        }
+        pi = pi + 1u64
+    }
+    if param_entries.len() > 0u64 {
+        out.push_str(",\"parameters\":[")
+        let ei: u64 = 0u64
+        while ei < param_entries.len() {
+            if ei > 0u64 { out.push_byte(44u8) }
+            let (pidx, is_p) = param_entries[ei]
+            let pnm: view str = f.param_names[pidx]
+            let pty: TypeId = if pidx < f.param_types.len() { f.param_types[pidx] } else { TY_TEXT }
+            out.push_str("{\"name\":")
+            push_json_str(mut out, pnm)
+            if is_p {
+                out.push_str(",\"in\":\"path\",\"required\":true,\"schema\":")
+                emit_openapi_type_ref(mut out, env, pty, 0u32)
+            } else {
+                match unwrap_option_inner_ty(env, pty) {
+                    Option.Some(inner_t) => {
+                        out.push_str(",\"in\":\"query\",\"required\":false,\"schema\":")
+                        emit_openapi_type_ref(mut out, env, inner_t, 0u32)
+                    },
+                    Option.None => {
+                        out.push_str(",\"in\":\"query\",\"required\":true,\"schema\":")
+                        emit_openapi_type_ref(mut out, env, pty, 0u32)
+                    },
+                }
+            }
+            out.push_byte(125u8)
+            ei = ei + 1u64
+        }
+        out.push_byte(93u8)
+    }
+
+    if body_indices.len() > 0u64 {
+        out.push_str(",\"requestBody\":{\"required\":true,\"content\":{\"application/json\":{\"schema\":")
+        if body_indices.len() == 1u64 && is_struct_or_record_ty(env, f.param_types[body_indices[0u64]]) {
+            emit_openapi_type_ref(mut out, env, f.param_types[body_indices[0u64]], 0u32)
+        } else {
+            out.push_str("{\"type\":\"object\",\"properties\":{")
+            let bi: u64 = 0u64
+            while bi < body_indices.len() {
+                if bi > 0u64 { out.push_byte(44u8) }
+                let pidx: u64 = body_indices[bi]
+                push_json_str(mut out, f.param_names[pidx])
+                out.push_byte(58u8)
+                emit_openapi_type_ref(mut out, env, f.param_types[pidx], 0u32)
+                bi = bi + 1u64
+            }
+            out.push_str("},\"required\":[")
+            let bi2: u64 = 0u64
+            while bi2 < body_indices.len() {
+                if bi2 > 0u64 { out.push_byte(44u8) }
+                push_json_str(mut out, f.param_names[body_indices[bi2]])
+                bi2 = bi2 + 1u64
+            }
+            out.push_str("],\"additionalProperties\":false}")
+        }
+        out.push_str("}}}")
+    }
+
+    // Responses: success status + sorted distinct error statuses.
+    out.push_str(",\"responses\":{")
+    let ok_s: str = "${f.remote_ok_status}"
+    push_json_str(mut out, ok_s)
+    if f.remote_ok_status == 204u32 {
+        out.push_str(":{\"description\":\"No Content\"}")
+    } else if f.remote_is_stream {
+        out.push_str(":{\"description\":\"SSE stream\",\"content\":{\"text/event-stream\":{\"schema\":")
+        emit_openapi_type_ref(mut out, env, f.remote_stream_elem_ty, 0u32)
+        out.push_str("}}}")
+    } else {
+        out.push_str(":{\"description\":\"ok\",\"content\":{\"application/json\":{\"schema\":")
+        emit_openapi_type_ref(mut out, env, f.ret_type, 0u32)
+        out.push_str("}}}")
+    }
+
+    // Collect distinct sorted error codes from `remote_status_entries`.
+    let err_codes: Vec<u32> = Vec.new()
+    let si: u64 = 0u64
+    while si < f.remote_status_entries.len() {
+        let se: view RemoteStatusInfo = f.remote_status_entries[si]
+        if !se.is_ok {
+            let found_c: bool = false
+            let ci: u64 = 0u64
+            while ci < err_codes.len() {
+                if err_codes[ci] == se.code { found_c = true; break }
+                ci = ci + 1u64
+            }
+            if !found_c { err_codes.push(se.code) }
+        }
+        si = si + 1u64
+    }
+    // Sort `err_codes` ascending.
+    let s1: u64 = 0u64
+    while s1 < err_codes.len() {
+        let s2: u64 = s1 + 1u64
+        while s2 < err_codes.len() {
+            if err_codes[s2] < err_codes[s1] {
+                let tmp: u32 = err_codes[s1]
+                err_codes[s1] = err_codes[s2]
+                err_codes[s2] = tmp
+            }
+            s2 = s2 + 1u64
+        }
+        s1 = s1 + 1u64
+    }
+    let eci: u64 = 0u64
+    while eci < err_codes.len() {
+        let code: u32 = err_codes[eci]
+        let desc_b = std.bytes.Bytes.new()
+        let entry_idxs: Vec<u64> = Vec.new()
+        let sj: u64 = 0u64
+        while sj < f.remote_status_entries.len() {
+            if !f.remote_status_entries[sj].is_ok && f.remote_status_entries[sj].code == code {
+                if entry_idxs.len() > 0u64 { desc_b.push_str(" | ") }
+                desc_b.push_str(f.remote_status_entries[sj].error_path)
+                entry_idxs.push(sj)
+            }
+            sj = sj + 1u64
+        }
+        let desc_s: str = try { std.bytes.Bytes.into_str(move desc_b)? } catch { _ => "error" }
+        out.push_byte(44u8)
+        push_json_str(mut out, "${code}")
+        out.push_str(":{\"description\":")
+        push_json_str(mut out, desc_s)
+        out.push_str(",\"content\":{\"application/json\":{\"schema\":")
+        if entry_idxs.len() > 1u64 { out.push_str("{\"oneOf\":[") }
+        let ek: u64 = 0u64
+        while ek < entry_idxs.len() {
+            if ek > 0u64 { out.push_byte(44u8) }
+            let se: view RemoteStatusInfo = f.remote_status_entries[entry_idxs[ek]]
+            if se.error_def.raw != NO_DEF {
+                match env.error_by_def.get_view(se.error_def.raw) {
+                    Option.Some(eidx_v) => {
+                        let einfo: view ErrorInfo = env.errors[eidx_v.to_u64()]
+                        if se.variant_name.len() > 0u64 {
+                            let matched_v: bool = false
+                            let vi: u64 = 0u64
+                            while vi < einfo.variants.len() {
+                                if einfo.variants[vi].name == se.variant_name {
+                                    emit_error_variant_openapi_schema(mut out, env, einfo.variants[vi])
+                                    matched_v = true
+                                    break
+                                }
+                                vi = vi + 1u64
+                            }
+                            if !matched_v { emit_error_openapi_schema(mut out, env, einfo) }
+                        } else if einfo.is_pub {
+                            let em: view ModuleEnv = env.modules[einfo.mod_idx.to_u64()]
+                            out.push_str("{\"$$ref\":")
+                            push_json_str(mut out, "#/components/schemas/${em.name}.${einfo.name}")
+                            out.push_byte(125u8)
+                        } else {
+                            emit_error_openapi_schema(mut out, env, einfo)
+                        }
+                    },
+                    Option.None => out.push_str("{\"type\":\"object\"}"),
+                }
+            } else {
+                out.push_str("{\"type\":\"object\"}")
+            }
+            ek = ek + 1u64
+        }
+        if entry_idxs.len() > 1u64 { out.push_str("]}") }
+        out.push_str("}}}")
+        eci = eci + 1u64
+    }
+    out.push_str("}}")
+}
+
+/// Emits OpenAPI 3.1 JSON + `x-taut-invariant` + `Secret` redaction (`writeOnly: true` / `x-taut-secret: true`)
+/// + SPEC v3.4 §C HTTP/SSE `remote fn` routes, `securitySchemes`, `security`, status `responses`, and `text/event-stream`.
 pub fn dump_openapi_json(res: TypecheckResult) -> str {
     let out = std.bytes.Bytes.new()
     let env: view TypeEnv = res.env
@@ -263,14 +584,76 @@ pub fn dump_openapi_json(res: TypecheckResult) -> str {
     out.push_u64(SCHEMA_MAX_STR_UTF16.to_u64())
     out.push_str("},\"paths\":{")
 
+    // Collect HTTP `remote fn`s grouped by exact `remote_http_path` (preferring shared contract over bound server impl).
+    let http_paths: Vec<str> = Vec.new()
+    let http_path_ops: Vec<Vec<u32>> = Vec.new()
+    let seen_method_path: std.Set<str> = std.Set.new()
+    let mi_h: u64 = 0u64
+    while mi_h < env.modules.len() {
+        let m: view ModuleEnv = env.modules[mi_h]
+        let fi_h: u64 = 0u64
+        while fi_h < m.fn_ids.len() {
+            let fidx: u32 = m.fn_ids[fi_h]
+            let f: view FnInfo = env.fns[fidx.to_u64()]
+            if f.is_remote && f.has_remote_http && (f.is_pub || f.is_export) {
+                let srv_key: str = "${m.name}.${f.name}"
+                // Skip server impl if its shared contract is already present in this program.
+                let skip_bound_srv: bool = !f.is_remote_stub && env.remote_contract_bindings.contains(srv_key)
+                if !skip_bound_srv {
+                    let mp_key: str = "${http_method_lower(f.remote_http_method)} ${f.remote_http_path}"
+                    if !seen_method_path.contains(mp_key.clone()) {
+                        let _ = seen_method_path.insert(mp_key)
+                        let found_p: i64 = -1i64
+                        let pi_p: u64 = 0u64
+                        while pi_p < http_paths.len() {
+                            if http_paths[pi_p] == f.remote_http_path { found_p = pi_p.to_i64(); break }
+                            pi_p = pi_p + 1u64
+                        }
+                        if found_p >= 0i64 {
+                            http_path_ops[found_p.to_u64()].push(fidx)
+                        } else {
+                            http_paths.push(f.remote_http_path.clone())
+                            let ops_v: Vec<u32> = Vec.new()
+                            ops_v.push(fidx)
+                            http_path_ops.push(ops_v)
+                        }
+                    }
+                }
+            }
+            fi_h = fi_h + 1u64
+        }
+        mi_h = mi_h + 1u64
+    }
+
     let first_path: bool = true
+    let hpi: u64 = 0u64
+    while hpi < http_paths.len() {
+        if !first_path { out.push_byte(44u8) }
+        first_path = false
+        push_json_str(mut out, http_paths[hpi])
+        out.push_str(":{")
+        let oi: u64 = 0u64
+        while oi < http_path_ops[hpi].len() {
+            if oi > 0u64 { out.push_byte(44u8) }
+            let fidx: u32 = http_path_ops[hpi][oi]
+            let mstr: view str = http_method_lower(env.fns[fidx.to_u64()].remote_http_method)
+            push_json_str(mut out, mstr)
+            out.push_byte(58u8)
+            emit_http_remote_operation_openapi(mut out, env, fidx)
+            oi = oi + 1u64
+        }
+        out.push_byte(125u8)
+        hpi = hpi + 1u64
+    }
+
+    // Legacy / non-HTTP `pub` / `export` functions retain `/<Mod>/<fn>` POST emission.
     let mi: u64 = 0u64
     while mi < env.modules.len() {
         let m: view ModuleEnv = env.modules[mi]
         let fi: u64 = 0u64
         while fi < m.fn_ids.len() {
             let f: view FnInfo = env.fns[m.fn_ids[fi].to_u64()]
-            if f.is_export || f.is_pub {
+            if (f.is_export || f.is_pub) && !(f.is_remote && f.has_remote_http) {
                 if !first_path { out.push_byte(44u8) }
                 first_path = false
                 let path_key: str = "/${m.name}/${f.name}"
@@ -310,7 +693,27 @@ pub fn dump_openapi_json(res: TypecheckResult) -> str {
         mi = mi + 1u64
     }
 
-    out.push_str("},\"components\":{\"schemas\":{")
+    out.push_str("},\"components\":{")
+    if env.auths.len() > 0u64 {
+        out.push_str("\"securitySchemes\":{")
+        let first_sec: bool = true
+        let ai_s: u64 = 0u64
+        while ai_s < env.auths.len() {
+            let ainfo: view AuthInfo = env.auths[ai_s]
+            let am: view ModuleEnv = env.modules[ainfo.mod_idx.to_u64()]
+            if !first_sec { out.push_byte(44u8) }
+            first_sec = false
+            push_json_str(mut out, ainfo.name)
+            out.push_str(":{\"type\":\"http\",\"scheme\":\"bearer\",\"x-taut-auth-policy\":")
+            push_json_str(mut out, "${am.name}.${ainfo.name}")
+            out.push_str(",\"x-taut-auth-errors\":")
+            push_str_array(mut out, ainfo.fails_names)
+            out.push_byte(125u8)
+            ai_s = ai_s + 1u64
+        }
+        out.push_str("},")
+    }
+    out.push_str("\"schemas\":{")
     let first_schema: bool = true
     let smi: u64 = 0u64
     while smi < env.modules.len() {
@@ -366,6 +769,19 @@ pub fn dump_openapi_json(res: TypecheckResult) -> str {
                 emit_adt_schema(mut out, env, a)
             }
             ai = ai + 1u64
+        }
+        // Errors
+        let eri: u64 = 0u64
+        while eri < m.error_ids.len() {
+            let e: view ErrorInfo = env.errors[m.error_ids[eri].to_u64()]
+            if e.is_pub {
+                if !first_schema { out.push_byte(44u8) }
+                first_schema = false
+                push_json_str(mut out, "${m.name}.${e.name}")
+                out.push_byte(58u8)
+                emit_error_openapi_schema(mut out, env, e)
+            }
+            eri = eri + 1u64
         }
         smi = smi + 1u64
     }

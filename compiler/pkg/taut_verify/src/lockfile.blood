@@ -48,6 +48,22 @@ pub struct FunctionContractLock {
     pub row_graph: str,
     pub is_transparent: bool,
     pub transparent_body_hash: str,
+    pub remote_http_method: str,
+    pub remote_http_path: str,
+    pub remote_auth_policy: str,
+    pub remote_has_idempotent: bool,
+    pub remote_idempotent: bool,
+    pub remote_status_map: str,
+    pub remote_is_stream: bool,
+    pub remote_auth_verifier_hash: str,
+}
+
+pub struct AuthContractLock {
+    pub name: str,
+    pub is_pub: bool,
+    pub principal_type: str,
+    pub fails: Vec<str>,
+    pub policy_hash: str,
 }
 
 pub struct CapOpLock {
@@ -113,6 +129,7 @@ pub struct ModuleContractLock {
     pub layers: Vec<LayerContractLock>,
     pub apps: Vec<AppContractLock>,
     pub widgets: Vec<WidgetContractLock>,
+    pub auths: Vec<AuthContractLock>,
     pub functions: Vec<FunctionContractLock>,
 }
 
@@ -1487,7 +1504,40 @@ pub fn build_module_lock(
                 let is_remote = fd.modifier is taut_syntax.FnModifier.Remote
                 let is_stub = is_remote && fd.body == taut_syntax.NO_ID
                 let unchecked_export = fn_has_attr(ast, fd, "unchecked_export")
-                let c_input = "${m_realm}|${m_level}|${mod_s}|${if fd.is_pub { "1" } else { "0" }}|${if fd.is_export { "1" } else { "0" }}|${if is_remote { "1" } else { "0" }}|${if is_stub { "1" } else { "0" }}|${if is_complete { "1" } else { "0" }}|${if unchecked_export { "1" } else { "0" }}|${sig_hash}|${req_hash}|${ens_hash}|${deps_hash}|${types_hash}|${invariants_hash}"
+                let r_http_method: str = if is_remote && fi.has_remote_http {
+                    taut_syntax.HttpMethod.as_str(fi.remote_http_method)
+                } else {
+                    ""
+                }
+                let r_http_path: str = if is_remote && fi.has_remote_http {
+                    fi.remote_http_path.clone()
+                } else {
+                    ""
+                }
+                let r_auth_policy: str = if is_remote && fi.has_remote_auth {
+                    fi.remote_auth_policy_qname.clone()
+                } else {
+                    ""
+                }
+                let r_has_idem: bool = is_remote && (fi.has_remote_idempotent || fi.has_remote_http)
+                let r_idem: bool = if is_remote { fi.remote_idempotent } else { false }
+                let r_is_stream: bool = is_remote && fi.remote_is_stream
+                let r_status_map: str = if is_remote && (fi.has_remote_status || fi.has_remote_http) {
+                    build_canon_remote_status_json(fi)
+                } else {
+                    ""
+                }
+                let r_verifier_hash: str = if is_remote && fi.has_remote_auth && !fi.remote_auth_is_public && fi.remote_auth_policy_idx != taut_typecheck.NO_DEF {
+                    compute_remote_auth_verifier_hash(tenv, ast, fi)
+                } else {
+                    ""
+                }
+                let remote_extra: str = if is_remote && (fi.has_remote_http || fi.has_remote_auth || fi.has_remote_status || fi.has_remote_idempotent || fi.remote_is_stream) {
+                    "|http:${r_http_method}:${r_http_path}|auth:${r_auth_policy}|idem:${if r_idem { "1" } else { "0" }}|st:${r_status_map}|sse:${if r_is_stream { "1" } else { "0" }}|avh:${r_verifier_hash}"
+                } else {
+                    ""
+                }
+                let c_input = "${m_realm}|${m_level}|${mod_s}|${if fd.is_pub { "1" } else { "0" }}|${if fd.is_export { "1" } else { "0" }}|${if is_remote { "1" } else { "0" }}|${if is_stub { "1" } else { "0" }}|${if is_complete { "1" } else { "0" }}|${if unchecked_export { "1" } else { "0" }}|${sig_hash}|${req_hash}|${ens_hash}|${deps_hash}|${types_hash}|${invariants_hash}${remote_extra}"
                 let contract_hash = sha256_hex_safe(c_input)
 
                 fn_locks.push(FunctionContractLock {
@@ -1516,6 +1566,14 @@ pub fn build_module_lock(
                     row_graph,
                     is_transparent,
                     transparent_body_hash,
+                    remote_http_method: r_http_method,
+                    remote_http_path: r_http_path,
+                    remote_auth_policy: r_auth_policy,
+                    remote_has_idempotent: r_has_idem,
+                    remote_idempotent: r_idem,
+                    remote_status_map: r_status_map,
+                    remote_is_stream: r_is_stream,
+                    remote_auth_verifier_hash: r_verifier_hash,
                 })
             },
             _ => {},
@@ -2044,6 +2102,53 @@ pub fn build_module_lock(
         wi1 = wi1 + 1u64
     }
 
+    // Phase 6E (SPEC v3.4 §C.5): Lock every `auth Policy` declaration in this module.
+    let auth_locks: Vec<AuthContractLock> = Vec.new()
+    let ai_au: u64 = 0u64
+    while ai_au < menv.auth_ids.len() {
+        let au = tenv.auths[menv.auth_ids[ai_au].to_u64()]
+        let pty_s: str = format_type_lock(tenv, au.principal_ty)
+        let afails: Vec<str> = dedup_sort_strs(au.fails_names.view_of())
+        let ph_in = std.bytes.Bytes.new()
+        ph_in.push_str(menv.name)
+        ph_in.push_byte(46u8)
+        ph_in.push_str(au.name)
+        ph_in.push_byte(124u8)
+        ph_in.push_str(if au.is_pub { "1" } else { "0" })
+        ph_in.push_byte(124u8)
+        ph_in.push_str(pty_s)
+        ph_in.push_byte(124u8)
+        let afi: u64 = 0u64
+        while afi < afails.len() {
+            if afi > 0u64 { ph_in.push_byte(44u8) }
+            ph_in.push_str(afails[afi])
+            afi = afi + 1u64
+        }
+        let ph_s: str = try { std.bytes.Bytes.into_str(move ph_in)? } catch { std.Malformed { .. } => "" }
+        auth_locks.push(AuthContractLock {
+            name: au.name.clone(),
+            is_pub: au.is_pub,
+            principal_type: pty_s,
+            fails: afails,
+            policy_hash: sha256_hex_safe(ph_s),
+        })
+        ai_au = ai_au + 1u64
+    }
+    let an_l = auth_locks.len()
+    let au1: u64 = 0u64
+    while au1 < an_l {
+        let au2 = au1 + 1u64
+        while au2 < an_l {
+            if auth_locks[au2].name < auth_locks[au1].name {
+                let tmp_au = clone_auth_lock(auth_locks[au1])
+                auth_locks[au1] = clone_auth_lock(auth_locks[au2])
+                auth_locks[au2] = tmp_au
+            }
+            au2 = au2 + 1u64
+        }
+        au1 = au1 + 1u64
+    }
+
     sort_str_vec(mut assumes)
     sort_str_vec(mut machines)
     ModuleContractLock {
@@ -2059,8 +2164,113 @@ pub fn build_module_lock(
         layers: layer_locks,
         apps: app_locks,
         widgets: widget_locks,
+        auths: auth_locks,
         functions: fn_locks,
     }
+}
+
+priv fn build_canon_remote_status_json(fi: taut_typecheck.FnInfo) -> str {
+    let entries: Vec<(str, u32)> = Vec.new()
+    entries.push(("ok", fi.remote_ok_status))
+    let si: u64 = 0u64
+    while si < fi.remote_status_entries.len() {
+        let se = fi.remote_status_entries[si]
+        if !se.is_ok {
+            entries.push((se.error_path.clone(), se.code))
+        }
+        si = si + 1u64
+    }
+    let n = entries.len()
+    let i: u64 = 0u64
+    while i < n {
+        let j = i + 1u64
+        while j < n {
+            if entries[j].0 < entries[i].0 {
+                let tk: str = entries[i].0.clone()
+                let tc: u32 = entries[i].1
+                entries[i] = (entries[j].0.clone(), entries[j].1)
+                entries[j] = (tk, tc)
+            }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_byte(123u8)
+    let k: u64 = 0u64
+    while k < n {
+        if k > 0u64 { b.push_byte(44u8) }
+        push_ljson_str(mut b, entries[k].0)
+        b.push_byte(58u8)
+        b.push_str("${entries[k].1}")
+        k = k + 1u64
+    }
+    b.push_byte(125u8)
+    try { std.bytes.Bytes.into_str(move b)? } catch { std.Malformed { .. } => "{}" }
+}
+
+priv fn compute_remote_auth_verifier_hash(
+    tenv: taut_typecheck.TypeEnv,
+    ast: taut_syntax.Ast,
+    fi: taut_typecheck.FnInfo,
+) -> str {
+    let aidx = fi.remote_auth_policy_idx.to_u64()
+    if aidx >= tenv.auths.len() { return "" }
+    let au = tenv.auths[aidx]
+    let b = std.bytes.Bytes.new()
+    b.push_str("policy:")
+    b.push_str(fi.remote_auth_policy_qname)
+    b.push_str("|principal:")
+    b.push_str(format_type_lock(tenv, au.principal_ty))
+    b.push_str("|fails:")
+    let afs = dedup_sort_strs(au.fails_names.view_of())
+    let ai: u64 = 0u64
+    while ai < afs.len() {
+        if ai > 0u64 { b.push_byte(44u8) }
+        b.push_str(afs[ai])
+        ai = ai + 1u64
+    }
+    match tenv.auth_verifier_bindings.get_view(fi.remote_auth_policy_qname.clone()) {
+        Option.Some(vfidx) => {
+            if vfidx.to_u64() < tenv.fns.len() {
+                let vf = tenv.fns[vfidx.to_u64()]
+                b.push_str("|verifier:")
+                b.push_str(tenv.modules[vf.mod_idx.to_u64()].name)
+                b.push_byte(46u8)
+                b.push_str(vf.name)
+                b.push_str("|vret:")
+                b.push_str(format_type_lock(tenv, vf.ret_type))
+                b.push_str("|vuses:")
+                let vus = dedup_sort_strs(vf.uses_names.view_of())
+                let ui: u64 = 0u64
+                while ui < vus.len() { if ui > 0u64 { b.push_byte(44u8) }; b.push_str(vus[ui]); ui = ui + 1u64 }
+                b.push_str("|vfails:")
+                let vfs = dedup_sort_strs(vf.fails_names.view_of())
+                let vfi: u64 = 0u64
+                while vfi < vfs.len() { if vfi > 0u64 { b.push_byte(44u8) }; b.push_str(vfs[vfi]); vfi = vfi + 1u64 }
+                // Include transitive verifier body hash if defined in this AST.
+                let di: u64 = 0u64
+                while di < ast.decls.len() {
+                    match ast.decls[di] {
+                        taut_syntax.TopDecl.Fn(vfd) => {
+                            if ast.idents[vfd.name.to_u64()].name == vf.name && vf.mod_idx == fi.mod_idx {
+                                b.push_str("|vbody:")
+                                b.push_str(canon_lock_expr(ast, vfd.body))
+                                b.push_str("|vdeps:")
+                                b.push_str(compute_fn_deps_hash_mode(tenv, ast, vfd, true))
+                                break
+                            }
+                        },
+                        _ => {},
+                    }
+                    di = di + 1u64
+                }
+            }
+        },
+        Option.None => {},
+    }
+    let s: str = try { std.bytes.Bytes.into_str(move b)? } catch { std.Malformed { .. } => "" }
+    sha256_hex_safe(s)
 }
 
 priv fn canon_flags_schema_desc(
@@ -2195,6 +2405,24 @@ pub fn clone_fn_lock(fl: FunctionContractLock) -> FunctionContractLock {
         row_graph: fl.row_graph.clone(),
         is_transparent: fl.is_transparent,
         transparent_body_hash: fl.transparent_body_hash.clone(),
+        remote_http_method: fl.remote_http_method.clone(),
+        remote_http_path: fl.remote_http_path.clone(),
+        remote_auth_policy: fl.remote_auth_policy.clone(),
+        remote_has_idempotent: fl.remote_has_idempotent,
+        remote_idempotent: fl.remote_idempotent,
+        remote_status_map: fl.remote_status_map.clone(),
+        remote_is_stream: fl.remote_is_stream,
+        remote_auth_verifier_hash: fl.remote_auth_verifier_hash.clone(),
+    }
+}
+
+pub fn clone_auth_lock(al: AuthContractLock) -> AuthContractLock {
+    AuthContractLock {
+        name: al.name.clone(),
+        is_pub: al.is_pub,
+        principal_type: al.principal_type.clone(),
+        fails: clone_str_vec(al.fails.view_of()),
+        policy_hash: al.policy_hash.clone(),
     }
 }
 
@@ -2275,6 +2503,9 @@ pub fn clone_mod_lock(ml: ModuleContractLock) -> ModuleContractLock {
     let widgets_c: Vec<WidgetContractLock> = Vec.with_capacity(ml.widgets.len())
     let wi_c: u64 = 0u64
     while wi_c < ml.widgets.len() { widgets_c.push(clone_widget_lock(ml.widgets[wi_c])); wi_c = wi_c + 1u64 }
+    let auths_c: Vec<AuthContractLock> = Vec.with_capacity(ml.auths.len())
+    let aui_c: u64 = 0u64
+    while aui_c < ml.auths.len() { auths_c.push(clone_auth_lock(ml.auths[aui_c])); aui_c = aui_c + 1u64 }
     ModuleContractLock {
         module_name: ml.module_name.clone(),
         realm: ml.realm.clone(),
@@ -2288,6 +2519,7 @@ pub fn clone_mod_lock(ml: ModuleContractLock) -> ModuleContractLock {
         layers: layers_c,
         apps: apps_c,
         widgets: widgets_c,
+        auths: auths_c,
         functions: fns,
     }
 }
@@ -2474,6 +2706,26 @@ pub fn serialize_lockfile(lf: ContractLockfile) -> str {
                 wi_s = wi_s + 1u64
             }
         }
+        if m.auths.len() > 0u64 {
+            out.push_str("],\"auths\":[")
+            let aui_s: u64 = 0u64
+            while aui_s < m.auths.len() {
+                if aui_s > 0u64 { out.push_byte(44u8) }
+                let au = m.auths[aui_s]
+                out.push_str("{\"name\":")
+                push_ljson_str(mut out, au.name)
+                out.push_str(",\"isPub\":")
+                out.push_str(if au.is_pub { "true" } else { "false" })
+                out.push_str(",\"principalType\":")
+                push_ljson_str(mut out, au.principal_type)
+                out.push_str(",\"fails\":")
+                push_ljson_strs(mut out, au.fails.view_of())
+                out.push_str(",\"policyHash\":")
+                push_ljson_str(mut out, au.policy_hash)
+                out.push_byte(125u8)
+                aui_s = aui_s + 1u64
+            }
+        }
         out.push_str("],\"functions\":{")
         let fi: u64 = 0u64
         while fi < m.functions.len() {
@@ -2529,6 +2781,31 @@ pub fn serialize_lockfile(lf: ContractLockfile) -> str {
             if f.is_transparent {
                 out.push_str(",\"isTransparent\":true,\"transparentBodyHash\":")
                 push_ljson_str(mut out, f.transparent_body_hash)
+            }
+            if f.remote_http_method.len() > 0u64 {
+                out.push_str(",\"remoteHttpMethod\":")
+                push_ljson_str(mut out, f.remote_http_method)
+                out.push_str(",\"remoteHttpPath\":")
+                push_ljson_str(mut out, f.remote_http_path)
+            }
+            if f.remote_auth_policy.len() > 0u64 {
+                out.push_str(",\"remoteAuthPolicy\":")
+                push_ljson_str(mut out, f.remote_auth_policy)
+            }
+            if f.remote_has_idempotent {
+                out.push_str(",\"remoteIdempotent\":")
+                out.push_str(if f.remote_idempotent { "true" } else { "false" })
+            }
+            if f.remote_status_map.len() > 0u64 {
+                out.push_str(",\"remoteStatusMap\":")
+                push_ljson_str(mut out, f.remote_status_map)
+            }
+            if f.remote_is_stream {
+                out.push_str(",\"remoteIsStream\":true")
+            }
+            if f.remote_auth_verifier_hash.len() > 0u64 {
+                out.push_str(",\"remoteAuthVerifierHash\":")
+                push_ljson_str(mut out, f.remote_auth_verifier_hash)
             }
             out.push_byte(125u8)
             fi = fi + 1u64
@@ -2677,6 +2954,9 @@ priv fn parse_fn_lock_obj(mut p: LJson) -> FunctionContractLock {
         requires_hash: "", ensures_hash: "", signature_hash: "", body_hash: "",
         contract_hash: "", contract_deps_hash: "",
         row_graph: "", is_transparent: false, transparent_body_hash: "",
+        remote_http_method: "", remote_http_path: "", remote_auth_policy: "",
+        remote_has_idempotent: false, remote_idempotent: false, remote_status_map: "",
+        remote_is_stream: false, remote_auth_verifier_hash: "",
     }
     if !p.expect(123u8) { return fl }
     p.skip_ws()
@@ -2708,6 +2988,13 @@ priv fn parse_fn_lock_obj(mut p: LJson) -> FunctionContractLock {
         else if key == "rowGraph" { fl.row_graph = p.read_str() ?? "" }
         else if key == "isTransparent" { fl.is_transparent = p.read_bool() }
         else if key == "transparentBodyHash" { fl.transparent_body_hash = p.read_str() ?? "" }
+        else if key == "remoteHttpMethod" { fl.remote_http_method = p.read_str() ?? "" }
+        else if key == "remoteHttpPath" { fl.remote_http_path = p.read_str() ?? "" }
+        else if key == "remoteAuthPolicy" { fl.remote_auth_policy = p.read_str() ?? "" }
+        else if key == "remoteIdempotent" { fl.remote_has_idempotent = true; fl.remote_idempotent = p.read_bool() }
+        else if key == "remoteStatusMap" { fl.remote_status_map = p.read_str() ?? "" }
+        else if key == "remoteIsStream" { fl.remote_is_stream = p.read_bool() }
+        else if key == "remoteAuthVerifierHash" { fl.remote_auth_verifier_hash = p.read_str() ?? "" }
         else { p.skip_any() }
         p.skip_ws()
         if p.pos < p.s.len() && p.s.byte(p.pos) == 44u8 { p.pos = p.pos + 1u64 } else { break }
@@ -2871,11 +3158,32 @@ priv fn parse_widget_lock_obj(mut p: LJson) -> WidgetContractLock {
     wl
 }
 
+priv fn parse_auth_lock_obj(mut p: LJson) -> AuthContractLock {
+    let au = AuthContractLock { name: "", is_pub: false, principal_type: "", fails: Vec.new(), policy_hash: "" }
+    if !p.expect(123u8) { return au }
+    p.skip_ws()
+    if p.pos < p.s.len() && p.s.byte(p.pos) == 125u8 { p.pos = p.pos + 1u64; return au }
+    while p.pos < p.s.len() {
+        let key = match p.read_str() { Option.Some(k) => k, Option.None => break }
+        let _ = p.expect(58u8)
+        if key == "name" { au.name = p.read_str() ?? "" }
+        else if key == "isPub" { au.is_pub = p.read_bool() }
+        else if key == "principalType" { au.principal_type = p.read_str() ?? "" }
+        else if key == "fails" { au.fails = p.read_str_vec() }
+        else if key == "policyHash" { au.policy_hash = p.read_str() ?? "" }
+        else { p.skip_any() }
+        p.skip_ws()
+        if p.pos < p.s.len() && p.s.byte(p.pos) == 44u8 { p.pos = p.pos + 1u64 } else { break }
+    }
+    let _ = p.expect(125u8)
+    au
+}
+
 priv fn parse_mod_lock_obj(mut p: LJson) -> ModuleContractLock {
     let ml = ModuleContractLock {
         module_name: "", realm: "", level: "L0", types_hash: "", invariants_hash: "",
         assumes: Vec.new(), machines: Vec.new(), ffi_approvals: Vec.new(),
-        caps: Vec.new(), layers: Vec.new(), apps: Vec.new(), widgets: Vec.new(), functions: Vec.new(),
+        caps: Vec.new(), layers: Vec.new(), apps: Vec.new(), widgets: Vec.new(), auths: Vec.new(), functions: Vec.new(),
     }
     if !p.expect(123u8) { return ml }
     p.skip_ws()
@@ -2948,6 +3256,19 @@ priv fn parse_mod_lock_obj(mut p: LJson) -> ModuleContractLock {
                 if !(p.pos < p.s.len() && p.s.byte(p.pos) == 93u8) {
                     while p.pos < p.s.len() {
                         ml.widgets.push(parse_widget_lock_obj(mut p))
+                        p.skip_ws()
+                        if p.pos < p.s.len() && p.s.byte(p.pos) == 44u8 { p.pos = p.pos + 1u64 } else { break }
+                    }
+                }
+                let _ = p.expect(93u8)
+            }
+        }
+        else if key == "auths" {
+            if p.expect(91u8) {
+                p.skip_ws()
+                if !(p.pos < p.s.len() && p.s.byte(p.pos) == 93u8) {
+                    while p.pos < p.s.len() {
+                        ml.auths.push(parse_auth_lock_obj(mut p))
                         p.skip_ws()
                         if p.pos < p.s.len() && p.s.byte(p.pos) == 44u8 { p.pos = p.pos + 1u64 } else { break }
                     }
