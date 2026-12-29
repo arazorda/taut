@@ -196,6 +196,37 @@ try {
   assert.equal(typeof entry.mountSpa, "function");
   assert.equal(entry.appSpec, api.CounterApp);
   assert.equal(typeof api.screenBlock({ n: 1 }).hydrate, "function");
+
+  // Exporting another function retains the app facade even when the root
+  // view is private. Its hydrate entry must adopt and update the same node.
+  writeFileSync(file, readFileSync(join(fixture, "counter/src/App.tt"), "utf8") +
+    "\npub export fn double(n: Int) -> Int = n + n\n");
+  const retained = join(tmp, "retained");
+  execFileSync(bin, ["--std-dir", resolve(import.meta.dirname, "../../std"), "build",
+    "--spa", "--opt", "--no-sourcemap", "--out", retained, exposed]);
+  const server = await startTestServer({ "/dist/": retained }, async (req, res) => {
+    if (req.url !== "/") return false;
+    res.writeHead(200, { "content-type": "text/html" });
+    res.end('<main><button type="button">0</button></main>');
+    return true;
+  });
+  const browser = await CdpBrowser.launch();
+  try {
+    await browser.navigate(server.url + "/");
+    const result = await browser.evaluate(`(async()=>{
+      const {appSpec}=await import("/dist/app.mjs");
+      const root=document.querySelector("main"),button=root.firstChild;
+      const handle=appSpec.hydrate(root,{initialPatch:false});
+      button.click();
+      const ok=handle.adoptedInPlace && root.firstChild===button && button.textContent==="1";
+      handle.unmount();
+      return ok && !root.firstChild;
+    })()`);
+    assert.equal(result, true);
+  } finally {
+    await browser.close();
+    await server.close();
+  }
 } finally {
   rmSync(tmp, { recursive: true, force: true });
 }

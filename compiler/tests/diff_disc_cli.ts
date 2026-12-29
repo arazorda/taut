@@ -217,7 +217,7 @@ pub remote fn get_user(id: Int) -> User
       copyFileSync(realBin, copiedBin);
       chmodSync(copiedBin, 0o755);
       cpSync(STD_DIR, join(sdkPrefix, "std"), { recursive: true });
-      writeFileSync(join(sdkPrefix, "share/taut/catalog/manifest.json"), `{"format_version":1,"files":[]}\n`);
+      cpSync(join(REPO_ROOT, "share/taut/catalog"), join(sdkPrefix, "share/taut/catalog"), { recursive: true });
       writeFileSync(join(sdkPrefix, "share/taut/skill/SKILL.md"), `# Taut Skill\n`);
 
       // Chained relative symlink outside prefix: symlink-bin-2/tautc -> ../symlink-bin-1/tautc -> <sdkPrefix>/bin/tautc
@@ -268,9 +268,8 @@ pub remote fn get_user(id: Int) -> User
 
       // 1c. TAUT_HOME override
       const customHome = join(scratch, "custom-taut-home");
-      mkdirSync(join(customHome, "share/taut/catalog"), { recursive: true });
       mkdirSync(join(customHome, "share/taut/skill"), { recursive: true });
-      writeFileSync(join(customHome, "share/taut/catalog/manifest.json"), `{"format_version":1,"files":[]}\n`);
+      cpSync(join(REPO_ROOT, "share/taut/catalog"), join(customHome, "share/taut/catalog"), { recursive: true });
       writeFileSync(join(customHome, "share/taut/skill/SKILL.md"), `# Custom Skill\n`);
       const docHome = runCmd(sym2, ["doctor", "--json"], {
         cwd: outsideCwd,

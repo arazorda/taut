@@ -1622,6 +1622,7 @@ fn run_cmd_diff_eval(args: view Vec<str>) -> u8 needs { std.sys.Host } fails { s
 fn run_cmd_check(args: view Vec<str>, std_args: view StdCliArgs) -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
     let do_fix: bool = false
     let emit_json: bool = false
+    let use_stdin: bool = false
     let locked_flag: bool = false
     let update_lock_flag: bool = false
     let emit_sql_manifest: str = ""
@@ -1633,6 +1634,8 @@ fn run_cmd_check(args: view Vec<str>, std_args: view StdCliArgs) -> u8 needs { s
             do_fix = true
         } else if a == "--json" {
             emit_json = true
+        } else if a == "--stdin" {
+            use_stdin = true
         } else if a == "--locked" {
             locked_flag = true
         } else if a == "--update-lock" {
@@ -1666,6 +1669,38 @@ fn run_cmd_check(args: view Vec<str>, std_args: view StdCliArgs) -> u8 needs { s
         std.sys.Stdio.eprintln("tautc check: cannot combine '--locked' and '--update-lock'")
         return 2u8
     }
+    if use_stdin {
+        if do_fix || locked_flag || update_lock_flag || emit_sql_manifest.len() > 0u64 || root_path.len() > 0u64 {
+            std.sys.Stdio.eprintln("tautc check: '--stdin' cannot be combined with a path, '--fix', '--locked', '--update-lock', or '--emit-sql-manifest'")
+            return 2u8
+        }
+        let (ok_cs, check_std_snap) = resolve_std_or_report(std_args, false, emit_json)?
+        if !ok_cs { return 1u8 }
+        let (st_paths, st_srcs) = match read_stdin_single_tt("src/Main.tt")? {
+            Option.Some(pair) => pair,
+            Option.None => return 1u8,
+        }
+        if !check_missing_std_imports(st_paths, st_srcs, check_std_snap, emit_json)? {
+            return 1u8
+        }
+        let (all_p, all_s, _st_std) = augment_with_reachable_std(st_paths, st_srcs, check_std_snap)
+        let tc = taut_typecheck.check_files(all_p, all_s)
+        let res = taut_audit.CheckFixResult {
+            ok: tc.env.diagnostics.len() == 0u64,
+            fix: false,
+            fixed_files: Vec.new(),
+            propagated_uses: Vec.new(),
+            skipped_public: Vec.new(),
+            diagnostics: tc.env.diagnostics,
+        }
+        if emit_json {
+            let check_j: str = enrich_report_json_live(taut_audit.dump_check_fix_json(res), res.diagnostics)
+            write_out_ln(check_j)?
+        } else if !res.ok {
+            eprint_enriched_diags(res.diagnostics)
+        }
+        return if res.ok { 0u8 } else { 1u8 }
+    }
     root_path = match require_root_or_cwd("check", root_path, "<project-root> is required")? {
         .Some(p) => p,
         .None => return 2u8,
@@ -1679,7 +1714,7 @@ fn run_cmd_check(args: view Vec<str>, std_args: view StdCliArgs) -> u8 needs { s
         .Some(m) => m,
         .None => return 1u8,
     }
-    if !enforce_pkg_lockfile_for_cmd("check", root_path, check_man, locked_flag, update_lock_flag, emit_json)? {
+    if !enforce_pkg_lockfile_for_cmd("check", resolve_real_project_dir(root_path), check_man, locked_flag, update_lock_flag, emit_json)? {
         return 1u8
     }
     let check_src_dir: str = manifest_src_dir_or_default(check_man)
@@ -1694,6 +1729,26 @@ fn run_cmd_check(args: view Vec<str>, std_args: view StdCliArgs) -> u8 needs { s
             std.sys.Stdio.write_out(js)?
         } else {
             std.sys.Stdio.eprintln("tautc check: ${check_with_deps.err_msg}")
+        }
+        return 1u8
+    }
+    if root_path.ends_with(".tt") || check_with_deps.project_pairs.len() == 0u64 {
+        let nm_msg: str = if root_path.ends_with(".tt") {
+            "No Taut modules found: '${root_path}' is a single .tt file; pass the project root directory containing '${check_src_dir}/' or use '--stdin'"
+        } else {
+            "No .tt modules found under '${root_path}/${check_src_dir}' (pass the project root directory containing 'taut.toml' and '${check_src_dir}/', not '${check_src_dir}/' directly)"
+        }
+        if emit_json {
+            let jb = std.bytes.Bytes.new()
+            jb.push_str("{\"ok\":false,\"error\":\"NoModulesFound\",\"fix\":false,\"fixed_files\":[],\"propagated_uses\":[],\"skipped_public\":[],\"diagnostics\":[{\"code\":\"NoModulesFound\",\"file\":")
+            taut_audit.push_json_str(mut jb, root_path)
+            jb.push_str(",\"line\":1,\"col\":1,\"message\":")
+            taut_audit.push_json_str(mut jb, nm_msg)
+            jb.push_str("}]}\n")
+            let js: str = try { std.bytes.Bytes.into_str(move jb)? } catch { std.Malformed { .. } => "{\"ok\":false,\"error\":\"NoModulesFound\",\"diagnostics\":[]}\n" }
+            std.sys.Stdio.write_out(js)?
+        } else {
+            std.sys.Stdio.eprintln("tautc check: ${nm_msg}")
         }
         return 1u8
     }
@@ -1789,9 +1844,16 @@ fn run_cmd_import_jsx(args: view Vec<str>) -> u8 needs { std.sys.Host } fails { 
         let a: view str = args[i]
         if a == "--json" {
             emit_json = true
-        } else if a == "--module" && i + 1u64 < args.len() {
+        } else if a == "--module" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("tautc import-jsx: '--module' requires a value")
+                return 2u8
+            }
             mod_name = args[i + 1u64].clone()
             i = i + 1u64
+        } else if a.len() > 0u64 && a.byte(0u64) == 45u8 {
+            std.sys.Stdio.eprintln("tautc import-jsx: unknown option '${a}'")
+            return 2u8
         } else if file_path.len() == 0u64 {
             file_path = a.to_owned()
         } else {
@@ -1986,9 +2048,12 @@ fn run_cmd_query(args: view Vec<str>, std_args: view StdCliArgs) -> u8 needs { s
         write_out_ensure_nl(out_l)?
         return if ok_l { 0u8 } else { 1u8 }
     }
-    if pattern.len() == 0u64 || root_path.len() == 0u64 {
-        std.sys.Stdio.eprintln("tautc query: usage 'tautc query [--lowered | --cost] <pattern> [--json] <project-root>'")
+    if pattern.len() == 0u64 {
+        std.sys.Stdio.eprintln("tautc query: usage 'tautc query [--lowered | --cost | --emitted] <pattern> [--json] [<project-root>]'")
         return 2u8
+    }
+    if root_path.len() == 0u64 {
+        root_path = "."
     }
     if !validate_target_path_exists("query", root_path, emit_json)? {
         return 1u8
@@ -2235,13 +2300,23 @@ fn run_cmd_verify(args: view Vec<str>, std_args: view StdCliArgs) -> u8 needs { 
             v_locked = true
         } else if va == "--update-lock" {
             v_update_lock = true
-        } else {
+        } else if va == "--ci" || va == "--z3-only" || va == "--no-z3-only" || va == "--no-cache" || va == "--json" {
             if va == "--json" { v_json = true }
             v_filtered.push(va.to_owned())
-            if (va == "--seed" || va == "--rlimit" || va == "--cache-dir" || va == "--std-sha256") && vi + 1u64 < args.len() {
-                v_filtered.push(args[vi + 1u64].clone())
-                vi = vi + 1u64
-            } else if va.len() > 0u64 && va.byte(0u64) != 45u8 && v_target.len() == 0u64 {
+        } else if va == "--seed" || va == "--rlimit" || va == "--cache-dir" || va == "--std-sha256" {
+            if vi + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("tautc verify: '${va}' requires a value")
+                return 2u8
+            }
+            v_filtered.push(va.to_owned())
+            v_filtered.push(args[vi + 1u64].clone())
+            vi = vi + 1u64
+        } else if va.len() > 0u64 && va.byte(0u64) == 45u8 {
+            std.sys.Stdio.eprintln("tautc verify: unknown option '${va}'")
+            return 2u8
+        } else {
+            v_filtered.push(va.to_owned())
+            if v_target.len() == 0u64 {
                 v_target = va.to_owned()
             }
         }
@@ -2267,7 +2342,7 @@ fn run_cmd_verify(args: view Vec<str>, std_args: view StdCliArgs) -> u8 needs { 
         let vm_opt: Option<TautManifest> = load_manifest_cli("verify", v_eff_root)?
         match vm_opt {
             .Some(vm) => {
-                if !enforce_pkg_lockfile_for_cmd("verify", v_eff_root, vm, v_locked, v_update_lock, v_json)? {
+                if !enforce_pkg_lockfile_for_cmd("verify", resolve_real_project_dir(v_eff_root), vm, v_locked, v_update_lock, v_json)? {
                     return 1u8
                 }
             },
@@ -2412,6 +2487,24 @@ fn run_cmd_audit(args: view Vec<str>, std_args: view StdCliArgs) -> u8 needs { s
     } else {
         let audit_src_dir: str = manifest_src_dir_or_default(audit_man)
         audit_load_dir_asts(root_path, audit_src_dir, false, mut cur_paths, mut cur_asts, mut diags)?
+        if cur_asts.len() == 0u64 && diags.len() == 0u64 {
+            let nm_msg: str = "No .tt modules found under '${root_path}/${audit_src_dir}' (pass the project root directory containing 'taut.toml' and '${audit_src_dir}/', not '${audit_src_dir}/' directly)"
+            if emit_json {
+                let jb = std.bytes.Bytes.new()
+                jb.push_str("{\"ok\":false,\"error\":\"NoModulesFound\",\"message\":")
+                taut_audit.push_json_str(mut jb, nm_msg)
+                jb.push_str(",\"diagnostics\":[{\"code\":\"NoModulesFound\",\"file\":")
+                taut_audit.push_json_str(mut jb, root_path)
+                jb.push_str(",\"line\":1,\"col\":1,\"message\":")
+                taut_audit.push_json_str(mut jb, nm_msg)
+                jb.push_str("}]}\n")
+                let js: str = try { std.bytes.Bytes.into_str(move jb)? } catch { std.Malformed { .. } => "{\"ok\":false,\"error\":\"NoModulesFound\"}\n" }
+                std.sys.Stdio.write_out(js)?
+            } else {
+                std.sys.Stdio.eprintln("tautc audit: ${nm_msg}")
+            }
+            return 1u8
+        }
     }
     let has_diff: bool = diff_base.len() > 0u64
     if show_interactions && !has_diff {
@@ -2829,7 +2922,7 @@ fn run_cmd_build(args: view Vec<str>, std_args: view StdCliArgs) -> u8 needs { s
             .Some(m) => m,
             .None => return 1u8,
         }
-        if !enforce_pkg_lockfile_for_cmd("build", root_path, bm, locked_flag, update_lock_flag, emit_json)? {
+        if !enforce_pkg_lockfile_for_cmd("build", resolve_real_project_dir(root_path), bm, locked_flag, update_lock_flag, emit_json)? {
             return 1u8
         }
         if bm.has_file {

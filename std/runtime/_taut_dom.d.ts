@@ -10,17 +10,21 @@ export interface UrlLike {
   readonly value: string;
 }
 
-export interface DomBlock<S = unknown> {
-  readonly el?: Node;
+export interface DomBlock<S = unknown, UM = unknown> {
+  readonly el?: Node | null;
   readonly nodes?: readonly Node[];
   _item?: S;
   _idx?: number;
-  create?(rootEl: Element, dispatch: (msg: never) => void): void;
+  create?(
+    rootEl: Element | null | undefined,
+    dispatch: (msg: UM) => void,
+    anchor?: Node | null,
+  ): Node | readonly Node[] | void;
   patch?(state: S, index?: number): void;
   destroy?(): void;
 }
 
-export type BlockReturn<S = unknown> = DomBlock<S> | Node | DocumentFragment;
+export type BlockReturn<S = unknown, UM = unknown> = DomBlock<S, UM> | Node | DocumentFragment;
 
 export interface CondSlot<B = BlockReturn<unknown>> {
   i?: number;
@@ -75,8 +79,8 @@ export interface DirectControllerLike<S = unknown, UM = unknown> {
 }
 
 export type DirectBlockFactory<S = unknown, UM = unknown> =
-  | ((rootEl: Element, dispatch: (msg: UM) => void, initialState: S) => BlockReturn<S>)
-  | DomBlock<S>;
+  | ((rootEl: Element, dispatch: (msg: UM) => void, initialState: S) => BlockReturn<S, UM>)
+  | DomBlock<S, UM>;
 
 export interface MountedDirectApp {
   patch(): void;

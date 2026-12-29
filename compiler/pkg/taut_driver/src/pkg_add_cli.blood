@@ -229,6 +229,14 @@ pub fn upsert_taut_toml_dependencies(
                         raw_toml.to_owned(),
                     )
                 }
+                if ex.version.len() > 0u64 && ex.version != want_ver {
+                    return (
+                        false,
+                        "taut.toml already declares dependency '${name}' with version '${ex.version}' (bundled official package version is '${want_ver}')",
+                        false,
+                        raw_toml.to_owned(),
+                    )
+                }
                 break
             }
             ei = ei + 1u64
@@ -422,6 +430,53 @@ fn add_tool_entrypoints(tool_name: view str, dest_rel: view str) -> Vec<str> {
 }
 
 @inline(never)
+fn add_dir_is_empty(dir_path: view str) -> bool needs { std.sys.Fs } {
+    try {
+        let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir_path.to_owned())?
+        let i: u64 = 0u64
+        while i < entries.len() {
+            if entries[i].name != "." && entries[i].name != ".." {
+                return false
+            }
+            i = i + 1u64
+        }
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+@inline(never)
+fn add_rollback_writes(
+    project_dir: view str,
+    toml_path: view str,
+    wrote_toml: bool,
+    orig_toml: view str,
+    copied_dests: view Vec<str>,
+    vendor_dir_existed: bool,
+    tools_dir_existed: bool,
+    taut_dir_existed: bool,
+) needs { std.sys.Fs } {
+    if wrote_toml {
+        let _ = try { std.sys.Fs.write_atomic(toml_path.to_owned(), std.bytes.of_str(orig_toml).view_of())? } catch { _ => {} }
+    }
+    let ci: u64 = 0u64
+    while ci < copied_dests.len() {
+        let _ = try { std.sys.Fs.remove_tree(copied_dests[ci].clone())? } catch { _ => {} }
+        ci = ci + 1u64
+    }
+    if !vendor_dir_existed && add_dir_is_empty("${project_dir}/.taut/vendor") {
+        let _ = try { std.sys.Fs.remove_tree("${project_dir}/.taut/vendor")? } catch { _ => {} }
+    }
+    if !tools_dir_existed && add_dir_is_empty("${project_dir}/.taut/tools") {
+        let _ = try { std.sys.Fs.remove_tree("${project_dir}/.taut/tools")? } catch { _ => {} }
+    }
+    if !taut_dir_existed && add_dir_is_empty("${project_dir}/.taut") {
+        let _ = try { std.sys.Fs.remove_tree("${project_dir}/.taut")? } catch { _ => {} }
+    }
+}
+
+@inline(never)
 fn add_report_error(code: view str, message: view str, emit_json: bool) needs { std.sys.Stdio } {
     if emit_json {
         let jb = std.bytes.Bytes.new()
@@ -587,7 +642,9 @@ pub fn run_add_command(args: Vec<str>, share_dir: Option<str>) -> i32 needs { st
     }
 
     // Preflight check 2: validate & plan `taut.toml` update when Taut packages are added.
+    let abs_project_dir: str = resolve_real_project_dir(project_dir)
     let toml_path: str = "${project_dir}/taut.toml"
+    let raw_proj_toml_saved: str = ""
     let toml_changed: bool = false
     let updated_toml: str = ""
     if has_taut_pkgs {
@@ -607,6 +664,7 @@ pub fn run_add_command(args: Vec<str>, share_dir: Option<str>) -> i32 needs { st
                 return 1i32
             },
         }
+        raw_proj_toml_saved = raw_proj_toml.clone()
         let deps_to_add: Vec<(str, str, str)> = Vec.new()
         let di: u64 = 0u64
         while di < plans.len() {
@@ -622,15 +680,90 @@ pub fn run_add_command(args: Vec<str>, share_dir: Option<str>) -> i32 needs { st
         }
         toml_changed = up_chg
         updated_toml = up_str
+
+        // Preflight check 3 (runs for BOTH `--dry-run` and real `add` BEFORE any disk writes!):
+        // Validate the entire project's existing `[dependencies]` graph so broken/missing/mismatched
+        // unrelated dependencies fail closed before touching `taut.toml` or `.taut/vendor/`.
+        let planned_mres = parse_taut_manifest(updated_toml)
+        if !planned_mres.ok {
+            add_report_error("ManifestError", "taut.toml:${planned_mres.error.line}: ${planned_mres.error.message}", emit_json)
+            return 1i32
+        }
+        let existing_deps: Vec<ManifestDep> = Vec.new()
+        let pdi: u64 = 0u64
+        while pdi < planned_mres.manifest.dependencies.len() {
+            let d: view ManifestDep = planned_mres.manifest.dependencies[pdi]
+            let dep_abs: str = join_and_normalize_dep_path(abs_project_dir, d.path)
+            let is_planned_vendor: bool = false
+            let pk: u64 = 0u64
+            while pk < plans.len() {
+                if !plans[pk].is_tool {
+                    let plan_abs: str = join_and_normalize_dep_path(abs_project_dir, plans[pk].dest_rel)
+                    if dep_abs == plan_abs {
+                        if d.version.len() > 0u64 && d.version != plans[pk].version {
+                            add_report_error(
+                                "ManifestConflict",
+                                "taut.toml:${d.line}: dependency '${d.name}' declares version '${d.version}', but bundled '${plans[pk].name}' is version '${plans[pk].version}'",
+                                emit_json,
+                            )
+                            return 1i32
+                        }
+                        is_planned_vendor = true
+                        break
+                    }
+                }
+                pk = pk + 1u64
+            }
+            if !is_planned_vendor {
+                existing_deps.push(ManifestDep {
+                    name: d.name.clone(),
+                    path: d.path.clone(),
+                    version: d.version.clone(),
+                    line: d.line,
+                })
+            }
+            pdi = pdi + 1u64
+        }
+        if existing_deps.len() > 0u64 {
+            let pre_man: TautManifest = TautManifest.defaults()
+            pre_man.has_file = true
+            pre_man.name = planned_mres.manifest.name.clone()
+            pre_man.version = planned_mres.manifest.version.clone()
+            pre_man.dependencies = existing_deps
+            let pre_err: Option<str> = try {
+                let dep_chk = resolve_manifest_dependencies(abs_project_dir, pre_man)?
+                if !dep_chk.ok {
+                    Option.Some(dep_chk.err_msg)
+                } else {
+                    Option.None
+                }
+            } catch {
+                std.sys.IoError { kind, path } => Option.Some("Failed to validate existing dependencies (${path}): ${kind.message()}"),
+            }
+            match pre_err {
+                Option.Some(em) => {
+                    add_report_error("LockfileError", em, emit_json)
+                    return 1i32
+                },
+                Option.None => {},
+            }
+        }
     }
 
-    // Apply writes unless --dry-run
+    // Apply writes unless --dry-run (transactionally with full rollback on any error)
     let lock_updated: bool = false
     let lock_sha: str = ""
     if !dry_run {
+        let taut_dir_existed: bool = drv_fs_exists("${project_dir}/.taut")
+        let vendor_dir_existed: bool = drv_fs_exists("${project_dir}/.taut/vendor")
+        let tools_dir_existed: bool = drv_fs_exists("${project_dir}/.taut/tools")
+        let copied_dests: Vec<str> = Vec.new()
+        let wrote_toml: bool = false
+
         let wi: u64 = 0u64
         while wi < plans.len() {
             if !plans[wi].already_synced {
+                copied_dests.push(plans[wi].dest_dir.clone())
                 let copy_err: Option<str> = try {
                     add_copy_pkg_to_dest(plans[wi])?
                     Option.None
@@ -639,6 +772,7 @@ pub fn run_add_command(args: Vec<str>, share_dir: Option<str>) -> i32 needs { st
                 }
                 match copy_err {
                     Option.Some(em) => {
+                        add_rollback_writes(project_dir, toml_path, wrote_toml, raw_proj_toml_saved, copied_dests, vendor_dir_existed, tools_dir_existed, taut_dir_existed)
                         add_report_error("IoError", em, emit_json)
                         return 1i32
                     },
@@ -657,25 +791,26 @@ pub fn run_add_command(args: Vec<str>, share_dir: Option<str>) -> i32 needs { st
                 }
                 match werr {
                     Option.Some(em) => {
+                        add_rollback_writes(project_dir, toml_path, wrote_toml, raw_proj_toml_saved, copied_dests, vendor_dir_existed, tools_dir_existed, taut_dir_existed)
                         add_report_error("IoError", em, emit_json)
                         return 1i32
                     },
-                    Option.None => {},
+                    Option.None => { wrote_toml = true },
                 }
             }
-            // Regenerate taut.lock using pkg_lock.blood
+            // Regenerate taut.lock using pkg_lock.blood (always pass resolved real project dir so stale PWD cannot interfere)
             let l_err: Option<str> = try {
-                let mres2 = load_manifest_if_present(project_dir)?
+                let mres2 = load_manifest_if_present(abs_project_dir)?
                 if !mres2.ok {
                     Option.Some("taut.toml:${mres2.error.line}: ${mres2.error.message}")
                 } else {
-                    let (ok_c, err_c, actual_lf) = compute_project_pkg_lockfile(project_dir, mres2.manifest)?
+                    let (ok_c, err_c, actual_lf) = compute_project_pkg_lockfile(abs_project_dir, mres2.manifest)?
                     if !ok_c {
                         Option.Some(err_c)
                     } else {
                         let ser: str = serialize_pkg_lockfile(actual_lf)
                         lock_sha = try { taut_base.sha256_hex(ser)? } catch { std.Malformed => "" }
-                        std.sys.Fs.write_atomic("${project_dir}/taut.lock", std.bytes.of_str(ser).view_of())?
+                        std.sys.Fs.write_atomic("${abs_project_dir}/taut.lock", std.bytes.of_str(ser).view_of())?
                         lock_updated = true
                         Option.None
                     }
@@ -685,6 +820,7 @@ pub fn run_add_command(args: Vec<str>, share_dir: Option<str>) -> i32 needs { st
             }
             match l_err {
                 Option.Some(em) => {
+                    add_rollback_writes(project_dir, toml_path, wrote_toml, raw_proj_toml_saved, copied_dests, vendor_dir_existed, tools_dir_existed, taut_dir_existed)
                     add_report_error("LockfileError", em, emit_json)
                     return 1i32
                 },
