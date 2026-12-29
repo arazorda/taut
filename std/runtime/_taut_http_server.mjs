@@ -24,6 +24,7 @@ const TE = new TextEncoder();
 const TD = new TextDecoder("utf-8", { fatal: false });
 const TD_FATAL = new TextDecoder("utf-8", { fatal: true });
 const _RAW_REQ_TARGET = new WeakMap();
+const _UNMATCHED_404_RESPONSES = new WeakSet();
 
 function genUuid() {
   if (typeof globalThis.crypto?.randomUUID === "function") {
@@ -438,18 +439,34 @@ function runEncoder(encoder, value) {
   return value;
 }
 
+function pushErrorStatusCandidates(candidates, s) {
+  if (typeof s !== "string" || !s) return;
+  candidates.push(s);
+  const lastDot = s.lastIndexOf(".");
+  if (lastDot >= 0) {
+    const shortVar = s.slice(lastDot + 1);
+    const prefix = s.slice(0, lastDot);
+    const prevDot = prefix.lastIndexOf(".");
+    const errType = prevDot >= 0 ? prefix.slice(prevDot + 1) : prefix;
+    if (errType && shortVar) candidates.push(`${errType}.${shortVar}`);
+    if (shortVar) candidates.push(shortVar);
+    if (errType) candidates.push(errType);
+  }
+}
+
 function resolveErrorStatus(route, errValue, fallbackStatus = 400) {
   const statusMap = route.status || route.statusMap || {};
   const candidates = [];
   if (typeof errValue === "string") {
-    candidates.push(errValue);
+    pushErrorStatusCandidates(candidates, errValue);
   } else if (errValue && typeof errValue === "object") {
-    if (typeof errValue.tag === "string") candidates.push(errValue.tag);
-    if (typeof errValue._tag === "string") candidates.push(errValue._tag);
-    if (typeof errValue._kind === "string") candidates.push(errValue._kind);
-    if (typeof errValue.kind === "string") candidates.push(errValue.kind);
-    if (typeof errValue.error === "string") candidates.push(errValue.error);
-    if (typeof errValue.name === "string") candidates.push(errValue.name);
+    pushErrorStatusCandidates(candidates, errValue.kind);
+    pushErrorStatusCandidates(candidates, errValue._kind);
+    pushErrorStatusCandidates(candidates, errValue.tag);
+    pushErrorStatusCandidates(candidates, errValue._tag);
+    pushErrorStatusCandidates(candidates, errValue.message);
+    pushErrorStatusCandidates(candidates, errValue.error);
+    pushErrorStatusCandidates(candidates, errValue.name);
   }
   for (const key of candidates) {
     if (Object.prototype.hasOwnProperty.call(statusMap, key)) {
@@ -458,6 +475,21 @@ function resolveErrorStatus(route, errValue, fallbackStatus = 400) {
     }
   }
   return fallbackStatus;
+}
+
+function formatAuthFailure(route, rawErr) {
+  const fallbackErr = rawErr ?? "Unauthorized";
+  if (typeof route._encodeCompilerError === "function" && fallbackErr && typeof fallbackErr === "object") {
+    const enc = route._encodeCompilerError(fallbackErr);
+    const errPayload = enc && typeof enc === "object" && Object.prototype.hasOwnProperty.call(enc, "error")
+      ? enc.error
+      : enc;
+    const st = resolveErrorStatus(route, errPayload, resolveErrorStatus(route, fallbackErr, 401));
+    return { status: st, error: errPayload };
+  }
+  const encErr = runEncoder(route.encodeError, fallbackErr);
+  const st = resolveErrorStatus(route, encErr, resolveErrorStatus(route, fallbackErr, 401));
+  return { status: st, error: encErr };
 }
 
 function parseMediaType(contentTypeHeader) {
@@ -1086,7 +1118,9 @@ export function createHttpHandler({
         return jsonResponse(400, { error: "BadRequest", message: "Malformed percent-encoding in path" });
       }
       if (matches.length === 0) {
-        return jsonResponse(404, { error: "NotFound", message: "Not Found" });
+        const res404 = jsonResponse(404, { error: "NotFound", message: "Not Found" });
+        _UNMATCHED_404_RESPONSES.add(res404);
+        return res404;
       }
 
       // Compute allowed methods across routes matching this path
@@ -1151,29 +1185,28 @@ export function createHttpHandler({
           try {
             authRes = await verifier(req, scope);
           } catch (err) {
-            if (err && err._tautFail) {
-              const st = resolveErrorStatus(route, err.error ?? "Unauthorized", 401);
+            if (err && (err._tautFail || err._fail)) {
+              const af = formatAuthFailure(route, err.error ?? "Unauthorized");
               await scope.close(true);
-              return jsonResponse(st, { error: err.error ?? "Unauthorized" });
+              return jsonResponse(af.status, { error: af.error }, null, isImplicitHead);
             }
             throw err;
           }
-          if (authRes && authRes._tautFail) {
-            const st = resolveErrorStatus(route, authRes.error ?? "Unauthorized", 401);
+          if (authRes && (authRes._tautFail || authRes._fail)) {
+            const af = formatAuthFailure(route, authRes.error ?? "Unauthorized");
             await scope.close(true);
-            return jsonResponse(st, { error: authRes.error ?? "Unauthorized" });
+            return jsonResponse(af.status, { error: af.error }, null, isImplicitHead);
           }
           if (authRes === null || authRes === undefined || authRes === false) {
-            const st = resolveErrorStatus(route, "Unauthorized", 401);
+            const af = formatAuthFailure(route, "Unauthorized");
             await scope.close(true);
-            return jsonResponse(st, { error: "Unauthorized" });
+            return jsonResponse(af.status, { error: af.error }, null, isImplicitHead);
           }
           if (typeof authRes === "object" && "ok" in authRes) {
             if (authRes.ok !== true) {
-              const errVal = authRes.error ?? "Unauthorized";
-              const st = resolveErrorStatus(route, errVal, 401);
+              const af = formatAuthFailure(route, authRes.error ?? "Unauthorized");
               await scope.close(true);
-              return jsonResponse(st, { error: errVal });
+              return jsonResponse(af.status, { error: af.error }, null, isImplicitHead);
             }
             principal = "principal" in authRes ? authRes.principal : authRes.value;
           } else {
@@ -1924,6 +1957,15 @@ function isCompilerRouteDescriptor(route) {
 
 function adaptCompilerRouteDescriptor(route, keepAliveMs) {
   const needsBody = route.bodyMode !== "none";
+  const compilerEncodeError = typeof route.encodeError === "function" ? route.encodeError : null;
+  const encodeErrorPayload = compilerEncodeError
+    ? (err) => {
+        const enc = compilerEncodeError(err);
+        return enc && typeof enc === "object" && Object.prototype.hasOwnProperty.call(enc, "error")
+          ? enc.error
+          : enc;
+      }
+    : null;
   const adapted = {
     method: route.method,
     path: route.path,
@@ -1936,6 +1978,8 @@ function adaptCompilerRouteDescriptor(route, keepAliveMs) {
     isStream: Boolean(route.isStream || route.sse),
     maxBodyBytes: route.maxBodyBytes,
     keepAliveMs: route.keepAliveMs ?? keepAliveMs,
+    encodeError: encodeErrorPayload,
+    _encodeCompilerError: compilerEncodeError,
     // Keep body parsing enabled for routes expecting JSON payloads without
     // double-running `route.decodeBody` (which `route.handler` executes).
     decodeBody: needsBody ? (raw) => ({ ok: true, value: raw }) : undefined,
@@ -1960,7 +2004,14 @@ function adaptCompilerRouteDescriptor(route, keepAliveMs) {
       if (res && typeof res === "object" && "ok" in res) {
         if (res.ok === false) {
           const st = Number(res.status ?? 400);
-          if (st === 422) {
+          const isDecodeErr =
+            res.isDecodeError === true ||
+            (st === 422 &&
+              res.isDecodeError !== false &&
+              res.error !== null &&
+              typeof res.error === "object" &&
+              res.error.kind === "DecodeError");
+          if (isDecodeErr) {
             const errObj = res.error ?? { kind: "DecodeError", message: "Validation failed", path: [] };
             const issues = Array.isArray(errObj) ? errObj : [errObj];
             return jsonResponse(422, { error: "DecodeError", issues, errors: issues });
@@ -1972,7 +2023,7 @@ function adaptCompilerRouteDescriptor(route, keepAliveMs) {
             scope: ctx.scope,
             keepAliveMs: route.keepAliveMs ?? keepAliveMs,
             encodeEvent: res.encodeEvent ?? route.encodeResponse ?? null,
-            encodeError: route.encodeError ?? null,
+            encodeError: encodeErrorPayload,
             req: ctx.req,
             route,
           });
@@ -2224,9 +2275,9 @@ export function createTautHttpServer({
 
     inFlight += 1;
     try {
-      // 3. Try mounted API/SSE routes first
+      // 3. Try mounted API/SSE routes first (only fall back to static/SPA when NO route matched!)
       const apiRes = await apiHandler(req);
-      if (apiRes.status !== 404 || !normStaticDir || (method !== "GET" && method !== "HEAD")) {
+      if (!_UNMATCHED_404_RESPONSES.has(apiRes) || !normStaticDir || (method !== "GET" && method !== "HEAD")) {
         return apiRes;
       }
 
