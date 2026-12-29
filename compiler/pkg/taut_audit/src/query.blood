@@ -531,3 +531,1547 @@ pub fn run_query_lowered(
 ) -> (bool, str) needs { std.sys.Fs } {
     run_query_lowered_in_src(root, "src", pattern, json_mode)
 }
+
+// ============================================================================
+// Gate 1 Track 4 (RFC-0001 §9.5) — Auditable Browser Cost Explanations
+// (`tautc query <Target> --cost [--json] <project-root>`)
+// ============================================================================
+
+fn deflate_len_bits(mlen: u64) -> u64 {
+    if mlen <= 10u64 { 7u64 }
+    else if mlen <= 18u64 { 8u64 }
+    else if mlen <= 34u64 { 9u64 }
+    else if mlen <= 66u64 { 10u64 }
+    else if mlen <= 114u64 { 11u64 }
+    else if mlen <= 130u64 { 12u64 }
+    else if mlen <= 257u64 { 13u64 }
+    else { 8u64 }
+}
+
+fn deflate_dist_bits(dist: u64) -> u64 {
+    if dist <= 4u64 { 5u64 }
+    else if dist <= 8u64 { 6u64 }
+    else if dist <= 16u64 { 7u64 }
+    else if dist <= 32u64 { 8u64 }
+    else if dist <= 64u64 { 9u64 }
+    else if dist <= 128u64 { 10u64 }
+    else if dist <= 256u64 { 11u64 }
+    else if dist <= 512u64 { 12u64 }
+    else if dist <= 1024u64 { 13u64 }
+    else if dist <= 2048u64 { 14u64 }
+    else if dist <= 4096u64 { 15u64 }
+    else if dist <= 8192u64 { 16u64 }
+    else if dist <= 16384u64 { 17u64 }
+    else { 18u64 }
+}
+
+/// Deterministic, zero-dependency RFC 1951/1952 DEFLATE+gzip byte size computation
+/// (32 KiB sliding-window LZ77 + fixed-Huffman bit accounting + 18 B gzip framing).
+pub fn estimate_gzip_bytes(data: [u8]) -> u64 {
+    let n: u64 = data.len()
+    if n == 0u64 { return 0u64 }
+    let head: Vec<i32> = Vec.with_capacity(4096u64)
+    let hi: u64 = 0u64
+    while hi < 4096u64 {
+        head.push(-1i32)
+        hi = hi + 1u64
+    }
+    let bits: u64 = 3u64 // BFINAL + fixed-Huffman BTYPE
+    let pos: u64 = 0u64
+    while pos < n {
+        let matched: bool = false
+        if pos + 3u64 <= n {
+            let b0: u64 = data[pos].to_u64()
+            let b1: u64 = data[pos + 1u64].to_u64()
+            let b2: u64 = data[pos + 2u64].to_u64()
+            let h: u64 = ((b0 << 4u64) ^ (b1 << 2u64) ^ b2) & 4095u64
+            let prev: i32 = head[h]
+            head[h] = pos.to_i32()
+            if prev >= 0i32 {
+                let p_u: u64 = prev.to_u64()
+                let dist: u64 = pos - p_u
+                if dist > 0u64 && dist <= 32768u64 {
+                    let max_l: u64 = n - pos
+                    let cap_l: u64 = if max_l > 258u64 { 258u64 } else { max_l }
+                    let mlen: u64 = 0u64
+                    while mlen < cap_l && data[p_u + mlen] == data[pos + mlen] {
+                        mlen = mlen + 1u64
+                    }
+                    if mlen >= 3u64 {
+                        bits = bits + deflate_len_bits(mlen) + deflate_dist_bits(dist)
+                        let step: u64 = 1u64
+                        let lim: u64 = if mlen < 4u64 { mlen } else { 4u64 }
+                        while step < lim && pos + step + 2u64 < n {
+                            let s0: u64 = data[pos + step].to_u64()
+                            let s1: u64 = data[pos + step + 1u64].to_u64()
+                            let s2: u64 = data[pos + step + 2u64].to_u64()
+                            let sh: u64 = ((s0 << 4u64) ^ (s1 << 2u64) ^ s2) & 4095u64
+                            head[sh] = (pos + step).to_i32()
+                            step = step + 1u64
+                        }
+                        pos = pos + mlen
+                        matched = true
+                    }
+                }
+            }
+        }
+        if !matched {
+            bits = bits + if data[pos] <= 143u8 { 8u64 } else { 9u64 }
+            pos = pos + 1u64
+        }
+    }
+    bits = bits + 7u64 // EOB symbol 256
+    let deflate_bytes: u64 = (bits + 7u64) / 8u64
+    let stored_cap: u64 = n + 5u64
+    let body: u64 = if deflate_bytes < stored_cap { deflate_bytes } else { stored_cap }
+    18u64 + body
+}
+
+pub struct CostModuleEntry {
+    pub module_name: str,
+    pub realm: str,
+    pub level: str,
+    pub raw_bytes: u64,
+    pub gzip_bytes: u64,
+    pub facade_raw_bytes: u64,
+    pub internal_raw_bytes: u64,
+    pub why_included: str,
+}
+
+pub struct CostRuntimeEntry {
+    pub name: str,
+    pub included: bool,
+    pub raw_bytes: u64,
+    pub gzip_bytes: u64,
+    pub why_included: str,
+}
+
+pub struct CostRegionEntry {
+    pub module_name: str,
+    pub view_name: str,
+    pub qualified: str,
+    pub classification: str,
+    pub msg_type: str,
+    pub skipped_optimization: str,
+    pub reason: str,
+}
+
+pub struct CostReport {
+    pub ok: bool,
+    pub target: str,
+    pub resolved_target: str,
+    pub target_kind: str,
+    pub target_module: str,
+    pub total_raw_bytes: u64,
+    pub total_gzip_bytes: u64,
+    pub modules_raw_bytes: u64,
+    pub modules_gzip_bytes: u64,
+    pub runtimes_raw_bytes: u64,
+    pub runtimes_gzip_bytes: u64,
+    pub react_bytes: u64,
+    pub modules: Vec<CostModuleEntry>,
+    pub runtimes: Vec<CostRuntimeEntry>,
+    pub regions: Vec<CostRegionEntry>,
+    pub diagnostics: Vec<taut_typecheck.DeclDiag>,
+}
+
+fn cost_bytes_contains(hay: [u8], needle: view str) -> bool {
+    let nb: [u8] = needle
+    let nlen: u64 = nb.len()
+    let hlen: u64 = hay.len()
+    if nlen == 0u64 { return true }
+    if nlen > hlen { return false }
+    let i: u64 = 0u64
+    let limit: u64 = hlen - nlen
+    while i <= limit {
+        let j: u64 = 0u64
+        while j < nlen && hay[i + j] == nb[j] {
+            j = j + 1u64
+        }
+        if j == nlen { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+fn cost_js_imports_rt(js: [u8], rt_file: view str) -> bool {
+    let rel1: str = "./${rt_file}"
+    let rel2: str = "../${rt_file}"
+    cost_bytes_contains(js, rel1) || cost_bytes_contains(js, rel2)
+}
+
+fn cost_js_imports_react(js: [u8]) -> bool {
+    cost_bytes_contains(js, "from \"react\"") || cost_bytes_contains(js, "from 'react'")
+}
+
+fn cost_match_mod_prefix(path_s: view str, known_mods: view std.Map<str, u64>) -> str {
+    if known_mods.get_view(path_s).is_some() {
+        return path_s.to_owned()
+    }
+    let b: [u8] = path_s
+    let i: u64 = b.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if b[i] == 46u8 {
+            let pfx: view str = path_s[0u64..i]
+            if known_mods.get_view(pfx).is_some() {
+                return pfx.to_owned()
+            }
+        }
+    }
+    ""
+}
+
+fn cost_collect_type_mods(
+    ast: view taut_syntax.Ast,
+    root_ty: u32,
+    known_mods: view std.Map<str, u64>,
+    mut out_mods: Vec<str>,
+) {
+    if root_ty == taut_syntax.NO_ID { return }
+    let stack: Vec<u32> = Vec.new()
+    stack.push(root_ty)
+    let guard: u64 = 0u64
+    while stack.len() > 0u64 && guard < 4096u64 {
+        guard = guard + 1u64
+        let tid: u32 = try { stack.pop()? } catch { std.NotFound { .. } => break }
+        if tid == taut_syntax.NO_ID || tid.to_u64() >= ast.types.len() { continue }
+        let tn: view taut_syntax.TypeNode = ast.types[tid.to_u64()]
+        match tn.kind {
+            taut_syntax.TypeKind.Named { path, args } => {
+                let ps: str = taut_syntax.Ast.path_str(ast, path)
+                let mm: str = cost_match_mod_prefix(ps, known_mods)
+                if mm.len() > 0u64 { out_mods.push(mm) }
+                let ai: u32 = 0u32
+                while ai < args.len {
+                    let ta: view taut_syntax.TypeArg = ast.type_args[(args.start + ai).to_u64()]
+                    if !ta.is_int && ta.ty != taut_syntax.NO_ID {
+                        stack.push(ta.ty)
+                    }
+                    ai = ai + 1u32
+                }
+            },
+            taut_syntax.TypeKind.Tuple { elems } => {
+                let ei: u32 = 0u32
+                while ei < elems.len {
+                    stack.push(ast.id_pool[(elems.start + ei).to_u64()])
+                    ei = ei + 1u32
+                }
+            },
+            taut_syntax.TypeKind.Record { fields } => {
+                let fi: u32 = 0u32
+                while fi < fields.len {
+                    stack.push(ast.field_decls[(fields.start + fi).to_u64()].ty)
+                    fi = fi + 1u32
+                }
+            },
+            taut_syntax.TypeKind.FnTy { params, ret, fails, uses } => {
+                let pi: u32 = 0u32
+                while pi < params.len {
+                    stack.push(ast.id_pool[(params.start + pi).to_u64()])
+                    pi = pi + 1u32
+                }
+                if ret != taut_syntax.NO_ID { stack.push(ret) }
+                let fi2: u32 = 0u32
+                while fi2 < fails.len {
+                    let fp: str = taut_syntax.Ast.path_str(ast, ast.id_pool[(fails.start + fi2).to_u64()])
+                    let fm: str = cost_match_mod_prefix(fp, known_mods)
+                    if fm.len() > 0u64 { out_mods.push(fm) }
+                    fi2 = fi2 + 1u32
+                }
+                let ui2: u32 = 0u32
+                while ui2 < uses.len {
+                    let up: str = taut_syntax.Ast.path_str(ast, ast.id_pool[(uses.start + ui2).to_u64()])
+                    let um: str = cost_match_mod_prefix(up, known_mods)
+                    if um.len() > 0u64 { out_mods.push(um) }
+                    ui2 = ui2 + 1u32
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+fn cost_expr_chain_str(ast: view taut_syntax.Ast, expr_id: u32) -> str {
+    let segs: Vec<str> = Vec.new()
+    let cur: u32 = expr_id
+    let guard: u32 = 0u32
+    while cur != taut_syntax.NO_ID && cur.to_u64() < ast.exprs.len() && guard < 16u32 {
+        guard = guard + 1u32
+        match ast.exprs[cur.to_u64()].kind {
+            taut_syntax.ExprKind.Field { target, field } => {
+                segs.push(ast.idents[field.to_u64()].name.clone())
+                cur = target
+            },
+            taut_syntax.ExprKind.Var { name } => {
+                segs.push(ast.idents[name.to_u64()].name.clone())
+                break
+            },
+            taut_syntax.ExprKind.PathExpr { path } => {
+                segs.push(taut_syntax.Ast.path_str(ast, path))
+                break
+            },
+            taut_syntax.ExprKind.Paren { inner } => {
+                cur = inner
+            },
+            _ => {
+                return ""
+            },
+        }
+    }
+    if segs.len() == 0u64 { return "" }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = segs.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if out.len() > 0u64 { out.push_byte(46u8) }
+        out.push_str(segs[i])
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "" }
+}
+
+fn cost_collect_expr_refs(
+    ast: view taut_syntax.Ast,
+    root_expr: u32,
+    known_mods: view std.Map<str, u64>,
+    mut out_mods: Vec<str>,
+    mut out_locals: Vec<str>,
+) {
+    if root_expr == taut_syntax.NO_ID { return }
+    let stack: Vec<u32> = Vec.new()
+    stack.push(root_expr)
+    let guard: u64 = 0u64
+    while stack.len() > 0u64 && guard < 8192u64 {
+        guard = guard + 1u64
+        let eid: u32 = try { stack.pop()? } catch { std.NotFound { .. } => break }
+        if eid == taut_syntax.NO_ID || eid.to_u64() >= ast.exprs.len() { continue }
+        let en: view taut_syntax.ExprNode = ast.exprs[eid.to_u64()]
+        match en.kind {
+            taut_syntax.ExprKind.Var { name } => {
+                out_locals.push(ast.idents[name.to_u64()].name.clone())
+            },
+            taut_syntax.ExprKind.PathExpr { path } => {
+                let ps: str = taut_syntax.Ast.path_str(ast, path)
+                let mm: str = cost_match_mod_prefix(ps, known_mods)
+                if mm.len() > 0u64 { out_mods.push(mm) }
+            },
+            taut_syntax.ExprKind.Field { target, .. } => {
+                let ch: str = cost_expr_chain_str(ast, eid)
+                if ch.len() > 0u64 {
+                    let mm: str = cost_match_mod_prefix(ch, known_mods)
+                    if mm.len() > 0u64 { out_mods.push(mm) }
+                }
+                stack.push(target)
+            },
+            taut_syntax.ExprKind.StructLit { path, spread, fields } => {
+                let ps: str = taut_syntax.Ast.path_str(ast, path)
+                let mm: str = cost_match_mod_prefix(ps, known_mods)
+                if mm.len() > 0u64 { out_mods.push(mm) }
+                if spread != taut_syntax.NO_ID { stack.push(spread) }
+                let fi: u32 = 0u32
+                while fi < fields.len {
+                    stack.push(ast.field_inits[(fields.start + fi).to_u64()].value)
+                    fi = fi + 1u32
+                }
+            },
+            taut_syntax.ExprKind.RecordLit { spread, fields } => {
+                if spread != taut_syntax.NO_ID { stack.push(spread) }
+                let fi: u32 = 0u32
+                while fi < fields.len {
+                    stack.push(ast.field_inits[(fields.start + fi).to_u64()].value)
+                    fi = fi + 1u32
+                }
+            },
+            taut_syntax.ExprKind.Paren { inner } => stack.push(inner),
+            taut_syntax.ExprKind.Unary { operand, .. } => stack.push(operand),
+            taut_syntax.ExprKind.Binary { left, right, .. } => { stack.push(left); stack.push(right) },
+            taut_syntax.ExprKind.Pipe { left, right } => { stack.push(left); stack.push(right) },
+            taut_syntax.ExprKind.TupleIndex { target, .. } => stack.push(target),
+            taut_syntax.ExprKind.Index { target, index } => { stack.push(target); stack.push(index) },
+            taut_syntax.ExprKind.Await { target } => stack.push(target),
+            taut_syntax.ExprKind.TryProp { target } => stack.push(target),
+            taut_syntax.ExprKind.Fail { error } => stack.push(error),
+            taut_syntax.ExprKind.Assume { body, .. } => stack.push(body),
+            taut_syntax.ExprKind.Tuple { elems } => {
+                let ei: u32 = 0u32
+                while ei < elems.len {
+                    stack.push(ast.id_pool[(elems.start + ei).to_u64()])
+                    ei = ei + 1u32
+                }
+            },
+            taut_syntax.ExprKind.Array { elems } => {
+                let ei: u32 = 0u32
+                while ei < elems.len {
+                    stack.push(ast.id_pool[(elems.start + ei).to_u64()])
+                    ei = ei + 1u32
+                }
+            },
+            taut_syntax.ExprKind.Call { callee, args, trailing_block } => {
+                stack.push(callee)
+                let ai: u32 = 0u32
+                while ai < args.len {
+                    stack.push(ast.call_args[(args.start + ai).to_u64()].value)
+                    ai = ai + 1u32
+                }
+                if trailing_block != taut_syntax.NO_ID { stack.push(trailing_block) }
+            },
+            taut_syntax.ExprKind.Block { stmts, tail, .. } => {
+                let si: u32 = 0u32
+                while si < stmts.len {
+                    match ast.stmts[(stmts.start + si).to_u64()].kind {
+                        taut_syntax.StmtKind.Let { ty, value, .. } => {
+                            if ty != taut_syntax.NO_ID { cost_collect_type_mods(ast, ty, known_mods, mut out_mods) }
+                            stack.push(value)
+                        },
+                        taut_syntax.StmtKind.Expr { expr } => stack.push(expr),
+                    }
+                    si = si + 1u32
+                }
+                if tail != taut_syntax.NO_ID { stack.push(tail) }
+            },
+            taut_syntax.ExprKind.If { cond, then_blk, else_expr } => {
+                stack.push(cond)
+                stack.push(then_blk)
+                if else_expr != taut_syntax.NO_ID { stack.push(else_expr) }
+            },
+            taut_syntax.ExprKind.Match { scrutinee, arms } => {
+                stack.push(scrutinee)
+                let ai: u32 = 0u32
+                while ai < arms.len {
+                    stack.push(ast.match_arms[(arms.start + ai).to_u64()].body)
+                    ai = ai + 1u32
+                }
+            },
+            taut_syntax.ExprKind.For { iter, key, body, .. } => {
+                stack.push(iter)
+                if key != taut_syntax.NO_ID { stack.push(key) }
+                stack.push(body)
+            },
+            taut_syntax.ExprKind.TryCatch { body, arms } => {
+                stack.push(body)
+                let ai: u32 = 0u32
+                while ai < arms.len {
+                    stack.push(ast.match_arms[(arms.start + ai).to_u64()].body)
+                    ai = ai + 1u32
+                }
+            },
+            taut_syntax.ExprKind.Lambda { body, .. } => {
+                stack.push(body)
+            },
+            _ => {},
+        }
+    }
+}
+
+fn cost_collect_decl_refs(
+    ast: view taut_syntax.Ast,
+    decl_idx: u64,
+    known_mods: view std.Map<str, u64>,
+    mut out_mods: Vec<str>,
+    mut out_locals: Vec<str>,
+) {
+    if decl_idx >= ast.decls.len() { return }
+    match ast.decls[decl_idx] {
+        taut_syntax.TopDecl.App(ad) => {
+            cost_collect_expr_refs(ast, ad.machine_expr, known_mods, mut out_mods, mut out_locals)
+            cost_collect_expr_refs(ast, ad.view_expr, known_mods, mut out_mods, mut out_locals)
+            cost_collect_expr_refs(ast, ad.needs_expr, known_mods, mut out_mods, mut out_locals)
+            cost_collect_expr_refs(ast, ad.load_expr, known_mods, mut out_mods, mut out_locals)
+            cost_collect_expr_refs(ast, ad.perform_expr, known_mods, mut out_mods, mut out_locals)
+            cost_collect_expr_refs(ast, ad.subscriptions_expr, known_mods, mut out_mods, mut out_locals)
+            cost_collect_expr_refs(ast, ad.on_defect_expr, known_mods, mut out_mods, mut out_locals)
+            cost_collect_expr_refs(ast, ad.route_expr, known_mods, mut out_mods, mut out_locals)
+        },
+        taut_syntax.TopDecl.Machine(md) => {
+            cost_collect_type_mods(ast, md.state_ty, known_mods, mut out_mods)
+            cost_collect_type_mods(ast, md.flags_ty, known_mods, mut out_mods)
+            cost_collect_type_mods(ast, md.msg_ty, known_mods, mut out_mods)
+            cost_collect_type_mods(ast, md.server_msg_ty, known_mods, mut out_mods)
+            cost_collect_type_mods(ast, md.cmd_ty, known_mods, mut out_mods)
+            cost_collect_expr_refs(ast, md.init_expr, known_mods, mut out_mods, mut out_locals)
+            cost_collect_expr_refs(ast, md.update_expr, known_mods, mut out_mods, mut out_locals)
+            cost_collect_expr_refs(ast, md.on_server_expr, known_mods, mut out_mods, mut out_locals)
+        },
+        taut_syntax.TopDecl.View(vd) => {
+            let pi: u32 = 0u32
+            while pi < vd.params.len {
+                cost_collect_type_mods(ast, ast.fn_params[(vd.params.start + pi).to_u64()].ty, known_mods, mut out_mods)
+                pi = pi + 1u32
+            }
+            cost_collect_type_mods(ast, vd.ret_type, known_mods, mut out_mods)
+            cost_collect_expr_refs(ast, vd.body, known_mods, mut out_mods, mut out_locals)
+        },
+        taut_syntax.TopDecl.Fn(fd) => {
+            let pi: u32 = 0u32
+            while pi < fd.params.len {
+                cost_collect_type_mods(ast, ast.fn_params[(fd.params.start + pi).to_u64()].ty, known_mods, mut out_mods)
+                pi = pi + 1u32
+            }
+            cost_collect_type_mods(ast, fd.ret_type, known_mods, mut out_mods)
+            let fi: u32 = 0u32
+            while fi < fd.fails.len {
+                let fp: str = taut_syntax.Ast.path_str(ast, ast.id_pool[(fd.fails.start + fi).to_u64()])
+                let fm: str = cost_match_mod_prefix(fp, known_mods)
+                if fm.len() > 0u64 { out_mods.push(fm) }
+                fi = fi + 1u32
+            }
+            let ui: u32 = 0u32
+            while ui < fd.uses.len {
+                let up: str = taut_syntax.Ast.path_str(ast, ast.id_pool[(fd.uses.start + ui).to_u64()])
+                let um: str = cost_match_mod_prefix(up, known_mods)
+                if um.len() > 0u64 { out_mods.push(um) }
+                ui = ui + 1u32
+            }
+            cost_collect_expr_refs(ast, fd.body, known_mods, mut out_mods, mut out_locals)
+        },
+        taut_syntax.TopDecl.Let(ld) => {
+            cost_collect_type_mods(ast, ld.ty, known_mods, mut out_mods)
+            cost_collect_expr_refs(ast, ld.value, known_mods, mut out_mods, mut out_locals)
+        },
+        taut_syntax.TopDecl.Struct(sd) => {
+            let fi: u32 = 0u32
+            while fi < sd.fields.len {
+                cost_collect_type_mods(ast, ast.field_decls[(sd.fields.start + fi).to_u64()].ty, known_mods, mut out_mods)
+                fi = fi + 1u32
+            }
+        },
+        _ => {},
+    }
+}
+
+fn cost_format_type_node(ast: view taut_syntax.Ast, ty_id: u32) -> str {
+    if ty_id == taut_syntax.NO_ID || ty_id.to_u64() >= ast.types.len() { return "Unknown" }
+    match ast.types[ty_id.to_u64()].kind {
+        taut_syntax.TypeKind.Named { path, args } => {
+            let base: str = taut_syntax.Ast.path_str(ast, path)
+            if args.len == 0u32 { return base }
+            let out = std.bytes.Bytes.new()
+            out.push_str(base)
+            out.push_byte(40u8)
+            let ai: u32 = 0u32
+            while ai < args.len {
+                if ai > 0u32 { out.push_str(", ") }
+                let ta: view taut_syntax.TypeArg = ast.type_args[(args.start + ai).to_u64()]
+                if ta.is_int {
+                    out.push_str(ta.int_raw)
+                } else {
+                    out.push_str(cost_format_type_node(ast, ta.ty))
+                }
+                ai = ai + 1u32
+            }
+            out.push_byte(41u8)
+            try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => base }
+        },
+        taut_syntax.TypeKind.Var { name } => ast.idents[name.to_u64()].name.clone(),
+        _ => "Type",
+    }
+}
+
+fn cost_view_msg_type_str(ast: view taut_syntax.Ast, ret_ty: u32) -> str {
+    if ret_ty == taut_syntax.NO_ID || ret_ty.to_u64() >= ast.types.len() { return "Unknown" }
+    match ast.types[ret_ty.to_u64()].kind {
+        taut_syntax.TypeKind.Named { path, args } => {
+            let base: str = taut_syntax.Ast.path_str(ast, path)
+            if base == "View" && args.len >= 1u32 {
+                let ta: view taut_syntax.TypeArg = ast.type_args[args.start.to_u64()]
+                if !ta.is_int {
+                    return cost_format_type_node(ast, ta.ty)
+                }
+            }
+            base
+        },
+        _ => "Unknown",
+    }
+}
+
+fn cost_is_view_builtin_call(name: view str) -> bool {
+    taut_core.is_html_or_svg_elem(name)
+        || name == "text"
+        || name == "empty"
+        || name == "frag"
+        || name == "keyed_list"
+        || name == "map_view"
+        || name == "Description"
+        || name == "Decorative"
+        || name == "Some"
+        || name == "None"
+        || name == "Ok"
+        || name == "Fail"
+        || name.starts_with("ClassList.")
+        || name.starts_with("Url.")
+        || name.starts_with("Int.")
+        || name.starts_with("Text.")
+        || name.starts_with("Array.")
+        || name.starts_with("Core.")
+        || name.starts_with("Std.Ui.")
+        || name.starts_with("ButtonKind.")
+        || name.starts_with("ImgAlt.")
+}
+
+fn cost_classify_view(
+    ast: view taut_syntax.Ast,
+    mname: view str,
+    vd: view taut_syntax.ViewDecl,
+    local_views: view std.Set<str>,
+    local_foreign_comps: view std.Set<str>,
+) -> CostRegionEntry {
+    let vname: str = ast.idents[vd.name.to_u64()].name.clone()
+    let qual: str = "${mname}.${vname}"
+    let msg_ty: str = cost_view_msg_type_str(ast, vd.ret_type)
+    let has_foreign: bool = false
+    let foreign_name: str = ""
+    let has_opaque_helper: bool = false
+    let opaque_helper_name: str = ""
+    let has_callback_closure: bool = false
+
+    let stack: Vec<u32> = Vec.new()
+    if vd.body != taut_syntax.NO_ID { stack.push(vd.body) }
+    let guard: u64 = 0u64
+    while stack.len() > 0u64 && guard < 8192u64 {
+        guard = guard + 1u64
+        let eid: u32 = try { stack.pop()? } catch { std.NotFound { .. } => break }
+        if eid == taut_syntax.NO_ID || eid.to_u64() >= ast.exprs.len() { continue }
+        let en: view taut_syntax.ExprNode = ast.exprs[eid.to_u64()]
+        match en.kind {
+            taut_syntax.ExprKind.Call { callee, args, trailing_block } => {
+                let cname: str = cost_expr_chain_str(ast, callee)
+                if cname.len() > 0u64 {
+                    if local_foreign_comps.contains(cname.clone())
+                        || cname == "foreign_element"
+                        || cname == "foreign_surface"
+                        || cname.starts_with("Surface.")
+                    {
+                        has_foreign = true
+                        if foreign_name.len() == 0u64 { foreign_name = cname.clone() }
+                    } else if !cost_is_view_builtin_call(cname) && !local_views.contains(cname.clone()) {
+                        // Check if it's a capitalized qualified external component vs helper fn.
+                        let last_seg: view str = cname
+                        let cb: [u8] = cname
+                        let ci: u64 = cb.len()
+                        while ci > 0u64 {
+                            ci = ci - 1u64
+                            if cb[ci] == 46u8 {
+                                last_seg = cname[(ci + 1u64)..cb.len()]
+                                break
+                            }
+                        }
+                        let is_ctor_or_ns: bool = vw_is_upper_start(last_seg)
+                        if !is_ctor_or_ns {
+                            has_opaque_helper = true
+                            if opaque_helper_name.len() == 0u64 { opaque_helper_name = cname.clone() }
+                        }
+                    }
+                }
+                let ai: u32 = 0u32
+                while ai < args.len {
+                    let arg: view taut_syntax.CallArg = ast.call_args[(args.start + ai).to_u64()]
+                    if arg.kind == 1u8 && arg.label != taut_syntax.NO_ID {
+                        let lbl: view str = ast.idents[arg.label.to_u64()].name
+                        if lbl.starts_with("on_") && arg.value != taut_syntax.NO_ID && arg.value.to_u64() < ast.exprs.len() {
+                            match ast.exprs[arg.value.to_u64()].kind {
+                                taut_syntax.ExprKind.Lambda { .. } => { has_callback_closure = true },
+                                _ => {},
+                            }
+                        }
+                    }
+                    stack.push(arg.value)
+                    ai = ai + 1u32
+                }
+                if trailing_block != taut_syntax.NO_ID { stack.push(trailing_block) }
+            },
+            taut_syntax.ExprKind.Block { stmts, tail, .. } => {
+                let si: u32 = 0u32
+                while si < stmts.len {
+                    match ast.stmts[(stmts.start + si).to_u64()].kind {
+                        taut_syntax.StmtKind.Let { value, .. } => stack.push(value),
+                        taut_syntax.StmtKind.Expr { expr } => stack.push(expr),
+                    }
+                    si = si + 1u32
+                }
+                if tail != taut_syntax.NO_ID { stack.push(tail) }
+            },
+            taut_syntax.ExprKind.If { cond, then_blk, else_expr } => {
+                stack.push(cond)
+                stack.push(then_blk)
+                if else_expr != taut_syntax.NO_ID { stack.push(else_expr) }
+            },
+            taut_syntax.ExprKind.Match { scrutinee, arms } => {
+                stack.push(scrutinee)
+                let ai: u32 = 0u32
+                while ai < arms.len {
+                    stack.push(ast.match_arms[(arms.start + ai).to_u64()].body)
+                    ai = ai + 1u32
+                }
+            },
+            taut_syntax.ExprKind.For { iter, key, body, .. } => {
+                stack.push(iter)
+                if key != taut_syntax.NO_ID { stack.push(key) }
+                stack.push(body)
+            },
+            taut_syntax.ExprKind.Paren { inner } => stack.push(inner),
+            taut_syntax.ExprKind.Binary { left, right, .. } => { stack.push(left); stack.push(right) },
+            taut_syntax.ExprKind.Unary { operand, .. } => stack.push(operand),
+            taut_syntax.ExprKind.Lambda { body, .. } => stack.push(body),
+            _ => {},
+        }
+    }
+
+    if has_foreign {
+        return CostRegionEntry {
+            module_name: mname.to_owned(),
+            view_name: vname,
+            qualified: qual,
+            classification: "eager",
+            msg_type: msg_ty,
+            skipped_optimization: "retains foreign component/surface '${foreign_name}'",
+            reason: "eager boundary (retains foreign '${foreign_name}')",
+        }
+    }
+    if msg_ty == "Never" {
+        let skipped: str = if has_opaque_helper {
+            "opaque helper in view (${opaque_helper_name})"
+        } else {
+            "none"
+        }
+        let reason_s: str = if vd.params.len == 0u32 && !has_opaque_helper {
+            "View(Never), no dynamic updates"
+        } else {
+            "View(Never), static event-free region"
+        }
+        return CostRegionEntry {
+            module_name: mname.to_owned(),
+            view_name: vname,
+            qualified: qual,
+            classification: "static",
+            msg_type: msg_ty,
+            skipped_optimization: skipped,
+            reason: reason_s,
+        }
+    }
+    let skipped_d: str = if has_opaque_helper {
+        "opaque helper in view (${opaque_helper_name})"
+    } else if has_callback_closure {
+        "inline event callback closure"
+    } else {
+        "none"
+    }
+    CostRegionEntry {
+        module_name: mname.to_owned(),
+        view_name: vname,
+        qualified: qual,
+        classification: "direct-dom",
+        msg_type: msg_ty.clone(),
+        skipped_optimization: skipped_d,
+        reason: "pure View(${msg_ty}) with Direct Block-DOM",
+    }
+}
+
+fn cost_find_decl_trigger_for_rt(ast: view taut_syntax.Ast, mname: view str, rt_name: view str) -> str {
+    let di: u64 = 0u64
+    while di < ast.decls.len() {
+        match ast.decls[di] {
+            taut_syntax.TopDecl.Fn(fd) => {
+                let fnm: view str = ast.idents[fd.name.to_u64()].name
+                if rt_name == "_taut_rpc.mjs" && fd.modifier == taut_syntax.FnModifier.Remote {
+                    return "${mname}.${fnm} (remote fn)"
+                }
+                if rt_name == "_taut_async.mjs" {
+                    let ui: u32 = 0u32
+                    while ui < fd.uses.len {
+                        let u: str = taut_syntax.Ast.path_str(ast, ast.id_pool[(fd.uses.start + ui).to_u64()])
+                        if u == "Async" || u.ends_with(".Async") {
+                            return "${mname}.${fnm} (uses Async)"
+                        }
+                        ui = ui + 1u32
+                    }
+                }
+            },
+            taut_syntax.TopDecl.View(vd) => {
+                if rt_name == "_taut_ui.mjs" || rt_name == "_taut_dom.mjs" {
+                    let vnm: view str = ast.idents[vd.name.to_u64()].name
+                    return "${mname}.${vnm} (view)"
+                }
+            },
+            taut_syntax.TopDecl.App(ad) => {
+                if rt_name == "_taut_ui.mjs" || rt_name == "_taut_dom.mjs" {
+                    let anm: view str = ast.idents[ad.name.to_u64()].name
+                    return "${mname}.${anm} (app)"
+                }
+            },
+            taut_syntax.TopDecl.Machine(md) => {
+                if rt_name == "_taut_ui.mjs" || rt_name == "_taut_dom.mjs" {
+                    let mnm: view str = ast.idents[md.name.to_u64()].name
+                    return "${mname}.${mnm} (machine)"
+                }
+            },
+            taut_syntax.TopDecl.ForeignComponent(fc) => {
+                if rt_name == "react" {
+                    let fcn: view str = ast.idents[fc.name.to_u64()].name
+                    return "${mname}.${fcn} (foreign component)"
+                }
+            },
+            _ => {},
+        }
+        di = di + 1u64
+    }
+    mname.to_owned()
+}
+
+fn cost_resolve_sidecar_text(
+    rt_name: view str,
+    std_snap_opt: view Option<taut_core.StdSnapshot>,
+) -> Option<str> {
+    match std_snap_opt {
+        Option.Some(snap) => {
+            match taut_core.StdSnapshot.get_text(snap, "runtime/${rt_name}") {
+                Option.Some(s) => Option.Some(s),
+                Option.None => Option.None,
+            }
+        },
+        Option.None => Option.None,
+    }
+}
+
+fn cost_bytes_from_str(s: view str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_str(s)
+    b
+}
+
+fn cost_resolve_rt_bytes(
+    rt_name: view str,
+    std_snap_opt: view Option<taut_core.StdSnapshot>,
+) -> std.bytes.Bytes {
+    if rt_name == "_runtime.mjs" {
+        return taut_cache.resolve_runtime_js_bytes(std_snap_opt, false)
+    }
+    if rt_name == "_taut_ui.mjs" {
+        return cost_bytes_from_str(taut_cache.resolve_ui_runtime_js(std_snap_opt))
+    }
+    if rt_name == "_taut_async.mjs" {
+        return cost_bytes_from_str(taut_cache.resolve_async_runtime_js(std_snap_opt))
+    }
+    if rt_name == "_taut_rpc.mjs" {
+        return cost_bytes_from_str(taut_cache.resolve_rpc_runtime_js(std_snap_opt))
+    }
+    match cost_resolve_sidecar_text(rt_name, std_snap_opt) {
+        Option.Some(s) => cost_bytes_from_str(s),
+        Option.None => std.bytes.Bytes.new(),
+    }
+}
+
+pub fn analyze_cost_files(
+    all_paths: Vec<str>,
+    all_srcs: Vec<str>,
+    target: view str,
+    std_snap_opt: view Option<taut_core.StdSnapshot>,
+) -> CostReport {
+    let diags: Vec<taut_typecheck.DeclDiag> = Vec.new()
+    let asts: Vec<taut_syntax.Ast> = Vec.with_capacity(all_srcs.len())
+    let mod_names: Vec<str> = Vec.with_capacity(all_srcs.len())
+    let mod_to_idx: std.Map<str, u64> = std.Map.new()
+
+    let i: u64 = 0u64
+    while i < all_srcs.len() {
+        let ast: taut_syntax.Ast = try {
+            taut_syntax.parse_module(all_srcs[i], false)?
+        } catch {
+            taut_syntax.SyntaxDiag { code, message, line, col, .. } => {
+                diags.push(taut_typecheck.DeclDiag.new(taut_syntax.SyntaxCode.as_str(code), all_paths[i], line, col, message))
+                return CostReport {
+                    ok: false,
+                    target: target.to_owned(),
+                    resolved_target: "",
+                    target_kind: "",
+                    target_module: "",
+                    total_raw_bytes: 0u64,
+                    total_gzip_bytes: 0u64,
+                    modules_raw_bytes: 0u64,
+                    modules_gzip_bytes: 0u64,
+                    runtimes_raw_bytes: 0u64,
+                    runtimes_gzip_bytes: 0u64,
+                    react_bytes: 0u64,
+                    modules: Vec.new(),
+                    runtimes: Vec.new(),
+                    regions: Vec.new(),
+                    diagnostics: diags,
+                }
+            }
+        }
+        let mn: str = taut_syntax.Ast.path_str(ast, ast.header.name)
+        mod_to_idx.insert(mn.clone(), asts.len())
+        mod_names.push(mn)
+        asts.push(ast)
+        i = i + 1u64
+    }
+
+    // 1. Resolve target (`app`, `machine`, `view`, `module`, or `fn`).
+    let found: bool = false
+    let best_prio: u8 = 255u8
+    let target_mod_idx: u64 = 0u64
+    let target_decl_idx: u64 = 0u64
+    let target_is_module: bool = false
+    let target_kind: str = ""
+    let resolved_target: str = ""
+
+    let mi: u64 = 0u64
+    while mi < asts.len() {
+        let mn: view str = mod_names[mi]
+        if mn == target && best_prio > 2u8 {
+            found = true
+            best_prio = 2u8
+            target_mod_idx = mi
+            target_is_module = true
+            target_kind = "module"
+            resolved_target = mn.to_owned()
+        } else if !found && contains_ci(mn, target) && best_prio > 20u8 {
+            found = true
+            best_prio = 20u8
+            target_mod_idx = mi
+            target_is_module = true
+            target_kind = "module"
+            resolved_target = mn.to_owned()
+        }
+        let ast: view taut_syntax.Ast = asts[mi]
+        let di: u64 = 0u64
+        while di < ast.decls.len() {
+            let dk: view str = match ast.decls[di] {
+                taut_syntax.TopDecl.App(_) => "app",
+                taut_syntax.TopDecl.Machine(_) => "machine",
+                taut_syntax.TopDecl.View(_) => "view",
+                taut_syntax.TopDecl.Fn(_) => "fn",
+                _ => "",
+            }
+            if dk.len() > 0u64 {
+                let dname: str = taut_syntax.Ast.decl_name_str(ast, ast.decls[di])
+                let qual: str = "${mn}.${dname}"
+                let k_rank: u8 = if dk == "app" { 0u8 } else if dk == "machine" { 1u8 } else if dk == "view" { 2u8 } else { 3u8 }
+                let prio: u8 = if qual == target {
+                    1u8
+                } else if dname == target {
+                    3u8 + k_rank
+                } else if contains_ci(qual, target) {
+                    10u8 + k_rank
+                } else {
+                    255u8
+                }
+                if prio < best_prio {
+                    found = true
+                    best_prio = prio
+                    target_mod_idx = mi
+                    target_decl_idx = di
+                    target_is_module = false
+                    target_kind = dk.to_owned()
+                    resolved_target = qual
+                }
+            }
+            di = di + 1u64
+        }
+        mi = mi + 1u64
+    }
+
+    if !found {
+        diags.push(taut_typecheck.DeclDiag.new(
+            "CostTargetNotFound",
+            "",
+            1u32,
+            1u32,
+            "Target '${target}' not found (expected app, machine, view, module, or fn)",
+        ))
+        return CostReport {
+            ok: false,
+            target: target.to_owned(),
+            resolved_target: "",
+            target_kind: "",
+            target_module: "",
+            total_raw_bytes: 0u64,
+            total_gzip_bytes: 0u64,
+            modules_raw_bytes: 0u64,
+            modules_gzip_bytes: 0u64,
+            runtimes_raw_bytes: 0u64,
+            runtimes_gzip_bytes: 0u64,
+            react_bytes: 0u64,
+            modules: Vec.new(),
+            runtimes: Vec.new(),
+            regions: Vec.new(),
+            diagnostics: diags,
+        }
+    }
+
+    let target_mod_name: str = mod_names[target_mod_idx].clone()
+
+    // 2. Compile to JS with opt_only to obtain exact emitted module byte counts.
+    let empty_only: std.Set<str> = std.Set.new()
+    let js_res: taut_js.JsBuildResult = taut_js.build_js_files_only_ex_opt_sm(
+        all_paths,
+        all_srcs,
+        false,
+        empty_only,
+        false,
+        false,
+        taut_js.JsOptConfig.opt_only(),
+        false,
+    )
+    if !js_res.ok {
+        return CostReport {
+            ok: false,
+            target: target.to_owned(),
+            resolved_target,
+            target_kind,
+            target_module: target_mod_name,
+            total_raw_bytes: 0u64,
+            total_gzip_bytes: 0u64,
+            modules_raw_bytes: 0u64,
+            modules_gzip_bytes: 0u64,
+            runtimes_raw_bytes: 0u64,
+            runtimes_gzip_bytes: 0u64,
+            react_bytes: 0u64,
+            modules: Vec.new(),
+            runtimes: Vec.new(),
+            regions: Vec.new(),
+            diagnostics: js_res.diagnostics,
+        }
+    }
+
+    let js_by_mod: std.Map<str, u64> = std.Map.new()
+    let ji: u64 = 0u64
+    while ji < js_res.files.len() {
+        js_by_mod.insert(js_res.files[ji].module_name.clone(), ji)
+        ji = ji + 1u64
+    }
+
+    // 3. BFS module reachability & declaration-level provenance chain from target.
+    let reached_idxs: Vec<u64> = Vec.new()
+    let reached_set: std.Set<str> = std.Set.new()
+    let why_map: std.Map<str, str> = std.Map.new()
+    let chain_map: std.Map<str, str> = std.Map.new()
+    let queue: Vec<u64> = Vec.new()
+
+    let _ = reached_set.insert(target_mod_name.clone())
+    why_map.insert(target_mod_name.clone(), "target entry (${target_kind} ${resolved_target})")
+    chain_map.insert(target_mod_name.clone(), resolved_target.clone())
+    queue.push(target_mod_idx)
+
+    let qi: u64 = 0u64
+    while qi < queue.len() {
+        let cur_idx: u64 = queue[qi]
+        qi = qi + 1u64
+        reached_idxs.push(cur_idx)
+        let cur_ast: view taut_syntax.Ast = asts[cur_idx]
+        let cur_mod: view str = mod_names[cur_idx]
+        let cur_chain: str = match chain_map.get_view(cur_mod) {
+            Option.Some(s) => s.to_owned(),
+            Option.None => cur_mod.to_owned(),
+        }
+
+        // Determine which declarations in `cur_ast` to scan.
+        let active_decls: Vec<u64> = Vec.new()
+        if cur_idx == target_mod_idx && !target_is_module {
+            // Walk target decl + locally referenced decls inside the same module.
+            let seen_local: std.Set<u64> = std.Set.new()
+            let lq: Vec<u64> = Vec.new()
+            let _ = seen_local.insert(target_decl_idx)
+            lq.push(target_decl_idx)
+            let lqi: u64 = 0u64
+            while lqi < lq.len() {
+                let d_id: u64 = lq[lqi]
+                lqi = lqi + 1u64
+                active_decls.push(d_id)
+                let tmp_m: Vec<str> = Vec.new()
+                let tmp_l: Vec<str> = Vec.new()
+                cost_collect_decl_refs(cur_ast, d_id, mod_to_idx, mut tmp_m, mut tmp_l)
+                let li: u64 = 0u64
+                while li < tmp_l.len() {
+                    let lname: view str = tmp_l[li]
+                    let sdi: u64 = 0u64
+                    while sdi < cur_ast.decls.len() {
+                        if !seen_local.contains(sdi) {
+                            let sdn: str = taut_syntax.Ast.decl_name_str(cur_ast, cur_ast.decls[sdi])
+                            if sdn == lname {
+                                let _ = seen_local.insert(sdi)
+                                lq.push(sdi)
+                            }
+                        }
+                        sdi = sdi + 1u64
+                    }
+                    li = li + 1u64
+                }
+            }
+        } else {
+            let sdi: u64 = 0u64
+            while sdi < cur_ast.decls.len() {
+                active_decls.push(sdi)
+                sdi = sdi + 1u64
+            }
+        }
+
+        // Record declaration-level edges to other modules.
+        let ai: u64 = 0u64
+        while ai < active_decls.len() {
+            let d_id: u64 = active_decls[ai]
+            let dname: str = taut_syntax.Ast.decl_name_str(cur_ast, cur_ast.decls[d_id])
+            let dqual: str = if dname.len() > 0u64 { "${cur_mod}.${dname}" } else { cur_mod.to_owned() }
+            let ref_mods: Vec<str> = Vec.new()
+            let ref_locs: Vec<str> = Vec.new()
+            cost_collect_decl_refs(cur_ast, d_id, mod_to_idx, mut ref_mods, mut ref_locs)
+            let rmi: u64 = 0u64
+            while rmi < ref_mods.len() {
+                let rm: view str = ref_mods[rmi]
+                if !reached_set.contains(rm.to_owned()) {
+                    let rm_idx_opt: Option<u64> = match mod_to_idx.get_view(rm) {
+                        Option.Some(v) => Option.Some(v),
+                        Option.None => Option.None,
+                    }
+                    match rm_idx_opt {
+                        Option.Some(rm_idx) => {
+                            let _ = reached_set.insert(rm.to_owned())
+                            let edge_chain: str = if cur_chain == dqual || cur_chain.ends_with(" -> ${dqual}") {
+                                "${cur_chain} -> ${rm}"
+                            } else {
+                                "${cur_chain} -> ${dqual} -> ${rm}"
+                            }
+                            why_map.insert(rm.to_owned(), edge_chain.clone())
+                            chain_map.insert(rm.to_owned(), edge_chain)
+                            queue.push(rm_idx)
+                        },
+                        Option.None => {},
+                    }
+                }
+                rmi = rmi + 1u64
+            }
+            ai = ai + 1u64
+        }
+
+        // Also follow explicit module `import` edges for reached modules if not already visited
+        // (covers unqualified symbol usage from imported modules), EXCEPT skip imports on the target
+        // module that were not referenced when targeting a specific `fn` or `view` with no references.
+        let follow_imports: bool = cur_idx != target_mod_idx || target_is_module || target_kind == "app" || target_kind == "machine"
+        if follow_imports {
+            let ii: u64 = 0u64
+            while ii < cur_ast.imports.len() {
+                let imp_m: str = taut_syntax.Ast.path_str(cur_ast, cur_ast.imports[ii].path)
+                if !reached_set.contains(imp_m.clone()) {
+                    let imp_idx_opt: Option<u64> = match mod_to_idx.get_view(imp_m) {
+                        Option.Some(v) => Option.Some(v),
+                        Option.None => Option.None,
+                    }
+                    match imp_idx_opt {
+                        Option.Some(imp_idx) => {
+                            let _ = reached_set.insert(imp_m.clone())
+                            let edge_chain: str = "${cur_chain} -> ${imp_m}"
+                            why_map.insert(imp_m.clone(), edge_chain.clone())
+                            chain_map.insert(imp_m.clone(), edge_chain)
+                            queue.push(imp_idx)
+                        },
+                        Option.None => {},
+                    }
+                }
+                ii = ii + 1u64
+            }
+        }
+    }
+
+    // 4. Build per-module byte table and detect referenced runtime chunks.
+    let mod_entries: Vec<CostModuleEntry> = Vec.with_capacity(reached_idxs.len())
+    let mods_raw: u64 = 0u64
+    let mods_gz: u64 = 0u64
+
+    let rt_names: Vec<str> = Vec.new()
+    rt_names.push("_runtime.mjs")
+    rt_names.push("_taut_dom.mjs")
+    rt_names.push("_taut_ui.mjs")
+    rt_names.push("_taut_http.mjs")
+    rt_names.push("_taut_async.mjs")
+    rt_names.push("_taut_rpc.mjs")
+    rt_names.push("_taut_services.mjs")
+    rt_names.push("_taut_stream.mjs")
+    rt_names.push("_taut_sql.mjs")
+
+    let rt_used: Vec<bool> = Vec.with_capacity(rt_names.len())
+    let rt_why: Vec<str> = Vec.with_capacity(rt_names.len())
+    let rti: u64 = 0u64
+    while rti < rt_names.len() {
+        rt_used.push(false)
+        rt_why.push("not reached")
+        rti = rti + 1u64
+    }
+    let react_used: bool = false
+    let react_why: str = "0 B React (native Direct DOM)"
+
+    let regions: Vec<CostRegionEntry> = Vec.new()
+
+    let ridx_i: u64 = 0u64
+    while ridx_i < reached_idxs.len() {
+        let m_i: u64 = reached_idxs[ridx_i]
+        let ast: view taut_syntax.Ast = asts[m_i]
+        let mn: view str = mod_names[m_i]
+        let realm_s: str = taut_syntax.Realm.as_str(taut_core.effective_realm_of(ast.header))
+        let level_s: str = taut_syntax.AssuranceLevel.as_str(ast.header.level)
+        let why_s: str = match why_map.get_view(mn) {
+            Option.Some(w) => w.to_owned(),
+            Option.None => mn.to_owned(),
+        }
+        let m_chain: str = match chain_map.get_view(mn) {
+            Option.Some(c) => c.to_owned(),
+            Option.None => mn.to_owned(),
+        }
+
+        let f_raw: u64 = 0u64
+        let i_raw: u64 = 0u64
+        let m_gz: u64 = 0u64
+        let jidx_opt: Option<u64> = match js_by_mod.get_view(mn) {
+            Option.Some(v) => Option.Some(v),
+            Option.None => Option.None,
+        }
+        match jidx_opt {
+            Option.Some(jidx) => {
+                let ef: view taut_js.EmittedJsFile = js_res.files[jidx]
+                f_raw = ef.js.len()
+                i_raw = ef.internal_js.len()
+                m_gz = estimate_gzip_bytes(ef.js.view_of()) + estimate_gzip_bytes(ef.internal_js.view_of())
+
+                let j_bytes: [u8] = ef.js.view_of()
+                let ij_bytes: [u8] = ef.internal_js.view_of()
+                let k: u64 = 0u64
+                while k < rt_names.len() {
+                    if !rt_used[k] {
+                        let rn: view str = rt_names[k]
+                        if cost_js_imports_rt(j_bytes, rn) || cost_js_imports_rt(ij_bytes, rn) {
+                            rt_used[k] = true
+                            let trig: str = cost_find_decl_trigger_for_rt(ast, mn, rn)
+                            rt_why[k] = if m_chain == trig || m_chain.ends_with(" -> ${trig}") {
+                                "${m_chain} -> ${rn}"
+                            } else {
+                                "${m_chain} -> ${trig} -> ${rn}"
+                            }
+                        }
+                    }
+                    k = k + 1u64
+                }
+                if !react_used && (cost_js_imports_react(j_bytes) || cost_js_imports_react(ij_bytes)) {
+                    react_used = true
+                    let trig_r: str = cost_find_decl_trigger_for_rt(ast, mn, "react")
+                    react_why = "${m_chain} -> ${trig_r} -> react"
+                }
+            },
+            Option.None => {},
+        }
+        let m_raw: u64 = f_raw + i_raw
+        mods_raw = mods_raw + m_raw
+        mods_gz = mods_gz + m_gz
+        mod_entries.push(CostModuleEntry {
+            module_name: mn.to_owned(),
+            realm: realm_s,
+            level: level_s,
+            raw_bytes: m_raw,
+            gzip_bytes: m_gz,
+            facade_raw_bytes: f_raw,
+            internal_raw_bytes: i_raw,
+            why_included: why_s,
+        })
+
+        // Classify views / regions in this reached module.
+        let local_views: std.Set<str> = std.Set.new()
+        let local_fcomps: std.Set<str> = std.Set.new()
+        let d_scan: u64 = 0u64
+        while d_scan < ast.decls.len() {
+            match ast.decls[d_scan] {
+                taut_syntax.TopDecl.View(vd) => {
+                    let _ = local_views.insert(ast.idents[vd.name.to_u64()].name.clone())
+                },
+                taut_syntax.TopDecl.ForeignComponent(fc) => {
+                    let _ = local_fcomps.insert(ast.idents[fc.name.to_u64()].name.clone())
+                },
+                _ => {},
+            }
+            d_scan = d_scan + 1u64
+        }
+        let d_v: u64 = 0u64
+        while d_v < ast.decls.len() {
+            match ast.decls[d_v] {
+                taut_syntax.TopDecl.View(vd) => {
+                    let include_v: bool = !(m_i == target_mod_idx && target_kind == "view" && d_v != target_decl_idx)
+                    if include_v {
+                        regions.push(cost_classify_view(ast, mn, vd, local_views, local_fcomps))
+                    }
+                },
+                _ => {},
+            }
+            d_v = d_v + 1u64
+        }
+        ridx_i = ridx_i + 1u64
+    }
+
+    // 5. Build runtime chunks table (including 0 B unreached runtimes & 0 B React).
+    let rt_entries: Vec<CostRuntimeEntry> = Vec.with_capacity(rt_names.len() + 1u64)
+    let rts_raw: u64 = 0u64
+    let rts_gz: u64 = 0u64
+    let rk: u64 = 0u64
+    while rk < rt_names.len() {
+        let rn: view str = rt_names[rk]
+        if rt_used[rk] {
+            let rb: std.bytes.Bytes = cost_resolve_rt_bytes(rn, std_snap_opt)
+            let raw_b: u64 = rb.len()
+            let gz_b: u64 = estimate_gzip_bytes(rb.view_of())
+            rts_raw = rts_raw + raw_b
+            rts_gz = rts_gz + gz_b
+            rt_entries.push(CostRuntimeEntry {
+                name: rn.to_owned(),
+                included: true,
+                raw_bytes: raw_b,
+                gzip_bytes: gz_b,
+                why_included: rt_why[rk].clone(),
+            })
+        } else {
+            rt_entries.push(CostRuntimeEntry {
+                name: rn.to_owned(),
+                included: false,
+                raw_bytes: 0u64,
+                gzip_bytes: 0u64,
+                why_included: "not reached",
+            })
+        }
+        rk = rk + 1u64
+    }
+    let react_b: u64 = if react_used { 65600u64 } else { 0u64 }
+    rt_entries.push(CostRuntimeEntry {
+        name: "react",
+        included: react_used,
+        raw_bytes: react_b,
+        gzip_bytes: react_b,
+        why_included: react_why,
+    })
+
+    CostReport {
+        ok: true,
+        target: target.to_owned(),
+        resolved_target,
+        target_kind,
+        target_module: target_mod_name,
+        total_raw_bytes: mods_raw + rts_raw,
+        total_gzip_bytes: mods_gz + rts_gz,
+        modules_raw_bytes: mods_raw,
+        modules_gzip_bytes: mods_gz,
+        runtimes_raw_bytes: rts_raw,
+        runtimes_gzip_bytes: rts_gz,
+        react_bytes: react_b,
+        modules: mod_entries,
+        runtimes: rt_entries,
+        regions,
+        diagnostics: diags,
+    }
+}
+
+pub fn dump_cost_json(rep: view CostReport) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"ok\":")
+    out.push_str(if rep.ok { "true" } else { "false" })
+    out.push_str(",\"target\":")
+    push_json_s(mut out, rep.target)
+    out.push_str(",\"resolved_target\":")
+    push_json_s(mut out, rep.resolved_target)
+    out.push_str(",\"target_kind\":")
+    push_json_s(mut out, rep.target_kind)
+    out.push_str(",\"target_module\":")
+    push_json_s(mut out, rep.target_module)
+    let inc_rts: u64 = 0u64
+    let rci: u64 = 0u64
+    while rci < rep.runtimes.len() {
+        if rep.runtimes[rci].included { inc_rts = inc_rts + 1u64 }
+        rci = rci + 1u64
+    }
+    out.push_str(",\"summary\":{\"reached_modules\":")
+    out.push_u64(rep.modules.len())
+    out.push_str(",\"included_runtimes\":")
+    out.push_u64(inc_rts)
+    out.push_str(",\"total_raw_bytes\":")
+    out.push_u64(rep.total_raw_bytes)
+    out.push_str(",\"total_gzip_bytes\":")
+    out.push_u64(rep.total_gzip_bytes)
+    out.push_str(",\"modules_raw_bytes\":")
+    out.push_u64(rep.modules_raw_bytes)
+    out.push_str(",\"modules_gzip_bytes\":")
+    out.push_u64(rep.modules_gzip_bytes)
+    out.push_str(",\"runtimes_raw_bytes\":")
+    out.push_u64(rep.runtimes_raw_bytes)
+    out.push_str(",\"runtimes_gzip_bytes\":")
+    out.push_u64(rep.runtimes_gzip_bytes)
+    out.push_str(",\"react_bytes\":")
+    out.push_u64(rep.react_bytes)
+    out.push_str("},\"modules\":[")
+    let mi: u64 = 0u64
+    while mi < rep.modules.len() {
+        if mi > 0u64 { out.push_byte(44u8) }
+        let m: view CostModuleEntry = rep.modules[mi]
+        out.push_str("{\"module\":")
+        push_json_s(mut out, m.module_name)
+        out.push_str(",\"realm\":")
+        push_json_s(mut out, m.realm)
+        out.push_str(",\"level\":")
+        push_json_s(mut out, m.level)
+        out.push_str(",\"raw_bytes\":")
+        out.push_u64(m.raw_bytes)
+        out.push_str(",\"gzip_bytes\":")
+        out.push_u64(m.gzip_bytes)
+        out.push_str(",\"facade_raw_bytes\":")
+        out.push_u64(m.facade_raw_bytes)
+        out.push_str(",\"internal_raw_bytes\":")
+        out.push_u64(m.internal_raw_bytes)
+        out.push_str(",\"why_included\":")
+        push_json_s(mut out, m.why_included)
+        out.push_byte(125u8)
+        mi = mi + 1u64
+    }
+    out.push_str("],\"runtimes\":[")
+    let ri: u64 = 0u64
+    while ri < rep.runtimes.len() {
+        if ri > 0u64 { out.push_byte(44u8) }
+        let rt: view CostRuntimeEntry = rep.runtimes[ri]
+        out.push_str("{\"name\":")
+        push_json_s(mut out, rt.name)
+        out.push_str(",\"included\":")
+        out.push_str(if rt.included { "true" } else { "false" })
+        out.push_str(",\"raw_bytes\":")
+        out.push_u64(rt.raw_bytes)
+        out.push_str(",\"gzip_bytes\":")
+        out.push_u64(rt.gzip_bytes)
+        out.push_str(",\"why_included\":")
+        push_json_s(mut out, rt.why_included)
+        out.push_byte(125u8)
+        ri = ri + 1u64
+    }
+    out.push_str("],\"regions\":[")
+    let gi: u64 = 0u64
+    while gi < rep.regions.len() {
+        if gi > 0u64 { out.push_byte(44u8) }
+        let rg: view CostRegionEntry = rep.regions[gi]
+        out.push_str("{\"module\":")
+        push_json_s(mut out, rg.module_name)
+        out.push_str(",\"view\":")
+        push_json_s(mut out, rg.view_name)
+        out.push_str(",\"qualified\":")
+        push_json_s(mut out, rg.qualified)
+        out.push_str(",\"classification\":")
+        push_json_s(mut out, rg.classification)
+        out.push_str(",\"msg_type\":")
+        push_json_s(mut out, rg.msg_type)
+        out.push_str(",\"skipped_optimization\":")
+        push_json_s(mut out, rg.skipped_optimization)
+        out.push_str(",\"reason\":")
+        push_json_s(mut out, rg.reason)
+        out.push_byte(125u8)
+        gi = gi + 1u64
+    }
+    out.push_str("],\"diagnostics\":[")
+    let di: u64 = 0u64
+    while di < rep.diagnostics.len() {
+        if di > 0u64 { out.push_byte(44u8) }
+        let d: view taut_typecheck.DeclDiag = rep.diagnostics[di]
+        out.push_str("{\"code\":")
+        push_json_s(mut out, d.code)
+        out.push_str(",\"file\":")
+        push_json_s(mut out, d.file)
+        out.push_str(",\"line\":")
+        out.push_u64(d.line.to_u64())
+        out.push_str(",\"col\":")
+        out.push_u64(d.col.to_u64())
+        out.push_str(",\"message\":")
+        push_json_s(mut out, d.message)
+        out.push_byte(125u8)
+        di = di + 1u64
+    }
+    out.push_str("]}")
+    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "{\"ok\":false}" }
+}
+
+fn push_padded_col(mut out: std.bytes.Bytes, s: view str, width: u64) {
+    out.push_str(s)
+    let pad: u64 = if s.len() < width { width - s.len() } else { 1u64 }
+    let i: u64 = 0u64
+    while i < pad {
+        out.push_byte(32u8)
+        i = i + 1u64
+    }
+}
+
+pub fn format_cost_human(rep: view CostReport) -> str {
+    let out = std.bytes.Bytes.new()
+    if !rep.ok {
+        out.push_str("Cost Report: FAILED for target '${rep.target}'\n")
+        let di: u64 = 0u64
+        while di < rep.diagnostics.len() {
+            let d: view taut_typecheck.DeclDiag = rep.diagnostics[di]
+            out.push_str("  [${d.code}] ${d.message}\n")
+            di = di + 1u64
+        }
+        return try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "" }
+    }
+    out.push_str("Cost Report: ${rep.resolved_target} (${rep.target_kind})\n")
+    out.push_str("Total JS: ${rep.total_raw_bytes} B raw / ${rep.total_gzip_bytes} B gzip")
+    if rep.react_bytes == 0u64 {
+        out.push_str(" (0 B React — native Direct DOM)\n\n")
+    } else {
+        out.push_str(" (${rep.react_bytes} B React)\n\n")
+    }
+
+    out.push_str("Modules (${rep.modules.len()} reached):\n")
+    out.push_str("  ")
+    push_padded_col(mut out, "Module", 24u64)
+    push_padded_col(mut out, "Raw B", 9u64)
+    push_padded_col(mut out, "Gzip B", 9u64)
+    out.push_str("Why Included\n")
+    let mi: u64 = 0u64
+    while mi < rep.modules.len() {
+        let m: view CostModuleEntry = rep.modules[mi]
+        out.push_str("  ")
+        push_padded_col(mut out, m.module_name, 24u64)
+        push_padded_col(mut out, "${m.raw_bytes}", 9u64)
+        push_padded_col(mut out, "${m.gzip_bytes}", 9u64)
+        out.push_str(m.why_included)
+        out.push_byte(10u8)
+        mi = mi + 1u64
+    }
+
+    out.push_str("\nRuntime Chunks:\n")
+    out.push_str("  ")
+    push_padded_col(mut out, "Chunk", 22u64)
+    push_padded_col(mut out, "Status", 10u64)
+    push_padded_col(mut out, "Raw B", 9u64)
+    push_padded_col(mut out, "Gzip B", 9u64)
+    out.push_str("Why Included\n")
+    let ri: u64 = 0u64
+    while ri < rep.runtimes.len() {
+        let rt: view CostRuntimeEntry = rep.runtimes[ri]
+        out.push_str("  ")
+        push_padded_col(mut out, rt.name, 22u64)
+        push_padded_col(mut out, if rt.included { "included" } else { "unused" }, 10u64)
+        push_padded_col(mut out, "${rt.raw_bytes}", 9u64)
+        push_padded_col(mut out, "${rt.gzip_bytes}", 9u64)
+        out.push_str(rt.why_included)
+        out.push_byte(10u8)
+        ri = ri + 1u64
+    }
+
+    out.push_str("\nViews & Regions (${rep.regions.len()} reached):\n")
+    if rep.regions.len() == 0u64 {
+        out.push_str("  (none)\n")
+    } else {
+        out.push_str("  ")
+        push_padded_col(mut out, "View", 28u64)
+        push_padded_col(mut out, "Class", 12u64)
+        push_padded_col(mut out, "Skipped Opt", 26u64)
+        out.push_str("Reason\n")
+        let gi: u64 = 0u64
+        while gi < rep.regions.len() {
+            let rg: view CostRegionEntry = rep.regions[gi]
+            out.push_str("  ")
+            push_padded_col(mut out, rg.qualified, 28u64)
+            push_padded_col(mut out, rg.classification, 12u64)
+            push_padded_col(mut out, rg.skipped_optimization, 26u64)
+            out.push_str(rg.reason)
+            out.push_byte(10u8)
+            gi = gi + 1u64
+        }
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "" }
+}

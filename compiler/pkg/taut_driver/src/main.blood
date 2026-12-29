@@ -250,6 +250,672 @@ fn run_audit_diff_combined(
     if final_approved { 0u8 } else { 1u8 }
 }
 
+// ============================================================================
+// Gate 1 Track 4 — `tautc build --spa` (Zero-React Static-Host SPA Builder)
+// ============================================================================
+
+struct SpaManifestFile {
+    path: str,
+    kind: str,
+    raw_bytes: u64,
+    gzip_bytes: u64,
+}
+
+struct SpaRealmFilter {
+    ok: bool,
+    err_code: str,
+    err_msg: str,
+    paths: Vec<str>,
+    contents: Vec<str>,
+    entry_mod: str,
+    entry_app: str,
+    entry_is_app: bool,
+}
+
+fn spa_check_and_filter_realms(
+    paths: Vec<str>,
+    contents: Vec<str>,
+) -> SpaRealmFilter {
+    let mod_names: Vec<str> = Vec.with_capacity(contents.len())
+    let realms: Vec<taut_syntax.Realm> = Vec.with_capacity(contents.len())
+    let imports_list: Vec<Vec<str>> = Vec.with_capacity(contents.len())
+    let server_mods: std.Set<str> = std.Set.new()
+    let entry_mod: str = ""
+    let entry_app: str = ""
+    let entry_is_app: bool = false
+    let fallback_mod: str = ""
+    let fallback_mach: str = ""
+
+    let i: u64 = 0u64
+    while i < contents.len() {
+        let ast: taut_syntax.Ast = try {
+            taut_syntax.parse_module(contents[i], false)?
+        } catch {
+            taut_syntax.SyntaxDiag { message, .. } => {
+                return SpaRealmFilter {
+                    ok: false,
+                    err_code: "SyntaxError",
+                    err_msg: "${paths[i]}: ${message}",
+                    paths: Vec.new(),
+                    contents: Vec.new(),
+                    entry_mod: "",
+                    entry_app: "",
+                    entry_is_app: false,
+                }
+            }
+        }
+        let mn: str = taut_syntax.Ast.path_str(ast, ast.header.name)
+        let rm: taut_syntax.Realm = taut_core.effective_realm_of(ast.header)
+        if rm == taut_syntax.Realm.Server {
+            let _ = server_mods.insert(mn.clone())
+        }
+        let imps: Vec<str> = Vec.with_capacity(ast.imports.len())
+        let ii: u64 = 0u64
+        while ii < ast.imports.len() {
+            imps.push(taut_syntax.Ast.path_str(ast, ast.imports[ii].path))
+            ii = ii + 1u64
+        }
+        let di: u64 = 0u64
+        while di < ast.decls.len() {
+            match ast.decls[di] {
+                taut_syntax.TopDecl.App(ad) => {
+                    if rm == taut_syntax.Realm.Server {
+                        return SpaRealmFilter {
+                            ok: false,
+                            err_code: "SpaServerRealmEntry",
+                            err_msg: "realm server module '${mn}' cannot declare an app in '--spa' mode",
+                            paths: Vec.new(),
+                            contents: Vec.new(),
+                            entry_mod: "",
+                            entry_app: "",
+                            entry_is_app: false,
+                        }
+                    }
+                    if ad.is_export && entry_app.len() == 0u64 {
+                        entry_mod = mn.clone()
+                        entry_app = ast.idents[ad.name.to_u64()].name.clone()
+                        entry_is_app = true
+                    }
+                },
+                taut_syntax.TopDecl.Machine(md) => {
+                    if rm == taut_syntax.Realm.Server {
+                        return SpaRealmFilter {
+                            ok: false,
+                            err_code: "SpaServerRealmEntry",
+                            err_msg: "realm server module '${mn}' cannot declare a UI machine in '--spa' mode",
+                            paths: Vec.new(),
+                            contents: Vec.new(),
+                            entry_mod: "",
+                            entry_app: "",
+                            entry_is_app: false,
+                        }
+                    }
+                    if md.is_export && fallback_mach.len() == 0u64 {
+                        fallback_mod = mn.clone()
+                        fallback_mach = ast.idents[md.name.to_u64()].name.clone()
+                    }
+                },
+                taut_syntax.TopDecl.View(_) => {
+                    if rm == taut_syntax.Realm.Server {
+                        return SpaRealmFilter {
+                            ok: false,
+                            err_code: "SpaServerRealmEntry",
+                            err_msg: "realm server module '${mn}' cannot declare a view in '--spa' mode",
+                            paths: Vec.new(),
+                            contents: Vec.new(),
+                            entry_mod: "",
+                            entry_app: "",
+                            entry_is_app: false,
+                        }
+                    }
+                },
+                _ => {},
+            }
+            di = di + 1u64
+        }
+        mod_names.push(mn)
+        realms.push(rm)
+        imports_list.push(imps)
+        i = i + 1u64
+    }
+
+    let out_p: Vec<str> = Vec.new()
+    let out_c: Vec<str> = Vec.new()
+    let j: u64 = 0u64
+    while j < paths.len() {
+        if realms[j] != taut_syntax.Realm.Server {
+            let imps: view Vec<str> = imports_list[j]
+            let k: u64 = 0u64
+            while k < imps.len() {
+                let imp: view str = imps[k]
+                if server_mods.contains(imp.to_owned()) {
+                    return SpaRealmFilter {
+                        ok: false,
+                        err_code: "SpaServerRealmImport",
+                        err_msg: "client/shared module '${mod_names[j]}' imports realm server module '${imp}' (forbidden in '--spa' build)",
+                        paths: Vec.new(),
+                        contents: Vec.new(),
+                        entry_mod: "",
+                        entry_app: "",
+                        entry_is_app: false,
+                    }
+                }
+                k = k + 1u64
+            }
+            out_p.push(paths[j].clone())
+            out_c.push(contents[j].clone())
+        }
+        j = j + 1u64
+    }
+    if out_p.len() == 0u64 {
+        return SpaRealmFilter {
+            ok: false,
+            err_code: "SpaServerRealmEntry",
+            err_msg: "tautc build --spa requires at least one 'realm client' or 'realm shared' module (only 'realm server' modules found)",
+            paths: Vec.new(),
+            contents: Vec.new(),
+            entry_mod: "",
+            entry_app: "",
+            entry_is_app: false,
+        }
+    }
+    if entry_app.len() == 0u64 && fallback_mach.len() > 0u64 {
+        entry_mod = fallback_mod
+        entry_app = fallback_mach
+        entry_is_app = false
+    }
+    SpaRealmFilter {
+        ok: true,
+        err_code: "",
+        err_msg: "",
+        paths: out_p,
+        contents: out_c,
+        entry_mod,
+        entry_app,
+        entry_is_app,
+    }
+}
+
+/// Safe line-preserving / whitespace-compacting JS minifier for `--spa --opt`.
+/// Preserves string literals, template literals, and `//# sourceMappingURL=...` directives.
+/// When `preserve_lines` is true (`--sourcemap`), line counts remain identical for VLQ accuracy.
+pub fn compact_spa_js(src: [u8], preserve_lines: bool) -> std.bytes.Bytes {
+    let n: u64 = src.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    let in_template: bool = false
+    while i < n {
+        let line_start: u64 = i
+        while i < n && src[i] != 10u8 { i = i + 1u64 }
+        let line_end: u64 = i
+        let has_nl: bool = i < n && src[i] == 10u8
+        if has_nl { i = i + 1u64 }
+
+        if in_template {
+            let k: u64 = line_start
+            let esc: bool = false
+            while k < line_end {
+                let c: u8 = src[k]
+                out.push_byte(c)
+                if esc { esc = false }
+                else if c == 92u8 { esc = true }
+                else if c == 96u8 { in_template = false }
+                k = k + 1u64
+            }
+            if has_nl { out.push_byte(10u8) }
+            continue
+        }
+
+        // Trim leading horizontal whitespace (` `, `\t`) and trailing `\r`, ` `, `\t`.
+        let lo: u64 = line_start
+        while lo < line_end && (src[lo] == 32u8 || src[lo] == 9u8) { lo = lo + 1u64 }
+        let hi: u64 = line_end
+        while hi > lo && (src[hi - 1u64] == 32u8 || src[hi - 1u64] == 9u8 || src[hi - 1u64] == 13u8) {
+            hi = hi - 1u64
+        }
+
+        // Strip full-line `//` comments (except `//# sourceMappingURL=...`).
+        let is_comment_line: bool = lo + 1u64 < hi && src[lo] == 47u8 && src[lo + 1u64] == 47u8
+            && !(lo + 2u64 < hi && src[lo + 2u64] == 35u8)
+        if lo == hi || is_comment_line {
+            if preserve_lines && has_nl {
+                out.push_byte(10u8)
+            }
+            continue
+        }
+
+        // Emit trimmed line while tracking template literal state across lines.
+        let k: u64 = lo
+        let in_sq: bool = false
+        let in_dq: bool = false
+        let esc: bool = false
+        while k < hi {
+            let c: u8 = src[k]
+            out.push_byte(c)
+            if esc {
+                esc = false
+            } else if in_sq {
+                if c == 92u8 { esc = true } else if c == 39u8 { in_sq = false }
+            } else if in_dq {
+                if c == 92u8 { esc = true } else if c == 34u8 { in_dq = false }
+            } else if in_template {
+                if c == 92u8 { esc = true } else if c == 96u8 { in_template = false }
+            } else {
+                if c == 39u8 { in_sq = true }
+                else if c == 34u8 { in_dq = true }
+                else if c == 96u8 { in_template = true }
+            }
+            k = k + 1u64
+        }
+        if has_nl { out.push_byte(10u8) }
+    }
+    out
+}
+
+fn emit_spa_entry_app_mjs(entry_mod: view str, entry_app: view str, entry_is_app: bool) -> str {
+    if entry_mod.len() == 0u64 || entry_app.len() == 0u64 {
+        return "// Taut zero-React SPA entry\nexport const entry = null;\n"
+    }
+    if !entry_is_app {
+        return "import * as _Mod from \"./${entry_mod}.mjs\";\nexport const entry = _Mod.${entry_app};\nexport function mountSpa(root) { return { entry, root }; }\n"
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_str("import { ${entry_app} } from \"./${entry_mod}.mjs\";\n")
+    b.push_str("const _BOOL_ATTRS = new Set([\"disabled\",\"checked\",\"required\",\"readonly\",\"hidden\",\"selected\",\"multiple\",\"open\"]);\n")
+    b.push_str("export function renderToDom(vnode, dispatch, doc) {\n")
+    b.push_str("  if (vnode == null || vnode === false) return doc.createTextNode(\"\");\n")
+    b.push_str("  if (typeof vnode !== \"object\") return doc.createTextNode(String(vnode));\n")
+    b.push_str("  if (vnode._k === \"E\") return doc.createTextNode(\"\");\n")
+    b.push_str("  if (vnode._k === \"T\") return doc.createTextNode(String(vnode.value ?? \"\"));\n")
+    b.push_str("  if (vnode._k === \"F\") {\n")
+    b.push_str("    const f = doc.createDocumentFragment();\n")
+    b.push_str("    for (const c of (vnode.children || [])) f.appendChild(renderToDom(c, dispatch, doc));\n")
+    b.push_str("    return f;\n")
+    b.push_str("  }\n")
+    b.push_str("  if (vnode._k === \"H\") {\n")
+    b.push_str("    const el = doc.createElement(vnode.tag);\n")
+    b.push_str("    const props = vnode.props || {};\n")
+    b.push_str("    for (const k of Object.keys(props)) {\n")
+    b.push_str("      const v = props[k];\n")
+    b.push_str("      if (v == null || v === false) continue;\n")
+    b.push_str("      if (k.startsWith(\"on_\")) {\n")
+    b.push_str("        const ev = (k === \"on_press\" || k === \"on_click\") ? \"click\" : k.slice(3).replace(/_/g, \"\");\n")
+    b.push_str("        el.addEventListener(ev, (e) => {\n")
+    b.push_str("          if (ev === \"submit\" && e && e.preventDefault) e.preventDefault();\n")
+    b.push_str("          const msg = typeof v === \"function\" ? v(e?.target?.value ?? e) : v;\n")
+    b.push_str("          if (msg !== undefined) dispatch(msg);\n")
+    b.push_str("        });\n")
+    b.push_str("      } else if (k === \"kind\" && vnode.tag === \"button\") {\n")
+    b.push_str("        const t = String(typeof v === \"string\" ? v : (v.$$tag ?? v._tag ?? \"button\")).toLowerCase();\n")
+    b.push_str("        el.setAttribute(\"type\", t === \"submit\" || t === \"reset\" ? t : \"button\");\n")
+    b.push_str("      } else if (k === \"class\" || k === \"className\") {\n")
+    b.push_str("        const cls = v && v._c ? v.value : String(v);\n")
+    b.push_str("        if (cls) el.setAttribute(\"class\", cls);\n")
+    b.push_str("      } else if (_BOOL_ATTRS.has(k)) {\n")
+    b.push_str("        if (v === true) { el.setAttribute(k, \"\"); el[k] = true; }\n")
+    b.push_str("      } else {\n")
+    b.push_str("        el.setAttribute(k.replace(/_/g, \"-\"), v && v._u ? v.value : String(v));\n")
+    b.push_str("      }\n")
+    b.push_str("    }\n")
+    b.push_str("    for (const c of (vnode.children || [])) el.appendChild(renderToDom(c, dispatch, doc));\n")
+    b.push_str("    return el;\n")
+    b.push_str("  }\n")
+    b.push_str("  return doc.createTextNode(\"\");\n")
+    b.push_str("}\n")
+    b.push_str("export const appSpec = ${entry_app};\n")
+    b.push_str("export function mountSpa(root, flags) {\n")
+    b.push_str("  const ctrl = ${entry_app}.createController(flags);\n")
+    b.push_str("  ctrl.start();\n")
+    b.push_str("  const paint = () => {\n")
+    b.push_str("    if (!root || typeof root !== \"object\") return;\n")
+    b.push_str("    const vnode = ctrl.render();\n")
+    b.push_str("    root.__tautVNode = vnode;\n")
+    b.push_str("    const doc = root.ownerDocument || (typeof document !== \"undefined\" ? document : null);\n")
+    b.push_str("    if (doc && typeof root.replaceChildren === \"function\") {\n")
+    b.push_str("      root.replaceChildren(renderToDom(vnode, ctrl.dispatch, doc));\n")
+    b.push_str("    }\n")
+    b.push_str("  };\n")
+    b.push_str("  const unsub = ctrl.subscribe(paint);\n")
+    b.push_str("  paint();\n")
+    b.push_str("  return Object.freeze({ controller: ctrl, unmount() { unsub(); ctrl.destroy(); } });\n")
+    b.push_str("}\n")
+    b.push_str("if (typeof document !== \"undefined\") {\n")
+    b.push_str("  const _el = document.getElementById(\"app\");\n")
+    b.push_str("  if (_el) mountSpa(_el);\n")
+    b.push_str("}\n")
+    try { std.bytes.Bytes.into_str(move b)? } catch { std.Malformed { .. } => "" }
+}
+
+fn spa_rewrite_index_script_src(html: view str) -> str {
+    let needle: view str = "./dist/app.mjs"
+    let pos_opt: Option<u64> = try { Option.Some(html.find(needle)?) } catch { std.NotFound { .. } => Option.None }
+    match pos_opt {
+        Option.Some(pos) => {
+            let out = std.bytes.Bytes.with_capacity(html.len())
+            out.push_str(html[0u64..pos])
+            out.push_str("./app.mjs")
+            out.push_str(html[(pos + needle.len())..html.len()])
+            try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => html.to_owned() }
+        },
+        Option.None => html.to_owned(),
+    }
+}
+
+fn spa_sort_manifest_files(mut files: Vec<SpaManifestFile>) {
+    let n: u64 = files.len()
+    let i: u64 = 1u64
+    while i < n {
+        let j: u64 = i
+        while j > 0u64 && files[j].path < files[j - 1u64].path {
+            let tmp = SpaManifestFile {
+                path: files[j].path.clone(),
+                kind: files[j].kind.clone(),
+                raw_bytes: files[j].raw_bytes,
+                gzip_bytes: files[j].gzip_bytes,
+            }
+            files[j] = SpaManifestFile {
+                path: files[j - 1u64].path.clone(),
+                kind: files[j - 1u64].kind.clone(),
+                raw_bytes: files[j - 1u64].raw_bytes,
+                gzip_bytes: files[j - 1u64].gzip_bytes,
+            }
+            files[j - 1u64] = tmp
+            j = j - 1u64
+        }
+        i = i + 1u64
+    }
+}
+
+fn spa_bytes_from_str(s: view str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_str(s)
+    b
+}
+
+fn spa_bytes_from_slice(s: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_bytes(s)
+    b
+}
+
+fn spa_remove_if_exists(path: view str) needs { std.sys.Fs } {
+    let ex: bool = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+    if ex {
+        let _ = try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => {} }
+    }
+}
+
+fn spa_resolve_sidecar_rt_bytes(
+    rt_name: view str,
+    runtime_check_specs: bool,
+    std_snap_opt: view Option<taut_core.StdSnapshot>,
+) -> Option<std.bytes.Bytes> {
+    if rt_name == "_runtime.mjs" {
+        return Option.Some(taut_cache.resolve_runtime_js_bytes(std_snap_opt, runtime_check_specs))
+    }
+    if rt_name == "_taut_ui.mjs" {
+        return Option.Some(spa_bytes_from_str(taut_cache.resolve_ui_runtime_js(std_snap_opt)))
+    }
+    if rt_name == "_taut_async.mjs" {
+        return Option.Some(spa_bytes_from_str(taut_cache.resolve_async_runtime_js(std_snap_opt)))
+    }
+    if rt_name == "_taut_rpc.mjs" {
+        return Option.Some(spa_bytes_from_str(taut_cache.resolve_rpc_runtime_js(std_snap_opt)))
+    }
+    match std_snap_opt {
+        Option.Some(snap) => {
+            match taut_core.StdSnapshot.get_text(snap, "runtime/${rt_name}") {
+                Option.Some(txt) => Option.Some(spa_bytes_from_str(txt)),
+                Option.None => Option.None,
+            }
+        },
+        Option.None => Option.None,
+    }
+}
+
+fn write_spa_bundle_and_manifest(
+    res: view taut_js.JsBuildResult,
+    root_path: view str,
+    out_dir: view str,
+    pkg_name: view str,
+    entry_mod: view str,
+    entry_app: view str,
+    entry_is_app: bool,
+    opt_flag: bool,
+    runtime_check_specs: bool,
+    emit_sourcemap: bool,
+    std_snap_opt: view Option<taut_core.StdSnapshot>,
+) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("${out_dir}/_internal")?
+    let m_files: Vec<SpaManifestFile> = Vec.new()
+
+    let rt_candidates: Vec<str> = Vec.new()
+    rt_candidates.push("_runtime.mjs")
+    rt_candidates.push("_taut_dom.mjs")
+    rt_candidates.push("_taut_ui.mjs")
+    rt_candidates.push("_taut_http.mjs")
+    rt_candidates.push("_taut_async.mjs")
+    rt_candidates.push("_taut_rpc.mjs")
+    rt_candidates.push("_taut_services.mjs")
+    rt_candidates.push("_taut_stream.mjs")
+    rt_candidates.push("_taut_sql.mjs")
+
+    let rt_needed: Vec<bool> = Vec.with_capacity(rt_candidates.len())
+    let rci: u64 = 0u64
+    while rci < rt_candidates.len() {
+        rt_needed.push(false)
+        rci = rci + 1u64
+    }
+
+    let js_raw_total: u64 = 0u64
+    let js_gz_total: u64 = 0u64
+
+    let fi: u64 = 0u64
+    while fi < res.files.len() {
+        let f: view taut_js.EmittedJsFile = res.files[fi]
+        let f_js: std.bytes.Bytes = if opt_flag { compact_spa_js(f.js.view_of(), emit_sourcemap) } else { spa_bytes_from_slice(f.js.view_of()) }
+        let i_js: std.bytes.Bytes = if opt_flag { compact_spa_js(f.internal_js.view_of(), emit_sourcemap) } else { spa_bytes_from_slice(f.internal_js.view_of()) }
+
+        let ri: u64 = 0u64
+        while ri < rt_candidates.len() {
+            if !rt_needed[ri] {
+                let rn: view str = rt_candidates[ri]
+                if bytes_has_rt_specifier(f_js.view_of(), rn) || bytes_has_rt_specifier(i_js.view_of(), rn) {
+                    rt_needed[ri] = true
+                }
+            }
+            ri = ri + 1u64
+        }
+
+        std.sys.Fs.write_atomic("${out_dir}/${f.file_name}", f_js.view_of())?
+        let f_raw: u64 = f_js.len()
+        let f_gz: u64 = taut_audit.estimate_gzip_bytes(f_js.view_of())
+        js_raw_total = js_raw_total + f_raw
+        js_gz_total = js_gz_total + f_gz
+        m_files.push(SpaManifestFile { path: f.file_name.clone(), kind: "module_js", raw_bytes: f_raw, gzip_bytes: f_gz })
+
+        std.sys.Fs.write_atomic("${out_dir}/${f.internal_file_name}", i_js.view_of())?
+        let i_raw: u64 = i_js.len()
+        let i_gz: u64 = taut_audit.estimate_gzip_bytes(i_js.view_of())
+        js_raw_total = js_raw_total + i_raw
+        js_gz_total = js_gz_total + i_gz
+        m_files.push(SpaManifestFile { path: f.internal_file_name.clone(), kind: "internal_js", raw_bytes: i_raw, gzip_bytes: i_gz })
+
+        if emit_sourcemap {
+            std.sys.Fs.write_atomic("${out_dir}/${f.map_file_name}", f.source_map.view_of())?
+            let sm_raw: u64 = f.source_map.len()
+            let sm_gz: u64 = taut_audit.estimate_gzip_bytes(f.source_map.view_of())
+            m_files.push(SpaManifestFile { path: f.map_file_name.clone(), kind: "sourcemap", raw_bytes: sm_raw, gzip_bytes: sm_gz })
+
+            std.sys.Fs.write_atomic("${out_dir}/${f.internal_map_file_name}", f.internal_source_map.view_of())?
+            let ism_raw: u64 = f.internal_source_map.len()
+            let ism_gz: u64 = taut_audit.estimate_gzip_bytes(f.internal_source_map.view_of())
+            m_files.push(SpaManifestFile { path: f.internal_map_file_name.clone(), kind: "sourcemap", raw_bytes: ism_raw, gzip_bytes: ism_gz })
+        }
+        fi = fi + 1u64
+    }
+
+    if !emit_sourcemap {
+        taut_cache.prune_stale_tautc_sourcemaps(out_dir)
+    }
+
+    // Write ONLY actually-referenced runtime chunks from verified std sidecar; prune stale unused ones.
+    let included_rts: Vec<str> = Vec.new()
+    let unused_rts: Vec<str> = Vec.new()
+    let rk: u64 = 0u64
+    while rk < rt_candidates.len() {
+        let rn: view str = rt_candidates[rk]
+        if rt_needed[rk] {
+            match spa_resolve_sidecar_rt_bytes(rn, runtime_check_specs, std_snap_opt) {
+                Option.Some(raw_rt) => {
+                    let rt_out: std.bytes.Bytes = if opt_flag { compact_spa_js(raw_rt.view_of(), false) } else { raw_rt }
+                    std.sys.Fs.write_atomic("${out_dir}/${rn}", rt_out.view_of())?
+                    let rr: u64 = rt_out.len()
+                    let rg: u64 = taut_audit.estimate_gzip_bytes(rt_out.view_of())
+                    js_raw_total = js_raw_total + rr
+                    js_gz_total = js_gz_total + rg
+                    included_rts.push(rn.to_owned())
+                    m_files.push(SpaManifestFile { path: rn.to_owned(), kind: "runtime_js", raw_bytes: rr, gzip_bytes: rg })
+                },
+                Option.None => {
+                    unused_rts.push(rn.to_owned())
+                },
+            }
+        } else {
+            spa_remove_if_exists("${out_dir}/${rn}")
+            unused_rts.push(rn.to_owned())
+        }
+        rk = rk + 1u64
+    }
+
+    // Emit zero-React SPA entrypoint `app.mjs`.
+    let app_mjs_raw: str = emit_spa_entry_app_mjs(entry_mod, entry_app, entry_is_app)
+    let app_mjs_b: std.bytes.Bytes = if opt_flag {
+        compact_spa_js(std.bytes.of_str(app_mjs_raw).view_of(), false)
+    } else {
+        spa_bytes_from_str(app_mjs_raw)
+    }
+    std.sys.Fs.write_atomic("${out_dir}/app.mjs", app_mjs_b.view_of())?
+    let am_raw: u64 = app_mjs_b.len()
+    let am_gz: u64 = taut_audit.estimate_gzip_bytes(app_mjs_b.view_of())
+    js_raw_total = js_raw_total + am_raw
+    js_gz_total = js_gz_total + am_gz
+    m_files.push(SpaManifestFile { path: "app.mjs", kind: "entry_js", raw_bytes: am_raw, gzip_bytes: am_gz })
+
+    // Emit static-host-ready `index.html`.
+    let title_s: view str = if pkg_name.len() > 0u64 { pkg_name } else { "Taut SPA" }
+    let root_html_path: str = "${root_path}/index.html"
+    let html_str: str = if std.sys.Fs.exists(root_html_path)? {
+        let user_html: str = try { std.sys.Fs.read_text(root_html_path)? } catch {
+            std.Malformed { .. } => spa_default_index_html(title_s, "./app.mjs"),
+            std.sys.IoError { .. } => spa_default_index_html(title_s, "./app.mjs"),
+        }
+        spa_rewrite_index_script_src(user_html)
+    } else {
+        spa_default_index_html(title_s, "./app.mjs")
+    }
+    let html_b: std.bytes.Bytes = spa_bytes_from_str(html_str)
+    std.sys.Fs.write_atomic("${out_dir}/index.html", html_b.view_of())?
+    let h_raw: u64 = html_b.len()
+    let h_gz: u64 = taut_audit.estimate_gzip_bytes(html_b.view_of())
+    m_files.push(SpaManifestFile { path: "index.html", kind: "html", raw_bytes: h_raw, gzip_bytes: h_gz })
+
+    spa_sort_manifest_files(mut m_files)
+    let total_raw: u64 = 0u64
+    let total_gz: u64 = 0u64
+    let ti: u64 = 0u64
+    while ti < m_files.len() {
+        total_raw = total_raw + m_files[ti].raw_bytes
+        total_gz = total_gz + m_files[ti].gzip_bytes
+        ti = ti + 1u64
+    }
+
+    let mf = std.bytes.Bytes.new()
+    mf.push_str("{\n  \"schema_version\": 1,\n  \"mode\": \"spa\",\n  \"package\": ")
+    taut_audit.push_json_str(mut mf, title_s)
+    mf.push_str(",\n  \"entry\": \"app.mjs\",\n  \"entry_module\": ")
+    taut_audit.push_json_str(mut mf, entry_mod)
+    mf.push_str(",\n  \"entry_app\": ")
+    taut_audit.push_json_str(mut mf, entry_app)
+    mf.push_str(",\n  \"opt\": ")
+    mf.push_str(if opt_flag { "true" } else { "false" })
+    mf.push_str(",\n  \"sourcemap\": ")
+    mf.push_str(if emit_sourcemap { "true" } else { "false" })
+    mf.push_str(",\n  \"react_bytes\": 0,\n  \"total_raw_bytes\": ")
+    mf.push_u64(total_raw)
+    mf.push_str(",\n  \"total_gzip_bytes\": ")
+    mf.push_u64(total_gz)
+    mf.push_str(",\n  \"js_raw_bytes\": ")
+    mf.push_u64(js_raw_total)
+    mf.push_str(",\n  \"js_gzip_bytes\": ")
+    mf.push_u64(js_gz_total)
+    mf.push_str(",\n  \"runtime_files\": [")
+    let iri: u64 = 0u64
+    while iri < included_rts.len() {
+        if iri > 0u64 { mf.push_str(", ") }
+        taut_audit.push_json_str(mut mf, included_rts[iri])
+        iri = iri + 1u64
+    }
+    mf.push_str("],\n  \"unused_runtimes\": [")
+    let uri: u64 = 0u64
+    while uri < unused_rts.len() {
+        if uri > 0u64 { mf.push_str(", ") }
+        taut_audit.push_json_str(mut mf, unused_rts[uri])
+        uri = uri + 1u64
+    }
+    mf.push_str("],\n  \"files\": [\n")
+    let mfi: u64 = 0u64
+    while mfi < m_files.len() {
+        if mfi > 0u64 { mf.push_str(",\n") }
+        let ef: view SpaManifestFile = m_files[mfi]
+        mf.push_str("    {\"path\": ")
+        taut_audit.push_json_str(mut mf, ef.path)
+        mf.push_str(", \"kind\": ")
+        taut_audit.push_json_str(mut mf, ef.kind)
+        mf.push_str(", \"raw_bytes\": ")
+        mf.push_u64(ef.raw_bytes)
+        mf.push_str(", \"gzip_bytes\": ")
+        mf.push_u64(ef.gzip_bytes)
+        mf.push_str("}")
+        mfi = mfi + 1u64
+    }
+    mf.push_str("\n  ]\n}\n")
+    std.sys.Fs.write_atomic("${out_dir}/spa_manifest.json", mf.view_of())?
+
+    let out_j = std.bytes.Bytes.new()
+    out_j.push_str("{\"ok\":true,\"mode\":\"spa\",\"out_dir\":")
+    taut_audit.push_json_str(mut out_j, out_dir)
+    out_j.push_str(",\"manifest\":")
+    taut_audit.push_json_str(mut out_j, "${out_dir}/spa_manifest.json")
+    out_j.push_str(",\"entry\":\"app.mjs\",\"entry_module\":")
+    taut_audit.push_json_str(mut out_j, entry_mod)
+    out_j.push_str(",\"entry_app\":")
+    taut_audit.push_json_str(mut out_j, entry_app)
+    out_j.push_str(",\"opt\":")
+    out_j.push_str(if opt_flag { "true" } else { "false" })
+    out_j.push_str(",\"sourcemap\":")
+    out_j.push_str(if emit_sourcemap { "true" } else { "false" })
+    out_j.push_str(",\"react_bytes\":0,\"total_raw_bytes\":")
+    out_j.push_u64(total_raw)
+    out_j.push_str(",\"total_gzip_bytes\":")
+    out_j.push_u64(total_gz)
+    out_j.push_str(",\"js_raw_bytes\":")
+    out_j.push_u64(js_raw_total)
+    out_j.push_str(",\"js_gzip_bytes\":")
+    out_j.push_u64(js_gz_total)
+    out_j.push_str(",\"runtime_files\":[")
+    let iri2: u64 = 0u64
+    while iri2 < included_rts.len() {
+        if iri2 > 0u64 { out_j.push_byte(44u8) }
+        taut_audit.push_json_str(mut out_j, included_rts[iri2])
+        iri2 = iri2 + 1u64
+    }
+    out_j.push_str("],\"file_count\":")
+    out_j.push_u64(m_files.len())
+    out_j.push_str("}\n")
+    try { std.bytes.Bytes.into_str(move out_j)? } catch { std.Malformed { .. } => "{\"ok\":true,\"mode\":\"spa\"}\n" }
+}
+
 pub fn run_cli(raw_args: Vec<str>) -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
     let ext: ExtractedStdArgs = extract_std_cli_args(raw_args)
     if !ext.ok {
@@ -259,7 +925,7 @@ pub fn run_cli(raw_args: Vec<str>) -> u8 needs { std.sys.Host } fails { std.sys.
     let std_args: StdCliArgs = ext.std_args
     let args: Vec<str> = ext.rest
     if args.len() == 0u64 || args[0u64] == "--help" || args[0u64] == "-h" {
-        std.sys.Stdio.write_out("tautc 1.0.0 — Taut native compiler\n\nGlobal options:\n  --std-dir <dir>         Override hash-pinned stdlib sidecar directory\n  --allow-unpinned-std    Allow unpinned stdlib sidecar outside --ci\n\nUsage:\n  tautc --version\n  tautc --help\n  tautc init [<dir>] [--name <pkg>] [--template <core|async|ui>] [--force] [--json]\n  tautc lsp [--stdio]\n  tautc spec --json\n  tautc fmt [--check] [--write] [<file-or-dir>]\n  tautc check [--fix] [--json] [<project-root>]\n  tautc verify [--ci] [--z3-only | --no-z3-only] [--seed <N>] [--rlimit <N>] [--cache-dir <dir> | --no-cache] [--json] [<file-or-dir>]\n  tautc lock [--check] [--out <path>] [--z3-only | --no-z3-only] [--seed <N>] [--rlimit <N>] [--json] [<file-or-dir>]\n  tautc mutate-spec [--max-mutants <N>] [--seed <N>] [--rlimit <N>] [--json] <file-or-dir>\n  tautc import-jsx [--json] [--module <Mod>] <file.jsx|.tsx>\n  tautc query [--lowered] <pattern> [--json] <project-root>\n  tautc run <project-root> --fn <Mod.fn> [--args <json> | --args-file <path>] [--no-contracts] [--json]\n  tautc test [--sim] [--dpor | --no-dpor] [--shrink | --no-shrink] [--seed <N>] [--max-schedules <N>] [--faults] [--runtime <bun|node>] [--cache-dir <dir> | --no-cache] [--json] [<project-root>]\n  tautc audit [--ci] [--witnesses] [--diff <base-file-or-dir>] [--z3] [--seed <N>] [--rlimit <N>] [--json] [<file-or-dir>]\n  tautc build [--js | --c | --native] [--verified | --no-verified] [--opt | --no-opt] [--erase-proved-checks] [--sourcemap | --no-sourcemap] [--emit-pkg-json | --no-emit-pkg-json] [--ci] [--z3-only | --no-z3-only] [--seed <N>] [--rlimit <N>] [--runtime-check-specs] [--cache-dir <dir> | --no-cache] [--json] [--stdin | <project-root>] [--out <dir>]\n  tautc cache clean [<dir>] [--json]\n  tautc __diff-numerics\n  tautc __diff-parse [--collect-lints] [path]\n  tautc __diff-lex\n  tautc __diff-resolve <project-root>\n  tautc __diff-decls <project-root>\n  tautc __diff-typecheck [--stdin | <project-root>]\n")?
+        std.sys.Stdio.write_out("tautc 1.0.0 — Taut native compiler\n\nGlobal options:\n  --std-dir <dir>         Override hash-pinned stdlib sidecar directory\n  --allow-unpinned-std    Allow unpinned stdlib sidecar outside --ci\n\nUsage:\n  tautc --version\n  tautc --help\n  tautc init [<dir>] [--name <pkg>] [--template <core|async|ui|spa>] [--force] [--json]\n  tautc lsp [--stdio]\n  tautc spec --json\n  tautc fmt [--check] [--write] [<file-or-dir>]\n  tautc check [--fix] [--json] [<project-root>]\n  tautc verify [--ci] [--z3-only | --no-z3-only] [--seed <N>] [--rlimit <N>] [--cache-dir <dir> | --no-cache] [--json] [<file-or-dir>]\n  tautc lock [--check] [--out <path>] [--z3-only | --no-z3-only] [--seed <N>] [--rlimit <N>] [--json] [<file-or-dir>]\n  tautc mutate-spec [--max-mutants <N>] [--seed <N>] [--rlimit <N>] [--json] <file-or-dir>\n  tautc import-jsx [--json] [--module <Mod>] <file.jsx|.tsx>\n  tautc query [--lowered | --cost] <pattern> [--json] [<project-root>]\n  tautc run <project-root> --fn <Mod.fn> [--args <json> | --args-file <path>] [--no-contracts] [--json]\n  tautc test [--sim] [--dpor | --no-dpor] [--shrink | --no-shrink] [--seed <N>] [--max-schedules <N>] [--faults] [--runtime <bun|node>] [--cache-dir <dir> | --no-cache] [--json] [<project-root>]\n  tautc audit [--ci] [--witnesses] [--diff <base-file-or-dir>] [--z3] [--seed <N>] [--rlimit <N>] [--json] [<file-or-dir>]\n  tautc build [--js | --spa | --c | --native] [--verified | --no-verified] [--opt | --no-opt] [--erase-proved-checks] [--sourcemap | --no-sourcemap] [--emit-pkg-json | --no-emit-pkg-json] [--ci] [--z3-only | --no-z3-only] [--seed <N>] [--rlimit <N>] [--runtime-check-specs] [--cache-dir <dir> | --no-cache] [--json] [--stdin | <project-root>] [--out <dir>]\n  tautc cache clean [<dir>] [--json]\n  tautc __diff-numerics\n  tautc __diff-parse [--collect-lints] [path]\n  tautc __diff-lex\n  tautc __diff-resolve <project-root>\n  tautc __diff-decls <project-root>\n  tautc __diff-typecheck [--stdin | <project-root>]\n")?
         return 0u8
     }
     let cmd: view str = args[0u64]
@@ -862,6 +1528,7 @@ pub fn run_cli(raw_args: Vec<str>) -> u8 needs { std.sys.Host } fails { std.sys.
     if cmd == "query" {
         let emit_json: bool = false
         let lowered: bool = false
+        let cost_mode: bool = false
         let pattern: str = ""
         let root_path: str = ""
         let i: u64 = 1u64
@@ -871,6 +1538,8 @@ pub fn run_cli(raw_args: Vec<str>) -> u8 needs { std.sys.Host } fails { std.sys.
                 emit_json = true
             } else if a == "--lowered" {
                 lowered = true
+            } else if a == "--cost" {
+                cost_mode = true
             } else if pattern.len() == 0u64 {
                 pattern = a.to_owned()
             } else if root_path.len() == 0u64 {
@@ -880,6 +1549,53 @@ pub fn run_cli(raw_args: Vec<str>) -> u8 needs { std.sys.Host } fails { std.sys.
                 return 2u8
             }
             i = i + 1u64
+        }
+        if cost_mode && lowered {
+            std.sys.Stdio.eprintln("tautc query: cannot combine '--cost' and '--lowered'")
+            return 2u8
+        }
+        if cost_mode {
+            if pattern.len() == 0u64 {
+                std.sys.Stdio.eprintln("tautc query: usage 'tautc query <Target> --cost [--json] [<project-root>]'")
+                return 2u8
+            }
+            if root_path.len() == 0u64 {
+                if std.sys.Fs.exists("taut.toml")? {
+                    root_path = "."
+                } else {
+                    std.sys.Stdio.eprintln("tautc query: usage 'tautc query <Target> --cost [--json] <project-root>'")
+                    return 2u8
+                }
+            }
+            let cost_std_snap: Option<taut_core.StdSnapshot> = match resolve_active_std(std_args, false) {
+                StdResolveResult.Ok(s) => s,
+                StdResolveResult.Err(err) => {
+                    report_std_integrity_error(err, emit_json)?
+                    return 1u8
+                },
+            }
+            let mres_qc = load_manifest_if_present(root_path)?
+            if !mres_qc.ok {
+                std.sys.Stdio.eprintln("tautc query: taut.toml:${mres_qc.error.line}: ${mres_qc.error.message}")
+                return 1u8
+            }
+            let qc_src_dir: str = if mres_qc.manifest.has_file && mres_qc.manifest.src_dir.len() > 0u64 { mres_qc.manifest.src_dir.clone() } else { "src" }
+            let qc_loaded = load_project_inputs_with_deps(root_path, qc_src_dir, mres_qc.manifest, cost_std_snap)?
+            if !qc_loaded.ok {
+                std.sys.Stdio.eprintln("tautc query --cost: ${qc_loaded.err_msg}")
+                return 1u8
+            }
+            let (qc_all_p, qc_all_s, _qc_std) = augment_with_reachable_std(qc_loaded.combined_paths, qc_loaded.combined_contents, cost_std_snap)
+            let rep: taut_audit.CostReport = taut_audit.analyze_cost_files(qc_all_p, qc_all_s, pattern, cost_std_snap)
+            if emit_json {
+                let j_out: str = taut_audit.dump_cost_json(rep)
+                std.sys.Stdio.write_out(j_out)?
+                std.sys.Stdio.write_out("\n")?
+            } else {
+                let h_out: str = taut_audit.format_cost_human(rep)
+                std.sys.Stdio.write_out(h_out)?
+            }
+            return if rep.ok { 0u8 } else { 1u8 }
         }
         if lowered {
             let eff_pat: str = pattern
@@ -906,7 +1622,7 @@ pub fn run_cli(raw_args: Vec<str>) -> u8 needs { std.sys.Host } fails { std.sys.
             return if ok_l { 0u8 } else { 1u8 }
         }
         if pattern.len() == 0u64 || root_path.len() == 0u64 {
-            std.sys.Stdio.eprintln("tautc query: usage 'tautc query [--lowered] <pattern> [--json] <project-root>'")
+            std.sys.Stdio.eprintln("tautc query: usage 'tautc query [--lowered | --cost] <pattern> [--json] <project-root>'")
             return 2u8
         }
         let mres_q = load_manifest_if_present(root_path)?
@@ -1500,6 +2216,7 @@ pub fn run_cli(raw_args: Vec<str>) -> u8 needs { std.sys.Host } fails { std.sys.
     }
     if cmd == "build" {
         let emit_js: bool = false
+        let emit_spa: bool = false
         let emit_c: bool = false
         let emit_native: bool = false
         let verified: bool = false
@@ -1532,6 +2249,8 @@ pub fn run_cli(raw_args: Vec<str>) -> u8 needs { std.sys.Host } fails { std.sys.
             let a: view str = args[i]
             if a == "--js" {
                 emit_js = true
+            } else if a == "--spa" {
+                emit_spa = true
             } else if a == "--c" {
                 emit_c = true
             } else if a == "--native" {
@@ -1613,12 +2332,16 @@ pub fn run_cli(raw_args: Vec<str>) -> u8 needs { std.sys.Host } fails { std.sys.
             }
             i = i + 1u64
         }
-        if !emit_js && !emit_c {
-            std.sys.Stdio.eprintln("tautc build: specify '--js', '--c', or '--native'")
+        if !emit_js && !emit_spa && !emit_c {
+            std.sys.Stdio.eprintln("tautc build: specify '--js', '--spa', '--c', or '--native'")
             return 2u8
         }
-        if emit_js && emit_c {
-            std.sys.Stdio.eprintln("tautc build: cannot combine '--js' with '--c'/'--native'")
+        if (emit_js || emit_spa) && emit_c {
+            std.sys.Stdio.eprintln("tautc build: cannot combine '--js'/'--spa' with '--c'/'--native'")
+            return 2u8
+        }
+        if emit_spa && use_stdin {
+            std.sys.Stdio.eprintln("tautc build: '--spa' requires a <project-root> directory (not '--stdin')")
             return 2u8
         }
         if root_path.len() == 0u64 && !use_stdin && std.sys.Fs.exists("taut.toml")? {
@@ -1843,6 +2566,117 @@ pub fn run_cli(raw_args: Vec<str>) -> u8 needs { std.sys.Host } fails { std.sys.
         if !loaded_proj.ok {
             std.sys.Stdio.eprintln("tautc build: ${loaded_proj.err_msg}")
             return 1u8
+        }
+        if emit_spa {
+            let spa_f: SpaRealmFilter = spa_check_and_filter_realms(
+                loaded_proj.combined_paths.clone(),
+                loaded_proj.combined_contents.clone(),
+            )
+            if !spa_f.ok {
+                if emit_json {
+                    let eb = std.bytes.Bytes.new()
+                    eb.push_str("{\"ok\":false,\"mode\":\"spa\",\"error\":")
+                    taut_audit.push_json_str(mut eb, spa_f.err_code)
+                    eb.push_str(",\"diagnostics\":[{\"code\":")
+                    taut_audit.push_json_str(mut eb, spa_f.err_code)
+                    eb.push_str(",\"file\":\"\",\"line\":1,\"col\":1,\"message\":")
+                    taut_audit.push_json_str(mut eb, spa_f.err_msg)
+                    eb.push_str("}]}\n")
+                    let es_j: str = try { std.bytes.Bytes.into_str(move eb)? } catch { std.Malformed { .. } => "{\"ok\":false}\n" }
+                    std.sys.Stdio.write_out(es_j)?
+                } else {
+                    std.sys.Stdio.eprintln("[${spa_f.err_code}] ${spa_f.err_msg}")
+                }
+                return 1u8
+            }
+            let spa_opt: taut_js.JsOptConfig = if opt_flag && !verified {
+                taut_js.JsOptConfig.opt_only()
+            } else {
+                taut_js.JsOptConfig.none()
+            }
+            if verified {
+                let vopts_spa = taut_verify.VerifyOptions {
+                    z3_only: z3_only || ci_mode,
+                    ci_mode,
+                    random_seed: seed,
+                    rlimit,
+                    z3_path: "",
+                    replay_counterexamples: true,
+                }
+                let vres_spa = verify_with_fp7_cache_std_snap(
+                    spa_f.paths.clone(),
+                    spa_f.contents.clone(),
+                    eff_cache_dir,
+                    eff_cache_enabled && !ci_mode,
+                    vopts_spa,
+                    active_std_sha,
+                    taut_cache.zero_digest(),
+                    std_snap_opt,
+                )?
+                if !vres_spa.report.all_proved {
+                    if emit_json {
+                        std.sys.Stdio.write_out("${taut_verify.dump_project_verify_json(vres_spa.report)}\n")?
+                    } else {
+                        print_verify_human(vres_spa.report, vres_spa.cache_hits)?
+                    }
+                    return 1u8
+                }
+                if opt_flag {
+                    let es_s = taut_verify.filter_erasure_set_pure_sync(taut_verify.extract_bare_proved_fns(vres_spa.report), spa_f.contents.view_of())
+                    spa_opt = taut_js.JsOptConfig {
+                        enable_opt: true,
+                        erase_proved_checks: true,
+                        proved_fns: es_s.proved_fns,
+                    }
+                }
+                if eff_cache_enabled && !ci_mode && !vres_spa.from_cache {
+                    persist_fp7_proof_entries(eff_cache_dir, vres_spa.fp7_infos, vres_spa.report, z3_only || ci_mode)?
+                }
+            }
+            let (spa_all_p, spa_all_s, _spa_std) = augment_with_reachable_std(spa_f.paths, spa_f.contents, std_snap_opt)
+            let empty_only_spa: std.Set<str> = std.Set.new()
+            let js_spa: taut_js.JsBuildResult = taut_js.build_js_files_only_ex_opt_sm(
+                spa_all_p,
+                spa_all_s,
+                runtime_check_specs,
+                empty_only_spa,
+                false,
+                false,
+                spa_opt,
+                emit_sourcemap,
+            )
+            if !js_spa.ok {
+                if emit_json {
+                    let j_err: str = taut_js.dump_js_build_json(js_spa, out_dir, runtime_check_specs)
+                    std.sys.Stdio.write_out(j_err)?
+                    std.sys.Stdio.write_out("\n")?
+                } else {
+                    let di: u64 = 0u64
+                    while di < js_spa.diagnostics.len() {
+                        let d: view taut_typecheck.DeclDiag = js_spa.diagnostics[di]
+                        std.sys.Stdio.eprintln("[${d.code}] ${d.file}:${d.line}:${d.col}: ${d.message}")
+                        di = di + 1u64
+                    }
+                }
+                return 1u8
+            }
+            let spa_summary_json: str = write_spa_bundle_and_manifest(
+                js_spa,
+                root_path,
+                out_dir,
+                manifest_pkg_name,
+                spa_f.entry_mod,
+                spa_f.entry_app,
+                spa_f.entry_is_app,
+                opt_flag,
+                runtime_check_specs,
+                emit_sourcemap,
+                std_snap_opt,
+            )?
+            if emit_json {
+                std.sys.Stdio.write_out(spa_summary_json)?
+            }
+            return 0u8
         }
         let (proj_all_p, proj_all_s, proj_std_pairs) = augment_with_reachable_std(loaded_proj.combined_paths, loaded_proj.combined_contents, std_snap_opt)
         if verified {
