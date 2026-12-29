@@ -450,11 +450,320 @@ export function buildGoogleRequest(cfg, prompt, apiKey) {
   };
 }
 
+export const DEFAULT_MODEL_PRICING = Object.freeze({
+  "gpt-4o-mini": Object.freeze({ inputCentsPerMillion: 15, outputCentsPerMillion: 60 }),
+  "gpt-4o": Object.freeze({ inputCentsPerMillion: 250, outputCentsPerMillion: 1000 }),
+  "gpt-4.1": Object.freeze({ inputCentsPerMillion: 200, outputCentsPerMillion: 800 }),
+  "gpt-4.1-mini": Object.freeze({ inputCentsPerMillion: 40, outputCentsPerMillion: 160 }),
+  "o3-mini": Object.freeze({ inputCentsPerMillion: 110, outputCentsPerMillion: 440 }),
+  "claude-sonnet-4": Object.freeze({ inputCentsPerMillion: 300, outputCentsPerMillion: 1500 }),
+  "claude-3-7-sonnet-20250219": Object.freeze({ inputCentsPerMillion: 300, outputCentsPerMillion: 1500 }),
+  "claude-3-5-sonnet-20241022": Object.freeze({ inputCentsPerMillion: 300, outputCentsPerMillion: 1500 }),
+  "claude-3-5-haiku-20241022": Object.freeze({ inputCentsPerMillion: 80, outputCentsPerMillion: 400 }),
+  "claude-opus-4": Object.freeze({ inputCentsPerMillion: 1500, outputCentsPerMillion: 7500 }),
+  "gemini-2.5-flash": Object.freeze({ inputCentsPerMillion: 15, outputCentsPerMillion: 60 }),
+  "gemini-2.5-pro": Object.freeze({ inputCentsPerMillion: 125, outputCentsPerMillion: 1000 }),
+  "gemini-2.0-flash": Object.freeze({ inputCentsPerMillion: 10, outputCentsPerMillion: 40 }),
+});
+
+function isValidPricingRate(rate) {
+  if (!rate || typeof rate !== "object") return false;
+  const inp = rate.inputCentsPerMillion;
+  const out = rate.outputCentsPerMillion;
+  return (
+    typeof inp === "number" &&
+    Number.isFinite(inp) &&
+    inp >= 0 &&
+    typeof out === "number" &&
+    Number.isFinite(out) &&
+    out >= 0
+  );
+}
+
+function resolveModelPricingRate(model, opts = {}) {
+  const modelKey = String(model ?? "");
+  const pricing = opts.pricing;
+  if (pricing && typeof pricing === "object") {
+    if (
+      Object.prototype.hasOwnProperty.call(pricing, "inputCentsPerMillion") ||
+      Object.prototype.hasOwnProperty.call(pricing, "outputCentsPerMillion")
+    ) {
+      return isValidPricingRate(pricing) ? pricing : null;
+    }
+    if (Object.prototype.hasOwnProperty.call(pricing, modelKey)) {
+      const entry = pricing[modelKey];
+      return isValidPricingRate(entry) ? entry : null;
+    }
+  }
+  if (opts.useDefaultPricing !== false && Object.prototype.hasOwnProperty.call(DEFAULT_MODEL_PRICING, modelKey)) {
+    return DEFAULT_MODEL_PRICING[modelKey];
+  }
+  return null;
+}
+
+function toNonNegSafeInt(val) {
+  if (typeof val !== "number" || !Number.isFinite(val) || val < 0) return 0;
+  return Math.min(Number.MAX_SAFE_INTEGER, Math.floor(val));
+}
+
+export function computeTokenCostCents(model, inputTokens, outputTokens, opts = {}) {
+  const requirePricing = opts.requirePricing !== false || opts.budgetCapCents !== undefined;
+  const rate = resolveModelPricingRate(model, opts);
+  if (!rate) {
+    if (requirePricing) {
+      return {
+        ok: false,
+        error: {
+          tag: "UnknownModelPricing",
+          model: String(model ?? ""),
+          value: `No pricing configured for model '${String(model ?? "")}'`,
+        },
+      };
+    }
+    return { ok: true, costCents: 0 };
+  }
+  const inTok = toNonNegSafeInt(inputTokens);
+  const outTok = toNonNegSafeInt(outputTokens);
+  const exactCents = (inTok * rate.inputCentsPerMillion + outTok * rate.outputCentsPerMillion) / 1_000_000;
+  // Ceiling rounding guarantees any positive priced token usage never rounds down to 0 cents!
+  const costCents = exactCents > 0 ? Math.ceil(exactCents) : 0;
+  return { ok: true, costCents };
+}
+
+export function extractProviderUsage(provider, data) {
+  const p = String(provider || "openai").toLowerCase();
+  if (p === "google") {
+    const meta = data?.usageMetadata;
+    const rawIn = meta?.promptTokenCount ?? data?.usage?.prompt_tokens ?? data?.usage?.input_tokens;
+    const rawOut = meta?.candidatesTokenCount ?? data?.usage?.completion_tokens ?? data?.usage?.output_tokens;
+    return {
+      input_tokens: toNonNegSafeInt(rawIn),
+      output_tokens: toNonNegSafeInt(rawOut),
+      hasUsage: meta != null || data?.usage != null,
+    };
+  }
+  if (p === "anthropic") {
+    return {
+      input_tokens: toNonNegSafeInt(data?.usage?.input_tokens),
+      output_tokens: toNonNegSafeInt(data?.usage?.output_tokens),
+      hasUsage: data?.usage != null,
+    };
+  }
+  return {
+    input_tokens: toNonNegSafeInt(data?.usage?.prompt_tokens ?? data?.usage?.input_tokens),
+    output_tokens: toNonNegSafeInt(data?.usage?.completion_tokens ?? data?.usage?.output_tokens),
+    hasUsage: data?.usage != null,
+  };
+}
+
+function makeToolProposal(proposalId, toolName, argsObj, estimatedCostCents, policyRevision) {
+  if (typeof toolName !== "string" || !toolName.trim()) {
+    return { ok: false, error: { tag: "SchemaMismatch", value: "Tool call missing non-empty tool name" } };
+  }
+  if (!argsObj || typeof argsObj !== "object" || Array.isArray(argsObj)) {
+    return { ok: false, error: { tag: "SchemaMismatch", value: `Tool call '${toolName}' arguments must be an object` } };
+  }
+  let argsJson;
+  let argHash;
+  try {
+    argsJson = canonicalJson(argsObj);
+    argHash = computeArgHashSync(toolName, argsObj);
+  } catch (err) {
+    return {
+      ok: false,
+      error: { tag: "SchemaMismatch", value: err instanceof Error ? err.message : String(err) },
+    };
+  }
+  return {
+    ok: true,
+    value: {
+      proposal_id: String(proposalId),
+      tool_name: toolName,
+      args: argsObj,
+      args_json: argsJson,
+      arg_hash: argHash,
+      estimated_cost_cents: estimatedCostCents,
+      policy_revision: policyRevision,
+    },
+  };
+}
+
+export function parseProviderResponse(provider, data, opts = {}) {
+  const p = String(provider || "openai").toLowerCase();
+  const model = String(opts.model ?? data?.model ?? "");
+  const policyRevision =
+    typeof opts.policyRevision === "number" && Number.isSafeInteger(opts.policyRevision) && opts.policyRevision >= 1
+      ? opts.policyRevision
+      : 1;
+  const usageRaw = extractProviderUsage(p, data);
+  const costRes = computeTokenCostCents(model, usageRaw.input_tokens, usageRaw.output_tokens, opts);
+  if (!costRes.ok) return costRes;
+  const usage = {
+    input_tokens: usageRaw.input_tokens,
+    output_tokens: usageRaw.output_tokens,
+    cost_cents: costRes.costCents,
+  };
+
+  const calls = [];
+  if (p === "anthropic") {
+    const blocks = Array.isArray(data?.content) ? data.content : [];
+    for (let i = 0; i < blocks.length; i++) {
+      const block = blocks[i];
+      if (block && block.type === "tool_use") {
+        const inputObj = block.input === undefined ? {} : block.input;
+        const propRes = makeToolProposal(
+          block.id || `anthropic-tu-${i}`,
+          block.name,
+          inputObj,
+          usage.cost_cents,
+          policyRevision,
+        );
+        if (!propRes.ok) return propRes;
+        calls.push(propRes.value);
+      }
+    }
+    if (calls.length > 0) {
+      return { ok: true, kind: "ToolCalls", calls, usage };
+    }
+    const text = blocks
+      .filter((b) => b && (b.type === "text" || typeof b.text === "string"))
+      .map((b) => String(b.text ?? ""))
+      .join("");
+    return { ok: true, kind: "FinalText", text, usage };
+  }
+
+  if (p === "google") {
+    const parts = Array.isArray(data?.candidates?.[0]?.content?.parts) ? data.candidates[0].content.parts : [];
+    for (let i = 0; i < parts.length; i++) {
+      const fc = parts[i]?.functionCall;
+      if (fc && typeof fc === "object") {
+        const argsObj = fc.args === undefined ? {} : fc.args;
+        const propRes = makeToolProposal(
+          fc.id || `google-fc-${i}`,
+          fc.name,
+          argsObj,
+          usage.cost_cents,
+          policyRevision,
+        );
+        if (!propRes.ok) return propRes;
+        calls.push(propRes.value);
+      }
+    }
+    if (calls.length > 0) {
+      return { ok: true, kind: "ToolCalls", calls, usage };
+    }
+    const text = parts
+      .filter((part) => part && typeof part.text === "string")
+      .map((part) => part.text)
+      .join("");
+    return { ok: true, kind: "FinalText", text, usage };
+  }
+
+  // OpenAI
+  const toolCalls = Array.isArray(data?.choices?.[0]?.message?.tool_calls)
+    ? data.choices[0].message.tool_calls
+    : [];
+  for (let i = 0; i < toolCalls.length; i++) {
+    const tc = toolCalls[i];
+    if (!tc || typeof tc !== "object") continue;
+    const fn = tc.function;
+    if (!fn || typeof fn !== "object") {
+      return { ok: false, error: { tag: "SchemaMismatch", value: "OpenAI tool_call missing function object" } };
+    }
+    let parsedArgs;
+    if (typeof fn.arguments === "string") {
+      try {
+        parsedArgs = JSON.parse(fn.arguments || "{}");
+      } catch {
+        return { ok: false, error: { tag: "MalformedJson", value: String(fn.arguments ?? "") } };
+      }
+    } else if (fn.arguments === undefined) {
+      parsedArgs = {};
+    } else {
+      parsedArgs = fn.arguments;
+    }
+    const propRes = makeToolProposal(
+      tc.id || `openai-tc-${i}`,
+      fn.name,
+      parsedArgs,
+      usage.cost_cents,
+      policyRevision,
+    );
+    if (!propRes.ok) return propRes;
+    calls.push(propRes.value);
+  }
+  if (calls.length > 0) {
+    return { ok: true, kind: "ToolCalls", calls, usage };
+  }
+  const text = String(data?.choices?.[0]?.message?.content ?? "");
+  return { ok: true, kind: "FinalText", text, usage };
+}
+
 export function createHttpLanguageModel(cfg) {
   const provider = String(cfg.provider || "openai").toLowerCase();
+  const model = String(cfg.model ?? "");
   const fetchImpl = cfg.fetchImpl || globalThis.fetch;
-  const timeoutMs = Math.max(1, Math.floor(Number(cfg.timeoutMs ?? 30_000)));
+  const timeoutMs =
+    typeof cfg.timeoutMs === "number" && Number.isFinite(cfg.timeoutMs) && cfg.timeoutMs >= 1
+      ? Math.floor(cfg.timeoutMs)
+      : 30_000;
+  const requirePricing = cfg.requirePricing !== false || cfg.budgetCapCents !== undefined;
+  const hasBudgetCap = cfg.budgetCapCents !== undefined;
+  const budgetCapCents = hasBudgetCap
+    ? typeof cfg.budgetCapCents === "number" && Number.isSafeInteger(cfg.budgetCapCents) && cfg.budgetCapCents >= 0
+      ? cfg.budgetCapCents
+      : -1
+    : null;
+  let spentCents = 0;
   const getApiKey = () => (typeof cfg.exposeApiKey === "function" ? cfg.exposeApiKey() : cfg.apiKey ?? "");
+
+  function preflightBudgetAndPricing() {
+    if (hasBudgetCap && budgetCapCents < 0) {
+      return {
+        ok: false,
+        error: { tag: "BudgetExceeded", value: "Invalid non-integer or negative budgetCapCents" },
+      };
+    }
+    if (requirePricing && !resolveModelPricingRate(model, cfg)) {
+      return {
+        ok: false,
+        error: {
+          tag: "UnknownModelPricing",
+          model,
+          value: `No pricing configured for model '${model}'`,
+        },
+      };
+    }
+    if (hasBudgetCap && spentCents >= budgetCapCents) {
+      return {
+        ok: false,
+        error: {
+          tag: "BudgetExceeded",
+          spent_cents: spentCents,
+          budget_cap_cents: budgetCapCents,
+          value: `Budget cap ${budgetCapCents} cents exhausted (spent ${spentCents})`,
+        },
+      };
+    }
+    return { ok: true };
+  }
+
+  function chargeUsage(usage) {
+    if (hasBudgetCap && spentCents + usage.cost_cents > budgetCapCents) {
+      return {
+        ok: false,
+        error: {
+          tag: "BudgetExceeded",
+          spent_cents: spentCents,
+          call_cost_cents: usage.cost_cents,
+          budget_cap_cents: budgetCapCents,
+          value: `Call cost ${usage.cost_cents} cents exceeds remaining budget ${budgetCapCents - spentCents}`,
+        },
+      };
+    }
+    spentCents += usage.cost_cents;
+    return { ok: true };
+  }
 
   function buildReq(prompt) {
     const key = getApiKey();
@@ -464,6 +773,8 @@ export function createHttpLanguageModel(cfg) {
   }
 
   async function send(prompt) {
+    const pre = preflightBudgetAndPricing();
+    if (!pre.ok) return pre;
     const req = buildReq(prompt);
     const ac = new AbortController();
     let timedOut = false;
@@ -504,61 +815,83 @@ export function createHttpLanguageModel(cfg) {
 
   return {
     provider,
-    model: String(cfg.model),
+    model,
+    getBudgetState() {
+      return {
+        spentCents,
+        budgetCapCents,
+        remainingBudgetCents: hasBudgetCap && budgetCapCents >= 0 ? Math.max(0, budgetCapCents - spentCents) : null,
+      };
+    },
     async complete(prompt) {
       const res = await send(prompt);
       if (!res.ok) return res;
-      const data = res.value;
-      let text = "";
-      if (provider === "anthropic") {
-        text = data?.content?.[0]?.text ?? "";
-      } else if (provider === "google") {
-        text = data?.candidates?.[0]?.content?.parts?.[0]?.text ?? "";
-      } else {
-        text = data?.choices?.[0]?.message?.content ?? "";
+      const parsed = parseProviderResponse(provider, res.value, {
+        model,
+        pricing: cfg.pricing,
+        useDefaultPricing: cfg.useDefaultPricing,
+        requirePricing,
+        budgetCapCents: hasBudgetCap ? budgetCapCents : undefined,
+        policyRevision: cfg.policyRevision,
+      });
+      if (!parsed.ok) return parsed;
+      const charged = chargeUsage(parsed.usage);
+      if (!charged.ok) return charged;
+      if (parsed.kind === "ToolCalls") {
+        return {
+          ok: false,
+          error: { tag: "SchemaMismatch", value: "Expected text completion, received tool_calls response" },
+        };
       }
       return {
         ok: true,
         value: {
-          model_id: String(cfg.model),
-          text: String(text),
-          input_tokens: Number(data?.usage?.prompt_tokens ?? data?.usage?.input_tokens ?? 0),
-          output_tokens: Number(data?.usage?.completion_tokens ?? data?.usage?.output_tokens ?? 0),
-          cost_cents: 0,
+          model_id: model,
+          text: parsed.text,
+          input_tokens: parsed.usage.input_tokens,
+          output_tokens: parsed.usage.output_tokens,
+          cost_cents: parsed.usage.cost_cents,
         },
       };
     },
     async toolCall(prompt) {
       const res = await send(prompt);
       if (!res.ok) return res;
-      const data = res.value;
-      if (provider === "openai" && data?.choices?.[0]?.message?.tool_calls?.[0]) {
-        const tc = data.choices[0].message.tool_calls[0];
-        let parsedArgs;
-        try {
-          parsedArgs = JSON.parse(tc.function.arguments || "{}");
-        } catch (e) {
-          return { ok: false, error: { tag: "MalformedJson", value: String(tc.function.arguments ?? "") } };
-        }
+      const parsed = parseProviderResponse(provider, res.value, {
+        model,
+        pricing: cfg.pricing,
+        useDefaultPricing: cfg.useDefaultPricing,
+        requirePricing,
+        budgetCapCents: hasBudgetCap ? budgetCapCents : undefined,
+        policyRevision: cfg.policyRevision,
+      });
+      if (!parsed.ok) return parsed;
+      const charged = chargeUsage(parsed.usage);
+      if (!charged.ok) return charged;
+      if (parsed.kind === "ToolCalls") {
         return {
           ok: true,
           value: {
             tag: "ProposedTool",
-            value: {
-              proposal_id: String(tc.id || "openai-tc-0"),
-              tool_name: String(tc.function.name),
-              args: parsedArgs,
-              args_json: canonicalJson(parsedArgs),
-              arg_hash: computeArgHashSync(tc.function.name, parsedArgs),
-              estimated_cost_cents: 0,
-              policy_revision: 1,
-            },
+            value: parsed.calls[0],
+            tool_calls: parsed.calls,
+            usage: parsed.usage,
           },
         };
       }
-      const textComp = await this.complete(prompt);
-      if (!textComp.ok) return textComp;
-      return { ok: true, value: { tag: "FinalText", value: textComp.value } };
+      return {
+        ok: true,
+        value: {
+          tag: "FinalText",
+          value: {
+            model_id: model,
+            text: parsed.text,
+            input_tokens: parsed.usage.input_tokens,
+            output_tokens: parsed.usage.output_tokens,
+            cost_cents: parsed.usage.cost_cents,
+          },
+        },
+      };
     },
   };
 }

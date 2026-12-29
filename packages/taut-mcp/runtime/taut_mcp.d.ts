@@ -10,7 +10,10 @@ export const JSONRPC_ERR: Readonly<{
   PAYLOAD_TOO_LARGE: -32001;
   APPROVAL_REQUIRED: -32002;
   POLICY_DENIED: -32003;
+  TOO_MANY_PENDING_APPROVALS: -32004;
 }>;
+
+export const DEFAULT_MAX_PENDING_APPROVALS: number;
 
 export interface McpIngressCaps {
   maxMessageBytes?: number;
@@ -107,6 +110,7 @@ export interface McpToolkitServer {
     maxSteps: number;
     policyRevision: number;
     pendingCount: number;
+    maxPendingApprovals: number;
   };
 }
 
@@ -134,13 +138,19 @@ export function createMcpToolkitServer(options?: {
   budgetCapCents?: number;
   maxSteps?: number;
   policyRevision?: number;
+  maxPendingApprovals?: number;
   installId?: string;
   tools?: McpToolRegistration[];
 }): McpToolkitServer;
 
 export function createMcpHttpHandler(
   server: McpToolkitServer,
-  opts?: { caps?: McpIngressCaps },
+  opts?: {
+    caps?: McpIngressCaps;
+    maxBodyBytes?: number;
+    allowedOrigins?: string[] | Set<string> | ((origin: string, request: Request) => boolean);
+    requireOrigin?: boolean;
+  },
 ): (request: Request) => Promise<Response>;
 
 export interface McpRpcOutcome<T = any> {

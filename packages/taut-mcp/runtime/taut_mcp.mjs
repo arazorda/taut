@@ -29,7 +29,10 @@ export const JSONRPC_ERR = Object.freeze({
   PAYLOAD_TOO_LARGE: -32001,
   APPROVAL_REQUIRED: -32002,
   POLICY_DENIED: -32003,
+  TOO_MANY_PENDING_APPROVALS: -32004,
 });
+
+export const DEFAULT_MAX_PENDING_APPROVALS = 128;
 
 export const DEFAULT_INGRESS_CAPS = Object.freeze({
   maxMessageBytes: 1_048_576,
@@ -344,22 +347,37 @@ export function createStdioFrameParser({ caps = DEFAULT_INGRESS_CAPS, onMessage,
   let buf = new Uint8Array(0);
 
   function push(chunk) {
-    const bytes = chunk instanceof Uint8Array ? chunk : TEXT_ENCODER.encode(String(chunk));
-    if (buf.byteLength + bytes.byteLength > effCaps.maxMessageBytes + 4096) {
+    try {
+      const bytes = chunk instanceof Uint8Array ? chunk : TEXT_ENCODER.encode(String(chunk));
+      if (buf.byteLength + bytes.byteLength > effCaps.maxMessageBytes + 4096) {
+        buf = new Uint8Array(0);
+        if (onError) {
+          onError(
+            new McpIngressError(
+              JSONRPC_ERR.PAYLOAD_TOO_LARGE,
+              "PayloadTooLarge",
+              `Buffered stdio frame exceeds cap ${effCaps.maxMessageBytes}`,
+            ),
+          );
+        }
+        return;
+      }
+      buf = concatBytes(buf, bytes);
+      drain();
+    } catch (err) {
       buf = new Uint8Array(0);
       if (onError) {
         onError(
-          new McpIngressError(
-            JSONRPC_ERR.PAYLOAD_TOO_LARGE,
-            "PayloadTooLarge",
-            `Buffered stdio frame exceeds cap ${effCaps.maxMessageBytes}`,
-          ),
+          err instanceof McpIngressError
+            ? err
+            : new McpIngressError(
+                JSONRPC_ERR.PARSE_ERROR,
+                "FramingError",
+                err instanceof Error ? err.message : String(err),
+              ),
         );
       }
-      return;
     }
-    buf = concatBytes(buf, bytes);
-    drain();
   }
 
   function drain() {
@@ -404,7 +422,16 @@ export function createStdioFrameParser({ caps = DEFAULT_INGRESS_CAPS, onMessage,
         return;
       }
 
-      const headerText = TEXT_DECODER.decode(buf.slice(0, sepIdx));
+      let headerText;
+      try {
+        headerText = TEXT_DECODER.decode(buf.slice(0, sepIdx));
+      } catch {
+        buf = buf.slice(sepIdx + sepLen);
+        if (onError) {
+          onError(new McpIngressError(JSONRPC_ERR.PARSE_ERROR, "InvalidUtf8Header", "Invalid UTF-8 in MCP stdio header"));
+        }
+        continue;
+      }
       const m = /content-length\s*:\s*(\d+)/i.exec(headerText);
       if (!m) {
         buf = buf.slice(sepIdx + sepLen);
@@ -414,7 +441,7 @@ export function createStdioFrameParser({ caps = DEFAULT_INGRESS_CAPS, onMessage,
         continue;
       }
       const contentLen = Number.parseInt(m[1], 10);
-      if (!Number.isFinite(contentLen) || contentLen < 0 || contentLen > effCaps.maxMessageBytes) {
+      if (!Number.isSafeInteger(contentLen) || contentLen < 0 || contentLen > effCaps.maxMessageBytes) {
         buf = new Uint8Array(0);
         if (onError) {
           onError(
@@ -453,15 +480,32 @@ function normalizePolicy(policy) {
   return "Mutating";
 }
 
+function parseNonNegSafeInt(val, fallback) {
+  if (val === undefined) return fallback;
+  if (typeof val !== "number" || !Number.isSafeInteger(val) || val < 0) {
+    throw new TypeError(`Expected finite non-negative safe integer, got ${String(val)}`);
+  }
+  return val;
+}
+
+function parsePosSafeInt(val, fallback) {
+  if (val === undefined) return fallback;
+  if (typeof val !== "number" || !Number.isSafeInteger(val) || val < 1) {
+    throw new TypeError(`Expected finite positive safe integer, got ${String(val)}`);
+  }
+  return val;
+}
+
 export function createMcpToolkitServer(options = {}) {
   const serverInfo = {
     name: String(options.name || "taut-mcp-server"),
     version: String(options.version || "0.1.0"),
   };
   const caps = { ...DEFAULT_INGRESS_CAPS, ...(options.caps || {}) };
-  const budgetCapCents = Math.max(0, Math.floor(Number(options.budgetCapCents ?? 10_000)));
-  const maxSteps = Math.max(1, Math.floor(Number(options.maxSteps ?? 100)));
-  const policyRevision = Math.max(1, Math.floor(Number(options.policyRevision ?? 1)));
+  const budgetCapCents = parseNonNegSafeInt(options.budgetCapCents, 10_000);
+  const maxSteps = parsePosSafeInt(options.maxSteps, 100);
+  const policyRevision = parsePosSafeInt(options.policyRevision, 1);
+  const maxPendingApprovals = parsePosSafeInt(options.maxPendingApprovals, DEFAULT_MAX_PENDING_APPROVALS);
   const installId = String(options.installId || "taut-mcp-install-0");
 
   let spentCents = 0;
@@ -479,6 +523,7 @@ export function createMcpToolkitServer(options = {}) {
       throw new TypeError(`MCP tool '${def.name}' requires a handler function`);
     }
     const policy = normalizePolicy(def.policy);
+    const estimatedCostCents = parseNonNegSafeInt(def.estimatedCostCents, 0);
     const inputSchema = def.inputSchema
       ? tautSchemaToJsonSchema(def.inputSchema)
       : tautSchemaToJsonSchema(def.schemaSpec);
@@ -486,7 +531,7 @@ export function createMcpToolkitServer(options = {}) {
       name: def.name,
       description: String(def.description || ""),
       policy,
-      estimatedCostCents: Math.max(0, Math.floor(Number(def.estimatedCostCents ?? 0))),
+      estimatedCostCents,
       tautSchema: def.tautSchema || null,
       inputSchema,
       handler: def.handler,
@@ -494,44 +539,55 @@ export function createMcpToolkitServer(options = {}) {
     return api;
   }
 
-  if (Array.isArray(options.tools)) {
-    for (const t of options.tools) registerTool(t);
-  }
-
   /**
    * Out-of-band authenticated human approval channel (mirroring `TautAi.Guard.on_human_approval`).
    * NEVER reachable from untrusted LLM JSON-RPC `tools/call` params!
    */
   function submitHumanApproval(msg) {
-    const pending = pendingApprovals.get(String(msg?.proposal_id ?? ""));
+    if (!msg || typeof msg !== "object") {
+      return { ok: false, reason: "ApprovalMismatch" };
+    }
+    const proposalId = typeof msg.proposal_id === "string" ? msg.proposal_id : "";
+    const pending = pendingApprovals.get(proposalId);
     if (!pending) {
       return { ok: false, reason: "NoPendingProposal" };
     }
+    const msgPolicyRev = msg.policy_revision;
     if (
+      typeof msg.arg_hash !== "string" ||
       msg.arg_hash !== pending.argHash ||
-      Number(msg.policy_revision) !== pending.policyRevision ||
-      Number(msg.policy_revision) !== policyRevision
+      typeof msgPolicyRev !== "number" ||
+      !Number.isSafeInteger(msgPolicyRev) ||
+      msgPolicyRev !== pending.policyRevision ||
+      msgPolicyRev !== policyRevision
     ) {
       return { ok: false, reason: "ApprovalMismatch" };
     }
     if (msg.decision === "Denied") {
       pendingApprovals.delete(pending.proposalId);
+      approvedTokens.delete(pending.proposalId);
       return { ok: false, reason: "ApprovalDenied" };
     }
     if (msg.decision !== "Approved") {
       return { ok: false, reason: "ApprovalMismatch" };
     }
-    if (Number(msg.max_cost_cents) < pending.estimatedCostCents) {
+    const maxCost = msg.max_cost_cents;
+    if (
+      typeof maxCost !== "number" ||
+      !Number.isSafeInteger(maxCost) ||
+      maxCost < 0 ||
+      maxCost < pending.estimatedCostCents
+    ) {
       return { ok: false, reason: "ApprovalMismatch" };
     }
-    if (!msg.approver_id || typeof msg.approver_id !== "string") {
+    if (typeof msg.approver_id !== "string" || !msg.approver_id.trim()) {
       return { ok: false, reason: "ApprovalMismatch" };
     }
     approvedTokens.set(pending.proposalId, {
       proposalId: pending.proposalId,
       argHash: pending.argHash,
-      maxCostCents: Number(msg.max_cost_cents),
-      policyRevision: Number(msg.policy_revision),
+      maxCostCents: maxCost,
+      policyRevision: msgPolicyRev,
       approverId: msg.approver_id,
       opKey: pending.opKey,
     });
@@ -644,9 +700,24 @@ export function createMcpToolkitServer(options = {}) {
           !approval ||
           approval.argHash !== argHash ||
           approval.policyRevision !== policyRevision ||
+          typeof approval.maxCostCents !== "number" ||
+          !Number.isSafeInteger(approval.maxCostCents) ||
+          approval.maxCostCents < 0 ||
           approval.maxCostCents < tool.estimatedCostCents
         ) {
           if (!pendingApprovals.has(proposalId)) {
+            if (pendingApprovals.size >= maxPendingApprovals) {
+              return makeRpcErr(
+                id,
+                JSONRPC_ERR.TOO_MANY_PENDING_APPROVALS,
+                `Too many pending human approvals (cap ${maxPendingApprovals})`,
+                {
+                  kind: "TooManyPendingApprovals",
+                  pendingCount: pendingApprovals.size,
+                  maxPendingApprovals,
+                },
+              );
+            }
             const issuedKey = { install_id: installId, seq: nextOpSeq++ };
             pendingApprovals.set(proposalId, {
               proposalId,
@@ -737,9 +808,15 @@ export function createMcpToolkitServer(options = {}) {
         maxSteps,
         policyRevision,
         pendingCount: pendingApprovals.size,
+        maxPendingApprovals,
       };
     },
   };
+
+  if (Array.isArray(options.tools)) {
+    for (const t of options.tools) registerTool(t);
+  }
+
   return api;
 }
 
@@ -747,8 +824,102 @@ export function createMcpToolkitServer(options = {}) {
 // 6. Fetch-Standard HTTP JSON-RPC 2.0 Server & Client Transports
 // =============================================================================
 
+function normalizeOriginHeader(raw) {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.toLowerCase() === "null") return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.origin === "null") return null;
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
+function isOriginAllowed(request, opts) {
+  const rawOrigin = request.headers.get("origin");
+  if (rawOrigin === null) {
+    return opts.requireOrigin !== true;
+  }
+  const normalized = normalizeOriginHeader(rawOrigin);
+  if (!normalized) return false;
+
+  if (typeof opts.allowedOrigins === "function") {
+    return opts.allowedOrigins(normalized, request) === true;
+  }
+  if (opts.allowedOrigins !== undefined) {
+    const list = opts.allowedOrigins instanceof Set ? opts.allowedOrigins : new Set(
+      Array.isArray(opts.allowedOrigins)
+        ? opts.allowedOrigins.map((o) => normalizeOriginHeader(o)).filter(Boolean)
+        : [],
+    );
+    return list.has(normalized);
+  }
+  // Fail-closed default: reject any foreign Origin unless it exactly matches the request URL origin!
+  const requestOrigin = normalizeOriginHeader(request.url);
+  return requestOrigin !== null && normalized === requestOrigin;
+}
+
+async function readStreamedBodyWithCap(request, maxBytes) {
+  if (!request.body) {
+    return { ok: true, bytes: new Uint8Array(0) };
+  }
+  const reader = request.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const chunk = value instanceof Uint8Array ? value : new Uint8Array(value);
+      total += chunk.byteLength;
+      if (total > maxBytes) {
+        try {
+          await reader.cancel("PayloadTooLarge");
+        } catch {}
+        return { ok: false, byteLength: total };
+      }
+      chunks.push(chunk);
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {}
+  }
+  if (chunks.length === 0) return { ok: true, bytes: new Uint8Array(0) };
+  if (chunks.length === 1) return { ok: true, bytes: chunks[0] };
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) {
+    out.set(c, off);
+    off += c.byteLength;
+  }
+  return { ok: true, bytes: out };
+}
+
 export function createMcpHttpHandler(server, opts = {}) {
   const caps = { ...server.caps, ...(opts.caps || {}) };
+  const maxBodyBytes =
+    opts.maxBodyBytes !== undefined
+      ? parseNonNegSafeInt(opts.maxBodyBytes, caps.maxMessageBytes)
+      : caps.maxMessageBytes;
+
+  function make413Response(actualBytes) {
+    const errResp = {
+      jsonrpc: "2.0",
+      id: null,
+      error: {
+        code: JSONRPC_ERR.PAYLOAD_TOO_LARGE,
+        message: `HTTP MCP body ${actualBytes} exceeds cap ${maxBodyBytes}`,
+      },
+    };
+    return new Response(JSON.stringify(errResp), {
+      status: 413,
+      headers: { "content-type": "application/json" },
+    });
+  }
+
   return async function handleHttpRequest(request) {
     if (request.method !== "POST") {
       return new Response(JSON.stringify({ error: "Method Not Allowed" }), {
@@ -756,34 +927,60 @@ export function createMcpHttpHandler(server, opts = {}) {
         headers: { "content-type": "application/json", allow: "POST" },
       });
     }
-    const ct = String(request.headers.get("content-type") || "").toLowerCase();
-    if (!ct.includes("application/json")) {
+    if (!isOriginAllowed(request, opts)) {
+      if (request.body && typeof request.body.cancel === "function") {
+        try {
+          await request.body.cancel("ForbiddenOrigin");
+        } catch {}
+      }
+      return new Response(JSON.stringify({ error: "Forbidden Origin" }), {
+        status: 403,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    const rawCt = request.headers.get("content-type");
+    const mediaType = typeof rawCt === "string" ? rawCt.split(";")[0].trim().toLowerCase() : "";
+    if (mediaType !== "application/json") {
+      if (request.body && typeof request.body.cancel === "function") {
+        try {
+          await request.body.cancel("UnsupportedMediaType");
+        } catch {}
+      }
       return new Response(JSON.stringify({ error: "Unsupported Media Type" }), {
         status: 415,
         headers: { "content-type": "application/json" },
       });
     }
-    const rawBuf = new Uint8Array(await request.arrayBuffer());
-    if (rawBuf.byteLength > caps.maxMessageBytes) {
-      const errResp = {
-        jsonrpc: "2.0",
-        id: null,
-        error: {
-          code: JSONRPC_ERR.PAYLOAD_TOO_LARGE,
-          message: `HTTP MCP body ${rawBuf.byteLength} exceeds cap ${caps.maxMessageBytes}`,
-        },
-      };
-      return new Response(JSON.stringify(errResp), {
-        status: 413,
-        headers: { "content-type": "application/json" },
-      });
+    const clHeader = request.headers.get("content-length");
+    if (clHeader !== null) {
+      const clTrim = clHeader.trim();
+      if (!/^\d+$/.test(clTrim)) {
+        return new Response(JSON.stringify({ error: "Invalid Content-Length" }), {
+          status: 400,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      const declaredLen = Number(clTrim);
+      if (!Number.isSafeInteger(declaredLen) || declaredLen > maxBodyBytes) {
+        if (request.body && typeof request.body.cancel === "function") {
+          try {
+            await request.body.cancel("PayloadTooLarge");
+          } catch {}
+        }
+        return make413Response(declaredLen);
+      }
     }
-    const rpcResp = await server.handleRawJson(rawBuf);
+    const bodyRes = await readStreamedBodyWithCap(request, maxBodyBytes);
+    if (!bodyRes.ok) {
+      return make413Response(bodyRes.byteLength);
+    }
+    const rpcResp = await server.handleRawJson(bodyRes.bytes);
     if (rpcResp === null) {
       return new Response(null, { status: 204 });
     }
+    const status = rpcResp?.error?.code === JSONRPC_ERR.TOO_MANY_PENDING_APPROVALS ? 429 : 200;
     return new Response(JSON.stringify(rpcResp), {
-      status: 200,
+      status,
       headers: { "content-type": "application/json" },
     });
   };

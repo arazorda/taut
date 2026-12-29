@@ -56,13 +56,21 @@ export type ModelErrorValue =
   | { tag: "MalformedJson"; value: string }
   | { tag: "SchemaMismatch"; value: string }
   | { tag: "ProviderStatus"; code: number; message: string }
+  | { tag: "UnknownModelPricing"; model: string; value: string }
+  | { tag: "BudgetExceeded"; value: string; spent_cents?: number; call_cost_cents?: number; budget_cap_cents?: number }
   | { tag: "ScriptExhausted" };
 
 export type OutcomeValue<T, E> = { ok: true; value: T } | { ok: false; error: E };
 
+export interface TokenUsageValue {
+  input_tokens: number;
+  output_tokens: number;
+  cost_cents: number;
+}
+
 export type ToolCallOutcomeValue =
   | { tag: "FinalText"; value: CompletionValue }
-  | { tag: "ProposedTool"; value: ToolProposalValue };
+  | { tag: "ProposedTool"; value: ToolProposalValue; tool_calls?: ToolProposalValue[]; usage?: TokenUsageValue };
 
 export type SimScriptItem =
   | { kind: "text"; text: string; costCents?: number; modelId?: string; inputTokens?: number; outputTokens?: number }
@@ -87,6 +95,46 @@ export function createSimLanguageModel(
   opts?: { modelId?: string },
 ): SimLanguageModelClient;
 
+export interface ModelPricingRate {
+  inputCentsPerMillion: number;
+  outputCentsPerMillion: number;
+}
+
+export const DEFAULT_MODEL_PRICING: Readonly<Record<string, Readonly<ModelPricingRate>>>;
+
+export function computeTokenCostCents(
+  model: string,
+  inputTokens: number,
+  outputTokens: number,
+  opts?: {
+    pricing?: ModelPricingRate | Record<string, ModelPricingRate>;
+    useDefaultPricing?: boolean;
+    requirePricing?: boolean;
+    budgetCapCents?: number;
+  },
+): { ok: true; costCents: number } | { ok: false; error: ModelErrorValue };
+
+export function extractProviderUsage(
+  provider: "openai" | "anthropic" | "google" | string,
+  data: unknown,
+): { input_tokens: number; output_tokens: number; hasUsage: boolean };
+
+export function parseProviderResponse(
+  provider: "openai" | "anthropic" | "google" | string,
+  data: unknown,
+  opts?: {
+    model?: string;
+    pricing?: ModelPricingRate | Record<string, ModelPricingRate>;
+    useDefaultPricing?: boolean;
+    requirePricing?: boolean;
+    budgetCapCents?: number;
+    policyRevision?: number;
+  },
+):
+  | { ok: true; kind: "ToolCalls"; calls: ToolProposalValue[]; usage: TokenUsageValue }
+  | { ok: true; kind: "FinalText"; text: string; usage: TokenUsageValue }
+  | { ok: false; error: ModelErrorValue };
+
 export interface ProviderRequestConfig {
   provider?: "openai" | "anthropic" | "google";
   model: string;
@@ -97,6 +145,11 @@ export interface ProviderRequestConfig {
   apiKey?: string;
   exposeApiKey?: () => string;
   fetchImpl?: typeof fetch;
+  pricing?: ModelPricingRate | Record<string, ModelPricingRate>;
+  useDefaultPricing?: boolean;
+  requirePricing?: boolean;
+  budgetCapCents?: number;
+  policyRevision?: number;
 }
 
 export interface BuiltProviderHttpRequest {
@@ -112,4 +165,5 @@ export function buildGoogleRequest(cfg: ProviderRequestConfig, prompt: RuntimePr
 export function createHttpLanguageModel(cfg: ProviderRequestConfig): LanguageModelClient & {
   readonly provider: string;
   readonly model: string;
+  getBudgetState(): { spentCents: number; budgetCapCents: number | null; remainingBudgetCents: number | null };
 };

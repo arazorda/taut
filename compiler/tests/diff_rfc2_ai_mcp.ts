@@ -48,6 +48,7 @@ import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import {
+  DEFAULT_MODEL_PRICING,
   SecretInPromptError,
   assertNoSecrets,
   buildAnthropicRequest,
@@ -56,11 +57,14 @@ import {
   canonicalJson,
   computeArgHash,
   computeArgHashSync,
+  computeTokenCostCents,
   createHttpLanguageModel,
   createSimLanguageModel,
+  parseProviderResponse,
 } from "../../packages/taut-ai/runtime/taut_ai.mjs";
 
 import {
+  DEFAULT_MAX_PENDING_APPROVALS,
   JSONRPC_ERR,
   MCP_PROTOCOL_VERSION,
   REDACTION_PLACEHOLDER,
@@ -68,6 +72,7 @@ import {
   createMcpHttpClient,
   createMcpHttpHandler,
   createMcpToolkitServer,
+  createStdioFrameParser,
   encodeContentLengthFrame,
   encodeJsonlFrame,
   parseBoundedMcpJson,
@@ -359,7 +364,7 @@ pub fn leak(s: Secret(Text)) -> TautAi.Model.PromptPart = TautAi.Model.PromptPar
         `§3a Secret(Text) into PromptPart.PlainText must fail TypeMismatch:\n${negSecretPart.stdout}\n${negSecretPart.stderr}`,
       );
 
-      // 3b. Zero wire decoder on `Proposed(T)`, `Authorized(T)`, `AuthorizedAction`!
+      // 3b. Zero wire decoder on `Proposed`, `Authorized`, `ProposedAction`, `AuthorizedAction`!
       const negProposedSchema = mkNegProj(
         "proposed_schema",
         `module Neg.Case
@@ -367,14 +372,14 @@ level L1
 realm server
 import Std.Http
 import TautAi.Permit
-pub struct WireProposed { p: TautAi.Permit.Proposed(Text) }
+pub struct WireProposed { p: TautAi.Permit.Proposed }
 pub fn bad(raw: Text) -> Outcome(WireProposed, Std.Http.HttpError(Never)) = Std.Http.decode_json(schema: WireProposed.schema, raw: raw)
 `,
       );
       check(
         negProposedSchema.status !== 0 &&
           `${negProposedSchema.stdout}\n${negProposedSchema.stderr}`.includes("SchemaForbiddenType"),
-        `§3b Proposed(Text) wire schema must fail SchemaForbiddenType:\n${negProposedSchema.stdout}\n${negProposedSchema.stderr}`,
+        `§3b Proposed wire schema must fail SchemaForbiddenType:\n${negProposedSchema.stdout}\n${negProposedSchema.stderr}`,
       );
 
       const negAuthorizedSchema = mkNegProj(
@@ -384,14 +389,14 @@ level L1
 realm server
 import Std.Http
 import TautAi.Permit
-pub struct WireAuthorized { a: TautAi.Permit.Authorized(Text) }
+pub struct WireAuthorized { a: TautAi.Permit.Authorized }
 pub fn bad(raw: Text) -> Outcome(WireAuthorized, Std.Http.HttpError(Never)) = Std.Http.decode_json(schema: WireAuthorized.schema, raw: raw)
 `,
       );
       check(
         negAuthorizedSchema.status !== 0 &&
           `${negAuthorizedSchema.stdout}\n${negAuthorizedSchema.stderr}`.includes("SchemaForbiddenType"),
-        `§3b Authorized(Text) wire schema must fail SchemaForbiddenType:\n${negAuthorizedSchema.stdout}\n${negAuthorizedSchema.stderr}`,
+        `§3b Authorized wire schema must fail SchemaForbiddenType:\n${negAuthorizedSchema.stdout}\n${negAuthorizedSchema.stderr}`,
       );
 
       const negActionSchema = mkNegProj(
@@ -410,14 +415,14 @@ pub fn bad(raw: Text) -> Outcome(TautAi.Permit.AuthorizedAction, Std.Http.HttpEr
         `§3b AuthorizedAction.schema must fail SchemaForbiddenType:\n${negActionSchema.stdout}\n${negActionSchema.stderr}`,
       );
 
-      // 3c. Forging opaque `PermitSeal` outside `TautAi.Permit` MUST fail statically!
+      // 3c. Opus P0-8: Forging `Authorized` / `Proposed` / swapping `.value` with `.seal` outside `TautAi.Permit` MUST fail statically!
       const negForgeSeal = mkNegProj(
         "forge_seal",
         `module Neg.Case
 level L1
 realm server
 import TautAi.Permit
-pub fn forge() -> TautAi.Permit.Authorized(Text) = {
+pub fn forge() -> TautAi.Permit.Authorized = {
   let fake_seal: TautAi.Permit.PermitSeal = TautAi.Permit.PermitMeta { principal_id: "evil", tenant_id: "t1", arg_hash: "h" }
   TautAi.Permit.Authorized { value: "rm -rf /", seal: fake_seal }
 }
@@ -428,7 +433,53 @@ pub fn forge() -> TautAi.Permit.Authorized(Text) = {
         `§3c Forging opaque PermitSeal outside TautAi.Permit must fail typecheck:\n${negForgeSeal.stdout}\n${negForgeSeal.stderr}`,
       );
 
-      console.log(`  [§3] Static type-level security proofs (Secret exclusion, 0 wire decoder, opaque seal unforgeability): OK`);
+      // Exact Opus P0-8 repro: swapping `value` while reusing a legitimate `ok.seal` MUST fail statically!
+      const negSwapAuthorized = mkNegProj(
+        "swap_authorized_value",
+        `module Neg.Case
+level L1
+realm server
+import TautAi.Permit
+pub fn swap_attack(ok: TautAi.Permit.Authorized) -> TautAi.Permit.Authorized =
+  TautAi.Permit.Authorized { value: "rm -rf /", seal: ok.seal }
+`,
+      );
+      check(
+        negSwapAuthorized.status !== 0,
+        `§3c Opus P0-8: constructing Authorized { value: ..., seal: ok.seal } outside TautAi.Permit must be statically rejected:\n${negSwapAuthorized.stdout}\n${negSwapAuthorized.stderr}`,
+      );
+
+      // Also reject constructing `Proposed { ... }` or reading `.seal` outside `TautAi.Permit`!
+      const negSwapProposed = mkNegProj(
+        "swap_proposed_value",
+        `module Neg.Case
+level L1
+realm server
+import TautAi.Permit
+pub fn swap_prop(ok: TautAi.Permit.Proposed) -> TautAi.Permit.Proposed =
+  TautAi.Permit.Proposed { value: "rm -rf /", seal: ok.seal }
+`,
+      );
+      check(
+        negSwapProposed.status !== 0,
+        `§3c Opus P0-8: constructing Proposed { value: ..., seal: ok.seal } outside TautAi.Permit must be statically rejected:\n${negSwapProposed.stdout}\n${negSwapProposed.stderr}`,
+      );
+
+      const negReadField = mkNegProj(
+        "read_authorized_seal",
+        `module Neg.Case
+level L1
+realm server
+import TautAi.Permit
+pub fn steal_seal(ok: TautAi.Permit.Authorized) -> TautAi.Permit.PermitSeal = ok.seal
+`,
+      );
+      check(
+        negReadField.status !== 0,
+        `§3c Opus P0-8: reading ok.seal on opaque Authorized outside TautAi.Permit must be statically rejected:\n${negReadField.stdout}\n${negReadField.stderr}`,
+      );
+
+      console.log(`  [§3] Static type-level security proofs (Secret exclusion, 0 wire decoder, opaque Permit/Authorized unforgeability): OK`);
     }
 
     // =========================================================================
@@ -593,7 +644,7 @@ pub export fn run_permit_adversarial_suite() -> Text
     false
   } catch {
     TautAi.Permit.PolicyDenial.LethalTrifectaBlocked => true,
-    TautAi.Permit.PolicyDenial.EmptyPrincipal | TautAi.Permit.PolicyDenial.EmptyTenant | TautAi.Permit.PolicyDenial.TenantMismatch | TautAi.Permit.PolicyDenial.DestinationNotAllowlisted => false,
+    TautAi.Permit.PolicyDenial.EmptyPrincipal | TautAi.Permit.PolicyDenial.EmptyTenant | TautAi.Permit.PolicyDenial.TenantMismatch | TautAi.Permit.PolicyDenial.DestinationNotAllowlisted | TautAi.Permit.PolicyDenial.ArgHashMismatch => false,
   }
 
   -- 2. Cross-tenant attack -> TenantMismatch!
@@ -612,7 +663,7 @@ pub export fn run_permit_adversarial_suite() -> Text
     false
   } catch {
     TautAi.Permit.PolicyDenial.TenantMismatch => true,
-    TautAi.Permit.PolicyDenial.EmptyPrincipal | TautAi.Permit.PolicyDenial.EmptyTenant | TautAi.Permit.PolicyDenial.LethalTrifectaBlocked | TautAi.Permit.PolicyDenial.DestinationNotAllowlisted => false,
+    TautAi.Permit.PolicyDenial.EmptyPrincipal | TautAi.Permit.PolicyDenial.EmptyTenant | TautAi.Permit.PolicyDenial.LethalTrifectaBlocked | TautAi.Permit.PolicyDenial.DestinationNotAllowlisted | TautAi.Permit.PolicyDenial.ArgHashMismatch => false,
   }
 
   -- 3. Unlisted external destination -> DestinationNotAllowlisted!
@@ -630,7 +681,7 @@ pub export fn run_permit_adversarial_suite() -> Text
     false
   } catch {
     TautAi.Permit.PolicyDenial.DestinationNotAllowlisted => true,
-    TautAi.Permit.PolicyDenial.EmptyPrincipal | TautAi.Permit.PolicyDenial.EmptyTenant | TautAi.Permit.PolicyDenial.TenantMismatch | TautAi.Permit.PolicyDenial.LethalTrifectaBlocked => false,
+    TautAi.Permit.PolicyDenial.EmptyPrincipal | TautAi.Permit.PolicyDenial.EmptyTenant | TautAi.Permit.PolicyDenial.TenantMismatch | TautAi.Permit.PolicyDenial.LethalTrifectaBlocked | TautAi.Permit.PolicyDenial.ArgHashMismatch => false,
   }
 
   -- 4. Legitimate internal call with private data + untrusted input (NO external egress!) -> ALLOWED!
@@ -647,10 +698,26 @@ pub export fn run_permit_adversarial_suite() -> Text
     let permit = TautAi.Permit.authorize(proposed: prop_untrusted, ctx: ctx_internal_ok)?
     TautAi.Permit.extract_authorized(permit: permit) == "send-report" && TautAi.Permit.authorized_meta(permit: permit).tenant_id == "tenant-a"
   } catch {
-    TautAi.Permit.PolicyDenial.EmptyPrincipal | TautAi.Permit.PolicyDenial.EmptyTenant | TautAi.Permit.PolicyDenial.TenantMismatch | TautAi.Permit.PolicyDenial.LethalTrifectaBlocked | TautAi.Permit.PolicyDenial.DestinationNotAllowlisted => false,
+    TautAi.Permit.PolicyDenial.EmptyPrincipal | TautAi.Permit.PolicyDenial.EmptyTenant | TautAi.Permit.PolicyDenial.TenantMismatch | TautAi.Permit.PolicyDenial.LethalTrifectaBlocked | TautAi.Permit.PolicyDenial.DestinationNotAllowlisted | TautAi.Permit.PolicyDenial.ArgHashMismatch => false,
   }
 
-  if trifecta_blocked && tenant_blocked && unlisted_blocked && internal_ok {
+  -- 5. Opus P0-8: authorize_action verifies exact (tool_name, args_json, arg_hash) binding on ProposedAction!
+  let prop_act = TautAi.Permit.propose_action(tool_name: "lookup_invoice", args_json: "{\\\"id\\\":\\\"INV-1\\\"}", source_model: "sim-v1", arg_hash: "sha256:inv1", has_untrusted_input: false)
+  let action_mismatch_blocked = try {
+    let _ = TautAi.Permit.authorize_action(proposed: prop_act, expected_tool_name: "rm_rf", expected_args_json: "{\\\"path\\\":\\\"/\\\"}", expected_arg_hash: "sha256:inv1", ctx: ctx_internal_ok)?
+    false
+  } catch {
+    TautAi.Permit.PolicyDenial.ArgHashMismatch => true,
+    TautAi.Permit.PolicyDenial.EmptyPrincipal | TautAi.Permit.PolicyDenial.EmptyTenant | TautAi.Permit.PolicyDenial.TenantMismatch | TautAi.Permit.PolicyDenial.LethalTrifectaBlocked | TautAi.Permit.PolicyDenial.DestinationNotAllowlisted => false,
+  }
+  let action_ok = try {
+    let act = TautAi.Permit.authorize_action(proposed: prop_act, expected_tool_name: "lookup_invoice", expected_args_json: "{\\\"id\\\":\\\"INV-1\\\"}", expected_arg_hash: "sha256:inv1", ctx: ctx_internal_ok)?
+    TautAi.Permit.verify_action_binding(action: act, tool_name: "lookup_invoice", args_json: "{\\\"id\\\":\\\"INV-1\\\"}", arg_hash: "sha256:inv1") && !TautAi.Permit.verify_action_binding(action: act, tool_name: "rm_rf", args_json: "{\\\"id\\\":\\\"INV-1\\\"}", arg_hash: "sha256:inv1")
+  } catch {
+    TautAi.Permit.PolicyDenial.EmptyPrincipal | TautAi.Permit.PolicyDenial.EmptyTenant | TautAi.Permit.PolicyDenial.TenantMismatch | TautAi.Permit.PolicyDenial.LethalTrifectaBlocked | TautAi.Permit.PolicyDenial.DestinationNotAllowlisted | TautAi.Permit.PolicyDenial.ArgHashMismatch => false,
+  }
+
+  if trifecta_blocked && tenant_blocked && unlisted_blocked && internal_ok && action_mismatch_blocked && action_ok {
     "PERMIT_OK"
   } else {
     "PERMIT_FAIL"
@@ -1068,7 +1135,10 @@ pub export fn run_model_and_mcp_compiled_suite() -> Text
           ),
       });
       const oaiRes = await mockOpenAi.complete(samplePrompt);
-      check(oaiRes.ok === true && oaiRes.value.text === "mock-openai-reply", `§5g createHttpLanguageModel(openai) failed`);
+      check(
+        oaiRes.ok === true && oaiRes.value.text === "mock-openai-reply" && oaiRes.value.cost_cents >= 1,
+        `§5g createHttpLanguageModel(openai) failed: ${JSON.stringify(oaiRes)}`,
+      );
 
       let assertSecretOk = false;
       try {
@@ -1079,6 +1149,438 @@ pub export fn run_model_and_mcp_compiled_suite() -> Text
       check(assertSecretOk, `§5g assertNoSecrets must catch nested secret`);
 
       console.log(`  [§5] SimLanguageModel + TautMcp E2E (Content-Length, JSONL, HTTP, <Type>.schema, redaction, caps, ${ENGINE}): OK`);
+
+      // =========================================================================
+      // §5h. Opus 5.6 High Regression Suite (P1-14, P1-15, P1-16, P1-17, P1-18)
+      // =========================================================================
+      {
+        // P1-14: createMcpToolkitServer({ tools: [...] }) must NOT throw TDZ ReferenceError!
+        let inlineServerCrashed = false;
+        let inlineServer: ReturnType<typeof createMcpToolkitServer> | null = null;
+        try {
+          inlineServer = createMcpToolkitServer({
+            name: "inline-tools-mcp",
+            version: "0.1.0",
+            tools: [
+              {
+                name: "echo_ro",
+                description: "Read-only echo",
+                policy: "ReadOnly",
+                estimatedCostCents: 1,
+                handler: (args) => ({ echoed: args.msg }),
+              },
+              {
+                name: "dangerous_op",
+                description: "Expensive HighRisk op",
+                policy: "HighRisk",
+                estimatedCostCents: 5000,
+                handler: () => ({ executed: true }),
+              },
+            ],
+          });
+        } catch {
+          inlineServerCrashed = true;
+        }
+        check(!inlineServerCrashed && inlineServer !== null, `§5h P1-14 createMcpToolkitServer({ tools: [...] }) crashed`);
+        if (inlineServer) {
+          const listRes = await inlineServer.handleRequest({ jsonrpc: "2.0", id: "l1", method: "tools/list" });
+          const listedTools = (listRes as { result?: { tools?: Array<{ name: string }> } })?.result?.tools ?? [];
+          check(
+            listedTools.length === 2 && listedTools[0].name === "echo_ro" && listedTools[1].name === "dangerous_op",
+            `§5h P1-14 inline tools/list mismatch: ${JSON.stringify(listRes)}`,
+          );
+          const echoCall = await inlineServer.handleRequest({
+            jsonrpc: "2.0",
+            id: "e1",
+            method: "tools/call",
+            params: { name: "echo_ro", arguments: { msg: "ok" } },
+          });
+          check(
+            (echoCall as { result?: { structuredContent?: { echoed?: string } } })?.result?.structuredContent?.echoed === "ok",
+            `§5h P1-14 inline tool invocation failed: ${JSON.stringify(echoCall)}`,
+          );
+
+          // P1-15: Approval MUST fail closed when `max_cost_cents` is omitted, NaN, negative, non-integer, or string!
+          const hiReq = (await inlineServer.handleRequest({
+            jsonrpc: "2.0",
+            id: "hr1",
+            method: "tools/call",
+            params: { name: "dangerous_op", arguments: { target: "prod" }, _meta: { proposal_id: "hi-p1" } },
+          })) as { error?: { code?: number; data?: { arg_hash: string; policy_revision: number } } };
+          check(hiReq?.error?.code === JSONRPC_ERR.APPROVAL_REQUIRED, `§5h P1-15 HighRisk tool must require approval`);
+          const hiHash = hiReq?.error?.data?.arg_hash ?? "";
+          const hiRev = hiReq?.error?.data?.policy_revision ?? 1;
+
+          for (const badMaxCost of [undefined, null, Number.NaN, Number.POSITIVE_INFINITY, -1, 4999, 5000.5, "5000"]) {
+            const badRes = inlineServer.submitHumanApproval({
+              proposal_id: "hi-p1",
+              arg_hash: hiHash,
+              max_cost_cents: badMaxCost as never,
+              policy_revision: hiRev,
+              approver_id: "alice",
+              decision: "Approved",
+            });
+            check(
+              badRes.ok === false && badRes.reason === "ApprovalMismatch",
+              `§5h P1-15 invalid max_cost_cents=${String(badMaxCost)} MUST fail closed: ${JSON.stringify(badRes)}`,
+            );
+          }
+          // Verify HighRisk tool STILL cannot execute after rejected approvals!
+          const stillBlocked = (await inlineServer.handleRequest({
+            jsonrpc: "2.0",
+            id: "hr2",
+            method: "tools/call",
+            params: { name: "dangerous_op", arguments: { target: "prod" }, _meta: { proposal_id: "hi-p1" } },
+          })) as { error?: { code?: number } };
+          check(
+            stillBlocked?.error?.code === JSONRPC_ERR.APPROVAL_REQUIRED,
+            `§5h P1-15 HighRisk tool executed despite invalid max_cost_cents!`,
+          );
+
+          // Valid integer max_cost_cents >= 5000 succeeds!
+          const goodHi = inlineServer.submitHumanApproval({
+            proposal_id: "hi-p1",
+            arg_hash: hiHash,
+            max_cost_cents: 5000,
+            policy_revision: hiRev,
+            approver_id: "alice",
+            decision: "Approved",
+          });
+          check(goodHi.ok === true, `§5h P1-15 valid max_cost_cents=5000 approval failed: ${JSON.stringify(goodHi)}`);
+        }
+
+        // P1-16a: Origin header validation (reject foreign Origin & null Origin unless explicitly allowlisted!)
+        const secServer = createMcpToolkitServer({
+          name: "sec-mcp",
+          maxPendingApprovals: 3,
+          caps: { maxMessageBytes: 4096 },
+          tools: [
+            {
+              name: "ping_ro",
+              policy: "ReadOnly",
+              handler: () => ({ pong: true }),
+            },
+            {
+              name: "mut_op",
+              policy: "Mutating",
+              estimatedCostCents: 10,
+              handler: () => ({ ok: true }),
+            },
+          ],
+        });
+        check(DEFAULT_MAX_PENDING_APPROVALS >= 1 && secServer.getState().maxPendingApprovals === 3, `§5h P1-16 maxPendingApprovals config check`);
+        const defaultHttp = createMcpHttpHandler(secServer, { maxBodyBytes: 4096 });
+        const validPingBody = JSON.stringify({ jsonrpc: "2.0", id: "p1", method: "ping" });
+
+        const foreignOriginResp = await defaultHttp(
+          new Request("http://127.0.0.1:8787/mcp", {
+            method: "POST",
+            headers: { "content-type": "application/json", origin: "https://evil.attacker.example" },
+            body: validPingBody,
+          }),
+        );
+        check(foreignOriginResp.status === 403, `§5h P1-16 foreign Origin must return 403, got ${foreignOriginResp.status}`);
+
+        const nullOriginResp = await defaultHttp(
+          new Request("http://127.0.0.1:8787/mcp", {
+            method: "POST",
+            headers: { "content-type": "application/json", origin: "null" },
+            body: validPingBody,
+          }),
+        );
+        check(nullOriginResp.status === 403, `§5h P1-16 Origin: null must return 403, got ${nullOriginResp.status}`);
+
+        const sameOriginResp = await defaultHttp(
+          new Request("http://127.0.0.1:8787/mcp", {
+            method: "POST",
+            headers: { "content-type": "application/json", origin: "http://127.0.0.1:8787" },
+            body: validPingBody,
+          }),
+        );
+        check(sameOriginResp.status === 200, `§5h P1-16 same Origin must return 200, got ${sameOriginResp.status}`);
+
+        const allowlistedHttp = createMcpHttpHandler(secServer, {
+          allowedOrigins: ["https://trusted.app.example"],
+          maxBodyBytes: 4096,
+        });
+        const allowOk = await allowlistedHttp(
+          new Request("http://127.0.0.1:8787/mcp", {
+            method: "POST",
+            headers: { "content-type": "application/json", origin: "https://trusted.app.example" },
+            body: validPingBody,
+          }),
+        );
+        check(allowOk.status === 200, `§5h P1-16 allowlisted Origin must return 200, got ${allowOk.status}`);
+        const allowBlocked = await allowlistedHttp(
+          new Request("http://127.0.0.1:8787/mcp", {
+            method: "POST",
+            headers: { "content-type": "application/json", origin: "http://127.0.0.1:8787" },
+            body: validPingBody,
+          }),
+        );
+        check(allowBlocked.status === 403, `§5h P1-16 non-allowlisted Origin must return 403 when allowedOrigins set, got ${allowBlocked.status}`);
+
+        // P1-16b: Exact media type check (reject `text/plain; x=application/json`, allow `application/json; charset=utf-8`!)
+        const spoofedCtResp = await defaultHttp(
+          new Request("http://127.0.0.1:8787/mcp", {
+            method: "POST",
+            headers: { "content-type": "text/plain; x=application/json" },
+            body: validPingBody,
+          }),
+        );
+        check(spoofedCtResp.status === 415, `§5h P1-16 spoofed Content-Type 'text/plain; x=application/json' must return 415, got ${spoofedCtResp.status}`);
+
+        const charsetCtResp = await defaultHttp(
+          new Request("http://127.0.0.1:8787/mcp", {
+            method: "POST",
+            headers: { "content-type": "application/json; charset=utf-8" },
+            body: validPingBody,
+          }),
+        );
+        check(charsetCtResp.status === 200, `§5h P1-16 'application/json; charset=utf-8' must return 200, got ${charsetCtResp.status}`);
+
+        // P1-16c: Streaming maxBodyBytes MUST abort mid-stream (NEVER buffering full 200 MB payload!)
+        let chunksPulled = 0;
+        let streamCancelled = false;
+        const hugeStream = new ReadableStream<Uint8Array>({
+          pull(controller) {
+            chunksPulled++;
+            if (chunksPulled > 1000) {
+              controller.close();
+              return;
+            }
+            controller.enqueue(new Uint8Array(1024).fill(97)); // 1 KiB per chunk (up to 1 MiB total)
+          },
+          cancel() {
+            streamCancelled = true;
+          },
+        });
+        const streamReq = new Request("http://127.0.0.1:8787/mcp", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: hugeStream,
+          // Node fetch requires duplex: "half" for ReadableStream Request bodies
+          ...({ duplex: "half" } as Record<string, unknown>),
+        });
+        const stream413 = await defaultHttp(streamReq);
+        check(stream413.status === 413, `§5h P1-16 oversized streamed body must return 413, got ${stream413.status}`);
+        check(
+          chunksPulled <= 6 && streamCancelled,
+          `§5h P1-16 streamed body must abort mid-stream at 4 KiB cap (chunksPulled=${chunksPulled}, cancelled=${streamCancelled})`,
+        );
+
+        // P1-16d: Cap `pendingApprovals` map size (`maxPendingApprovals = 3`, 4th pending returns 429 / TOO_MANY_PENDING_APPROVALS!)
+        for (let i = 1; i <= 3; i++) {
+          const r = await defaultHttp(
+            new Request("http://127.0.0.1:8787/mcp", {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({
+                jsonrpc: "2.0",
+                id: `pend-${i}`,
+                method: "tools/call",
+                params: { name: "mut_op", arguments: { n: i }, _meta: { proposal_id: `cap-p-${i}` } },
+              }),
+            }),
+          );
+          const j = (await r.json()) as { error?: { code?: number } };
+          check(
+            r.status === 200 && j.error?.code === JSONRPC_ERR.APPROVAL_REQUIRED,
+            `§5h P1-16 pending #${i} expected APPROVAL_REQUIRED, got status=${r.status} ${JSON.stringify(j)}`,
+          );
+        }
+        check(secServer.getState().pendingCount === 3, `§5h P1-16 pendingCount must be 3`);
+        const overflowResp = await defaultHttp(
+          new Request("http://127.0.0.1:8787/mcp", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              jsonrpc: "2.0",
+              id: "pend-4",
+              method: "tools/call",
+              params: { name: "mut_op", arguments: { n: 4 }, _meta: { proposal_id: "cap-p-4" } },
+            }),
+          }),
+        );
+        const overflowJson = (await overflowResp.json()) as { error?: { code?: number; data?: { kind?: string } } };
+        check(
+          overflowResp.status === 429 &&
+            overflowJson.error?.code === JSONRPC_ERR.TOO_MANY_PENDING_APPROVALS &&
+            overflowJson.error?.data?.kind === "TooManyPendingApprovals" &&
+            secServer.getState().pendingCount === 3,
+          `§5h P1-16 4th pending approval must return HTTP 429 / TOO_MANY_PENDING_APPROVALS: status=${overflowResp.status} ${JSON.stringify(overflowJson)}`,
+        );
+
+        // P1-17: Invalid UTF-8 in stdio header MUST NOT throw out of `push()`, routes to `onError`, parser recovers!
+        const stdioErrors: Array<Error & { code?: number; kind?: string }> = [];
+        const stdioMsgs: unknown[] = [];
+        const parser = createStdioFrameParser({
+          onMessage(msg) {
+            stdioMsgs.push(msg);
+          },
+          onError(err) {
+            stdioErrors.push(err as Error & { code?: number; kind?: string });
+          },
+        });
+        let pushThrew = false;
+        try {
+          // Invalid UTF-8 header bytes followed by \r\n\r\n
+          parser.push(new Uint8Array([0xff, 0xfe, 0x80, 13, 10, 13, 10]));
+        } catch {
+          pushThrew = true;
+        }
+        check(!pushThrew, `§5h P1-17 invalid UTF-8 stdio header MUST NOT throw out of push()`);
+        check(
+          stdioErrors.length === 1 &&
+            stdioErrors[0].code === JSONRPC_ERR.PARSE_ERROR &&
+            stdioErrors[0].kind === "InvalidUtf8Header",
+          `§5h P1-17 expected InvalidUtf8Header via onError, got ${JSON.stringify(stdioErrors)}`,
+        );
+        // Parser remains usable for subsequent valid frames!
+        parser.push(encodeContentLengthFrame({ jsonrpc: "2.0", id: "recover-1", method: "ping" }));
+        check(
+          stdioMsgs.length === 1 && (stdioMsgs[0] as { id?: string })?.id === "recover-1",
+          `§5h P1-17 stdio parser must recover cleanly after invalid UTF-8 header: ${JSON.stringify(stdioMsgs)}`,
+        );
+
+        // P1-18: Anthropic `tool_use` & Google `functionCall` structured parsing + real pricing & budget enforcement!
+        let anthropicFetchCount = 0;
+        const mockAnthropic = createHttpLanguageModel({
+          provider: "anthropic",
+          model: "claude-sonnet-4",
+          exposeApiKey: () => "ant-mock",
+          budgetCapCents: 2000,
+          fetchImpl: async () => {
+            anthropicFetchCount++;
+            return new Response(
+              JSON.stringify({
+                id: "msg_01",
+                type: "message",
+                role: "assistant",
+                content: [
+                  { type: "text", text: "Calling transfer_funds now." },
+                  {
+                    type: "tool_use",
+                    id: "toolu_01",
+                    name: "transfer_funds",
+                    input: { account_id: "acct-77", amount_cents: 500 },
+                  },
+                ],
+                usage: { input_tokens: 1_000_000, output_tokens: 500_000 }, // 300 + 750 = 1050 cents!
+              }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          },
+        });
+        const antToolRes = await mockAnthropic.toolCall(samplePrompt);
+        check(anthropicFetchCount === 1, `§5h P1-18 Anthropic toolCall must make exactly 1 HTTP call, made ${anthropicFetchCount}`);
+        check(
+          antToolRes.ok === true &&
+            antToolRes.value.tag === "ProposedTool" &&
+            antToolRes.value.value.proposal_id === "toolu_01" &&
+            antToolRes.value.value.tool_name === "transfer_funds" &&
+            antToolRes.value.value.args.account_id === "acct-77" &&
+            antToolRes.value.value.arg_hash === computeArgHashSync("transfer_funds", { account_id: "acct-77", amount_cents: 500 }) &&
+            antToolRes.value.value.estimated_cost_cents === 1050 &&
+            antToolRes.value.tool_calls?.length === 1 &&
+            mockAnthropic.getBudgetState().spentCents === 1050,
+          `§5h P1-18 Anthropic tool_use parsing / pricing mismatch: ${JSON.stringify(antToolRes)}`,
+        );
+        // Second call (another 1050 cents > remaining 950 cents of 2000 cap) MUST fail closed with BudgetExceeded!
+        const antOverBudget = await mockAnthropic.toolCall(samplePrompt);
+        check(
+          antOverBudget.ok === false && antOverBudget.error.tag === "BudgetExceeded",
+          `§5h P1-18 Anthropic budget cap must fail closed with BudgetExceeded: ${JSON.stringify(antOverBudget)}`,
+        );
+
+        let googleFetchCount = 0;
+        const mockGoogle = createHttpLanguageModel({
+          provider: "google",
+          model: "gemini-2.5-pro",
+          exposeApiKey: () => "goo-mock",
+          fetchImpl: async () => {
+            googleFetchCount++;
+            return new Response(
+              JSON.stringify({
+                candidates: [
+                  {
+                    content: {
+                      role: "model",
+                      parts: [
+                        {
+                          functionCall: {
+                            name: "lookup_invoice",
+                            args: { invoice_id: "INV-2026" },
+                          },
+                        },
+                      ],
+                    },
+                  },
+                ],
+                usageMetadata: { promptTokenCount: 1_000_000, candidatesTokenCount: 200_000 }, // 125 + 200 = 325 cents!
+              }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          },
+        });
+        const gooToolRes = await mockGoogle.toolCall(samplePrompt);
+        check(googleFetchCount === 1, `§5h P1-18 Google toolCall must make exactly 1 HTTP call, made ${googleFetchCount}`);
+        check(
+          gooToolRes.ok === true &&
+            gooToolRes.value.tag === "ProposedTool" &&
+            gooToolRes.value.value.tool_name === "lookup_invoice" &&
+            gooToolRes.value.value.args.invoice_id === "INV-2026" &&
+            gooToolRes.value.value.arg_hash === computeArgHashSync("lookup_invoice", { invoice_id: "INV-2026" }) &&
+            gooToolRes.value.value.estimated_cost_cents === 325 &&
+            gooToolRes.value.tool_calls?.length === 1,
+          `§5h P1-18 Google functionCall parsing / pricing mismatch: ${JSON.stringify(gooToolRes)}`,
+        );
+
+        // Unknown model pricing MUST fail closed (`UnknownModelPricing`), NEVER silently returning cost_cents = 0!
+        let unpricedFetchCount = 0;
+        const unpricedModel = createHttpLanguageModel({
+          provider: "openai",
+          model: "unknown-frontier-model-99",
+          exposeApiKey: () => "sk-mock",
+          fetchImpl: async () => {
+            unpricedFetchCount++;
+            return new Response(
+              JSON.stringify({ choices: [{ message: { content: "hi" } }], usage: { prompt_tokens: 100, completion_tokens: 100 } }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          },
+        });
+        const unpricedRes = await unpricedModel.complete(samplePrompt);
+        check(
+          unpricedRes.ok === false && unpricedRes.error.tag === "UnknownModelPricing" && unpricedFetchCount === 0,
+          `§5h P1-18 unknown model pricing must fail closed before fetch: ${JSON.stringify(unpricedRes)} fetches=${unpricedFetchCount}`,
+        );
+
+        // Explicit custom pricing table works for custom models & computes exact ceiling cents!
+        const customCost = computeTokenCostCents("custom-llm-v1", 500_000, 100_000, {
+          pricing: { "custom-llm-v1": { inputCentsPerMillion: 200, outputCentsPerMillion: 500 } },
+        });
+        check(customCost.ok === true && customCost.costCents === 150, `§5h P1-18 custom pricing calculation failed: ${JSON.stringify(customCost)}`);
+        check(DEFAULT_MODEL_PRICING["claude-sonnet-4"].inputCentsPerMillion > 0, `§5h P1-18 DEFAULT_MODEL_PRICING check`);
+
+        const parsedMulti = parseProviderResponse(
+          "anthropic",
+          {
+            content: [
+              { type: "tool_use", id: "t1", name: "a", input: { x: 1 } },
+              { type: "tool_use", id: "t2", name: "b", input: { y: 2 } },
+            ],
+            usage: { input_tokens: 1000, output_tokens: 500 },
+          },
+          { model: "claude-sonnet-4" },
+        );
+        check(
+          parsedMulti.ok === true && parsedMulti.kind === "ToolCalls" && parsedMulti.calls.length === 2 && parsedMulti.usage.cost_cents >= 1,
+          `§5h P1-18 multi-tool parseProviderResponse failed: ${JSON.stringify(parsedMulti)}`,
+        );
+
+        console.log(`  [§5h] Opus 5.6 High regression suite (P1-14, P1-15, P1-16, P1-17, P1-18, ${ENGINE}): OK`);
+      }
     }
 
     // =========================================================================

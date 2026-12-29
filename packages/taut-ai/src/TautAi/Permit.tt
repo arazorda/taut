@@ -1,14 +1,20 @@
 -- Taut Tier-2 Package (`taut-ai`) — L3 Opaque Permits & Lethal-Trifecta Policy Evaluator
 -- Pure `level L3`, `realm shared`, `uses {}` — 100% bare Z3 `Proved` (`0` `ProvedModulo`):
 --   1. `ProposalSeal` & `PermitSeal`: monomorphic `opaque type`s WITHOUT `@derive(Schema)` ->
---      ZERO wire decoder (`SchemaForbiddenType` on `Proposed(T).schema` and `Authorized(T).schema`).
---   2. `Proposed(a)`: untrusted model-output wrapper carrying an opaque `ProposalSeal`.
---   3. `Authorized(a)`: policy-gated permit carrying an opaque `PermitSeal` bound to
---      `(principal_id, tenant_id, arg_hash)` — ONLY minted by `authorize(...)` after verifying:
+--      ZERO wire decoder (`SchemaForbiddenType` on `Proposed.schema` and `Authorized.schema`).
+--   2. `Proposed`: truly `pub opaque type` untrusted model-output wrapper carrying an opaque
+--      `ProposalSeal` (external modules CANNOT construct `Proposed { ... }` or swap fields!).
+--   3. `Authorized`: truly `pub opaque type` policy-gated permit carrying an opaque `PermitSeal`
+--      bound to `(principal_id, tenant_id, arg_hash)` — ONLY minted by `authorize(...)` after
+--      verifying:
 --        - non-empty principal & tenant,
 --        - exact tenant match (`ctx.tenant_id == ctx.resource_tenant_id`),
 --        - destination allowlist,
 --        - lethal-trifecta rule: `has_private_data && has_untrusted_input => external_egress_denied`!
+--      External modules CANNOT construct `Authorized { ... }` or read/swap `.value` or `.seal`!
+--   4. `ProposedAction` & `AuthorizedAction`: truly `pub opaque type` action envelopes with zero
+--      wire decoder; `authorize_action(...)` consumes a sealed `ProposedAction` and verifies exact
+--      `(tool_name, args_json, arg_hash)` binding before minting `AuthorizedAction`!
 module TautAi.Permit
 level L3
 realm shared
@@ -26,6 +32,7 @@ pub error PolicyDenial =
   | TenantMismatch
   | DestinationNotAllowlisted
   | LethalTrifectaBlocked
+  | ArgHashMismatch
 
 pub type PolicyVerdict =
   | Allowed
@@ -60,17 +67,32 @@ pub opaque type ProposalSeal = ProposalMeta
 
 pub opaque type PermitSeal = PermitMeta
 
--- Generic untrusted model-output envelope (contains opaque `ProposalSeal` -> zero wire decoder!).
-pub struct Proposed(a) {
-  value: a,
+-- Private inner envelopes: NOT exported, so external modules CANNOT construct or swap fields!
+struct ProposedInner {
+  value: Text,
   seal: ProposalSeal,
 }
 
--- Generic policy-gated permit envelope (contains opaque `PermitSeal` -> zero wire decoder!).
-pub struct Authorized(a) {
-  value: a,
+struct AuthorizedInner {
+  value: Text,
   seal: PermitSeal,
 }
+
+-- Truly opaque untrusted model-output envelope (NO public constructor, NO field access, ZERO wire decoder!).
+pub opaque type Proposed = ProposedInner
+
+-- Truly opaque policy-gated permit envelope (NO public constructor, NO field access, ZERO wire decoder!).
+pub opaque type Authorized = AuthorizedInner
+
+-- Fully sealed monomorphic action proposal (zero wire decoder; payload + seal bound together).
+struct ProposedActionInner {
+  tool_name: Text,
+  args_json: Text,
+  seal: ProposalSeal,
+}
+  invariant !Text.is_empty(self.tool_name)
+
+pub opaque type ProposedAction = ProposedActionInner
 
 -- Fully sealed monomorphic action permit (zero wire decoder; payload + metadata sealed together).
 struct AuthorizedActionInner {
@@ -91,6 +113,46 @@ pub spec fn permit_seal_meta_raw(
   s: PermitSeal,
 ) -> PermitMeta
 = s
+
+pub spec fn proposed_inner_raw(
+  p: Proposed,
+) -> ProposedInner
+= p
+
+pub spec fn authorized_inner_raw(
+  permit: Authorized,
+) -> AuthorizedInner
+= permit
+
+pub spec fn proposed_meta_raw(
+  p: Proposed,
+) -> ProposalMeta
+= proposal_seal_meta_raw(s: proposed_inner_raw(p: p).seal)
+
+pub spec fn proposed_value_raw(
+  p: Proposed,
+) -> Text
+= proposed_inner_raw(p: p).value
+
+pub spec fn authorized_meta_raw(
+  permit: Authorized,
+) -> PermitMeta
+= permit_seal_meta_raw(s: authorized_inner_raw(permit: permit).seal)
+
+pub spec fn authorized_value_raw(
+  permit: Authorized,
+) -> Text
+= authorized_inner_raw(permit: permit).value
+
+pub spec fn proposed_action_inner_raw(
+  p: ProposedAction,
+) -> ProposedActionInner
+= p
+
+pub spec fn action_inner_raw(
+  a: AuthorizedAction,
+) -> AuthorizedActionInner
+= a
 
 @complete
 fn unwrap_proposal_seal(
@@ -114,10 +176,38 @@ fn unwrap_permit_seal(
   }
 = s
 
-pub spec fn action_inner_raw(
-  a: AuthorizedAction,
-) -> AuthorizedActionInner
-= a
+@complete
+fn unwrap_proposed(
+  p: Proposed,
+) -> ProposedInner
+  uses {}
+  ensures match outcome {
+    Ok(inner) => inner == proposed_inner_raw(p: p),
+    Fail(_) => false,
+  }
+= p
+
+@complete
+fn unwrap_authorized(
+  permit: Authorized,
+) -> AuthorizedInner
+  uses {}
+  ensures match outcome {
+    Ok(inner) => inner == authorized_inner_raw(permit: permit),
+    Fail(_) => false,
+  }
+= permit
+
+@complete
+fn unwrap_proposed_action(
+  p: ProposedAction,
+) -> ProposedActionInner
+  uses {}
+  ensures match outcome {
+    Ok(inner) => inner == proposed_action_inner_raw(p: p),
+    Fail(_) => false,
+  }
+= p
 
 @complete
 fn unwrap_action(
@@ -251,55 +341,75 @@ pub export fn evaluate_proposal_policy(
   evaluate_policy(ctx: effective_ctx)
 }
 
--- Wraps an untrusted model output inside a `Proposed(a)` envelope with an opaque `ProposalSeal`.
+-- Wraps an untrusted model output inside a truly opaque `Proposed` envelope with an opaque `ProposalSeal`.
 pub export fn propose(
-  value: a,
+  value: Text,
   source_model: Text,
   arg_hash: Text,
   has_untrusted_input: Bool,
-) -> Proposed(a)
+) -> Proposed
   uses {}
   requires !Text.is_empty(source_model) && !Text.is_empty(arg_hash)
   ensures match outcome {
-    Ok(p) => proposal_seal_meta_raw(s: p.seal) == ProposalMeta { source_model: source_model, arg_hash: arg_hash, has_untrusted_input: has_untrusted_input },
+    Ok(p) => proposed_value_raw(p: p) == value && proposed_meta_raw(p: p) == ProposalMeta { source_model: source_model, arg_hash: arg_hash, has_untrusted_input: has_untrusted_input },
     Fail(_) => false,
   }
 = {
   let seal: ProposalSeal = ProposalMeta { source_model: source_model, arg_hash: arg_hash, has_untrusted_input: has_untrusted_input }
-  Proposed { value: value, seal: seal }
+  ProposedInner { value: value, seal: seal }
+}
+
+-- Wraps a tool action (`tool_name`, `args_json`, `arg_hash`) inside a truly opaque `ProposedAction`.
+pub export fn propose_action(
+  tool_name: Text,
+  args_json: Text,
+  source_model: Text,
+  arg_hash: Text,
+  has_untrusted_input: Bool,
+) -> ProposedAction
+  uses {}
+  requires !Text.is_empty(tool_name) && !Text.is_empty(source_model) && !Text.is_empty(arg_hash)
+  ensures match outcome {
+    Ok(p) => proposed_action_inner_raw(p: p).tool_name == tool_name && proposed_action_inner_raw(p: p).args_json == args_json && proposal_seal_meta_raw(s: proposed_action_inner_raw(p: p).seal) == ProposalMeta { source_model: source_model, arg_hash: arg_hash, has_untrusted_input: has_untrusted_input },
+    Fail(_) => false,
+  }
+= {
+  let seal: ProposalSeal = ProposalMeta { source_model: source_model, arg_hash: arg_hash, has_untrusted_input: has_untrusted_input }
+  ProposedActionInner { tool_name: tool_name, args_json: args_json, seal: seal }
 }
 
 @complete
 pub export fn proposed_meta(
-  proposed: Proposed(a),
+  proposed: Proposed,
 ) -> ProposalMeta
   uses {}
   ensures match outcome {
-    Ok(m) => m == proposal_seal_meta_raw(s: proposed.seal),
+    Ok(m) => m == proposed_meta_raw(p: proposed),
     Fail(_) => false,
   }
-= unwrap_proposal_seal(s: proposed.seal)
+= unwrap_proposal_seal(s: unwrap_proposed(p: proposed).seal)
 
--- Audited permit minter: the ONLY constructor for `Authorized(a)`'s opaque `PermitSeal`.
+-- Audited permit minter: the ONLY constructor for truly opaque `Authorized`.
 -- Propagates `proposed`'s untrusted taint into `evaluate_proposal_policy` and Z3-proves:
 --   1. Principal and tenant are non-empty and match (`tenant_id == resource_tenant_id`).
 --   2. Lethal trifecta (`has_private_data && effective_untrusted && external_egress`) ALWAYS fails
 --      with `PolicyDenial.LethalTrifectaBlocked`!
 --   3. External destinations must be explicitly allowlisted.
+--   4. The sealed value inside `Authorized` is provably IDENTICAL to the proposed value!
 pub export fn authorize(
-  proposed: Proposed(a),
+  proposed: Proposed,
   ctx: PolicyContext,
-) -> Authorized(a)
+) -> Authorized
   fails PolicyDenial
   uses {}
   ensures match outcome {
     Ok(auth) => {
-      let pm = proposal_seal_meta_raw(s: proposed.seal)
+      let pm = proposed_meta_raw(p: proposed)
       let effective_untrusted = ctx.has_untrusted_input || pm.has_untrusted_input
-      !Text.is_empty(ctx.principal_id) && !Text.is_empty(ctx.tenant_id) && !Text.is_empty(ctx.resource_tenant_id) && ctx.tenant_id == ctx.resource_tenant_id && !is_lethal_trifecta(has_private_data: ctx.has_private_data, has_untrusted_input: effective_untrusted, dest: ctx.destination) && is_destination_allowed(dest: ctx.destination, allowlisted: ctx.destination_allowlisted) && permit_seal_meta_raw(s: auth.seal) == PermitMeta { principal_id: ctx.principal_id, tenant_id: ctx.tenant_id, arg_hash: pm.arg_hash }
+      !Text.is_empty(ctx.principal_id) && !Text.is_empty(ctx.tenant_id) && !Text.is_empty(ctx.resource_tenant_id) && ctx.tenant_id == ctx.resource_tenant_id && !is_lethal_trifecta(has_private_data: ctx.has_private_data, has_untrusted_input: effective_untrusted, dest: ctx.destination) && is_destination_allowed(dest: ctx.destination, allowlisted: ctx.destination_allowlisted) && authorized_value_raw(permit: auth) == proposed_value_raw(p: proposed) && authorized_meta_raw(permit: auth) == PermitMeta { principal_id: ctx.principal_id, tenant_id: ctx.tenant_id, arg_hash: pm.arg_hash }
     },
     Fail(d) => {
-      let pm = proposal_seal_meta_raw(s: proposed.seal)
+      let pm = proposed_meta_raw(p: proposed)
       let effective_untrusted = ctx.has_untrusted_input || pm.has_untrusted_input
       match d {
         PolicyDenial.EmptyPrincipal => Text.is_empty(ctx.principal_id),
@@ -307,40 +417,48 @@ pub export fn authorize(
         PolicyDenial.TenantMismatch => !Text.is_empty(ctx.principal_id) && !Text.is_empty(ctx.tenant_id) && !Text.is_empty(ctx.resource_tenant_id) && ctx.tenant_id != ctx.resource_tenant_id,
         PolicyDenial.LethalTrifectaBlocked => !Text.is_empty(ctx.principal_id) && !Text.is_empty(ctx.tenant_id) && ctx.tenant_id == ctx.resource_tenant_id && is_lethal_trifecta(has_private_data: ctx.has_private_data, has_untrusted_input: effective_untrusted, dest: ctx.destination),
         PolicyDenial.DestinationNotAllowlisted => !Text.is_empty(ctx.principal_id) && !Text.is_empty(ctx.tenant_id) && ctx.tenant_id == ctx.resource_tenant_id && !is_lethal_trifecta(has_private_data: ctx.has_private_data, has_untrusted_input: effective_untrusted, dest: ctx.destination) && !is_destination_allowed(dest: ctx.destination, allowlisted: ctx.destination_allowlisted),
+        PolicyDenial.ArgHashMismatch => false,
       }
     },
   }
 = {
-  let meta = unwrap_proposal_seal(s: proposed.seal)
+  let inner = unwrap_proposed(p: proposed)
+  let meta = unwrap_proposal_seal(s: inner.seal)
   match evaluate_proposal_policy(meta: meta, ctx: ctx) {
     PolicyVerdict.Denied(denial) => fail denial,
     PolicyVerdict.Allowed => {
       let seal: PermitSeal = PermitMeta { principal_id: ctx.principal_id, tenant_id: ctx.tenant_id, arg_hash: meta.arg_hash }
-      Authorized { value: proposed.value, seal: seal }
+      AuthorizedInner { value: inner.value, seal: seal }
     },
   }
 }
 
--- Audited sealed action minter for tool calls (`tool_name`, `args_json`, `arg_hash`).
+-- Audited sealed action minter consuming an unforgeable `ProposedAction`.
+-- Verifies exact `(tool_name, args_json, arg_hash)` binding against the wrapped proposal
+-- before minting `AuthorizedAction`, failing closed with `PolicyDenial.ArgHashMismatch` on any mismatch!
 pub export fn authorize_action(
-  tool_name: Text,
-  args_json: Text,
-  source_model: Text,
-  arg_hash: Text,
-  proposal_untrusted: Bool,
+  proposed: ProposedAction,
+  expected_tool_name: Text,
+  expected_args_json: Text,
+  expected_arg_hash: Text,
   ctx: PolicyContext,
 ) -> AuthorizedAction
   fails PolicyDenial
   uses {}
-  requires !Text.is_empty(tool_name) && !Text.is_empty(source_model) && !Text.is_empty(arg_hash)
+  requires !Text.is_empty(expected_tool_name) && !Text.is_empty(expected_arg_hash)
   ensures match outcome {
-    Ok(_) => {
-      let effective_untrusted = ctx.has_untrusted_input || proposal_untrusted
-      !Text.is_empty(ctx.principal_id) && !Text.is_empty(ctx.tenant_id) && ctx.tenant_id == ctx.resource_tenant_id && !is_lethal_trifecta(has_private_data: ctx.has_private_data, has_untrusted_input: effective_untrusted, dest: ctx.destination) && is_destination_allowed(dest: ctx.destination, allowlisted: ctx.destination_allowlisted)
+    Ok(act) => {
+      let inner = proposed_action_inner_raw(p: proposed)
+      let pm = proposal_seal_meta_raw(s: inner.seal)
+      let effective_untrusted = ctx.has_untrusted_input || pm.has_untrusted_input
+      inner.tool_name == expected_tool_name && inner.args_json == expected_args_json && pm.arg_hash == expected_arg_hash && action_inner_raw(a: act).tool_name == inner.tool_name && action_inner_raw(a: act).args_json == inner.args_json && action_inner_raw(a: act).meta == PermitMeta { principal_id: ctx.principal_id, tenant_id: ctx.tenant_id, arg_hash: pm.arg_hash } && !Text.is_empty(ctx.principal_id) && !Text.is_empty(ctx.tenant_id) && ctx.tenant_id == ctx.resource_tenant_id && !is_lethal_trifecta(has_private_data: ctx.has_private_data, has_untrusted_input: effective_untrusted, dest: ctx.destination) && is_destination_allowed(dest: ctx.destination, allowlisted: ctx.destination_allowlisted)
     },
     Fail(d) => {
-      let effective_untrusted = ctx.has_untrusted_input || proposal_untrusted
+      let inner = proposed_action_inner_raw(p: proposed)
+      let pm = proposal_seal_meta_raw(s: inner.seal)
+      let effective_untrusted = ctx.has_untrusted_input || pm.has_untrusted_input
       match d {
+        PolicyDenial.ArgHashMismatch => inner.tool_name != expected_tool_name || inner.args_json != expected_args_json || pm.arg_hash != expected_arg_hash,
         PolicyDenial.EmptyPrincipal => Text.is_empty(ctx.principal_id),
         PolicyDenial.EmptyTenant => !Text.is_empty(ctx.principal_id) && (Text.is_empty(ctx.tenant_id) || Text.is_empty(ctx.resource_tenant_id)),
         PolicyDenial.TenantMismatch => !Text.is_empty(ctx.principal_id) && !Text.is_empty(ctx.tenant_id) && !Text.is_empty(ctx.resource_tenant_id) && ctx.tenant_id != ctx.resource_tenant_id,
@@ -350,30 +468,58 @@ pub export fn authorize_action(
     },
   }
 = {
-  let meta = ProposalMeta { source_model: source_model, arg_hash: arg_hash, has_untrusted_input: proposal_untrusted }
-  match evaluate_proposal_policy(meta: meta, ctx: ctx) {
-    PolicyVerdict.Denied(denial) => fail denial,
-    PolicyVerdict.Allowed => AuthorizedActionInner { tool_name: tool_name, args_json: args_json, meta: PermitMeta { principal_id: ctx.principal_id, tenant_id: ctx.tenant_id, arg_hash: arg_hash } },
+  let inner = unwrap_proposed_action(p: proposed)
+  let meta = unwrap_proposal_seal(s: inner.seal)
+  if inner.tool_name != expected_tool_name || inner.args_json != expected_args_json || meta.arg_hash != expected_arg_hash {
+    fail PolicyDenial.ArgHashMismatch
+  } else {
+    match evaluate_proposal_policy(meta: meta, ctx: ctx) {
+      PolicyVerdict.Denied(denial) => fail denial,
+      PolicyVerdict.Allowed => AuthorizedActionInner { tool_name: inner.tool_name, args_json: inner.args_json, meta: PermitMeta { principal_id: ctx.principal_id, tenant_id: ctx.tenant_id, arg_hash: meta.arg_hash } },
+    }
   }
 }
 
--- Unwraps the value from a policy-verified `Authorized(a)` permit.
-pub export fn extract_authorized(
-  permit: Authorized(a),
-) -> a
+-- Verifies that a sealed `AuthorizedAction` matches exact `(tool_name, args_json, arg_hash)` before execution.
+@complete
+pub export fn verify_action_binding(
+  action: AuthorizedAction,
+  tool_name: Text,
+  args_json: Text,
+  arg_hash: Text,
+) -> Bool
   uses {}
-= permit.value
+  ensures match outcome {
+    Ok(b) => b == (action_inner_raw(a: action).tool_name == tool_name && action_inner_raw(a: action).args_json == args_json && action_inner_raw(a: action).meta.arg_hash == arg_hash),
+    Fail(_) => false,
+  }
+= {
+  let inner = unwrap_action(a: action)
+  inner.tool_name == tool_name && inner.args_json == args_json && inner.meta.arg_hash == arg_hash
+}
+
+-- Unwraps the value from a policy-verified truly opaque `Authorized` permit.
+@complete
+pub export fn extract_authorized(
+  permit: Authorized,
+) -> Text
+  uses {}
+  ensures match outcome {
+    Ok(v) => v == authorized_value_raw(permit: permit),
+    Fail(_) => false,
+  }
+= unwrap_authorized(permit: permit).value
 
 @complete
 pub export fn authorized_meta(
-  permit: Authorized(a),
+  permit: Authorized,
 ) -> PermitMeta
   uses {}
   ensures match outcome {
-    Ok(m) => m == permit_seal_meta_raw(s: permit.seal),
+    Ok(m) => m == authorized_meta_raw(permit: permit),
     Fail(_) => false,
   }
-= unwrap_permit_seal(s: permit.seal)
+= unwrap_permit_seal(s: unwrap_authorized(permit: permit).seal)
 
 @complete
 pub export fn action_tool_name(
