@@ -1,0 +1,1022 @@
+namespace taut_core
+
+// P0d — Native Offline Capability Catalog Loader & Integrity Verifier.
+//
+// Reads `<share_taut>/catalog/` with strict fail-closed integrity verification:
+//   - `manifest.json`: format_version=1, compiler_version, std_sha256, catalog_sha256, files[]
+//   - `catalog_sha256` = sha256("taut-catalog-v1\n" + sorted "<path>\t<bytes>\t<sha256>\n" lines)
+//   - Eagerly loads & verifies only `index.tsv`, `aliases.tsv`, `topics.tsv`.
+//   - Lazily reads & SHA-256 verifies `topics/<id>.md` and `recipes/<id>.md` on demand.
+//   - Never affects `tautc check` or `tautc build`.
+
+/// Empty string means dev/unpinned until Wave 2 pins the generated digest.
+/// When non-empty, `load_catalog` fails closed with `CatalogIntegrityError` pointing to `tautc doctor`.
+pub const PINNED_CATALOG_SHA256: str = ""
+pub const CATALOG_MANIFEST_FORMAT_VERSION: u64 = 1u64
+pub const CATALOG_MAX_FILE_BYTES: u64 = 4_194_304u64
+
+pub struct CatalogError {
+    pub code: str,
+    pub path: str,
+    pub message: str,
+    pub searched_paths: Vec<str>,
+}
+
+pub fn CatalogError.unavailable(
+    path: view str,
+    message: view str,
+    searched_paths: view Vec<str>,
+) -> CatalogError {
+    let sp: Vec<str> = Vec.with_capacity(searched_paths.len())
+    let i: u64 = 0u64
+    while i < searched_paths.len() {
+        sp.push(searched_paths[i].clone())
+        i = i + 1u64
+    }
+    CatalogError {
+        code: "CatalogUnavailable",
+        path: path.to_owned(),
+        message: message.to_owned(),
+        searched_paths: sp,
+    }
+}
+
+pub fn CatalogError.integrity(
+    path: view str,
+    message: view str,
+) -> CatalogError {
+    CatalogError {
+        code: "CatalogIntegrityError",
+        path: path.to_owned(),
+        message: message.to_owned(),
+        searched_paths: Vec.new(),
+    }
+}
+
+pub struct CatalogFileMeta {
+    pub rel_path: str,
+    pub bytes: u64,
+    pub sha256: str,
+}
+
+pub struct CatalogEntry {
+    pub id: str,
+    pub kind: str,
+    pub status: str,
+    pub realm: str,
+    pub summary: str,
+    pub import_or_cmd: str,
+    pub signature: str,
+    pub keywords: str,
+    pub related: str,
+    pub file_or_example: str,
+}
+
+pub struct CatalogAlias {
+    pub alias: str,
+    pub targets: Vec<str>,
+    pub note: str,
+}
+
+pub struct CatalogTopic {
+    pub id: str,
+    pub max_bytes: u64,
+    pub title: str,
+    pub summary: str,
+}
+
+pub struct CatalogSnapshot {
+    pub catalog_dir: str,
+    pub format_version: u64,
+    pub compiler_version: str,
+    pub std_sha256: str,
+    pub catalog_sha256: str,
+    pub manifest_sha256: str,
+    pub pinned: bool,
+    pub files: Vec<CatalogFileMeta>,
+    pub file_index: Map<str, u64>,
+    pub entries: Vec<CatalogEntry>,
+    pub aliases: Vec<CatalogAlias>,
+    pub topics: Vec<CatalogTopic>,
+    pub entry_by_id: Map<str, u64>,
+    pub topic_by_id: Map<str, u64>,
+}
+
+pub struct CatalogLoadOptions {
+    pub catalog_dir: str,
+    pub searched_paths: Vec<str>,
+    /// Optional pin override; empty string falls back to `PINNED_CATALOG_SHA256`.
+    pub expected_sha256: str,
+}
+
+pub fn CatalogLoadOptions.default(catalog_dir: view str) -> CatalogLoadOptions {
+    CatalogLoadOptions {
+        catalog_dir: catalog_dir.to_owned(),
+        searched_paths: Vec.new(),
+        expected_sha256: "",
+    }
+}
+
+pub enum CatalogLoadResult {
+    Ok(CatalogSnapshot),
+    Err(CatalogError),
+}
+
+pub enum CatalogTextResult {
+    Ok(str),
+    Err(CatalogError),
+}
+
+/// Validates that `p` is a strict canonical relative catalog path:
+/// - non-empty, no leading/trailing `/`, no `\`, no NUL, no empty segments, no `.` or `..`
+/// - either top-level `index.tsv` / `aliases.tsv` / `topics.tsv`
+/// - or 2-segment `topics/<id>.md` / `recipes/<id>.md`.
+pub fn is_valid_catalog_rel_path(p: view str) -> bool {
+    let b: [u8] = p
+    let n: u64 = b.len()
+    if n == 0u64 { return false }
+    if b[0u64] == 47u8 || b[0u64] == 92u8 || b[n - 1u64] == 47u8 {
+        return false
+    }
+    let seg_start: u64 = 0u64
+    let seg_count: u64 = 0u64
+    let first_seg: view str = ""
+    let i: u64 = 0u64
+    while i <= n {
+        if i < n && (b[i] == 92u8 || b[i] == 0u8) {
+            return false
+        }
+        if i == n || b[i] == 47u8 {
+            let seg_len: u64 = i - seg_start
+            if seg_len == 0u64 { return false }
+            let seg: view str = p[seg_start..i]
+            if seg == "." || seg == ".." { return false }
+            if seg_count == 0u64 {
+                first_seg = seg
+            }
+            seg_count = seg_count + 1u64
+            seg_start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    if seg_count == 1u64 {
+        return p == "index.tsv" || p == "aliases.tsv" || p == "topics.tsv"
+    }
+    if seg_count == 2u64 {
+        if first_seg == "topics" || first_seg == "recipes" {
+            return p.ends_with(".md")
+        }
+    }
+    false
+}
+
+/// Computes the canonical catalog SHA-256 digest matching `docs/build_catalog.ts`:
+/// `sha256("taut-catalog-v1\n" + files.map(f => "${f.rel_path}\t${f.bytes}\t${f.sha256}\n").join(""))`.
+@inline(never)
+pub fn compute_catalog_sha256(files: view Vec<CatalogFileMeta>) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("taut-catalog-v1\n")
+    let i: u64 = 0u64
+    while i < files.len() {
+        let f: view CatalogFileMeta = files[i]
+        buf.push_str(f.rel_path)
+        buf.push_byte(9u8)
+        buf.push_u64(f.bytes)
+        buf.push_byte(9u8)
+        buf.push_str(f.sha256)
+        buf.push_byte(10u8)
+        i = i + 1u64
+    }
+    sha256_bytes_hex(buf.view_of())
+}
+
+/// Opens a regular file with `O_NOFOLLOW`, checks `stat_fd` is regular and within `max_bytes`,
+/// and reads all bytes ONCE into memory.
+@inline(never)
+fn read_catalog_file_nofollow_bounded(
+    abs_path: view str,
+    max_bytes: u64,
+) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let fd_opt: Option<std.os.Fd> = try {
+        Option.Some(std.sys.Fs.open(abs_path.to_owned(), std.sys.OpenHow.ReadNonBlockNoFollow)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    let fd: std.os.Fd = match fd_opt {
+        Option.Some(f) => f,
+        Option.None => return Option.None,
+    }
+    let st_ok: bool = try {
+        let st: std.sys.Stat = std.sys.Fs.stat_fd(fd)?
+        st.kind == std.sys.FileKind.File && st.len <= max_bytes
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !st_ok {
+        let _ = try { std.sys.Fs.close(move fd)? } catch { std.sys.IoError { .. } => {} }
+        return Option.None
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let read_ok: bool = true
+    loop {
+        let n_opt: Option<u64> = try {
+            Option.Some(std.sys.Fs.read_some(fd, mut buf)?)
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+        }
+        match n_opt {
+            Option.Some(n) => {
+                if n == 0u64 { break }
+                if buf.len() > max_bytes {
+                    read_ok = false
+                    break
+                }
+            },
+            Option.None => {
+                read_ok = false
+                break
+            },
+        }
+    }
+    let _ = try { std.sys.Fs.close(move fd)? } catch { std.sys.IoError { .. } => {} }
+    if !read_ok {
+        return Option.None
+    }
+    let slice: [u8] = buf.view_of()
+    let out: Vec<u8> = Vec.with_capacity(slice.len())
+    let i: u64 = 0u64
+    while i < slice.len() {
+        out.push(slice[i])
+        i = i + 1u64
+    }
+    Option.Some(out)
+}
+
+@inline(never)
+fn check_catalog_no_symlink_parents(root: view str, rel_path: view str) -> Option<CatalogError> needs { std.sys.Fs } {
+    let b: [u8] = rel_path
+    let n: u64 = b.len()
+    let i: u64 = 0u64
+    while i < n {
+        if b[i] == 47u8 {
+            let prefix: view str = rel_path[0u64..i]
+            let dir_abs: str = "${root}/${prefix}"
+            let st_opt: Option<std.sys.Stat> = try {
+                Option.Some(std.sys.Fs.stat(dir_abs.clone())?)
+            } catch {
+                std.sys.IoError { .. } => Option.None,
+            }
+            match st_opt {
+                Option.Some(st) => {
+                    if st.kind == std.sys.FileKind.Symlink {
+                        return Option.Some(CatalogError.integrity(
+                            rel_path,
+                            "Symlink directory '${prefix}' is forbidden in catalog (run 'tautc doctor' to diagnose)",
+                        ))
+                    }
+                    if st.kind != std.sys.FileKind.Dir {
+                        return Option.Some(CatalogError.integrity(
+                            rel_path,
+                            "Expected directory at '${prefix}' in catalog (run 'tautc doctor' to diagnose)",
+                        ))
+                    }
+                },
+                Option.None => {
+                    return Option.Some(CatalogError.integrity(
+                        rel_path,
+                        "Missing directory '${prefix}' in catalog (run 'tautc doctor' to diagnose)",
+                    ))
+                },
+            }
+        }
+        i = i + 1u64
+    }
+    Option.None
+}
+
+@inline(never)
+fn verify_and_read_catalog_text_raw(
+    root: view str,
+    rel_path: view str,
+    files: view Vec<CatalogFileMeta>,
+    file_index: view Map<str, u64>,
+) -> CatalogTextResult needs { std.sys.Fs } {
+    if !is_valid_catalog_rel_path(rel_path) {
+        return CatalogTextResult.Err(CatalogError.integrity(
+            rel_path,
+            "Invalid catalog path '${rel_path}'",
+        ))
+    }
+    let idx: u64 = match file_index.get_view_str(rel_path) {
+        Option.Some(i) => i,
+        Option.None => {
+            return CatalogTextResult.Err(CatalogError.integrity(
+                rel_path,
+                "Catalog file '${rel_path}' is not listed in manifest.json (run 'tautc doctor' to diagnose)",
+            ))
+        },
+    }
+    let meta: view CatalogFileMeta = files[idx]
+    if meta.bytes > CATALOG_MAX_FILE_BYTES {
+        return CatalogTextResult.Err(CatalogError.integrity(
+            rel_path,
+            "Catalog file '${rel_path}' exceeds maximum allowed size (${meta.bytes} bytes)",
+        ))
+    }
+    match check_catalog_no_symlink_parents(root, rel_path) {
+        Option.Some(err) => return CatalogTextResult.Err(err),
+        Option.None => {},
+    }
+    let abs_path: str = "${root}/${rel_path}"
+    let bytes: Vec<u8> = match read_catalog_file_nofollow_bounded(abs_path, CATALOG_MAX_FILE_BYTES) {
+        Option.Some(bs) => bs,
+        Option.None => {
+            return CatalogTextResult.Err(CatalogError.integrity(
+                rel_path,
+                "Failed to read regular catalog file '${abs_path}' (missing, symlink, or too large; run 'tautc doctor')",
+            ))
+        },
+    }
+    if bytes.len() != meta.bytes {
+        return CatalogTextResult.Err(CatalogError.integrity(
+            rel_path,
+            "Catalog byte length mismatch for '${rel_path}': expected ${meta.bytes}, got ${bytes.len()} (run 'tautc doctor')",
+        ))
+    }
+    let actual_sha: str = sha256_bytes_hex(bytes.view_of())
+    if actual_sha != meta.sha256 {
+        return CatalogTextResult.Err(CatalogError.integrity(
+            rel_path,
+            "Catalog SHA-256 mismatch for '${rel_path}': expected ${meta.sha256}, got ${actual_sha} (run 'tautc doctor')",
+        ))
+    }
+    try {
+        CatalogTextResult.Ok(std.text.from_utf8_slice(bytes.view_of())?)
+    } catch {
+        std.Malformed { .. } => CatalogTextResult.Err(CatalogError.integrity(
+            rel_path,
+            "Catalog file '${rel_path}' is not valid UTF-8 (run 'tautc doctor')",
+        )),
+    }
+}
+
+/// Lazily reads and SHA-256 verifies any manifest-listed catalog file (such as `topics/<id>.md`
+/// or `recipes/<id>.md`) on demand.
+pub fn read_catalog_file_verified(
+    snap: view CatalogSnapshot,
+    rel_path: view str,
+) -> CatalogTextResult needs { std.sys.Fs } {
+    verify_and_read_catalog_text_raw(snap.catalog_dir, rel_path, snap.files, snap.file_index)
+}
+
+/// Lazily reads and SHA-256 verifies `topics/<topic_id>.md`.
+pub fn read_catalog_topic(
+    snap: view CatalogSnapshot,
+    topic_id: view str,
+) -> CatalogTextResult needs { std.sys.Fs } {
+    read_catalog_file_verified(snap, "topics/${topic_id}.md")
+}
+
+/// Lazily reads and SHA-256 verifies `recipes/<recipe_id>.md`.
+pub fn read_catalog_recipe(
+    snap: view CatalogSnapshot,
+    recipe_id: view str,
+) -> CatalogTextResult needs { std.sys.Fs } {
+    read_catalog_file_verified(snap, "recipes/${recipe_id}.md")
+}
+
+fn cat_trim_cr(s: view str) -> view str {
+    if s.len() > 0u64 && s.byte(s.len() - 1u64) == 13u8 {
+        s[0u64..(s.len() - 1u64)]
+    } else {
+        s
+    }
+}
+
+fn cat_trim_ws(s: view str) -> view str {
+    let start: u64 = 0u64
+    let end: u64 = s.len()
+    while start < end {
+        let b: u8 = s.byte(start)
+        if b == 32u8 || b == 9u8 || b == 13u8 {
+            start = start + 1u64
+        } else {
+            break
+        }
+    }
+    while end > start {
+        let b: u8 = s.byte(end - 1u64)
+        if b == 32u8 || b == 9u8 || b == 13u8 {
+            end = end - 1u64
+        } else {
+            break
+        }
+    }
+    s[start..end]
+}
+
+fn cat_split_tabs(line: view str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let start: u64 = 0u64
+    let n: u64 = line.len()
+    let i: u64 = 0u64
+    while i <= n {
+        if i == n || line.byte(i) == 9u8 {
+            let field: view str = line[start..i]
+            out.push(field.to_owned())
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+fn cat_split_csv(csv: view str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let start: u64 = 0u64
+    let n: u64 = csv.len()
+    let i: u64 = 0u64
+    while i <= n {
+        if i == n || csv.byte(i) == 44u8 {
+            let item: view str = cat_trim_ws(csv[start..i])
+            if item.len() > 0u64 {
+                out.push(item.to_owned())
+            }
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+fn cat_parse_u64(s: view str) -> Option<u64> {
+    let t: view str = cat_trim_ws(s)
+    if t.len() == 0u64 { return Option.None }
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < t.len() {
+        let b: u8 = t.byte(i)
+        if b < 48u8 || b > 57u8 { return Option.None }
+        let d: u64 = (b - 48u8).to_u64()
+        if acc > (18446744073709551615u64 - d) / 10u64 { return Option.None }
+        acc = acc * 10u64 + d
+        i = i + 1u64
+    }
+    Option.Some(acc)
+}
+
+@inline(never)
+pub fn parse_index_tsv(
+    src: view str,
+) -> (Option<str>, Vec<CatalogEntry>, Map<str, u64>) {
+    let entries: Vec<CatalogEntry> = Vec.new()
+    let by_id: Map<str, u64> = Map.new()
+    let pos: u64 = 0u64
+    let n: u64 = src.len()
+    let line_num: u64 = 1u64
+    while pos <= n {
+        let end: u64 = pos
+        while end < n && src.byte(end) != 10u8 { end = end + 1u64 }
+        let line: view str = cat_trim_cr(src[pos..end])
+        if line.len() > 0u64 && line.byte(0u64) != 35u8 {
+            let cols: Vec<str> = cat_split_tabs(line)
+            if cols.len() < 10u64 {
+                return (
+                    Option.Some("index.tsv:${line_num}: expected 10 TAB-separated columns, got ${cols.len()}"),
+                    Vec.new(),
+                    Map.new(),
+                )
+            }
+            if !(entries.len() == 0u64 && cols[0u64] == "id" && cols[1u64] == "kind") {
+                let idx: u64 = entries.len()
+                by_id.insert(cols[0u64].clone(), idx)
+                entries.push(CatalogEntry {
+                    id: cols[0u64].clone(),
+                    kind: cols[1u64].clone(),
+                    status: cols[2u64].clone(),
+                    realm: cols[3u64].clone(),
+                    summary: cols[4u64].clone(),
+                    import_or_cmd: cols[5u64].clone(),
+                    signature: cols[6u64].clone(),
+                    keywords: cols[7u64].clone(),
+                    related: cols[8u64].clone(),
+                    file_or_example: cols[9u64].clone(),
+                })
+            }
+        }
+        if end >= n { break }
+        pos = end + 1u64
+        line_num = line_num + 1u64
+    }
+    (Option.None, entries, by_id)
+}
+
+@inline(never)
+pub fn parse_aliases_tsv(
+    src: view str,
+) -> (Option<str>, Vec<CatalogAlias>) {
+    let aliases: Vec<CatalogAlias> = Vec.new()
+    let pos: u64 = 0u64
+    let n: u64 = src.len()
+    let line_num: u64 = 1u64
+    while pos <= n {
+        let end: u64 = pos
+        while end < n && src.byte(end) != 10u8 { end = end + 1u64 }
+        let line: view str = cat_trim_cr(src[pos..end])
+        if line.len() > 0u64 && line.byte(0u64) != 35u8 {
+            let cols: Vec<str> = cat_split_tabs(line)
+            if cols.len() < 3u64 {
+                return (
+                    Option.Some("aliases.tsv:${line_num}: expected 3 TAB-separated columns, got ${cols.len()}"),
+                    Vec.new(),
+                )
+            }
+            if !(aliases.len() == 0u64 && cols[0u64] == "alias" && cols[1u64] == "targets_csv") {
+                aliases.push(CatalogAlias {
+                    alias: cols[0u64].clone(),
+                    targets: cat_split_csv(cols[1u64]),
+                    note: cols[2u64].clone(),
+                })
+            }
+        }
+        if end >= n { break }
+        pos = end + 1u64
+        line_num = line_num + 1u64
+    }
+    (Option.None, aliases)
+}
+
+@inline(never)
+pub fn parse_topics_tsv(
+    src: view str,
+) -> (Option<str>, Vec<CatalogTopic>, Map<str, u64>) {
+    let topics: Vec<CatalogTopic> = Vec.new()
+    let by_id: Map<str, u64> = Map.new()
+    let pos: u64 = 0u64
+    let n: u64 = src.len()
+    let line_num: u64 = 1u64
+    while pos <= n {
+        let end: u64 = pos
+        while end < n && src.byte(end) != 10u8 { end = end + 1u64 }
+        let line: view str = cat_trim_cr(src[pos..end])
+        if line.len() > 0u64 && line.byte(0u64) != 35u8 {
+            let cols: Vec<str> = cat_split_tabs(line)
+            if cols.len() < 4u64 {
+                return (
+                    Option.Some("topics.tsv:${line_num}: expected 4 TAB-separated columns, got ${cols.len()}"),
+                    Vec.new(),
+                    Map.new(),
+                )
+            }
+            if !(topics.len() == 0u64 && cols[0u64] == "id" && cols[1u64] == "max_bytes") {
+                let mb: u64 = match cat_parse_u64(cols[1u64]) {
+                    Option.Some(v) => v,
+                    Option.None => {
+                        return (
+                            Option.Some("topics.tsv:${line_num}: invalid max_bytes '${cols[1u64]}'"),
+                            Vec.new(),
+                            Map.new(),
+                        )
+                    },
+                }
+                let idx: u64 = topics.len()
+                by_id.insert(cols[0u64].clone(), idx)
+                topics.push(CatalogTopic {
+                    id: cols[0u64].clone(),
+                    max_bytes: mb,
+                    title: cols[2u64].clone(),
+                    summary: cols[3u64].clone(),
+                })
+            }
+        }
+        if end >= n { break }
+        pos = end + 1u64
+        line_num = line_num + 1u64
+    }
+    (Option.None, topics, by_id)
+}
+
+/// Loads and verifies the offline capability catalog (`manifest.json` + eager TSV indexes;
+/// `topics/*.md` and `recipes/*.md` are verified lazily when read).
+@inline(never)
+pub fn load_catalog(opts: CatalogLoadOptions) -> CatalogLoadResult needs { std.sys.Fs } {
+    if opts.catalog_dir.len() == 0u64 {
+        return CatalogLoadResult.Err(CatalogError.unavailable(
+            "",
+            "Taut offline capability catalog not found. Set TAUT_HOME or reinstall the Taut toolchain, then run 'tautc doctor'.",
+            opts.searched_paths,
+        ))
+    }
+    let root: str = trim_trailing_slash(opts.catalog_dir)
+    let root_st_opt: Option<std.sys.Stat> = try {
+        Option.Some(std.sys.Fs.stat(root.clone())?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    match root_st_opt {
+        Option.Some(rst) => {
+            if rst.kind == std.sys.FileKind.Symlink {
+                return CatalogLoadResult.Err(CatalogError.integrity(
+                    root,
+                    "Catalog directory '${root}' must not be a symlink (run 'tautc doctor')",
+                ))
+            }
+            if rst.kind != std.sys.FileKind.Dir {
+                return CatalogLoadResult.Err(CatalogError.integrity(
+                    root,
+                    "Catalog path '${root}' is not a directory (run 'tautc doctor')",
+                ))
+            }
+        },
+        Option.None => {
+            return CatalogLoadResult.Err(CatalogError.unavailable(
+                root,
+                "Taut offline capability catalog directory '${root}' does not exist. Set TAUT_HOME or reinstall the Taut toolchain, then run 'tautc doctor'.",
+                opts.searched_paths,
+            ))
+        },
+    }
+
+    let manifest_abs: str = "${root}/manifest.json"
+    let manifest_exists: bool = try { std.sys.Fs.exists(manifest_abs.clone())? } catch { std.sys.IoError { .. } => false }
+    if !manifest_exists {
+        return CatalogLoadResult.Err(CatalogError.unavailable(
+            manifest_abs,
+            "Catalog manifest '${manifest_abs}' not found. Run 'tautc doctor' to verify your Taut installation.",
+            opts.searched_paths,
+        ))
+    }
+    let manifest_bytes: Vec<u8> = match read_catalog_file_nofollow_bounded(manifest_abs, CATALOG_MAX_FILE_BYTES) {
+        Option.Some(bs) => bs,
+        Option.None => {
+            return CatalogLoadResult.Err(CatalogError.integrity(
+                "manifest.json",
+                "Failed to read regular file '${manifest_abs}' (symlink or unreadable; run 'tautc doctor')",
+            ))
+        },
+    }
+    let manifest_sha256: str = sha256_bytes_hex(manifest_bytes.view_of())
+    let manifest_text: str = try {
+        std.text.from_utf8_slice(manifest_bytes.view_of())?
+    } catch {
+        std.Malformed { .. } => {
+            return CatalogLoadResult.Err(CatalogError.integrity(
+                "manifest.json",
+                "Catalog manifest.json is not valid UTF-8 (run 'tautc doctor')",
+            ))
+        },
+    }
+    let doc: std.json.Doc = try {
+        std.json.Doc.parse(manifest_text)?
+    } catch {
+        std.json.Bad { .. } => {
+            return CatalogLoadResult.Err(CatalogError.integrity(
+                "manifest.json",
+                "Catalog manifest.json is not valid JSON (run 'tautc doctor')",
+            ))
+        },
+    }
+    let root_node: std.json.DocNode = doc.root()
+    if !root_node.is_object() {
+        return CatalogLoadResult.Err(CatalogError.integrity(
+            "manifest.json",
+            "Catalog manifest.json root must be a JSON object (run 'tautc doctor')",
+        ))
+    }
+    let fmt_ver: u64 = match root_node.get("format_version") {
+        Option.Some(vn) => match vn.as_u64() { Option.Some(v) => v, Option.None => 0u64 },
+        Option.None => 0u64,
+    }
+    if fmt_ver != CATALOG_MANIFEST_FORMAT_VERSION {
+        return CatalogLoadResult.Err(CatalogError.integrity(
+            "manifest.json",
+            "Unsupported catalog format_version ${fmt_ver} (expected ${CATALOG_MANIFEST_FORMAT_VERSION}; run 'tautc doctor')",
+        ))
+    }
+    let compiler_version: str = match root_node.get("compiler_version") {
+        Option.Some(cn) => match cn.as_str() { Option.Some(s) => s, Option.None => "1.0.0" },
+        Option.None => "1.0.0",
+    }
+    let std_sha256: str = match root_node.get("std_sha256") {
+        Option.Some(sn) => match sn.as_str() { Option.Some(s) => s, Option.None => "" },
+        Option.None => "",
+    }
+    let declared_catalog_sha: str = match root_node.get("catalog_sha256") {
+        Option.Some(cn) => match cn.as_str() { Option.Some(s) => s, Option.None => "" },
+        Option.None => "",
+    }
+    if !is_lower_hex_64(declared_catalog_sha) {
+        return CatalogLoadResult.Err(CatalogError.integrity(
+            "manifest.json",
+            "Invalid or missing 'catalog_sha256' in catalog manifest.json (run 'tautc doctor')",
+        ))
+    }
+    let files_node: std.json.DocNode = match root_node.get("files") {
+        Option.Some(fn_node) => {
+            if !fn_node.is_array() {
+                return CatalogLoadResult.Err(CatalogError.integrity(
+                    "manifest.json",
+                    "Catalog manifest.json 'files' must be a JSON array (run 'tautc doctor')",
+                ))
+            }
+            fn_node
+        },
+        Option.None => {
+            return CatalogLoadResult.Err(CatalogError.integrity(
+                "manifest.json",
+                "Catalog manifest.json missing 'files' array (run 'tautc doctor')",
+            ))
+        },
+    }
+
+    let files: Vec<CatalogFileMeta> = Vec.new()
+    let file_index: Map<str, u64> = Map.new()
+    let prev_path: str = ""
+    let has_prev: bool = false
+    let it: std.json.DocElems = files_node.elems()
+    loop {
+        let elem: std.json.DocNode = match it.next(files_node) {
+            Option.Some(n) => n,
+            Option.None => break,
+        }
+        if !elem.is_object() {
+            return CatalogLoadResult.Err(CatalogError.integrity(
+                "manifest.json",
+                "Catalog manifest.json file entry must be an object",
+            ))
+        }
+        let rel_path: str = match elem.get("path") {
+            Option.Some(pn) => match pn.as_str() {
+                Option.Some(s) => s,
+                Option.None => return CatalogLoadResult.Err(CatalogError.integrity("manifest.json", "Catalog entry 'path' must be a string")),
+            },
+            Option.None => return CatalogLoadResult.Err(CatalogError.integrity("manifest.json", "Catalog entry missing 'path'")),
+        }
+        if !is_valid_catalog_rel_path(rel_path) {
+            return CatalogLoadResult.Err(CatalogError.integrity(
+                rel_path,
+                "Invalid non-canonical catalog path '${rel_path}' in manifest.json (run 'tautc doctor')",
+            ))
+        }
+        if has_prev && rel_path <= prev_path {
+            return CatalogLoadResult.Err(CatalogError.integrity(
+                rel_path,
+                "Catalog manifest.json paths must be strictly sorted and unique ('${rel_path}' after '${prev_path}')",
+            ))
+        }
+        prev_path = rel_path.clone()
+        has_prev = true
+        let f_sha: str = match elem.get("sha256") {
+            Option.Some(hn) => match hn.as_str() {
+                Option.Some(s) => s,
+                Option.None => return CatalogLoadResult.Err(CatalogError.integrity(rel_path, "Catalog entry '${rel_path}' missing string 'sha256'")),
+            },
+            Option.None => return CatalogLoadResult.Err(CatalogError.integrity(rel_path, "Catalog entry '${rel_path}' missing 'sha256'")),
+        }
+        if !is_lower_hex_64(f_sha) {
+            return CatalogLoadResult.Err(CatalogError.integrity(
+                rel_path,
+                "Invalid SHA-256 digest for '${rel_path}' in catalog manifest.json",
+            ))
+        }
+        let f_bytes: u64 = match elem.get("bytes") {
+            Option.Some(bn) => match bn.as_u64() {
+                Option.Some(v) => v,
+                Option.None => return CatalogLoadResult.Err(CatalogError.integrity(rel_path, "Catalog entry '${rel_path}' missing non-negative integer 'bytes'")),
+            },
+            Option.None => return CatalogLoadResult.Err(CatalogError.integrity(rel_path, "Catalog entry '${rel_path}' missing 'bytes'")),
+        }
+        let idx: u64 = files.len()
+        file_index.insert(rel_path.clone(), idx)
+        files.push(CatalogFileMeta {
+            rel_path,
+            bytes: f_bytes,
+            sha256: f_sha,
+        })
+    }
+
+    let computed_catalog_sha: str = compute_catalog_sha256(files)
+    if computed_catalog_sha != declared_catalog_sha {
+        return CatalogLoadResult.Err(CatalogError.integrity(
+            "manifest.json",
+            "Catalog manifest catalog_sha256 mismatch: declared ${declared_catalog_sha}, computed ${computed_catalog_sha} (run 'tautc doctor' to diagnose)",
+        ))
+    }
+
+    let expected_pin: str = if opts.expected_sha256.len() > 0u64 {
+        opts.expected_sha256.clone()
+    } else {
+        PINNED_CATALOG_SHA256.clone()
+    }
+    let is_pinned: bool = expected_pin.len() > 0u64
+    if is_pinned && declared_catalog_sha != expected_pin {
+        return CatalogLoadResult.Err(CatalogError.integrity(
+            "manifest.json",
+            "Pinned catalog SHA-256 mismatch: expected ${expected_pin}, got ${declared_catalog_sha} (run 'tautc doctor' to diagnose)",
+        ))
+    }
+
+    // Eagerly read & hash-verify only the 3 index TSV files.
+    let index_text: str = match verify_and_read_catalog_text_raw(root, "index.tsv", files, file_index) {
+        CatalogTextResult.Ok(t) => t,
+        CatalogTextResult.Err(err) => return CatalogLoadResult.Err(err),
+    }
+    let aliases_text: str = match verify_and_read_catalog_text_raw(root, "aliases.tsv", files, file_index) {
+        CatalogTextResult.Ok(t) => t,
+        CatalogTextResult.Err(err) => return CatalogLoadResult.Err(err),
+    }
+    let topics_text: str = match verify_and_read_catalog_text_raw(root, "topics.tsv", files, file_index) {
+        CatalogTextResult.Ok(t) => t,
+        CatalogTextResult.Err(err) => return CatalogLoadResult.Err(err),
+    }
+
+    let (idx_err, entries, entry_by_id) = parse_index_tsv(index_text)
+    match idx_err {
+        Option.Some(em) => return CatalogLoadResult.Err(CatalogError.integrity("index.tsv", em)),
+        Option.None => {},
+    }
+    let (al_err, aliases) = parse_aliases_tsv(aliases_text)
+    match al_err {
+        Option.Some(em) => return CatalogLoadResult.Err(CatalogError.integrity("aliases.tsv", em)),
+        Option.None => {},
+    }
+    let (tp_err, topics, topic_by_id) = parse_topics_tsv(topics_text)
+    match tp_err {
+        Option.Some(em) => return CatalogLoadResult.Err(CatalogError.integrity("topics.tsv", em)),
+        Option.None => {},
+    }
+
+    CatalogLoadResult.Ok(CatalogSnapshot {
+        catalog_dir: root,
+        format_version: fmt_ver,
+        compiler_version,
+        std_sha256,
+        catalog_sha256: declared_catalog_sha,
+        manifest_sha256,
+        pinned: is_pinned,
+        files,
+        file_index,
+        entries,
+        aliases,
+        topics,
+        entry_by_id,
+        topic_by_id,
+    })
+}
+
+pub fn load_catalog_from_dir(dir: view str) -> CatalogLoadResult needs { std.sys.Fs } {
+    load_catalog(CatalogLoadOptions.default(dir))
+}
+
+test "catalog path validation and TSV parsers" {
+    assert is_valid_catalog_rel_path("index.tsv")
+    assert is_valid_catalog_rel_path("aliases.tsv")
+    assert is_valid_catalog_rel_path("topics.tsv")
+    assert is_valid_catalog_rel_path("topics/ssr.md")
+    assert is_valid_catalog_rel_path("recipes/ffi.md")
+    assert !is_valid_catalog_rel_path("")
+    assert !is_valid_catalog_rel_path("/index.tsv")
+    assert !is_valid_catalog_rel_path("../index.tsv")
+    assert !is_valid_catalog_rel_path("topics/../index.tsv")
+    assert !is_valid_catalog_rel_path("topics/sub/ssr.md")
+    assert !is_valid_catalog_rel_path("topics/ssr.txt")
+    assert !is_valid_catalog_rel_path("manifest.json")
+    assert !is_valid_catalog_rel_path("other/foo.md")
+
+    let idx_tsv: str = "# id\tkind\tstatus\trealm\tsummary\timport_or_cmd\tsignature\tkeywords\trelated\tfile_or_example\nCore.Array.find_index\tintrinsic\tshipped\tshared\tFind first index matching predicate\timport Core.Array\tArray.find_index(arr, pred) -> Option(Int)\tarray,find,index,search\tCore.Array.filter\t\nhost.clipboard\thost\tnot-shipped\tclient\tBrowser clipboard requires foreign JS host adapter\t\t\tclipboard,copy,paste\tfii\trecipes/ffi.md\n"
+    let (e1, entries, by_id) = parse_index_tsv(idx_tsv)
+    match e1 { Option.Some(_) => assert false, Option.None => {} }
+    assert entries.len() == 2u64
+    assert entries[0u64].id == "Core.Array.find_index"
+    assert entries[1u64].status == "not-shipped"
+    assert entries[1u64].file_or_example == "recipes/ffi.md"
+    match by_id.get_view_str("Core.Array.find_index") {
+        Option.Some(i) => assert i == 0u64,
+        Option.None => assert false,
+    }
+
+    let al_tsv: str = "# alias\ttargets_csv\tnote\nclipboard\thost.clipboard,ffi\tUse browser foreign adapter recipe\narray.findindex\tCore.Array.find_index\tUse snake_case find_index\n"
+    let (e2, aliases) = parse_aliases_tsv(al_tsv)
+    match e2 { Option.Some(_) => assert false, Option.None => {} }
+    assert aliases.len() == 2u64
+    assert aliases[0u64].targets.len() == 2u64
+    assert aliases[0u64].targets[0u64] == "host.clipboard"
+
+    let tp_tsv: str = "# id\tmax_bytes\ttitle\tsummary\noverview\t2400\tTaut Overview\tCore laws and workflow\nssr\t3200\tStreaming SSR\tDirect-Bytes SSR and hydration\n"
+    let (e3, topics, t_by_id) = parse_topics_tsv(tp_tsv)
+    match e3 { Option.Some(_) => assert false, Option.None => {} }
+    assert topics.len() == 2u64
+    assert topics[0u64].max_bytes == 2400u64
+    match t_by_id.get_view_str("ssr") {
+        Option.Some(i) => assert i == 1u64,
+        Option.None => assert false,
+    }
+}
+
+test "catalog integrity verification, pin enforcement, and lazy verified reads" {
+    provide { std.sys.Host } {
+        let base: str = "/tmp/taut_test_catalog_unit"
+        let _ = try { std.sys.Fs.remove_tree(base.clone())? } catch { _ => {} }
+        try {
+            std.sys.Fs.make_dir_all("${base}/topics")?
+            std.sys.Fs.make_dir_all("${base}/recipes")?
+        } catch { _ => { assert false; return } }
+
+        let idx_s: str = "# header\nCore.Array.map\tintrinsic\tshipped\tshared\tTransform elements\timport Core.Array\tArray.map(arr, f)\tarray,map\tCore.Array.filter\t\nhost.clipboard\thost\tnot-shipped\tclient\tUse browser navigator.clipboard via foreign adapter\t\t\tclipboard,copy\tffi\trecipes/ffi.md\n"
+        let al_s: str = "# header\nclipboard\thost.clipboard\tNo built-in clipboard API\n"
+        let tp_s: str = "# header\noverview\t2400\tOverview\tCore laws\n"
+        let ov_md: str = "# Taut Overview\nWrite verified Taut.\n"
+        let ffi_md: str = "# FFI Recipe\nUse navigator.clipboard via foreign host.\n"
+
+        try {
+            std.sys.Fs.write_atomic("${base}/index.tsv", std.bytes.of_str(idx_s).view_of())?
+            std.sys.Fs.write_atomic("${base}/aliases.tsv", std.bytes.of_str(al_s).view_of())?
+            std.sys.Fs.write_atomic("${base}/topics.tsv", std.bytes.of_str(tp_s).view_of())?
+            std.sys.Fs.write_atomic("${base}/topics/overview.md", std.bytes.of_str(ov_md).view_of())?
+            std.sys.Fs.write_atomic("${base}/recipes/ffi.md", std.bytes.of_str(ffi_md).view_of())?
+        } catch { _ => { assert false; return } }
+
+        let fmetas: Vec<CatalogFileMeta> = Vec.new()
+        fmetas.push(CatalogFileMeta { rel_path: "aliases.tsv", bytes: al_s.len(), sha256: sha256_bytes_hex(std.bytes.of_str(al_s).view_of()) })
+        fmetas.push(CatalogFileMeta { rel_path: "index.tsv", bytes: idx_s.len(), sha256: sha256_bytes_hex(std.bytes.of_str(idx_s).view_of()) })
+        fmetas.push(CatalogFileMeta { rel_path: "recipes/ffi.md", bytes: ffi_md.len(), sha256: sha256_bytes_hex(std.bytes.of_str(ffi_md).view_of()) })
+        fmetas.push(CatalogFileMeta { rel_path: "topics.tsv", bytes: tp_s.len(), sha256: sha256_bytes_hex(std.bytes.of_str(tp_s).view_of()) })
+        fmetas.push(CatalogFileMeta { rel_path: "topics/overview.md", bytes: ov_md.len(), sha256: sha256_bytes_hex(std.bytes.of_str(ov_md).view_of()) })
+
+        let cat_sha: str = compute_catalog_sha256(fmetas)
+        let mb = std.bytes.Bytes.new()
+        mb.push_str("{\"format_version\":1,\"compiler_version\":\"1.0.0\",\"std_sha256\":\"\",\"catalog_sha256\":\"${cat_sha}\",\"counts\":{\"entries\":2},\"files\":[")
+        let fi: u64 = 0u64
+        while fi < fmetas.len() {
+            if fi > 0u64 { mb.push_byte(44u8) }
+            mb.push_str("{\"path\":\"${fmetas[fi].rel_path}\",\"bytes\":${fmetas[fi].bytes},\"sha256\":\"${fmetas[fi].sha256}\"}")
+            fi = fi + 1u64
+        }
+        mb.push_str("]}\n")
+        let man_s: str = try { std.bytes.Bytes.into_str(move mb)? } catch { _ => "" }
+        try {
+            std.sys.Fs.write_atomic("${base}/manifest.json", std.bytes.of_str(man_s).view_of())?
+        } catch { _ => { assert false; return } }
+
+        // 1. Missing directory returns CatalogUnavailable
+        let miss_searched: Vec<str> = Vec.new()
+        miss_searched.push("${base}_missing")
+        match load_catalog(CatalogLoadOptions {
+            catalog_dir: "${base}_missing",
+            searched_paths: miss_searched,
+            expected_sha256: "",
+        }) {
+            CatalogLoadResult.Ok(_) => assert false,
+            CatalogLoadResult.Err(err) => {
+                assert err.code == "CatalogUnavailable"
+                assert err.searched_paths.len() == 1u64
+            },
+        }
+
+        // 2. Valid load + lazy topic/recipe read
+        match load_catalog(CatalogLoadOptions {
+            catalog_dir: base.clone(),
+            searched_paths: Vec.new(),
+            expected_sha256: cat_sha.clone(),
+        }) {
+            CatalogLoadResult.Err(_) => assert false,
+            CatalogLoadResult.Ok(snap) => {
+                assert snap.pinned
+                assert snap.catalog_sha256 == cat_sha
+                assert snap.entries.len() == 2u64
+                match read_catalog_topic(snap, "overview") {
+                    CatalogTextResult.Ok(txt) => assert txt == ov_md,
+                    CatalogTextResult.Err(_) => assert false,
+                }
+                match read_catalog_recipe(snap, "ffi") {
+                    CatalogTextResult.Ok(txt) => assert txt == ffi_md,
+                    CatalogTextResult.Err(_) => assert false,
+                }
+                // Tamper with lazy recipe file -> fail closed on read!
+                let _ = try { std.sys.Fs.write_atomic("${base}/recipes/ffi.md", std.bytes.of_str("TAMPERED").view_of())? } catch { _ => {} }
+                match read_catalog_recipe(snap, "ffi") {
+                    CatalogTextResult.Ok(_) => assert false,
+                    CatalogTextResult.Err(err) => {
+                        assert err.code == "CatalogIntegrityError"
+                        assert err.message.contains("tautc doctor")
+                    },
+                }
+            },
+        }
+
+        // 3. Pin mismatch fails closed with CatalogIntegrityError pointing to tautc doctor
+        match load_catalog(CatalogLoadOptions {
+            catalog_dir: base.clone(),
+            searched_paths: Vec.new(),
+            expected_sha256: "0000000000000000000000000000000000000000000000000000000000000000",
+        }) {
+            CatalogLoadResult.Ok(_) => assert false,
+            CatalogLoadResult.Err(err) => {
+                assert err.code == "CatalogIntegrityError"
+                assert err.message.contains("tautc doctor")
+            },
+        }
+
+        let _ = try { std.sys.Fs.remove_tree(base)? } catch { _ => {} }
+    }
+}

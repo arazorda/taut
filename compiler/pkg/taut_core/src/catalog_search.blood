@@ -1,0 +1,881 @@
+namespace taut_core
+
+// P0d — Deterministic Offline Catalog Search, Exact/Multi-Symbol Lookup, & Root Map.
+//
+// Ranking tiers (deterministic; ties broken by UTF-8 `id` ascending):
+//   1. Exact ID match (+1000)
+//   2. Exact alias match from `aliases.tsv` (+800; token/substring alias match +500)
+//   3. Unqualified symbol suffix match (`Array.find_index` -> `Core.Array.find_index`, +600)
+//      or ID prefix/substring match (+450 / +300)
+//   4. Token intersection across `id`, `keywords`, `summary`, `import_or_cmd`, `signature`
+//      + bounded 1-edit Damerau-Levenshtein typo tolerance + all-token coverage bonus.
+
+pub struct CatalogSearchRequest {
+    pub query: str,
+    pub kind: str,
+    pub realm: str,
+    pub target: str,
+    pub status: str,
+    pub limit: u64,
+    pub offset: u64,
+}
+
+pub fn CatalogSearchRequest.default(query: view str) -> CatalogSearchRequest {
+    CatalogSearchRequest {
+        query: query.to_owned(),
+        kind: "",
+        realm: "",
+        target: "",
+        status: "",
+        limit: 5u64,
+        offset: 0u64,
+    }
+}
+
+pub struct CatalogSearchHit {
+    pub entry_idx: u64,
+    pub score: u64,
+    pub matched_alias: str,
+    pub alias_note: str,
+}
+
+pub struct CatalogSearchResponse {
+    pub total_matches: u64,
+    pub hits: Vec<CatalogSearchHit>,
+    pub matched_aliases: Vec<(str, str)>,
+}
+
+pub enum CatalogLookupKind {
+    Topic(u64),
+    Recipe(str),
+    Entry(u64),
+    NotFound,
+}
+
+pub struct CatalogLookupResult {
+    pub query: str,
+    pub kind: CatalogLookupKind,
+    pub alias_note: str,
+    pub related_ids: Vec<str>,
+}
+
+fn cs_ascii_lower(s: view str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch { _ => s.to_owned() }
+}
+
+fn cs_is_alnum(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8)
+}
+
+fn cs_is_stopword(tok: view str) -> bool {
+    tok == "how" || tok == "to" || tok == "in" || tok == "taut"
+        || tok == "the" || tok == "a" || tok == "an"
+        || tok == "for" || tok == "with" || tok == "of"
+        || tok == "do" || tok == "i" || tok == "is" || tok == "does"
+}
+
+/// Tokenizes ASCII-lowercased text into alphanumeric tokens (splitting on spaces, `.`, `_`, `-`, `/`, `,`, etc.).
+/// Also preserves compact joined tokens for camel/snake aliases like `findindex` when `_` splits them.
+@inline(never)
+fn cs_tokenize(s: view str, drop_stopwords: bool) -> Vec<str> {
+    let lo: str = cs_ascii_lower(s)
+    let raw: Vec<str> = Vec.new()
+    let i: u64 = 0u64
+    let n: u64 = lo.len()
+    while i < n {
+        while i < n && !cs_is_alnum(lo.byte(i)) {
+            i = i + 1u64
+        }
+        let start: u64 = i
+        while i < n && cs_is_alnum(lo.byte(i)) {
+            i = i + 1u64
+        }
+        if i > start {
+            let tok: view str = lo[start..i]
+            raw.push(tok.to_owned())
+        }
+    }
+    if !drop_stopwords {
+        return raw
+    }
+    let filtered: Vec<str> = Vec.new()
+    let fi: u64 = 0u64
+    while fi < raw.len() {
+        if !cs_is_stopword(raw[fi]) {
+            filtered.push(raw[fi].clone())
+        }
+        fi = fi + 1u64
+    }
+    if filtered.len() > 0u64 { filtered } else { raw }
+}
+
+/// Strips non-alphanumeric chars after lowercasing (so `find_index` == `findindex`).
+fn cs_squash_alnum(s: view str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else if (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) {
+            out.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch { _ => "" }
+}
+
+/// Zero-allocation bounded Damerau-Levenshtein distance <= 1 check (substitution,
+/// single insertion/deletion, or adjacent transposition).
+@inline(never)
+pub fn is_within_edit_1(a: view str, b: view str) -> bool {
+    let la: u64 = a.len()
+    let lb: u64 = b.len()
+    if a == b { return true }
+    if la + 1u64 < lb || lb + 1u64 < la {
+        return false
+    }
+    if la == lb {
+        // Check 1 substitution OR 1 adjacent transposition
+        let diff_count: u64 = 0u64
+        let first_diff: u64 = 0u64
+        let second_diff: u64 = 0u64
+        let i: u64 = 0u64
+        while i < la {
+            if a.byte(i) != b.byte(i) {
+                if diff_count == 0u64 {
+                    first_diff = i
+                } else if diff_count == 1u64 {
+                    second_diff = i
+                } else {
+                    return false
+                }
+                diff_count = diff_count + 1u64
+            }
+            i = i + 1u64
+        }
+        if diff_count == 1u64 { return true }
+        if diff_count == 2u64 && second_diff == first_diff + 1u64 {
+            return a.byte(first_diff) == b.byte(second_diff) && a.byte(second_diff) == b.byte(first_diff)
+        }
+        return false
+    }
+    // Single insertion or deletion: let `short` be the shorter string, `long` be longer by 1
+    let short: view str = if la < lb { a } else { b }
+    let long: view str = if la < lb { b } else { a }
+    let ls: u64 = short.len()
+    let si: u64 = 0u64
+    let li: u64 = 0u64
+    let skipped: bool = false
+    while si < ls {
+        if short.byte(si) == long.byte(li) {
+            si = si + 1u64
+            li = li + 1u64
+        } else if !skipped {
+            skipped = true
+            li = li + 1u64
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+/// Checks if `q_tok` matches any token in `field_toks`:
+/// returns 3 for exact, 2 for prefix (len >= 3), 1 for edit-1 typo (len >= 4), 0 otherwise.
+fn cs_best_tok_match(q_tok: view str, field_toks: view Vec<str>) -> u64 {
+    let best: u64 = 0u64
+    let i: u64 = 0u64
+    while i < field_toks.len() {
+        let ft: view str = field_toks[i]
+        if q_tok == ft {
+            return 3u64
+        }
+        if best < 2u64 && q_tok.len() >= 3u64 && ft.starts_with(q_tok) {
+            best = 2u64
+        } else if best < 1u64 && q_tok.len() >= 4u64 && ft.len() >= 4u64 && is_within_edit_1(q_tok, ft) {
+            best = 1u64
+        }
+        i = i + 1u64
+    }
+    best
+}
+
+fn cs_matches_target(e: view CatalogEntry, target_lo: view str) -> bool {
+    if target_lo.len() == 0u64 { return true }
+    let realm_lo: str = cs_ascii_lower(e.realm)
+    if realm_lo == target_lo { return true }
+    let kind_lo: str = cs_ascii_lower(e.kind)
+    if kind_lo == target_lo { return true }
+    let kw_lo: str = cs_ascii_lower(e.keywords)
+    if kw_lo.contains(target_lo) { return true }
+    let id_lo: str = cs_ascii_lower(e.id)
+    if id_lo.contains(target_lo) { return true }
+    let sum_lo: str = cs_ascii_lower(e.summary)
+    sum_lo.contains(target_lo)
+}
+
+fn cs_entry_passes_filters(e: view CatalogEntry, req: view CatalogSearchRequest) -> bool {
+    if req.kind.len() > 0u64 && cs_ascii_lower(e.kind) != cs_ascii_lower(req.kind) {
+        return false
+    }
+    if req.realm.len() > 0u64 && cs_ascii_lower(e.realm) != cs_ascii_lower(req.realm) {
+        return false
+    }
+    if req.status.len() > 0u64 && cs_ascii_lower(e.status) != cs_ascii_lower(req.status) {
+        return false
+    }
+    if req.target.len() > 0u64 && !cs_matches_target(e, cs_ascii_lower(req.target)) {
+        return false
+    }
+    true
+}
+
+fn cs_hit_better(
+    a: view CatalogSearchHit,
+    b: view CatalogSearchHit,
+    entries: view Vec<CatalogEntry>,
+) -> bool {
+    if a.score != b.score {
+        return a.score > b.score
+    }
+    entries[a.entry_idx].id < entries[b.entry_idx].id
+}
+
+@inline(never)
+fn cs_sort_hits(mut hits: Vec<CatalogSearchHit>, entries: view Vec<CatalogEntry>) {
+    let i: u64 = 1u64
+    while i < hits.len() {
+        let cur = CatalogSearchHit {
+            entry_idx: hits[i].entry_idx,
+            score: hits[i].score,
+            matched_alias: hits[i].matched_alias.clone(),
+            alias_note: hits[i].alias_note.clone(),
+        }
+        let j: u64 = i
+        while j > 0u64 && cs_hit_better(cur, hits[j - 1u64], entries) {
+            hits[j] = CatalogSearchHit {
+                entry_idx: hits[j - 1u64].entry_idx,
+                score: hits[j - 1u64].score,
+                matched_alias: hits[j - 1u64].matched_alias.clone(),
+                alias_note: hits[j - 1u64].alias_note.clone(),
+            }
+            j = j - 1u64
+        }
+        hits[j] = cur
+        i = i + 1u64
+    }
+}
+
+/// Deterministic lexical & alias search across the offline capability catalog.
+@inline(never)
+pub fn search_catalog(
+    snap: view CatalogSnapshot,
+    req: view CatalogSearchRequest,
+) -> CatalogSearchResponse {
+    let q_trim: view str = cat_trim_ws(req.query)
+    let q_lo: str = cs_ascii_lower(q_trim)
+    let q_squash: str = cs_squash_alnum(q_lo)
+    let q_toks: Vec<str> = cs_tokenize(q_lo, true)
+    let suffix_needle: str = ".${q_lo}"
+
+    // Step 1: Match aliases (`aliases.tsv`) to boost their curated targets.
+    let alias_boost: Map<str, u64> = Map.new()
+    let alias_name_map: Map<str, str> = Map.new()
+    let alias_note_map: Map<str, str> = Map.new()
+    let matched_aliases: Vec<(str, str)> = Vec.new()
+
+    if q_lo.len() > 0u64 {
+        let ai: u64 = 0u64
+        while ai < snap.aliases.len() {
+            let al: view CatalogAlias = snap.aliases[ai]
+            let al_lo: str = cs_ascii_lower(al.alias)
+            let al_squash: str = cs_squash_alnum(al_lo)
+            let boost: u64 = 0u64
+            if al_lo == q_lo || (q_squash.len() >= 3u64 && al_squash == q_squash) {
+                boost = 800u64
+            } else if al_lo.len() >= 3u64 && (q_lo.contains(al_lo) || al_lo.contains(q_lo)) {
+                boost = 500u64
+            } else if q_toks.len() > 0u64 {
+                let al_toks: Vec<str> = cs_tokenize(al_lo, false)
+                if al_toks.len() > 0u64 {
+                    let matched_al_toks: u64 = 0u64
+                    let ati: u64 = 0u64
+                    while ati < al_toks.len() {
+                        if cs_best_tok_match(al_toks[ati], q_toks) >= 2u64 {
+                            matched_al_toks = matched_al_toks + 1u64
+                        }
+                        ati = ati + 1u64
+                    }
+                    if matched_al_toks == al_toks.len() {
+                        boost = 550u64
+                    } else if matched_al_toks > 0u64 && al_toks.len() <= 2u64 && q_toks.len() == 1u64 {
+                        boost = 260u64
+                    }
+                }
+            }
+            if boost > 0u64 {
+                matched_aliases.push((al.alias.clone(), al.note.clone()))
+                let ti: u64 = 0u64
+                while ti < al.targets.len() {
+                    let t_lo: str = cs_ascii_lower(al.targets[ti])
+                    let prev_b: u64 = match alias_boost.get_view_str(t_lo) {
+                        Option.Some(v) => v,
+                        Option.None => 0u64,
+                    }
+                    // Preserve slight ordering preference for earlier targets in targets_csv
+                    let pos_bonus: u64 = if ti < 10u64 { 20u64 - ti * 2u64 } else { 0u64 }
+                    let eff_b: u64 = boost + pos_bonus
+                    if eff_b > prev_b {
+                        alias_boost.insert(t_lo.clone(), eff_b)
+                        alias_name_map.insert(t_lo.clone(), al.alias.clone())
+                        alias_note_map.insert(t_lo.clone(), al.note.clone())
+                    }
+                    ti = ti + 1u64
+                }
+            }
+            ai = ai + 1u64
+        }
+    }
+
+    // Step 2: Score every entry passing filters.
+    let all_hits: Vec<CatalogSearchHit> = Vec.new()
+    let ei: u64 = 0u64
+    while ei < snap.entries.len() {
+        let e: view CatalogEntry = snap.entries[ei]
+        if !cs_entry_passes_filters(e, req) {
+            ei = ei + 1u64
+            continue
+        }
+        if q_lo.len() == 0u64 {
+            // Pure filter browsing (no query string): include with base score 1.
+            all_hits.push(CatalogSearchHit {
+                entry_idx: ei,
+                score: 1u64,
+                matched_alias: "",
+                alias_note: "",
+            })
+            ei = ei + 1u64
+            continue
+        }
+        let id_lo: str = cs_ascii_lower(e.id)
+        let id_squash: str = cs_squash_alnum(id_lo)
+        let score: u64 = 0u64
+        let hit_alias: str = ""
+        let hit_note: str = ""
+
+        if id_lo == q_lo {
+            score = score + 1000u64
+        } else if id_lo.ends_with(suffix_needle) {
+            score = score + 600u64
+        } else if q_squash.len() >= 4u64 && id_squash.ends_with(q_squash) {
+            score = score + 520u64
+        } else if id_lo.starts_with(q_lo) {
+            score = score + 450u64
+        } else if id_lo.contains(q_lo) {
+            score = score + 300u64
+        }
+
+        match alias_boost.get_view_str(id_lo) {
+            Option.Some(ab) => {
+                score = score + ab
+                match alias_name_map.get_view_str(id_lo) {
+                    Option.Some(an) => hit_alias = an.to_owned(),
+                    Option.None => {},
+                }
+                match alias_note_map.get_view_str(id_lo) {
+                    Option.Some(nt) => hit_note = nt.to_owned(),
+                    Option.None => {},
+                }
+            },
+            Option.None => {},
+        }
+        // Also check if entry is a topic (`topic.<id>` or `<id>`) boosted by alias
+        if e.kind == "topic" && id_lo.starts_with("topic.") {
+            let bare_tp: view str = id_lo[6u64..id_lo.len()]
+            match alias_boost.get_view_str(bare_tp) {
+                Option.Some(ab) => {
+                    score = score + ab
+                    if hit_alias.len() == 0u64 {
+                        match alias_name_map.get_view_str(bare_tp) {
+                            Option.Some(an) => hit_alias = an.to_owned(),
+                            Option.None => {},
+                        }
+                        match alias_note_map.get_view_str(bare_tp) {
+                            Option.Some(nt) => hit_note = nt.to_owned(),
+                            Option.None => {},
+                        }
+                    }
+                },
+                Option.None => {},
+            }
+        }
+
+        let id_toks: Vec<str> = cs_tokenize(id_lo, false)
+        let kw_toks: Vec<str> = cs_tokenize(e.keywords, false)
+        let sum_toks: Vec<str> = cs_tokenize(e.summary, false)
+        let imp_toks: Vec<str> = cs_tokenize(e.import_or_cmd, false)
+        let sig_toks: Vec<str> = cs_tokenize(e.signature, false)
+
+        let covered: u64 = 0u64
+        let qi: u64 = 0u64
+        while qi < q_toks.len() {
+            let qt: view str = q_toks[qi]
+            let tok_hit: bool = false
+
+            let m_id: u64 = cs_best_tok_match(qt, id_toks)
+            if m_id == 3u64 { score = score + 120u64; tok_hit = true }
+            else if m_id == 2u64 { score = score + 70u64; tok_hit = true }
+            else if m_id == 1u64 { score = score + 45u64; tok_hit = true }
+
+            let m_kw: u64 = cs_best_tok_match(qt, kw_toks)
+            if m_kw == 3u64 { score = score + 80u64; tok_hit = true }
+            else if m_kw == 2u64 { score = score + 45u64; tok_hit = true }
+            else if m_kw == 1u64 { score = score + 30u64; tok_hit = true }
+
+            let m_sum: u64 = cs_best_tok_match(qt, sum_toks)
+            if m_sum == 3u64 { score = score + 45u64; tok_hit = true }
+            else if m_sum == 2u64 { score = score + 25u64; tok_hit = true }
+            else if m_sum == 1u64 { score = score + 15u64; tok_hit = true }
+
+            if cs_best_tok_match(qt, imp_toks) == 3u64 { score = score + 40u64; tok_hit = true }
+            if cs_best_tok_match(qt, sig_toks) == 3u64 { score = score + 35u64; tok_hit = true }
+
+            if tok_hit {
+                covered = covered + 1u64
+            }
+            qi = qi + 1u64
+        }
+        if q_toks.len() > 0u64 && covered == q_toks.len() {
+            score = score + 150u64
+        }
+
+        if score > 0u64 {
+            all_hits.push(CatalogSearchHit {
+                entry_idx: ei,
+                score,
+                matched_alias: hit_alias,
+                alias_note: hit_note,
+            })
+        }
+        ei = ei + 1u64
+    }
+
+    cs_sort_hits(mut all_hits, snap.entries)
+    let total: u64 = all_hits.len()
+    let eff_limit: u64 = if req.limit == 0u64 { 5u64 } else { req.limit }
+    let page: Vec<CatalogSearchHit> = Vec.new()
+    let pi: u64 = req.offset
+    while pi < total && page.len() < eff_limit {
+        page.push(CatalogSearchHit {
+            entry_idx: all_hits[pi].entry_idx,
+            score: all_hits[pi].score,
+            matched_alias: all_hits[pi].matched_alias.clone(),
+            alias_note: all_hits[pi].alias_note.clone(),
+        })
+        pi = pi + 1u64
+    }
+    CatalogSearchResponse {
+        total_matches: total,
+        hits: page,
+        matched_aliases,
+    }
+}
+
+/// Resolves an exact topic, recipe, entry ID, case-insensitive ID, unqualified symbol suffix
+/// (e.g. `Array.find_index` -> `Core.Array.find_index`), or exact alias.
+@inline(never)
+pub fn lookup_catalog_item(
+    snap: view CatalogSnapshot,
+    raw_query: view str,
+) -> CatalogLookupResult {
+    let q: view str = cat_trim_ws(raw_query)
+    let q_lo: str = cs_ascii_lower(q)
+
+    // 1. Exact topic ID (or `topic.<id>` / `topics/<id>.md`)
+    let topic_cand: view str = if q_lo.starts_with("topic.") {
+        q_lo[6u64..q_lo.len()]
+    } else if q_lo.starts_with("topics/") && q_lo.ends_with(".md") && q_lo.len() > 10u64 {
+        q_lo[7u64..(q_lo.len() - 3u64)]
+    } else {
+        q_lo
+    }
+    let ti: u64 = 0u64
+    while ti < snap.topics.len() {
+        if cs_ascii_lower(snap.topics[ti].id) == topic_cand {
+            return CatalogLookupResult {
+                query: q.to_owned(),
+                kind: CatalogLookupKind.Topic(ti),
+                alias_note: "",
+                related_ids: Vec.new(),
+            }
+        }
+        ti = ti + 1u64
+    }
+
+    // 2. Explicit recipe lookup (`recipes/<id>.md`, `recipes/<id>`, `recipe:<id>`, `recipe.<id>`)
+    let recipe_id: str = if q_lo.starts_with("recipes/") && q_lo.ends_with(".md") && q_lo.len() > 11u64 {
+        q_lo[8u64..(q_lo.len() - 3u64)]
+    } else if q_lo.starts_with("recipes/") && q_lo.len() > 8u64 {
+        q_lo[8u64..q_lo.len()]
+    } else if q_lo.starts_with("recipe:") && q_lo.len() > 7u64 {
+        q_lo[7u64..q_lo.len()]
+    } else if q_lo.starts_with("recipe.") && q_lo.len() > 7u64 {
+        q_lo[7u64..q_lo.len()]
+    } else {
+        ""
+    }
+    if recipe_id.len() > 0u64 {
+        let rpath: str = "recipes/${recipe_id}.md"
+        match snap.file_index.get_view_str(rpath) {
+            Option.Some(_) => {
+                return CatalogLookupResult {
+                    query: q.to_owned(),
+                    kind: CatalogLookupKind.Recipe(recipe_id.clone()),
+                    alias_note: "",
+                    related_ids: Vec.new(),
+                }
+            },
+            Option.None => {},
+        }
+    }
+
+    // 3. Exact entry ID (fast O(1) map hit)
+    match snap.entry_by_id.get_view_str(q) {
+        Option.Some(idx) => {
+            return CatalogLookupResult {
+                query: q.to_owned(),
+                kind: CatalogLookupKind.Entry(idx),
+                alias_note: "",
+                related_ids: Vec.new(),
+            }
+        },
+        Option.None => {},
+    }
+
+    // 4. Case-insensitive exact entry ID match
+    let ei: u64 = 0u64
+    while ei < snap.entries.len() {
+        if cs_ascii_lower(snap.entries[ei].id) == q_lo {
+            return CatalogLookupResult {
+                query: q.to_owned(),
+                kind: CatalogLookupKind.Entry(ei),
+                alias_note: "",
+                related_ids: Vec.new(),
+            }
+        }
+        ei = ei + 1u64
+    }
+
+    // 5. Unqualified symbol suffix match (e.g. `Array.find_index` -> `Core.Array.find_index`)
+    let dot_suffix: str = ".${q_lo}"
+    let best_idx: u64 = 0u64
+    let found_suffix: bool = false
+    let best_rank: u64 = 999999u64
+    let others: Vec<str> = Vec.new()
+    let si: u64 = 0u64
+    while si < snap.entries.len() {
+        let eid: view str = snap.entries[si].id
+        let eid_lo: str = cs_ascii_lower(eid)
+        if eid_lo.ends_with(dot_suffix) {
+            // Prefer Core.* (0), then Std.* (1), then shorter IDs
+            let tier: u64 = if eid.starts_with("Core.") {
+                0u64
+            } else if eid.starts_with("Std.") {
+                1000u64
+            } else {
+                2000u64
+            }
+            let rank: u64 = tier + eid.len()
+            if !found_suffix || rank < best_rank {
+                if found_suffix {
+                    others.push(snap.entries[best_idx].id.clone())
+                }
+                best_idx = si
+                best_rank = rank
+                found_suffix = true
+            } else {
+                others.push(eid.to_owned())
+            }
+        }
+        si = si + 1u64
+    }
+    if found_suffix {
+        return CatalogLookupResult {
+            query: q.to_owned(),
+            kind: CatalogLookupKind.Entry(best_idx),
+            alias_note: "",
+            related_ids: others,
+        }
+    }
+
+    // 6. Exact alias match in `aliases.tsv` (case-insensitive or squashed alnum)
+    let q_squash: str = cs_squash_alnum(q_lo)
+    let ai: u64 = 0u64
+    while ai < snap.aliases.len() {
+        let al: view CatalogAlias = snap.aliases[ai]
+        let al_lo: str = cs_ascii_lower(al.alias)
+        if al_lo == q_lo || (q_squash.len() >= 4u64 && cs_squash_alnum(al_lo) == q_squash) {
+            if al.targets.len() > 0u64 {
+                let first_t: view str = al.targets[0u64]
+                let extra: Vec<str> = Vec.new()
+                let xi: u64 = 1u64
+                while xi < al.targets.len() {
+                    extra.push(al.targets[xi].clone())
+                    xi = xi + 1u64
+                }
+                // Resolve first target as entry or topic
+                match snap.entry_by_id.get_view_str(first_t) {
+                    Option.Some(eidx) => {
+                        return CatalogLookupResult {
+                            query: q.to_owned(),
+                            kind: CatalogLookupKind.Entry(eidx),
+                            alias_note: al.note.clone(),
+                            related_ids: extra,
+                        }
+                    },
+                    Option.None => {},
+                }
+                let t_lo: str = cs_ascii_lower(first_t)
+                let tii: u64 = 0u64
+                while tii < snap.topics.len() {
+                    if cs_ascii_lower(snap.topics[tii].id) == t_lo {
+                        return CatalogLookupResult {
+                            query: q.to_owned(),
+                            kind: CatalogLookupKind.Topic(tii),
+                            alias_note: al.note.clone(),
+                            related_ids: extra,
+                        }
+                    }
+                    tii = tii + 1u64
+                }
+            }
+        }
+        ai = ai + 1u64
+    }
+
+    CatalogLookupResult {
+        query: q.to_owned(),
+        kind: CatalogLookupKind.NotFound,
+        alias_note: "",
+        related_ids: Vec.new(),
+    }
+}
+
+/// Renders the compact root capability map (`tautc docs` with no args), strictly <= 2,000 bytes.
+@inline(never)
+pub fn render_root_map(snap: view CatalogSnapshot) -> str {
+    let out = std.bytes.Bytes.with_capacity(2048u64)
+    out.push_str("Taut Capability Map (tautc ${snap.compiler_version}, ${snap.entries.len()} entries)\n\n")
+    out.push_str("Search first (never guess APIs; only NOT SHIPPED means absent):\n")
+    out.push_str("  tautc docs \"<task>\"             Lexical + alias search\n")
+    out.push_str("  tautc docs <id1> [<id2>...]     Exact / suffix lookup [--example] [--json]\n")
+    out.push_str("  tautc docs -s \"<words>\"         Filter with --kind --realm --target --limit\n\n")
+    out.push_str("Topics (tautc docs <topic>):\n")
+    let footer: str = "\nCore CLI: init | check | test | verify --ci | build --js|--spa | audit | query | add | doctor\n"
+    let budget: u64 = 2000u64 - footer.len()
+    let ti: u64 = 0u64
+    while ti < snap.topics.len() {
+        let t: view CatalogTopic = snap.topics[ti]
+        let line: str = "  ${t.id} — ${t.summary}\n"
+        if out.len() + line.len() <= budget {
+            out.push_str(line)
+        } else {
+            let short_line: str = "  ${t.id}\n"
+            if out.len() + short_line.len() <= budget {
+                out.push_str(short_line)
+            } else {
+                break
+            }
+        }
+        ti = ti + 1u64
+    }
+    out.push_str(footer)
+    try { std.bytes.Bytes.into_str(move out)? } catch { _ => "" }
+}
+
+/// Formats a single `CatalogEntry` for terminal display (honoring `not-shipped` formatting).
+@inline(never)
+pub fn format_catalog_entry_text(
+    snap: view CatalogSnapshot,
+    e: view CatalogEntry,
+    alias_note: view str,
+    show_example: bool,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    if e.status == "not-shipped" {
+        out.push_str("NOT SHIPPED (${snap.compiler_version}): ${e.id} — ${e.summary}\n")
+        if e.file_or_example.len() > 0u64 {
+            out.push_str("  recipe:   ${e.file_or_example} (run: tautc docs ${e.file_or_example})\n")
+        }
+        if e.related.len() > 0u64 {
+            out.push_str("  related:  ${e.related}\n")
+        }
+        if alias_note.len() > 0u64 {
+            out.push_str("  note:     ${alias_note}\n")
+        }
+        return try { std.bytes.Bytes.into_str(move out)? } catch { _ => "" }
+    }
+    out.push_str("${e.id} [${e.kind}, ${e.realm}, ${e.status}]\n")
+    if e.summary.len() > 0u64 {
+        out.push_str("  summary:  ${e.summary}\n")
+    }
+    if e.import_or_cmd.len() > 0u64 {
+        out.push_str("  use:      ${e.import_or_cmd}\n")
+    }
+    if e.signature.len() > 0u64 {
+        out.push_str("  sig:      ${e.signature}\n")
+    }
+    if e.related.len() > 0u64 {
+        out.push_str("  related:  ${e.related}\n")
+    }
+    if alias_note.len() > 0u64 {
+        out.push_str("  note:     ${alias_note}\n")
+    }
+    if show_example && e.file_or_example.len() > 0u64 {
+        out.push_str("  example:  ${e.file_or_example}\n")
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch { _ => "" }
+}
+
+test "catalog search ranking, alias boost, typo tolerance, suffix lookup, and root map budget" {
+    let entries: Vec<CatalogEntry> = Vec.new()
+    let entry_by_id: Map<str, u64> = Map.new()
+    entry_by_id.insert("Core.Array.find_index", 0u64)
+    entries.push(CatalogEntry {
+        id: "Core.Array.find_index",
+        kind: "intrinsic",
+        status: "shipped",
+        realm: "shared",
+        summary: "Find first index matching predicate in an array",
+        import_or_cmd: "import Core.Array",
+        signature: "Array.find_index(arr: Array(a), pred: fn(a) -> Bool) -> Option(Int)",
+        keywords: "array,find,index,search,findIndex",
+        related: "Core.Array.filter",
+        file_or_example: "",
+    })
+    entry_by_id.insert("host.clipboard", 1u64)
+    entries.push(CatalogEntry {
+        id: "host.clipboard",
+        kind: "host",
+        status: "not-shipped",
+        realm: "client",
+        summary: "Browser navigator.clipboard requires a thin foreign host adapter",
+        import_or_cmd: "",
+        signature: "",
+        keywords: "clipboard,copy,paste,navigator",
+        related: "ffi",
+        file_or_example: "recipes/ffi.md",
+    })
+    entry_by_id.insert("Std.Ui.Storage", 2u64)
+    entries.push(CatalogEntry {
+        id: "Std.Ui.Storage",
+        kind: "std",
+        status: "shipped",
+        realm: "shared",
+        summary: "Versioned offline storage and durable queue codec",
+        import_or_cmd: "import Std.Ui.Storage",
+        signature: "module Std.Ui.Storage",
+        keywords: "offline,storage,indexeddb,queue,sync",
+        related: "taut-local,browser",
+        file_or_example: "recipes/offline.md",
+    })
+
+    let aliases: Vec<CatalogAlias> = Vec.new()
+    let t1: Vec<str> = Vec.new()
+    t1.push("Core.Array.find_index")
+    aliases.push(CatalogAlias { alias: "array.findindex", targets: t1, note: "Use snake_case Array.find_index" })
+    let t2: Vec<str> = Vec.new()
+    t2.push("host.clipboard")
+    aliases.push(CatalogAlias { alias: "clipboard", targets: t2, note: "Not shipped; see recipes/ffi.md" })
+    let t3: Vec<str> = Vec.new()
+    t3.push("Std.Ui.Storage")
+    aliases.push(CatalogAlias { alias: "offline sync", targets: t3, note: "Use Std.Ui.Storage + taut-local" })
+
+    let topics: Vec<CatalogTopic> = Vec.new()
+    let topic_by_id: Map<str, u64> = Map.new()
+    topic_by_id.insert("overview", 0u64)
+    topics.push(CatalogTopic { id: "overview", max_bytes: 2400u64, title: "Overview", summary: "Core laws and CLI loop" })
+    topic_by_id.insert("ssr", 1u64)
+    topics.push(CatalogTopic { id: "ssr", max_bytes: 3200u64, title: "SSR", summary: "Direct-Bytes SSR and hydration" })
+
+    let snap = CatalogSnapshot {
+        catalog_dir: "/tmp/mock",
+        format_version: 1u64,
+        compiler_version: "1.0.0",
+        std_sha256: "",
+        catalog_sha256: "",
+        manifest_sha256: "",
+        pinned: false,
+        files: Vec.new(),
+        file_index: Map.new(),
+        entries,
+        aliases,
+        topics,
+        entry_by_id,
+        topic_by_id,
+    }
+
+    // 1. Root map is strictly <= 2,000 bytes
+    let rmap: str = render_root_map(snap)
+    assert rmap.len() <= 2000u64
+    assert rmap.contains("overview")
+    assert rmap.contains("tautc docs \"<task>\"")
+
+    // 2. Unqualified suffix lookup: `Array.find_index` -> `Core.Array.find_index`
+    let lk1 = lookup_catalog_item(snap, "Array.find_index")
+    match lk1.kind {
+        CatalogLookupKind.Entry(idx) => assert snap.entries[idx].id == "Core.Array.find_index",
+        _ => assert false,
+    }
+
+    // 3. Exact alias lookup: `clipboard` -> `host.clipboard` (not-shipped formatting!)
+    let lk2 = lookup_catalog_item(snap, "clipboard")
+    match lk2.kind {
+        CatalogLookupKind.Entry(idx) => {
+            assert snap.entries[idx].id == "host.clipboard"
+            let txt: str = format_catalog_entry_text(snap, snap.entries[idx], lk2.alias_note, false)
+            assert txt.contains("NOT SHIPPED (1.0.0)")
+            assert txt.contains("recipes/ffi.md")
+        },
+        _ => assert false,
+    }
+
+    // 4. Task-intent alias search: "offline sync" -> Std.Ui.Storage
+    let sr1 = search_catalog(snap, CatalogSearchRequest.default("offline sync"))
+    assert sr1.hits.len() >= 1u64
+    assert snap.entries[sr1.hits[0u64].entry_idx].id == "Std.Ui.Storage"
+
+    // 5. Bounded 1-edit typo search: "clipbaord" -> host.clipboard
+    assert is_within_edit_1("clipbaord", "clipboard")
+    assert is_within_edit_1("storag", "storage")
+    assert !is_within_edit_1("abc", "abcdef")
+    let sr2 = search_catalog(snap, CatalogSearchRequest.default("clipbaord"))
+    assert sr2.hits.len() >= 1u64
+    assert snap.entries[sr2.hits[0u64].entry_idx].id == "host.clipboard"
+
+    // 6. Filters (`--status not-shipped`)
+    let f_req = CatalogSearchRequest {
+        query: "",
+        kind: "",
+        realm: "",
+        target: "",
+        status: "not-shipped",
+        limit: 5u64,
+        offset: 0u64,
+    }
+    let sr3 = search_catalog(snap, f_req)
+    assert sr3.total_matches == 1u64
+    assert snap.entries[sr3.hits[0u64].entry_idx].id == "host.clipboard"
+}

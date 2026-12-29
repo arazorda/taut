@@ -1,0 +1,1139 @@
+namespace taut_driver
+
+// P0d — CLI Entrypoints for `tautc docs`, `tautc skill`, and `tautc tool`.
+// Consumes `taut_core.load_catalog` and `taut_core.search_catalog` / `lookup_catalog_item`.
+// Strictly read-only, zero side effects on `check`/`build`, never silently returns empty results
+// when the offline catalog is missing or fails integrity verification.
+
+fn docs_has_catalog_manifest(dir: view str) -> bool needs { std.sys.Fs } {
+    let m: str = "${dir}/catalog/manifest.json"
+    try { std.sys.Fs.exists(m)? } catch { std.sys.IoError { .. } => false }
+}
+
+fn docs_has_share_marker(dir: view str) -> bool needs { std.sys.Fs } {
+    if docs_has_catalog_manifest(dir) { return true }
+    let sk: str = "${dir}/skill/SKILL.md"
+    if (try { std.sys.Fs.exists(sk)? } catch { std.sys.IoError { .. } => false }) {
+        return true
+    }
+    let pk: str = "${dir}/packages"
+    try { std.sys.Fs.exists(pk)? } catch { std.sys.IoError { .. } => false }
+}
+
+/// Resolves `<share_taut>` directory and records all searched candidate paths for diagnostics.
+@inline(never)
+pub fn resolve_taut_share_dir_with_trace(
+    explicit_share: Option<str>,
+) -> (Option<str>, Vec<str>) needs { std.sys.Fs, std.sys.Env } {
+    let searched: Vec<str> = Vec.new()
+    match explicit_share {
+        Option.Some(s) => {
+            if s.len() > 0u64 {
+                let clean: str = strip_trailing_slash(s)
+                searched.push(clean.clone())
+                return (Option.Some(clean), searched)
+            }
+        },
+        Option.None => {},
+    }
+    match std.sys.Env.var("TAUT_HOME") {
+        Option.Some(home) => {
+            if home.len() > 0u64 {
+                let ch: str = strip_trailing_slash(home)
+                let c1: str = "${ch}/share/taut"
+                searched.push(c1.clone())
+                if docs_has_share_marker(c1) {
+                    return (Option.Some(c1), searched)
+                }
+                searched.push(ch.clone())
+                if docs_has_share_marker(ch) {
+                    return (Option.Some(ch), searched)
+                }
+            }
+        },
+        Option.None => {},
+    }
+    match exe_dir_from_arg0() {
+        Option.Some(ed) => {
+            let c1: str = "${ed}/../share/taut"
+            searched.push(c1.clone())
+            if docs_has_share_marker(c1) { return (Option.Some(c1), searched) }
+            let c2: str = "${ed}/share/taut"
+            searched.push(c2.clone())
+            if docs_has_share_marker(c2) { return (Option.Some(c2), searched) }
+            let c3: str = "${ed}/../../share/taut"
+            searched.push(c3.clone())
+            if docs_has_share_marker(c3) { return (Option.Some(c3), searched) }
+            let c4: str = "${ed}/../../../share/taut"
+            searched.push(c4.clone())
+            if docs_has_share_marker(c4) { return (Option.Some(c4), searched) }
+        },
+        Option.None => {},
+    }
+    let cwd1: str = "share/taut"
+    searched.push(cwd1.clone())
+    if docs_has_share_marker(cwd1) { return (Option.Some(cwd1), searched) }
+    let cwd2: str = "../share/taut"
+    searched.push(cwd2.clone())
+    if docs_has_share_marker(cwd2) { return (Option.Some(cwd2), searched) }
+    let cwd3: str = "../../share/taut"
+    searched.push(cwd3.clone())
+    if docs_has_share_marker(cwd3) { return (Option.Some(cwd3), searched) }
+    (Option.None, searched)
+}
+
+fn docs_parse_u64_arg(s: view str) -> Option<u64> {
+    if s.len() == 0u64 { return Option.None }
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b < 48u8 || b > 57u8 { return Option.None }
+        let d: u64 = (b - 48u8).to_u64()
+        if acc > (18446744073709551615u64 - d) / 10u64 { return Option.None }
+        acc = acc * 10u64 + d
+        i = i + 1u64
+    }
+    Option.Some(acc)
+}
+
+fn docs_write_out(s: view str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out(s)? } catch { std.sys.IoError { .. } => {} }
+}
+
+@inline(never)
+fn docs_push_entry_json(mut jb: std.bytes.Bytes, e: view taut_core.CatalogEntry, score: u64, include_score: bool, alias_note: view str) {
+    jb.push_str("{\"id\":")
+    taut_audit.push_json_str(mut jb, e.id)
+    jb.push_str(",\"kind\":")
+    taut_audit.push_json_str(mut jb, e.kind)
+    jb.push_str(",\"status\":")
+    taut_audit.push_json_str(mut jb, e.status)
+    jb.push_str(",\"realm\":")
+    taut_audit.push_json_str(mut jb, e.realm)
+    jb.push_str(",\"summary\":")
+    taut_audit.push_json_str(mut jb, e.summary)
+    jb.push_str(",\"import_or_cmd\":")
+    taut_audit.push_json_str(mut jb, e.import_or_cmd)
+    jb.push_str(",\"signature\":")
+    taut_audit.push_json_str(mut jb, e.signature)
+    jb.push_str(",\"keywords\":")
+    taut_audit.push_json_str(mut jb, e.keywords)
+    jb.push_str(",\"related\":")
+    taut_audit.push_json_str(mut jb, e.related)
+    jb.push_str(",\"file_or_example\":")
+    taut_audit.push_json_str(mut jb, e.file_or_example)
+    if include_score {
+        jb.push_str(",\"score\":")
+        jb.push_u64(score)
+    }
+    if alias_note.len() > 0u64 {
+        jb.push_str(",\"alias_note\":")
+        taut_audit.push_json_str(mut jb, alias_note)
+    }
+    jb.push_byte(125u8)
+}
+
+@inline(never)
+fn docs_report_catalog_error(err: view taut_core.CatalogError, emit_json: bool) needs { std.sys.Stdio } {
+    if emit_json {
+        let jb = std.bytes.Bytes.new()
+        jb.push_str("{\"ok\":false,\"error\":")
+        taut_audit.push_json_str(mut jb, err.code)
+        jb.push_str(",\"path\":")
+        taut_audit.push_json_str(mut jb, err.path)
+        jb.push_str(",\"message\":")
+        taut_audit.push_json_str(mut jb, err.message)
+        jb.push_str(",\"searched_paths\":[")
+        let i: u64 = 0u64
+        while i < err.searched_paths.len() {
+            if i > 0u64 { jb.push_byte(44u8) }
+            taut_audit.push_json_str(mut jb, err.searched_paths[i])
+            i = i + 1u64
+        }
+        jb.push_str("]}\n")
+        let js: str = try { std.bytes.Bytes.into_str(move jb)? } catch { _ => "{\"ok\":false}\n" }
+        docs_write_out(js)
+    } else {
+        std.sys.Stdio.eprintln("tautc docs: [${err.code}] ${err.message}")
+        if err.searched_paths.len() > 0u64 {
+            std.sys.Stdio.eprintln("Searched paths:")
+            let i: u64 = 0u64
+            while i < err.searched_paths.len() {
+                std.sys.Stdio.eprintln("  - ${err.searched_paths[i]}")
+                i = i + 1u64
+            }
+        }
+        std.sys.Stdio.eprintln("Fix: set TAUT_HOME to your Taut install prefix or run 'tautc doctor'.")
+    }
+}
+
+fn docs_is_catalog_md_path(p: view str) -> bool {
+    (p.starts_with("recipes/") || p.starts_with("topics/")) && p.ends_with(".md")
+}
+
+fn docs_looks_like_symbol_id(s: view str) -> bool {
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b == 46u8 || b == 95u8 || b == 58u8 || b == 47u8 {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+fn docs_join_with_spaces(xs: view Vec<str>) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if i > 0u64 { out.push_byte(32u8) }
+        out.push_str(xs[i])
+        i = i + 1u64
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch { _ => "" }
+}
+
+@inline(never)
+fn docs_emit_search_results(
+    snap: view taut_core.CatalogSnapshot,
+    req: view taut_core.CatalogSearchRequest,
+    resp: view taut_core.CatalogSearchResponse,
+    emit_json: bool,
+) needs { std.sys.Stdio } {
+    if emit_json {
+        let jb = std.bytes.Bytes.new()
+        jb.push_str("{\"ok\":true,\"mode\":\"search\",\"query\":")
+        taut_audit.push_json_str(mut jb, req.query)
+        jb.push_str(",\"total_matches\":")
+        jb.push_u64(resp.total_matches)
+        jb.push_str(",\"limit\":")
+        jb.push_u64(if req.limit == 0u64 { 5u64 } else { req.limit })
+        jb.push_str(",\"offset\":")
+        jb.push_u64(req.offset)
+        jb.push_str(",\"hits\":[")
+        let hi: u64 = 0u64
+        while hi < resp.hits.len() {
+            if hi > 0u64 { jb.push_byte(44u8) }
+            let h: view taut_core.CatalogSearchHit = resp.hits[hi]
+            docs_push_entry_json(mut jb, snap.entries[h.entry_idx], h.score, true, h.alias_note)
+            hi = hi + 1u64
+        }
+        jb.push_str("]}\n")
+        let js: str = try { std.bytes.Bytes.into_str(move jb)? } catch { _ => "{\"ok\":true}\n" }
+        docs_write_out(js)
+        return
+    }
+    if resp.hits.len() == 0u64 {
+        docs_write_out("No catalog matches for \"${req.query}\".\nRun `tautc docs` for the capability map or broaden filters.\n")
+        return
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("Matches for \"${req.query}\" (showing ${resp.hits.len()} of ${resp.total_matches}):\n\n")
+    let hi: u64 = 0u64
+    while hi < resp.hits.len() {
+        let h: view taut_core.CatalogSearchHit = resp.hits[hi]
+        let e: view taut_core.CatalogEntry = snap.entries[h.entry_idx]
+        let card: str = taut_core.format_catalog_entry_text(snap, e, h.alias_note, false)
+        out.push_str(card)
+        if hi + 1u64 < resp.hits.len() {
+            out.push_byte(10u8)
+        }
+        hi = hi + 1u64
+    }
+    let s: str = try { std.bytes.Bytes.into_str(move out)? } catch { _ => "" }
+    docs_write_out(s)
+}
+
+@inline(never)
+fn docs_emit_single_lookup(
+    snap: view taut_core.CatalogSnapshot,
+    lk: view taut_core.CatalogLookupResult,
+    show_example: bool,
+    emit_json: bool,
+) -> i32 needs { std.sys.Host } {
+    match lk.kind {
+        taut_core.CatalogLookupKind.Topic(ti) => {
+            let tp: view taut_core.CatalogTopic = snap.topics[ti]
+            match taut_core.read_catalog_topic(snap, tp.id) {
+                taut_core.CatalogTextResult.Err(err) => {
+                    docs_report_catalog_error(err, emit_json)
+                    return 1i32
+                },
+                taut_core.CatalogTextResult.Ok(md) => {
+                    if emit_json {
+                        let jb = std.bytes.Bytes.new()
+                        jb.push_str("{\"ok\":true,\"mode\":\"topic\",\"id\":")
+                        taut_audit.push_json_str(mut jb, tp.id)
+                        jb.push_str(",\"title\":")
+                        taut_audit.push_json_str(mut jb, tp.title)
+                        jb.push_str(",\"summary\":")
+                        taut_audit.push_json_str(mut jb, tp.summary)
+                        jb.push_str(",\"max_bytes\":")
+                        jb.push_u64(tp.max_bytes)
+                        jb.push_str(",\"content\":")
+                        taut_audit.push_json_str(mut jb, md)
+                        jb.push_str("}\n")
+                        let js: str = try { std.bytes.Bytes.into_str(move jb)? } catch { _ => "{\"ok\":true}\n" }
+                        docs_write_out(js)
+                    } else {
+                        if lk.alias_note.len() > 0u64 {
+                            docs_write_out("Note: ${lk.alias_note}\n\n")
+                        }
+                        docs_write_out(md)
+                        if md.len() > 0u64 && md.byte(md.len() - 1u64) != 10u8 {
+                            docs_write_out("\n")
+                        }
+                    }
+                    return 0i32
+                },
+            }
+        },
+        taut_core.CatalogLookupKind.Recipe(rid) => {
+            match taut_core.read_catalog_recipe(snap, rid) {
+                taut_core.CatalogTextResult.Err(err) => {
+                    docs_report_catalog_error(err, emit_json)
+                    return 1i32
+                },
+                taut_core.CatalogTextResult.Ok(md) => {
+                    if emit_json {
+                        let jb = std.bytes.Bytes.new()
+                        jb.push_str("{\"ok\":true,\"mode\":\"recipe\",\"id\":")
+                        taut_audit.push_json_str(mut jb, rid)
+                        jb.push_str(",\"path\":")
+                        taut_audit.push_json_str(mut jb, "recipes/${rid}.md")
+                        jb.push_str(",\"content\":")
+                        taut_audit.push_json_str(mut jb, md)
+                        jb.push_str("}\n")
+                        let js: str = try { std.bytes.Bytes.into_str(move jb)? } catch { _ => "{\"ok\":true}\n" }
+                        docs_write_out(js)
+                    } else {
+                        docs_write_out(md)
+                        if md.len() > 0u64 && md.byte(md.len() - 1u64) != 10u8 {
+                            docs_write_out("\n")
+                        }
+                    }
+                    return 0i32
+                },
+            }
+        },
+        taut_core.CatalogLookupKind.Entry(ei) => {
+            let e: view taut_core.CatalogEntry = snap.entries[ei]
+            let example_content: str = ""
+            if show_example && docs_is_catalog_md_path(e.file_or_example) {
+                match taut_core.read_catalog_file_verified(snap, e.file_or_example) {
+                    taut_core.CatalogTextResult.Ok(md) => example_content = md,
+                    taut_core.CatalogTextResult.Err(err) => {
+                        docs_report_catalog_error(err, emit_json)
+                        return 1i32
+                    },
+                }
+            }
+            if emit_json {
+                let jb = std.bytes.Bytes.new()
+                jb.push_str("{\"ok\":true,\"mode\":\"lookup\",\"entry\":")
+                docs_push_entry_json(mut jb, e, 0u64, false, lk.alias_note)
+                if show_example && example_content.len() > 0u64 {
+                    jb.push_str(",\"example_content\":")
+                    taut_audit.push_json_str(mut jb, example_content)
+                }
+                if lk.related_ids.len() > 0u64 {
+                    jb.push_str(",\"also_matched\":[")
+                    let ri: u64 = 0u64
+                    while ri < lk.related_ids.len() {
+                        if ri > 0u64 { jb.push_byte(44u8) }
+                        taut_audit.push_json_str(mut jb, lk.related_ids[ri])
+                        ri = ri + 1u64
+                    }
+                    jb.push_byte(93u8)
+                }
+                jb.push_str("}\n")
+                let js: str = try { std.bytes.Bytes.into_str(move jb)? } catch { _ => "{\"ok\":true}\n" }
+                docs_write_out(js)
+            } else {
+                let card: str = taut_core.format_catalog_entry_text(snap, e, lk.alias_note, show_example)
+                docs_write_out(card)
+                if lk.related_ids.len() > 0u64 {
+                    let also = std.bytes.Bytes.new()
+                    also.push_str("  also:     ")
+                    let ri: u64 = 0u64
+                    while ri < lk.related_ids.len() && ri < 5u64 {
+                        if ri > 0u64 { also.push_str(", ") }
+                        also.push_str(lk.related_ids[ri])
+                        ri = ri + 1u64
+                    }
+                    also.push_byte(10u8)
+                    let as_s: str = try { std.bytes.Bytes.into_str(move also)? } catch { _ => "" }
+                    docs_write_out(as_s)
+                }
+                if show_example && example_content.len() > 0u64 {
+                    docs_write_out("\n--- ${e.file_or_example} ---\n")
+                    docs_write_out(example_content)
+                    if example_content.byte(example_content.len() - 1u64) != 10u8 {
+                        docs_write_out("\n")
+                    }
+                }
+            }
+            0i32
+        },
+        taut_core.CatalogLookupKind.NotFound => 1i32,
+    }
+}
+
+/// Entrypoint for `tautc docs`:
+///   - `tautc docs [--json]`                                (root capability map <= 2,000 B)
+///   - `tautc docs <id1> [<id2>...] [--example] [--json]`   (exact / topic / recipe / suffix lookup)
+///   - `tautc docs "<words>" | -s "<words>" [--kind K] [--realm R] [--target T] [--status S] [--limit N] [--offset N] [--json]`
+@inline(never)
+pub fn run_docs_command(args: Vec<str>, share_dir: Option<str>) -> i32 needs { std.sys.Host } {
+    let start_i: u64 = if args.len() > 0u64 && args[0u64] == "docs" { 1u64 } else { 0u64 }
+    let force_search: bool = false
+    let show_example: bool = false
+    let emit_json: bool = false
+    let kind_filter: str = ""
+    let realm_filter: str = ""
+    let target_filter: str = ""
+    let status_filter: str = ""
+    let limit: u64 = 5u64
+    let offset: u64 = 0u64
+    let has_filters: bool = false
+    let positionals: Vec<str> = Vec.new()
+
+    let i: u64 = start_i
+    while i < args.len() {
+        let a: view str = args[i]
+        if a == "--help" || a == "-h" {
+            docs_write_out("Usage:\n  tautc docs [--json]\n  tautc docs <id1> [<id2>...] [--example] [--json]\n  tautc docs \"<task>\" [--kind K] [--realm R] [--target T] [--status S] [--limit N] [--offset N] [--json]\n  tautc docs -s \"<words>\" [--kind K] [--realm R] [--target T] [--status S] [--limit N] [--offset N] [--json]\n")
+            return 0i32
+        } else if a == "-s" || a == "--search" {
+            force_search = true
+        } else if a == "--example" {
+            show_example = true
+        } else if a == "--json" {
+            emit_json = true
+        } else if a == "--kind" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("tautc docs: '--kind' requires a value")
+                return 2i32
+            }
+            kind_filter = args[i + 1u64].clone()
+            has_filters = true
+            i = i + 1u64
+        } else if a.starts_with("--kind=") {
+            let v: view str = a[7u64..a.len()]
+            kind_filter = v.to_owned()
+            has_filters = true
+        } else if a == "--realm" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("tautc docs: '--realm' requires a value")
+                return 2i32
+            }
+            realm_filter = args[i + 1u64].clone()
+            has_filters = true
+            i = i + 1u64
+        } else if a.starts_with("--realm=") {
+            let v: view str = a[8u64..a.len()]
+            realm_filter = v.to_owned()
+            has_filters = true
+        } else if a == "--target" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("tautc docs: '--target' requires a value")
+                return 2i32
+            }
+            target_filter = args[i + 1u64].clone()
+            has_filters = true
+            i = i + 1u64
+        } else if a.starts_with("--target=") {
+            let v: view str = a[9u64..a.len()]
+            target_filter = v.to_owned()
+            has_filters = true
+        } else if a == "--status" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("tautc docs: '--status' requires a value")
+                return 2i32
+            }
+            status_filter = args[i + 1u64].clone()
+            has_filters = true
+            i = i + 1u64
+        } else if a.starts_with("--status=") {
+            let v: view str = a[9u64..a.len()]
+            status_filter = v.to_owned()
+            has_filters = true
+        } else if a == "--limit" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("tautc docs: '--limit' requires a non-negative integer")
+                return 2i32
+            }
+            match docs_parse_u64_arg(args[i + 1u64]) {
+                Option.Some(v) => limit = v,
+                Option.None => {
+                    std.sys.Stdio.eprintln("tautc docs: invalid --limit '${args[i + 1u64]}'")
+                    return 2i32
+                },
+            }
+            i = i + 1u64
+        } else if a.starts_with("--limit=") {
+            let lv: view str = a[8u64..a.len()]
+            match docs_parse_u64_arg(lv) {
+                Option.Some(v) => limit = v,
+                Option.None => {
+                    std.sys.Stdio.eprintln("tautc docs: invalid --limit '${lv}'")
+                    return 2i32
+                },
+            }
+        } else if a == "--offset" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("tautc docs: '--offset' requires a non-negative integer")
+                return 2i32
+            }
+            match docs_parse_u64_arg(args[i + 1u64]) {
+                Option.Some(v) => offset = v,
+                Option.None => {
+                    std.sys.Stdio.eprintln("tautc docs: invalid --offset '${args[i + 1u64]}'")
+                    return 2i32
+                },
+            }
+            i = i + 1u64
+        } else if a.starts_with("--offset=") {
+            let ov: view str = a[9u64..a.len()]
+            match docs_parse_u64_arg(ov) {
+                Option.Some(v) => offset = v,
+                Option.None => {
+                    std.sys.Stdio.eprintln("tautc docs: invalid --offset '${ov}'")
+                    return 2i32
+                },
+            }
+        } else if a.len() > 0u64 && a.byte(0u64) == 45u8 {
+            std.sys.Stdio.eprintln("tautc docs: unknown option '${a}'")
+            return 2i32
+        } else {
+            positionals.push(a.to_owned())
+        }
+        i = i + 1u64
+    }
+
+    let (share_opt, searched_shares) = resolve_taut_share_dir_with_trace(share_dir)
+    let searched_cats: Vec<str> = Vec.with_capacity(searched_shares.len())
+    let si: u64 = 0u64
+    while si < searched_shares.len() {
+        searched_cats.push("${searched_shares[si]}/catalog")
+        si = si + 1u64
+    }
+    let cat_dir: str = match share_opt {
+        Option.Some(sd) => "${sd}/catalog",
+        Option.None => "",
+    }
+    let snap: taut_core.CatalogSnapshot = match taut_core.load_catalog(taut_core.CatalogLoadOptions {
+        catalog_dir: cat_dir,
+        searched_paths: searched_cats,
+        expected_sha256: "",
+    }) {
+        taut_core.CatalogLoadResult.Ok(s) => s,
+        taut_core.CatalogLoadResult.Err(err) => {
+            docs_report_catalog_error(err, emit_json)
+            return 1i32
+        },
+    }
+
+    // Mode 1: Root capability map (no positional query, no -s, no filters)
+    if positionals.len() == 0u64 && !force_search && !has_filters {
+        let root_txt: str = taut_core.render_root_map(snap)
+        if emit_json {
+            let jb = std.bytes.Bytes.new()
+            jb.push_str("{\"ok\":true,\"mode\":\"root\",\"compiler_version\":")
+            taut_audit.push_json_str(mut jb, snap.compiler_version)
+            jb.push_str(",\"catalog_sha256\":")
+            taut_audit.push_json_str(mut jb, snap.catalog_sha256)
+            jb.push_str(",\"entry_count\":")
+            jb.push_u64(snap.entries.len())
+            jb.push_str(",\"topics\":[")
+            let ti: u64 = 0u64
+            while ti < snap.topics.len() {
+                if ti > 0u64 { jb.push_byte(44u8) }
+                jb.push_str("{\"id\":")
+                taut_audit.push_json_str(mut jb, snap.topics[ti].id)
+                jb.push_str(",\"title\":")
+                taut_audit.push_json_str(mut jb, snap.topics[ti].title)
+                jb.push_str(",\"summary\":")
+                taut_audit.push_json_str(mut jb, snap.topics[ti].summary)
+                jb.push_byte(125u8)
+                ti = ti + 1u64
+            }
+            jb.push_str("],\"overview\":")
+            taut_audit.push_json_str(mut jb, root_txt)
+            jb.push_str("}\n")
+            let js: str = try { std.bytes.Bytes.into_str(move jb)? } catch { _ => "{\"ok\":true}\n" }
+            docs_write_out(js)
+        } else {
+            docs_write_out(root_txt)
+        }
+        return 0i32
+    }
+
+    // Mode 2: Explicit search (-s) OR filter browsing OR single multi-word query
+    let is_single_multiword: bool = positionals.len() == 1u64 && positionals[0u64].contains(" ")
+    if force_search || has_filters || is_single_multiword {
+        let q_str: str = docs_join_with_spaces(positionals)
+        let req = taut_core.CatalogSearchRequest {
+            query: q_str,
+            kind: kind_filter,
+            realm: realm_filter,
+            target: target_filter,
+            status: status_filter,
+            limit,
+            offset,
+        }
+        let resp = taut_core.search_catalog(snap, req)
+        docs_emit_search_results(snap, req, resp, emit_json)
+        return 0i32
+    }
+
+    // Mode 3: Single-token exact / topic / recipe / suffix / alias lookup (with search fallback)
+    if positionals.len() == 1u64 {
+        let lk = taut_core.lookup_catalog_item(snap, positionals[0u64])
+        match lk.kind {
+            taut_core.CatalogLookupKind.NotFound => {
+                let req = taut_core.CatalogSearchRequest {
+                    query: positionals[0u64].clone(),
+                    kind: kind_filter,
+                    realm: realm_filter,
+                    target: target_filter,
+                    status: status_filter,
+                    limit,
+                    offset,
+                }
+                let resp = taut_core.search_catalog(snap, req)
+                docs_emit_search_results(snap, req, resp, emit_json)
+                return 0i32
+            },
+            _ => return docs_emit_single_lookup(snap, lk, show_example, emit_json),
+        }
+    }
+
+    // Mode 4: Multiple positional arguments — multi-symbol lookup vs unquoted search phrase
+    let lookups: Vec<taut_core.CatalogLookupResult> = Vec.with_capacity(positionals.len())
+    let any_resolved_or_sym: bool = false
+    let pi: u64 = 0u64
+    while pi < positionals.len() {
+        let lk = taut_core.lookup_catalog_item(snap, positionals[pi])
+        let resolved: bool = match lk.kind {
+            taut_core.CatalogLookupKind.NotFound => false,
+            _ => true,
+        }
+        if resolved || docs_looks_like_symbol_id(positionals[pi]) {
+            any_resolved_or_sym = true
+        }
+        lookups.push(lk)
+        pi = pi + 1u64
+    }
+    if !any_resolved_or_sym {
+        let q_str: str = docs_join_with_spaces(positionals)
+        let req = taut_core.CatalogSearchRequest {
+            query: q_str,
+            kind: kind_filter,
+            realm: realm_filter,
+            target: target_filter,
+            status: status_filter,
+            limit,
+            offset,
+        }
+        let resp = taut_core.search_catalog(snap, req)
+        docs_emit_search_results(snap, req, resp, emit_json)
+        return 0i32
+    }
+
+    if emit_json {
+        let jb = std.bytes.Bytes.new()
+        jb.push_str("{\"ok\":true,\"mode\":\"multi_lookup\",\"results\":[")
+        let li: u64 = 0u64
+        while li < lookups.len() {
+            if li > 0u64 { jb.push_byte(44u8) }
+            let lk: view taut_core.CatalogLookupResult = lookups[li]
+            match lk.kind {
+                taut_core.CatalogLookupKind.Entry(ei) => {
+                    jb.push_str("{\"query\":")
+                    taut_audit.push_json_str(mut jb, lk.query)
+                    jb.push_str(",\"found\":true,\"kind\":\"entry\",\"entry\":")
+                    docs_push_entry_json(mut jb, snap.entries[ei], 0u64, false, lk.alias_note)
+                    jb.push_byte(125u8)
+                },
+                taut_core.CatalogLookupKind.Topic(ti) => {
+                    let tp: view taut_core.CatalogTopic = snap.topics[ti]
+                    let md: str = match taut_core.read_catalog_topic(snap, tp.id) {
+                        taut_core.CatalogTextResult.Ok(t) => t,
+                        taut_core.CatalogTextResult.Err(err) => {
+                            docs_report_catalog_error(err, emit_json)
+                            return 1i32
+                        },
+                    }
+                    jb.push_str("{\"query\":")
+                    taut_audit.push_json_str(mut jb, lk.query)
+                    jb.push_str(",\"found\":true,\"kind\":\"topic\",\"id\":")
+                    taut_audit.push_json_str(mut jb, tp.id)
+                    jb.push_str(",\"title\":")
+                    taut_audit.push_json_str(mut jb, tp.title)
+                    jb.push_str(",\"content\":")
+                    taut_audit.push_json_str(mut jb, md)
+                    jb.push_byte(125u8)
+                },
+                taut_core.CatalogLookupKind.Recipe(rid) => {
+                    let md: str = match taut_core.read_catalog_recipe(snap, rid) {
+                        taut_core.CatalogTextResult.Ok(t) => t,
+                        taut_core.CatalogTextResult.Err(err) => {
+                            docs_report_catalog_error(err, emit_json)
+                            return 1i32
+                        },
+                    }
+                    jb.push_str("{\"query\":")
+                    taut_audit.push_json_str(mut jb, lk.query)
+                    jb.push_str(",\"found\":true,\"kind\":\"recipe\",\"id\":")
+                    taut_audit.push_json_str(mut jb, rid)
+                    jb.push_str(",\"content\":")
+                    taut_audit.push_json_str(mut jb, md)
+                    jb.push_byte(125u8)
+                },
+                taut_core.CatalogLookupKind.NotFound => {
+                    jb.push_str("{\"query\":")
+                    taut_audit.push_json_str(mut jb, lk.query)
+                    jb.push_str(",\"found\":false}")
+                },
+            }
+            li = li + 1u64
+        }
+        jb.push_str("]}\n")
+        let js: str = try { std.bytes.Bytes.into_str(move jb)? } catch { _ => "{\"ok\":true}\n" }
+        docs_write_out(js)
+        return 0i32
+    }
+
+    let any_missing: bool = false
+    let li: u64 = 0u64
+    while li < lookups.len() {
+        if li > 0u64 { docs_write_out("\n") }
+        let lk: view taut_core.CatalogLookupResult = lookups[li]
+        match lk.kind {
+            taut_core.CatalogLookupKind.NotFound => {
+                any_missing = true
+                docs_write_out("Not found: ${lk.query} (try: tautc docs -s \"${lk.query}\")\n")
+            },
+            _ => {
+                let rc: i32 = docs_emit_single_lookup(snap, lk, show_example, false)
+                if rc != 0i32 { return rc }
+            },
+        }
+        li = li + 1u64
+    }
+    if any_missing { 1i32 } else { 0i32 }
+}
+
+/// Entrypoint for `tautc skill path [--json]`.
+@inline(never)
+pub fn run_skill_command(args: Vec<str>, share_dir: Option<str>) -> i32 needs { std.sys.Host } {
+    let start_i: u64 = if args.len() > 0u64 && args[0u64] == "skill" { 1u64 } else { 0u64 }
+    let sub: str = ""
+    let emit_json: bool = false
+    let i: u64 = start_i
+    while i < args.len() {
+        let a: view str = args[i]
+        if a == "--help" || a == "-h" {
+            docs_write_out("Usage:\n  tautc skill path [--json]\n\nPrints the installed Taut agent skill path (<share>/skill/SKILL.md) and setup instructions.\n")
+            return 0i32
+        } else if a == "--json" {
+            emit_json = true
+        } else if a.len() > 0u64 && a.byte(0u64) == 45u8 {
+            std.sys.Stdio.eprintln("tautc skill: unknown option '${a}'")
+            return 2i32
+        } else if sub.len() == 0u64 {
+            sub = a.to_owned()
+        } else {
+            std.sys.Stdio.eprintln("tautc skill: unexpected argument '${a}'")
+            return 2i32
+        }
+        i = i + 1u64
+    }
+    if sub.len() == 0u64 || sub != "path" {
+        std.sys.Stdio.eprintln("tautc skill: expected subcommand 'path' (usage: tautc skill path [--json])")
+        return 2i32
+    }
+
+    let (share_opt, searched) = resolve_taut_share_dir_with_trace(share_dir)
+    let skill_dir: str = match share_opt {
+        Option.Some(sd) => "${sd}/skill",
+        Option.None => "",
+    }
+    let skill_md: str = if skill_dir.len() > 0u64 { "${skill_dir}/SKILL.md" } else { "" }
+    let exists: bool = skill_md.len() > 0u64 && (try { std.sys.Fs.exists(skill_md.clone())? } catch { std.sys.IoError { .. } => false })
+    if !exists {
+        if emit_json {
+            let jb = std.bytes.Bytes.new()
+            jb.push_str("{\"ok\":false,\"error\":\"SkillUnavailable\",\"message\":\"Taut SKILL.md not found\",\"searched_paths\":[")
+            let si: u64 = 0u64
+            while si < searched.len() {
+                if si > 0u64 { jb.push_byte(44u8) }
+                taut_audit.push_json_str(mut jb, "${searched[si]}/skill/SKILL.md")
+                si = si + 1u64
+            }
+            jb.push_str("]}\n")
+            let js: str = try { std.bytes.Bytes.into_str(move jb)? } catch { _ => "{\"ok\":false}\n" }
+            docs_write_out(js)
+        } else {
+            std.sys.Stdio.eprintln("tautc skill: SKILL.md not found. Set TAUT_HOME or run 'tautc doctor'.")
+        }
+        return 1i32
+    }
+
+    let sig_names: [str; 3] = ["std.sig", "pkg.sig", "runtime.sig"]
+    let sig_files: Vec<str> = Vec.new()
+    let sgi: u64 = 0u64
+    while sgi < 3u64 {
+        let sp: str = "${skill_dir}/${sig_names[sgi]}"
+        if (try { std.sys.Fs.exists(sp.clone())? } catch { std.sys.IoError { .. } => false }) {
+            sig_files.push(sp)
+        }
+        sgi = sgi + 1u64
+    }
+
+    if emit_json {
+        let jb = std.bytes.Bytes.new()
+        jb.push_str("{\"ok\":true,\"path\":")
+        taut_audit.push_json_str(mut jb, skill_md)
+        jb.push_str(",\"skill_dir\":")
+        taut_audit.push_json_str(mut jb, skill_dir)
+        jb.push_str(",\"sig_files\":[")
+        let fi: u64 = 0u64
+        while fi < sig_files.len() {
+            if fi > 0u64 { jb.push_byte(44u8) }
+            taut_audit.push_json_str(mut jb, sig_files[fi])
+            fi = fi + 1u64
+        }
+        jb.push_str("],\"install\":{\"claude\":")
+        taut_audit.push_json_str(mut jb, "ln -s \"${skill_dir}\" ~/.claude/skills/taut")
+        jb.push_str(",\"codex\":")
+        taut_audit.push_json_str(mut jb, "ln -s \"${skill_dir}\" ~/.codex/skills/taut")
+        jb.push_str(",\"cursor\":")
+        taut_audit.push_json_str(mut jb, "cp \"${skill_md}\" .cursor/rules/taut.mdc")
+        jb.push_str(",\"antigravity\":")
+        taut_audit.push_json_str(mut jb, "ln -s \"${skill_dir}\" ~/.gemini/config/skills/taut")
+        jb.push_str("}}\n")
+        let js: str = try { std.bytes.Bytes.into_str(move jb)? } catch { _ => "{\"ok\":true}\n" }
+        docs_write_out(js)
+    } else {
+        let out = std.bytes.Bytes.new()
+        out.push_str("${skill_md}\n\n")
+        out.push_str("Install for AI coding agents:\n")
+        out.push_str("  Claude Code:  ln -s \"${skill_dir}\" ~/.claude/skills/taut\n")
+        out.push_str("  Codex:        ln -s \"${skill_dir}\" ~/.codex/skills/taut\n")
+        out.push_str("  Cursor:       mkdir -p .cursor/rules && cp \"${skill_md}\" .cursor/rules/taut.mdc\n")
+        out.push_str("  Antigravity:  ln -s \"${skill_dir}\" ~/.gemini/config/skills/taut\n")
+        let txt: str = try { std.bytes.Bytes.into_str(move out)? } catch { _ => "" }
+        docs_write_out(txt)
+    }
+    0i32
+}
+
+/// Locates `<packages_root>/<pkg>` checking `<share_taut>/packages/<pkg>` first,
+/// then dev checkout `<repo>/packages/<pkg>` fallbacks.
+@inline(never)
+pub fn locate_official_package_dir(
+    pkg_name: view str,
+    explicit_share: Option<str>,
+) -> (Option<str>, Vec<str>) needs { std.sys.Fs, std.sys.Env } {
+    let searched: Vec<str> = Vec.new()
+    let (share_opt, share_searched) = resolve_taut_share_dir_with_trace(explicit_share)
+    match share_opt {
+        Option.Some(sd) => {
+            let c: str = "${sd}/packages/${pkg_name}"
+            searched.push(c.clone())
+            if (try { std.sys.Fs.exists(c.clone())? } catch { std.sys.IoError { .. } => false }) {
+                return (Option.Some(c), searched)
+            }
+        },
+        Option.None => {
+            let si: u64 = 0u64
+            while si < share_searched.len() {
+                searched.push("${share_searched[si]}/packages/${pkg_name}")
+                si = si + 1u64
+            }
+        },
+    }
+    // Dev checkout fallbacks relative to exe or CWD
+    match exe_dir_from_arg0() {
+        Option.Some(ed) => {
+            let d1: str = "${ed}/../packages/${pkg_name}"
+            searched.push(d1.clone())
+            if (try { std.sys.Fs.exists(d1.clone())? } catch { std.sys.IoError { .. } => false }) {
+                return (Option.Some(d1), searched)
+            }
+            let d2: str = "${ed}/../../packages/${pkg_name}"
+            searched.push(d2.clone())
+            if (try { std.sys.Fs.exists(d2.clone())? } catch { std.sys.IoError { .. } => false }) {
+                return (Option.Some(d2), searched)
+            }
+            let d3: str = "${ed}/../../../packages/${pkg_name}"
+            searched.push(d3.clone())
+            if (try { std.sys.Fs.exists(d3.clone())? } catch { std.sys.IoError { .. } => false }) {
+                return (Option.Some(d3), searched)
+            }
+        },
+        Option.None => {},
+    }
+    let w1: str = "packages/${pkg_name}"
+    searched.push(w1.clone())
+    if (try { std.sys.Fs.exists(w1.clone())? } catch { std.sys.IoError { .. } => false }) {
+        return (Option.Some(w1), searched)
+    }
+    let w2: str = "../packages/${pkg_name}"
+    searched.push(w2.clone())
+    if (try { std.sys.Fs.exists(w2.clone())? } catch { std.sys.IoError { .. } => false }) {
+        return (Option.Some(w2), searched)
+    }
+    let w3: str = "../../packages/${pkg_name}"
+    searched.push(w3.clone())
+    if (try { std.sys.Fs.exists(w3.clone())? } catch { std.sys.IoError { .. } => false }) {
+        return (Option.Some(w3), searched)
+    }
+    (Option.None, searched)
+}
+
+/// Entrypoint for `tautc tool path <name> [--json]` (`taut-devtools`, `taut-import-openapi`).
+@inline(never)
+pub fn run_tool_command(args: Vec<str>, share_dir: Option<str>) -> i32 needs { std.sys.Host } {
+    let start_i: u64 = if args.len() > 0u64 && args[0u64] == "tool" { 1u64 } else { 0u64 }
+    let sub: str = ""
+    let tool_name: str = ""
+    let emit_json: bool = false
+    let i: u64 = start_i
+    while i < args.len() {
+        let a: view str = args[i]
+        if a == "--help" || a == "-h" {
+            docs_write_out("Usage:\n  tautc tool path <name> [--json]\n\nSupported standalone JS tools:\n  taut-devtools        MCP server & deterministic trace inspector\n  taut-import-openapi  OpenAPI 3.x & GraphQL SDL -> Taut code generator\n")
+            return 0i32
+        } else if a == "--json" {
+            emit_json = true
+        } else if a.len() > 0u64 && a.byte(0u64) == 45u8 {
+            std.sys.Stdio.eprintln("tautc tool: unknown option '${a}'")
+            return 2i32
+        } else if sub.len() == 0u64 {
+            sub = a.to_owned()
+        } else if tool_name.len() == 0u64 {
+            tool_name = a.to_owned()
+        } else {
+            std.sys.Stdio.eprintln("tautc tool: unexpected argument '${a}'")
+            return 2i32
+        }
+        i = i + 1u64
+    }
+    if sub != "path" || tool_name.len() == 0u64 {
+        std.sys.Stdio.eprintln("tautc tool: usage: tautc tool path <taut-devtools|taut-import-openapi> [--json]")
+        return 2i32
+    }
+    if tool_name != "taut-devtools" && tool_name != "taut-import-openapi" {
+        std.sys.Stdio.eprintln("tautc tool: unknown tool '${tool_name}' (supported: taut-devtools, taut-import-openapi)")
+        return 2i32
+    }
+
+    let (dir_opt, searched) = locate_official_package_dir(tool_name, share_dir)
+    let tool_dir: str = match dir_opt {
+        Option.Some(d) => d,
+        Option.None => {
+            if emit_json {
+                let jb = std.bytes.Bytes.new()
+                jb.push_str("{\"ok\":false,\"error\":\"ToolUnavailable\",\"tool\":")
+                taut_audit.push_json_str(mut jb, tool_name)
+                jb.push_str(",\"searched_paths\":[")
+                let si: u64 = 0u64
+                while si < searched.len() {
+                    if si > 0u64 { jb.push_byte(44u8) }
+                    taut_audit.push_json_str(mut jb, searched[si])
+                    si = si + 1u64
+                }
+                jb.push_str("]}\n")
+                let js: str = try { std.bytes.Bytes.into_str(move jb)? } catch { _ => "{\"ok\":false}\n" }
+                docs_write_out(js)
+            } else {
+                std.sys.Stdio.eprintln("tautc tool: '${tool_name}' not found. Set TAUT_HOME or run 'tautc doctor'.")
+            }
+            return 1i32
+        },
+    }
+
+    let entries: Vec<str> = Vec.new()
+    if tool_name == "taut-devtools" {
+        entries.push("${tool_dir}/mcp_server.mjs")
+        entries.push("${tool_dir}/trace_inspector.mjs")
+    } else {
+        entries.push("${tool_dir}/import_openapi.mjs")
+        entries.push("${tool_dir}/import_graphql.mjs")
+    }
+
+    if emit_json {
+        let jb = std.bytes.Bytes.new()
+        jb.push_str("{\"ok\":true,\"tool\":")
+        taut_audit.push_json_str(mut jb, tool_name)
+        jb.push_str(",\"path\":")
+        taut_audit.push_json_str(mut jb, tool_dir)
+        jb.push_str(",\"entrypoints\":[")
+        let ei: u64 = 0u64
+        while ei < entries.len() {
+            if ei > 0u64 { jb.push_byte(44u8) }
+            taut_audit.push_json_str(mut jb, entries[ei])
+            ei = ei + 1u64
+        }
+        jb.push_str("],\"commands\":[")
+        let ci: u64 = 0u64
+        while ci < entries.len() {
+            if ci > 0u64 { jb.push_byte(44u8) }
+            taut_audit.push_json_str(mut jb, "node \"${entries[ci]}\"")
+            ci = ci + 1u64
+        }
+        jb.push_str("]}\n")
+        let js: str = try { std.bytes.Bytes.into_str(move jb)? } catch { _ => "{\"ok\":true}\n" }
+        docs_write_out(js)
+    } else {
+        let out = std.bytes.Bytes.new()
+        out.push_str("${tool_dir}\n\nRun directly with node or bun:\n")
+        let ei: u64 = 0u64
+        while ei < entries.len() {
+            out.push_str("  node \"${entries[ei]}\"\n")
+            out.push_str("  bun  \"${entries[ei]}\"\n")
+            ei = ei + 1u64
+        }
+        let txt: str = try { std.bytes.Bytes.into_str(move out)? } catch { _ => "" }
+        docs_write_out(txt)
+    }
+    0i32
+}
+
+fn docs_test_sha_of(s: view str) -> str {
+    let dig: [u8; 32] = taut_base.sha256_bytes(std.bytes.of_str(s).view_of())
+    try { taut_base.hex32(dig)? } catch { _ => "" }
+}
+
+test "docs_cli skill and tool path resolution" {
+    provide { std.sys.Host } {
+        let base: str = "/tmp/taut_test_docs_cli_unit"
+        let _ = try { std.sys.Fs.remove_tree(base.clone())? } catch { _ => {} }
+        try {
+            std.sys.Fs.make_dir_all("${base}/skill")?
+            std.sys.Fs.make_dir_all("${base}/packages/taut-devtools")?
+            std.sys.Fs.write_atomic("${base}/skill/SKILL.md", std.bytes.of_str("# Taut Skill\n").view_of())?
+            std.sys.Fs.write_atomic("${base}/skill/std.sig", std.bytes.of_str("Core.Array.map\n").view_of())?
+            std.sys.Fs.write_atomic("${base}/packages/taut-devtools/mcp_server.mjs", std.bytes.of_str("// mcp\n").view_of())?
+        } catch { _ => { assert false; return } }
+
+        let a_skill: Vec<str> = Vec.new()
+        a_skill.push("skill")
+        a_skill.push("path")
+        a_skill.push("--json")
+        assert run_skill_command(a_skill, Option.Some(base.clone())) == 0i32
+
+        let a_tool: Vec<str> = Vec.new()
+        a_tool.push("tool")
+        a_tool.push("path")
+        a_tool.push("taut-devtools")
+        a_tool.push("--json")
+        assert run_tool_command(a_tool, Option.Some(base.clone())) == 0i32
+
+        let a_bad_tool: Vec<str> = Vec.new()
+        a_bad_tool.push("tool")
+        a_bad_tool.push("path")
+        a_bad_tool.push("unknown-tool")
+        assert run_tool_command(a_bad_tool, Option.Some(base.clone())) == 2i32
+
+        // Missing catalog returns nonzero (never silently succeeds)
+        let a_docs: Vec<str> = Vec.new()
+        a_docs.push("docs")
+        a_docs.push("--json")
+        assert run_docs_command(a_docs, Option.Some(base.clone())) == 1i32
+
+        // Build a complete verified catalog fixture and exercise root map, topic, lookup, multi-lookup, --example, and -s search
+        let cat: str = "${base}/catalog"
+        try {
+            std.sys.Fs.make_dir_all("${cat}/topics")?
+            std.sys.Fs.make_dir_all("${cat}/recipes")?
+        } catch { _ => { assert false; return } }
+
+        let idx_s: str = "# id\tkind\tstatus\trealm\tsummary\timport_or_cmd\tsignature\tkeywords\trelated\tfile_or_example\nCore.Array.find_index\tintrinsic\tshipped\tshared\tFind first index matching predicate\timport Core.Array\tArray.find_index(arr, pred)\tarray,find,index\tCore.Array.filter\t\nhost.clipboard\thost\tnot-shipped\tclient\tUse browser navigator.clipboard via foreign host adapter\t\t\tclipboard,copy,paste\tffi\trecipes/ffi.md\n"
+        let al_s: str = "# alias\ttargets_csv\tnote\nclipboard\thost.clipboard\tNot shipped; see recipes/ffi.md\n"
+        let tp_s: str = "# id\tmax_bytes\ttitle\tsummary\noverview\t2400\tOverview\tCore laws and CLI loop\n"
+        let ov_md: str = "# Overview\nRun tautc docs first.\n"
+        let ffi_md: str = "# FFI Clipboard Recipe\nUse foreign npm or JS host glue.\n"
+
+        try {
+            std.sys.Fs.write_atomic("${cat}/index.tsv", std.bytes.of_str(idx_s).view_of())?
+            std.sys.Fs.write_atomic("${cat}/aliases.tsv", std.bytes.of_str(al_s).view_of())?
+            std.sys.Fs.write_atomic("${cat}/topics.tsv", std.bytes.of_str(tp_s).view_of())?
+            std.sys.Fs.write_atomic("${cat}/topics/overview.md", std.bytes.of_str(ov_md).view_of())?
+            std.sys.Fs.write_atomic("${cat}/recipes/ffi.md", std.bytes.of_str(ffi_md).view_of())?
+        } catch { _ => { assert false; return } }
+
+        let fmetas: Vec<taut_core.CatalogFileMeta> = Vec.new()
+        fmetas.push(taut_core.CatalogFileMeta { rel_path: "aliases.tsv", bytes: al_s.len(), sha256: docs_test_sha_of(al_s) })
+        fmetas.push(taut_core.CatalogFileMeta { rel_path: "index.tsv", bytes: idx_s.len(), sha256: docs_test_sha_of(idx_s) })
+        fmetas.push(taut_core.CatalogFileMeta { rel_path: "recipes/ffi.md", bytes: ffi_md.len(), sha256: docs_test_sha_of(ffi_md) })
+        fmetas.push(taut_core.CatalogFileMeta { rel_path: "topics.tsv", bytes: tp_s.len(), sha256: docs_test_sha_of(tp_s) })
+        fmetas.push(taut_core.CatalogFileMeta { rel_path: "topics/overview.md", bytes: ov_md.len(), sha256: docs_test_sha_of(ov_md) })
+        let cat_sha: str = taut_core.compute_catalog_sha256(fmetas)
+        let mb = std.bytes.Bytes.new()
+        mb.push_str("{\"format_version\":1,\"compiler_version\":\"1.0.0\",\"std_sha256\":\"\",\"catalog_sha256\":\"${cat_sha}\",\"counts\":{\"entries\":2},\"files\":[")
+        let fi: u64 = 0u64
+        while fi < fmetas.len() {
+            if fi > 0u64 { mb.push_byte(44u8) }
+            mb.push_str("{\"path\":\"${fmetas[fi].rel_path}\",\"bytes\":${fmetas[fi].bytes},\"sha256\":\"${fmetas[fi].sha256}\"}")
+            fi = fi + 1u64
+        }
+        mb.push_str("]}\n")
+        let man_s: str = try { std.bytes.Bytes.into_str(move mb)? } catch { _ => "" }
+        try {
+            std.sys.Fs.write_atomic("${cat}/manifest.json", std.bytes.of_str(man_s).view_of())?
+        } catch { _ => { assert false; return } }
+
+        // Root map text & JSON
+        let d_root: Vec<str> = Vec.new()
+        d_root.push("docs")
+        assert run_docs_command(d_root, Option.Some(base.clone())) == 0i32
+        let d_root_j: Vec<str> = Vec.new()
+        d_root_j.push("docs")
+        d_root_j.push("--json")
+        assert run_docs_command(d_root_j, Option.Some(base.clone())) == 0i32
+
+        // Topic lookup
+        let d_tp: Vec<str> = Vec.new()
+        d_tp.push("docs")
+        d_tp.push("overview")
+        assert run_docs_command(d_tp, Option.Some(base.clone())) == 0i32
+
+        // Multi-symbol lookup with suffix + --example + --json
+        let d_mul: Vec<str> = Vec.new()
+        d_mul.push("docs")
+        d_mul.push("Array.find_index")
+        d_mul.push("host.clipboard")
+        d_mul.push("--example")
+        d_mul.push("--json")
+        assert run_docs_command(d_mul, Option.Some(base.clone())) == 0i32
+
+        // Search with filters
+        let d_sr: Vec<str> = Vec.new()
+        d_sr.push("docs")
+        d_sr.push("-s")
+        d_sr.push("clipboard")
+        d_sr.push("--status")
+        d_sr.push("not-shipped")
+        d_sr.push("--limit")
+        d_sr.push("3")
+        d_sr.push("--json")
+        assert run_docs_command(d_sr, Option.Some(base.clone())) == 0i32
+
+        // Tampered lazy file fails closed
+        try {
+            std.sys.Fs.write_atomic("${cat}/topics/overview.md", std.bytes.of_str("CORRUPTED").view_of())?
+        } catch { _ => { assert false; return } }
+        let d_tamper: Vec<str> = Vec.new()
+        d_tamper.push("docs")
+        d_tamper.push("overview")
+        assert run_docs_command(d_tamper, Option.Some(base.clone())) == 1i32
+
+        let _ = try { std.sys.Fs.remove_tree(base)? } catch { _ => {} }
+    }
+}
