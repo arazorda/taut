@@ -1014,7 +1014,7 @@ pub fn stream_items(scope: Scope(r)) -> Std.Stream.Stream(Outcome(Item, Std.Sql.
       {
         version: 1,
         name: "001_m3_joins_views",
-        sql: "CREATE TABLE a (id INTEGER PRIMARY KEY NOT NULL); CREATE TABLE b (id INTEGER PRIMARY KEY NOT NULL, title TEXT NOT NULL); CREATE TABLE orders (id INTEGER PRIMARY KEY NOT NULL, cid INTEGER NOT NULL); CREATE TABLE customers (id INTEGER PRIMARY KEY NOT NULL, name TEXT NOT NULL); CREATE VIEW ov AS SELECT o.id AS id, c.name AS name FROM orders o LEFT JOIN customers c ON c.id = o.cid;",
+        sql: "CREATE TABLE a (id INTEGER PRIMARY KEY NOT NULL); CREATE TABLE b (id INTEGER PRIMARY KEY NOT NULL, title TEXT NOT NULL); INSERT INTO a VALUES (1); INSERT INTO b VALUES (2, 'has title'); CREATE VIEW joined AS SELECT a.id, b.title FROM a LEFT JOIN b ON a.id = b.id; CREATE TABLE orders (id INTEGER PRIMARY KEY NOT NULL, cid INTEGER NOT NULL); CREATE TABLE customers (id INTEGER PRIMARY KEY NOT NULL, name TEXT NOT NULL); CREATE VIEW ov AS SELECT o.id AS id, c.name AS name FROM orders o LEFT JOIN customers c ON c.id = o.cid;",
       },
     ];
     const m3PartialCases: Array<{ id: string; sql: string; col: string }> = [
@@ -1023,6 +1023,13 @@ pub fn stream_items(scope: Scope(r)) -> Std.Stream.Stream(Outcome(Item, Std.Sql.
       { id: "cte_left_join_inner", sql: "WITH bb AS (SELECT * FROM b) SELECT bb.title FROM a LEFT JOIN bb ON bb.id = a.id", col: "title" },
       { id: "cte_left_join_outer", sql: "WITH s AS (SELECT c.name AS name FROM orders o LEFT JOIN customers c ON c.id = o.cid) SELECT name FROM s", col: "name" },
       { id: "view_with_left_join", sql: "SELECT name FROM ov", col: "name" },
+      // M4 Regressions (Astra joins_view.mjs): view/CTE wildcard alongside same base table MUST fail closed on BOTH Node & Bun!
+      { id: "m4_view_col_cross_base", sql: "SELECT j.title FROM joined AS j CROSS JOIN b AS other", col: "title" },
+      { id: "m4_view_star_cross_base", sql: "SELECT j.* FROM joined AS j CROSS JOIN b AS other", col: "title" },
+      { id: "m4_star_view_cross_subq", sql: "SELECT * FROM joined AS j CROSS JOIN (SELECT id FROM b) AS other", col: "title" },
+      { id: "m4_view_star_inner_base", sql: "SELECT j.* FROM joined AS j INNER JOIN b AS other ON other.id = j.id + 1", col: "title" },
+      { id: "m4_cte_star_cross_base", sql: "WITH x AS (SELECT * FROM joined) SELECT x.* FROM x CROSS JOIN b AS other", col: "title" },
+      { id: "m4_star_view", sql: "SELECT * FROM joined", col: "title" },
     ];
     for (const tc of m3PartialCases) {
       const m = {
@@ -1055,10 +1062,11 @@ pub fn stream_items(scope: Scope(r)) -> Std.Stream.Stream(Outcome(Item, Std.Sql.
         `§2d ${tc.id} MUST report PartialNullability (strict rc=1) on ${ENGINE}, got rc=${pr.status} status=${rep.status}`,
       );
     }
-    const m3VerifiedCases: Array<{ id: string; sql: string }> = [
-      { id: "inner_join_ok", sql: "SELECT c.name FROM orders o JOIN customers c ON c.id = o.cid" },
-      { id: "plain_table_ok", sql: "SELECT name FROM customers" },
-      { id: "left_keep_side_ok", sql: "SELECT cu.name FROM customers cu LEFT JOIN orders o ON cu.id = o.cid" },
+    const m3VerifiedCases: Array<{ id: string; sql: string; col: string }> = [
+      { id: "inner_join_ok", sql: "SELECT c.name FROM orders o JOIN customers c ON c.id = o.cid", col: "name" },
+      { id: "plain_table_ok", sql: "SELECT name FROM customers", col: "name" },
+      { id: "left_keep_side_ok", sql: "SELECT cu.name FROM customers cu LEFT JOIN orders o ON cu.id = o.cid", col: "name" },
+      { id: "m4_plain_star_base_ok", sql: "SELECT * FROM b", col: "title" },
     ];
     for (const tc of m3VerifiedCases) {
       const m = {
@@ -1075,7 +1083,7 @@ pub fn stream_items(scope: Scope(r)) -> Std.Stream.Stream(Outcome(Item, Std.Sql.
             sql: tc.sql,
             param_count: 0,
             row_schema: "Row.schema",
-            row_columns: [{ name: "name", type: "Text", nullable: false }],
+            row_columns: [{ name: tc.col, type: "Text", nullable: false }],
             has_when: false,
             variants: [{ sql: tc.sql, param_count: 0, branch_bits: "" }],
           },
@@ -1092,7 +1100,7 @@ pub fn stream_items(scope: Scope(r)) -> Std.Stream.Stream(Outcome(Item, Std.Sql.
       );
     }
     console.log(
-      `  [§2d] M3 SQL-check regressions (paren RIGHT/LEFT JOIN, CTE LEFT JOIN, VIEW w/ LEFT JOIN -> PartialNullability; controls -> Verified, ${ENGINE}): OK`,
+      `  [§2d] M3/M4 SQL-check regressions (paren RIGHT/LEFT JOIN, CTE LEFT JOIN, VIEW w/ LEFT JOIN, view/CTE wildcards -> PartialNullability; controls -> Verified, ${ENGINE}): OK`,
     );
   }
 

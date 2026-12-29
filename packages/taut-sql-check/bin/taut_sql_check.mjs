@@ -361,6 +361,7 @@ function detectQueryJoinsAndTables(sql, views = new Set()) {
   const hasUnion = /\b(?:union|intersect|except)\b/i.test(clean);
   let hasAnyOuterJoin = hasLeftJoin || hasRightJoin || hasFullJoin;
   let hasCte = false;
+  let hasDerivedSubquery = false;
 
   const toks = tokenizeCleanSql(clean);
 
@@ -439,6 +440,9 @@ function detectQueryJoinsAndTables(sql, views = new Set()) {
       if (alias) {
         seenTablesAndAliases.push(alias);
         if (topLevel && isSubquery) subqueryAliases.add(alias);
+      }
+      if (topLevel && isSubquery) {
+        hasDerivedSubquery = true;
       }
       if (isSubquery) {
         // Inspect any nested joins inside the derived subquery (not top-level base tables)
@@ -591,6 +595,7 @@ function detectQueryJoinsAndTables(sql, views = new Set()) {
     hasSubqueryOuterJoin,
     hasUnion,
     hasCte,
+    hasDerivedSubquery,
     cteNames,
     outerJoinTables,
     referencedTables,
@@ -820,7 +825,7 @@ function introspectTables(db) {
   return { tables, views };
 }
 
-function resolveColumnMeta(colEntry, colIdx, tables, views, queryMeta) {
+function resolveColumnMeta(colEntry, colIdx, tables, views, queryMeta, totalOutputCols = null) {
   const unknown = {
     foundTableMeta: false,
     tableName: null,
@@ -831,16 +836,58 @@ function resolveColumnMeta(colEntry, colIdx, tables, views, queryMeta) {
   if (queryMeta.hasUnion) {
     return unknown;
   }
-  const proj = Array.isArray(queryMeta.projections) ? queryMeta.projections[colIdx] : null;
+  const projections = Array.isArray(queryMeta.projections) ? queryMeta.projections : null;
+  if (!projections) {
+    return unknown;
+  }
+  // Wildcard (`*` / `alias.*`) expansion can shift output-column indices past or away
+  // from SELECT items; fail closed unless the query is an unambiguous single direct
+  // base-table `SELECT *` / `SELECT tbl.*` with no views, CTEs, subqueries, or outer joins.
+  const hasWildcard = projections.some((p) => p.kind === "star");
+  const isSafeSingleTableStar =
+    hasWildcard &&
+    projections.length === 1 &&
+    projections[0].kind === "star" &&
+    !queryMeta.hasAnyOuterJoin &&
+    !queryMeta.hasSubqueryOuterJoin &&
+    !queryMeta.hasCte &&
+    !queryMeta.hasDerivedSubquery &&
+    queryMeta.referencedCtes.size === 0 &&
+    queryMeta.referencedViews.size === 0 &&
+    queryMeta.subqueryAliases.size === 0 &&
+    queryMeta.directBaseTables.size === 1 &&
+    queryMeta.referencedTables.size === 1;
+  if (hasWildcard) {
+    if (!isSafeSingleTableStar) {
+      return unknown;
+    }
+    const starProj = projections[0];
+    if (starProj.qualifier) {
+      const qualKey = starProj.schema ? `${starProj.schema}.${starProj.qualifier}` : starProj.qualifier;
+      const mapped =
+        queryMeta.aliasToTable.get(qualKey) ??
+        queryMeta.aliasToTable.get(starProj.qualifier) ??
+        (queryMeta.directBaseTables.has(starProj.qualifier) ? starProj.qualifier : null);
+      if (!mapped || !queryMeta.directBaseTables.has(mapped) || views.has(mapped)) {
+        return unknown;
+      }
+    }
+  } else if (typeof totalOutputCols === "number" && totalOutputCols !== projections.length) {
+    return unknown;
+  }
+  const proj = hasWildcard ? projections[0] : projections[colIdx];
+  if (!proj) {
+    return unknown;
+  }
   // Scalar subqueries and computed expressions cannot be assumed NOT NULL even
   // if a driver attaches an underlying column affinity!
-  if (proj && proj.kind === "expr") {
+  if (proj.kind === "expr") {
     return unknown;
   }
   // Fail closed whenever the selected column explicitly targets a CTE, SQL VIEW,
   // derived subquery alias, or outer-joined table/alias.
   let expectedDirectTable = null;
-  if (proj && proj.kind === "col") {
+  if (proj.kind === "col") {
     if (proj.qualifier) {
       const qualKey = proj.schema ? `${proj.schema}.${proj.qualifier}` : proj.qualifier;
       if (
@@ -865,19 +912,12 @@ function resolveColumnMeta(colEntry, colIdx, tables, views, queryMeta) {
     } else if (
       queryMeta.referencedCtes.size > 0 ||
       queryMeta.referencedViews.size > 0 ||
-      queryMeta.subqueryAliases.size > 0
+      queryMeta.subqueryAliases.size > 0 ||
+      queryMeta.hasDerivedSubquery
     ) {
       // Unqualified column in a query selecting from a CTE, VIEW, or derived subquery -> fail closed
       return unknown;
     }
-  } else if (
-    proj &&
-    proj.kind === "star" &&
-    (queryMeta.referencedCtes.size > 0 ||
-      queryMeta.referencedViews.size > 0 ||
-      queryMeta.subqueryAliases.size > 0)
-  ) {
-    return unknown;
   }
 
   // 1. Direct table/column attribution from node:sqlite `stmt.columns()`.
@@ -909,17 +949,11 @@ function resolveColumnMeta(colEntry, colIdx, tables, views, queryMeta) {
   }
   // 2. Honest projection-aware attribution for bun:sqlite (where `.table`/`.column` are null).
   //    Never blindly match an alias name like `b AS a` against column `a`!
-  if (queryMeta.hasSubqueryOuterJoin || !Array.isArray(queryMeta.projections)) {
+  if (queryMeta.hasSubqueryOuterJoin) {
     return unknown;
   }
   // Handle single-table `SELECT *` with no outer joins, CTEs, views, or derived tables
-  if (
-    queryMeta.projections.length === 1 &&
-    queryMeta.projections[0].kind === "star" &&
-    !queryMeta.hasAnyOuterJoin &&
-    queryMeta.directBaseTables.size === 1 &&
-    queryMeta.referencedTables.size === 1
-  ) {
+  if (isSafeSingleTableStar) {
     const onlyTbl = [...queryMeta.directBaseTables][0];
     const t = !views.has(onlyTbl) ? tables.get(onlyTbl) : null;
     const colLow = colEntry.name.toLowerCase();
@@ -1133,7 +1167,7 @@ export function verifySqlManifest(manifest, opts = {}) {
                 continue;
               }
               const actualCol = entry.col;
-              const meta = resolveColumnMeta(actualCol, entry.idx, tables, views, queryMeta);
+              const meta = resolveColumnMeta(actualCol, entry.idx, tables, views, queryMeta, prepared.columns.length);
               const affCheck = checkAffinityCompatible(expectedType, meta.declaredType);
               if (!affCheck.compatible) {
                 vStatus = "Error";

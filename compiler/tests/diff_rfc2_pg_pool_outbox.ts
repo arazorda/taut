@@ -1842,7 +1842,7 @@ pub export fn test_sql_check_model() -> Int
           );
         }
 
-        // 3) Backend recovery after 1st non-cooperative hung `open()` (`new Promise(() => {})`) on max_size=1
+        // 3) Backend recovery after 1st cooperative hung `open()` (`oc.sleep(3600e3)`) on max_size=1
         {
           let openIdx = 0;
           const t0 = Date.now();
@@ -1855,8 +1855,8 @@ pub export fn test_sql_check_model() -> Int
               1,
               0,
               50,
-              async () => {
-                if (openIdx++ === 0) await new Promise(() => {});
+              async (oc: any) => {
+                if (openIdx++ === 0) await oc.sleep(3600_000);
                 return { ok: true, value: openIdx };
               },
               async () => true,
@@ -1876,7 +1876,7 @@ pub export fn test_sql_check_model() -> Int
           const dt = Date.now() - t0;
           check(
             outs.join(",") === "Acquire timeout,got,got,got" && finalStats.opening === 0 && finalStats.idle === 1 && dt < 1500,
-            `§1-M3 backend recovery after hung open failed: outs=${outs.join(",")} stats=${JSON.stringify(finalStats)} dt=${dt}ms`,
+            `§1-M3 backend recovery after cooperative hung open failed: outs=${outs.join(",")} stats=${JSON.stringify(finalStats)} dt=${dt}ms`,
           );
         }
 
@@ -1921,6 +1921,97 @@ pub export fn test_sql_check_model() -> Int
           await closeA;
           check(freedVal === 1, `§1-M3 pool_close MUST destroy resource before resolving (freed===1), got freed=${freedVal}`);
           await borrowTask;
+        }
+
+        // 5) Astra M4 Pool capacity (`pool50.mjs`): three 50ms acquisitions against a 220ms non-cooperative opener
+        //    with max_size=1 MUST maintain strict peak === 1 (never 3!) while pool_close drains & destroys late resource!
+        {
+          let pending50 = 0;
+          let peak50 = 0;
+          let freed50 = 0;
+          const mk50 = await poolRt.pool_make(
+            rootCtx,
+            0,
+            1,
+            0,
+            50,
+            async () => {
+              peak50 = Math.max(peak50, ++pending50);
+              await new Promise((r) => setTimeout(r, 220));
+              pending50--;
+              return { ok: true, value: 1 };
+            },
+            async () => true,
+            async () => { freed50++; },
+          );
+          check(mk50.err_code === 0, "§1-M4 pool50 pool_make ok");
+          const outs50: string[] = [];
+          for (let i = 0; i < 3; i++) {
+            const r = await poolRt.pool_with_resource(
+              rootCtx,
+              mk50.id,
+              async () => "ok",
+              (_code: number, msg: string) => msg,
+            );
+            outs50.push(String(r));
+          }
+          await poolRt.pool_close(mk50.id);
+          check(
+            outs50.join(",") === "Acquire timeout,Acquire timeout,Acquire timeout" &&
+              peak50 === 1 &&
+              pending50 === 0 &&
+              freed50 === 1,
+            `§1-M4 pool50 strict max_size=1 invariant failed: outs=${outs50.join(",")} peak=${peak50} pending=${pending50} freed=${freed50}`,
+          );
+        }
+
+        // 6) Astra M4 Pool idle-expiry close (`close_expired.mjs`): `pool_close` MUST await in-flight
+        //    idle-expiry `destroy` before resolving (`freed === 1`, NOT `0`)!
+        {
+          let freedExp = 0;
+          let releaseExp!: () => void;
+          let startExp!: () => void;
+          const blockedExp = new Promise<void>((r) => { releaseExp = r; });
+          const startedExp = new Promise<void>((r) => { startExp = r; });
+          const mkExp = await poolRt.pool_make(
+            rootCtx,
+            1,
+            1,
+            1,
+            500,
+            async () => ({ ok: true, value: 1 }),
+            async () => true,
+            async () => {
+              startExp();
+              await blockedExp;
+              freedExp++;
+            },
+          );
+          check(mkExp.err_code === 0, "§1-M4 close_expired pool_make ok");
+          await new Promise((r) => setTimeout(r, 10));
+          const expBorrower = poolRt.pool_with_resource(
+            rootCtx,
+            mkExp.id,
+            async () => "ok",
+            (_code: number, msg: string) => msg,
+          );
+          await startedExp;
+          const expClose = poolRt.pool_close(mkExp.id);
+          const expMid = await Promise.race([
+            expClose.then(() => "close_returned"),
+            new Promise<string>((r) => setTimeout(() => r("draining"), 20)),
+          ]);
+          check(
+            expMid === "draining" && freedExp === 0 && poolRt.pool_is_closed(mkExp.id) === true,
+            `§1-M4 pool_close during idle-expiry destroy must stay draining: mid=${expMid} freed=${freedExp}`,
+          );
+          releaseExp();
+          await expClose;
+          const expBorrowRes = String(await expBorrower);
+          check(
+            freedExp === 1 && expBorrowRes === "Pool closed",
+            `§1-M4 pool_close must await idle-expiry destroy (freed===1, borrower="Pool closed"), got freed=${freedExp} borrower=${expBorrowRes}`,
+          );
         }
       });
 
