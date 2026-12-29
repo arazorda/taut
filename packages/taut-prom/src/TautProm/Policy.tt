@@ -1,0 +1,234 @@
+-- Taut Optional Ecosystem Package — TautProm.Policy (RFC-0002 §5.3)
+-- Pure L3, realm shared Z3-verified policy core for `taut-prom`:
+--   1. Fail-closed `/metrics` scrape authorization (disabled by default;
+--      requires explicit bearer token, dedicated internal scrape port, or
+--      explicit `PublicOptIn`; allows only `GET`/`HEAD` on the configured path).
+--   2. Exposition format selection (OpenMetrics 1.0 vs Prometheus 0.0.4).
+--   3. Upper-inclusive histogram bucket classification and cumulative
+--      bucket monotonicity / count conservation laws.
+--   4. Pull-based `PoolStats` / `CacheStats` sanity invariants.
+module TautProm.Policy
+level L3
+realm shared
+
+import Core.Text
+
+pub type ScrapeAccessMode =
+  | Disabled
+  | BearerAuth
+  | SeparatePort
+  | PublicOptIn
+
+pub type ScrapeGateDecision =
+  | AllowScrape
+  | DenyDisabled
+  | DenyMethod
+  | DenyPath
+  | DenyUnauthorized
+  | DenyWrongPort
+
+pub type ExpositionFormat =
+  | OpenMetrics1
+  | Prometheus004
+
+pub struct PromConfig {
+  access_mode: ScrapeAccessMode,
+  metrics_path: Text,
+  scrape_port: Int,
+  max_label_len: Int,
+  max_buckets: Int,
+  include_eof: Bool,
+}
+  invariant !Text.is_empty(self.metrics_path) && 1 <= self.scrape_port && self.scrape_port <= 65535 && 1 <= self.max_label_len && self.max_label_len <= 256 && 1 <= self.max_buckets && self.max_buckets <= 64
+
+pub struct CumulativeBuckets4 {
+  le0: Int,
+  le1: Int,
+  le2: Int,
+  le_inf: Int,
+}
+  invariant 0 <= self.le0 && self.le0 <= self.le1 && self.le1 <= self.le2 && self.le2 <= self.le_inf
+
+pub struct PoolMetricsSnapshot {
+  idle: Int,
+  leased: Int,
+  opening: Int,
+  draining: Int,
+  quarantined: Int,
+  capacity: Int,
+}
+  invariant self.idle >= 0 && self.leased >= 0 && self.opening >= 0 && self.draining >= 0 && self.quarantined >= 0 && self.capacity >= 1 && self.idle + self.leased + self.opening <= self.capacity
+
+pub struct CacheMetricsSnapshot {
+  entries: Int,
+  inflight: Int,
+  negative_entries: Int,
+  capacity: Int,
+  hits: Int,
+  misses: Int,
+  evictions: Int,
+}
+  invariant self.entries >= 0 && self.inflight >= 0 && self.negative_entries >= 0 && self.capacity >= 1 && self.entries <= self.capacity && 0 <= self.hits && self.hits <= 1000000000000 && 0 <= self.misses && self.misses <= 1000000000000 && self.evictions >= 0
+
+-- Secure-by-default Prometheus scrape configuration:
+-- `access_mode == Disabled` so `/metrics` is NEVER exposed publicly unless
+-- the operator explicitly configures bearer auth, a separate scrape port,
+-- or explicit `PublicOptIn`.
+@complete
+pub fn default_config() -> PromConfig
+  ensures match outcome {
+    Ok(c) => c.access_mode == ScrapeAccessMode.Disabled && c.metrics_path == "/metrics" && c.scrape_port == 9091 && c.max_label_len == 128 && c.max_buckets == 32 && c.include_eof == true,
+    Fail(_) => false,
+  }
+= PromConfig { access_mode: ScrapeAccessMode.Disabled, metrics_path: "/metrics", scrape_port: 9091, max_label_len: 128, max_buckets: 32, include_eof: true }
+
+-- Fail-closed scrape endpoint gate:
+-- Rejects any non-GET/HEAD method, any path mismatch, disabled mode,
+-- missing/invalid bearer token in `BearerAuth`, and wrong port in `SeparatePort`.
+@complete
+pub fn authorize_scrape(
+  cfg: PromConfig,
+  method: Text,
+  path: Text,
+  has_valid_bearer: Bool,
+  request_port: Int,
+) -> ScrapeGateDecision
+  requires 1 <= request_port && request_port <= 65535
+  ensures match outcome {
+    Ok(dec) => if method != "GET" && method != "HEAD" {
+      dec == ScrapeGateDecision.DenyMethod
+    } else if path != cfg.metrics_path {
+      dec == ScrapeGateDecision.DenyPath
+    } else {
+      match cfg.access_mode {
+        ScrapeAccessMode.Disabled => dec == ScrapeGateDecision.DenyDisabled,
+        ScrapeAccessMode.BearerAuth => if has_valid_bearer {
+          dec == ScrapeGateDecision.AllowScrape
+        } else {
+          dec == ScrapeGateDecision.DenyUnauthorized
+        },
+        ScrapeAccessMode.SeparatePort => if request_port == cfg.scrape_port {
+          dec == ScrapeGateDecision.AllowScrape
+        } else {
+          dec == ScrapeGateDecision.DenyWrongPort
+        },
+        ScrapeAccessMode.PublicOptIn => dec == ScrapeGateDecision.AllowScrape,
+      }
+    },
+    Fail(_) => false,
+  }
+= if method != "GET" && method != "HEAD" {
+  ScrapeGateDecision.DenyMethod
+} else if path != cfg.metrics_path {
+  ScrapeGateDecision.DenyPath
+} else {
+  match cfg.access_mode {
+    ScrapeAccessMode.Disabled => ScrapeGateDecision.DenyDisabled,
+    ScrapeAccessMode.BearerAuth => if has_valid_bearer {
+      ScrapeGateDecision.AllowScrape
+    } else {
+      ScrapeGateDecision.DenyUnauthorized
+    },
+    ScrapeAccessMode.SeparatePort => if request_port == cfg.scrape_port {
+      ScrapeGateDecision.AllowScrape
+    } else {
+      ScrapeGateDecision.DenyWrongPort
+    },
+    ScrapeAccessMode.PublicOptIn => ScrapeGateDecision.AllowScrape,
+  }
+}
+
+-- Selects OpenMetrics 1.0 when negotiated (or preferred), otherwise Prometheus 0.0.4.
+@complete
+pub fn select_exposition_format(
+  accept_openmetrics: Bool,
+) -> ExpositionFormat
+  ensures match outcome {
+    Ok(fmt) => if accept_openmetrics {
+      fmt == ExpositionFormat.OpenMetrics1
+    } else {
+      fmt == ExpositionFormat.Prometheus004
+    },
+    Fail(_) => false,
+  }
+= if accept_openmetrics {
+  ExpositionFormat.OpenMetrics1
+} else {
+  ExpositionFormat.Prometheus004
+}
+
+-- Upper-inclusive (`<=`) explicit histogram bucket index for 3 ordered boundaries.
+-- Returns 0 for `v <= b0`, 1 for `b0 < v <= b1`, 2 for `b1 < v <= b2`, 3 for `+Inf`.
+@complete
+pub fn classify_bucket_index(
+  value: Int,
+  b0: Int,
+  b1: Int,
+  b2: Int,
+) -> Int
+  requires b0 < b1 && b1 < b2
+  ensures match outcome {
+    Ok(idx) => 0 <= idx && idx <= 3 && if value <= b0 {
+      idx == 0
+    } else if value <= b1 {
+      idx == 1
+    } else if value <= b2 {
+      idx == 2
+    } else {
+      idx == 3
+    },
+    Fail(_) => false,
+  }
+= if value <= b0 {
+  0
+} else if value <= b1 {
+  1
+} else if value <= b2 {
+  2
+} else {
+  3
+}
+
+-- Converts non-cumulative per-bucket counts into monotonically non-decreasing
+-- cumulative Prometheus/OpenMetrics `_bucket{le="..."}` totals.
+@complete
+pub fn accumulate_histogram_buckets(
+  c0: Int,
+  c1: Int,
+  c2: Int,
+  c_inf: Int,
+) -> CumulativeBuckets4
+  requires 0 <= c0 && c0 <= 1000000000000 && 0 <= c1 && c1 <= 1000000000000 && 0 <= c2 && c2 <= 1000000000000 && 0 <= c_inf && c_inf <= 1000000000000
+  ensures match outcome {
+    Ok(b) => b.le0 == c0 && b.le1 == c0 + c1 && b.le2 == c0 + c1 + c2 && b.le_inf == c0 + c1 + c2 + c_inf && 0 <= b.le0 && b.le0 <= b.le1 && b.le1 <= b.le2 && b.le2 <= b.le_inf,
+    Fail(_) => false,
+  }
+= {
+  let l0 = c0
+  let l1 = l0 + c1
+  let l2 = l1 + c2
+  let linf = l2 + c_inf
+  CumulativeBuckets4 { le0: l0, le1: l1, le2: l2, le_inf: linf }
+}
+
+-- Computes available pool slots from a validated `PoolMetricsSnapshot`.
+@complete
+pub fn pool_available_capacity(
+  snap: PoolMetricsSnapshot,
+) -> Int
+  ensures match outcome {
+    Ok(rem) => 0 <= rem && rem <= snap.capacity && rem == snap.capacity - (snap.idle + snap.leased + snap.opening),
+    Fail(_) => false,
+  }
+= snap.capacity - (snap.idle + snap.leased + snap.opening)
+
+-- Computes total cache lookups (`hits + misses`) cleanly without negative totals.
+@complete
+pub fn cache_total_lookups(
+  snap: CacheMetricsSnapshot,
+) -> Int
+  ensures match outcome {
+    Ok(total) => total >= 0 && total == snap.hits + snap.misses && total >= snap.hits && total >= snap.misses,
+    Fail(_) => false,
+  }
+= snap.hits + snap.misses
