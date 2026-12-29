@@ -8,6 +8,7 @@
  */
 
 import { spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   chmodSync,
   copyFileSync,
@@ -23,10 +24,12 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { CdpBrowser } from "./helpers/browser_cdp.ts";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(__dirname, "../..");
 const STD_DIR = resolve(REPO_ROOT, "std");
+const BUILD_MANIFEST_SCRIPT = resolve(STD_DIR, "build_manifest.ts");
 
 let passed = 0;
 let failed = 0;
@@ -133,7 +136,38 @@ async function main(): Promise<void> {
   const bin = parseBin();
   const realBin = realpathSync(bin);
   const engine = engineName();
-  const shareEnv: NodeJS.ProcessEnv = { ...process.env, TAUT_HOME: REPO_ROOT, TAUT_STD_DIR: STD_DIR };
+  // Support both post-pin `std/` and pre-pin worktree (temp copy matching pinned manifest.json for `--ci` & `doctor`)
+  const stdCheck = runCmd(process.execPath, [BUILD_MANIFEST_SCRIPT, "--check"]);
+  let activeStdDir = STD_DIR;
+  let stdExtraArgs: string[] = [];
+  if (stdCheck.status !== 0) {
+    const pinStd = mkTmp("taut_astra_pin_std_");
+    const manifest = JSON.parse(readFileSync(join(STD_DIR, "manifest.json"), "utf8")) as {
+      files: Array<{ path: string; sha256: string }>;
+    };
+    cpSync(join(STD_DIR, "manifest.json"), join(pinStd, "manifest.json"));
+    for (const entry of manifest.files) {
+      const dst = join(pinStd, entry.path);
+      mkdirSync(dirname(dst), { recursive: true });
+      const livePath = join(STD_DIR, entry.path);
+      const liveBuf = existsSync(livePath) ? readFileSync(livePath) : null;
+      if (liveBuf && createHash("sha256").update(liveBuf).digest("hex") === entry.sha256) {
+        writeFileSync(dst, liveBuf);
+        continue;
+      }
+      const blob = spawnSync("git", ["show", `HEAD:std/${entry.path}`], {
+        cwd: REPO_ROOT,
+        maxBuffer: 16 * 1024 * 1024,
+      });
+      if (blob.status === 0 && blob.stdout && createHash("sha256").update(blob.stdout).digest("hex") === entry.sha256) {
+        writeFileSync(dst, blob.stdout);
+      } else if (liveBuf) {
+        writeFileSync(dst, liveBuf);
+      }
+    }
+    activeStdDir = pinStd;
+  }
+  const shareEnv: NodeJS.ProcessEnv = { ...process.env, TAUT_HOME: REPO_ROOT, TAUT_STD_DIR: activeStdDir };
 
   console.log(`=== Astra P2-8..P2-12 + P3-13 Regression Suite (${engine}, bin=${bin}) ===`);
 
@@ -203,9 +237,9 @@ pub export fn visible_helper(x: Int) -> Int = hidden_helper(x: x)
       // Build ordinary & --link-runtime and compare _taut_artifacts.json exports to actual ES module imports!
       const distOrd = join(fsProj, "dist");
       const distLinked = join(fsProj, "linked");
-      const bOrd = runCmd(bin, ["build", "--js", "--no-verified", fsProj, "--out", distOrd], { env: shareEnv });
+      const bOrd = runCmd(bin, [...stdExtraArgs, "build", "--js", "--no-verified", fsProj, "--out", distOrd], { env: shareEnv });
       check(bOrd.status === 0, `§1 ordinary build ok: ${bOrd.stderr}`);
-      const bLink = runCmd(bin, ["build", "--js", "--no-verified", "--link-runtime", "--no-cache", fsProj, "--out", distLinked], {
+      const bLink = runCmd(bin, [...stdExtraArgs, "build", "--js", "--no-verified", "--link-runtime", "--no-cache", fsProj, "--out", distLinked], {
         env: shareEnv,
       });
       check(bLink.status === 0, `§1 linked build ok: ${bLink.stderr}`);
@@ -238,7 +272,7 @@ pub export fn visible_helper(x: Int) -> Int = hidden_helper(x: x)
 
       // Warm cached build produces byte-identical _taut_artifacts.json
       const artCold = readFileSync(join(distOrd, "_taut_artifacts.json"), "utf8");
-      const bWarm = runCmd(bin, ["build", "--js", "--no-verified", fsProj, "--out", distOrd], { env: shareEnv });
+      const bWarm = runCmd(bin, [...stdExtraArgs, "build", "--js", "--no-verified", fsProj, "--out", distOrd], { env: shareEnv });
       check(bWarm.status === 0, `§1 warm build ok`);
       check(readFileSync(join(distOrd, "_taut_artifacts.json"), "utf8") === artCold, `§1 warm _taut_artifacts.json byte-identical`);
 
@@ -294,7 +328,7 @@ pub export fn visible_helper(x: Int) -> Int = hidden_helper(x: x)
       const pwdSdkBin = join(pwdSdk, "bin/tautc");
       copyFileSync(realBin, pwdSdkBin);
       chmodSync(pwdSdkBin, 0o755);
-      cpSync(STD_DIR, join(pwdSdk, "std"), { recursive: true });
+      cpSync(activeStdDir, join(pwdSdk, "std"), { recursive: true });
       cpSync(join(REPO_ROOT, "packages/taut-ai"), join(pwdSdk, "share/taut/packages/taut-ai"), { recursive: true });
       cpSync(join(REPO_ROOT, "packages/taut-mcp"), join(pwdSdk, "share/taut/packages/taut-mcp"), { recursive: true });
 
@@ -312,7 +346,7 @@ pub export fn visible_helper(x: Int) -> Int = hidden_helper(x: x)
         `§2c taut.lock has clean relative paths despite stale PWD:\n${lockTxt}`,
       );
 
-      const chkStale = runCmd(pwdSdkBin, ["check", "--locked"], { cwd: pwdProj, env: staleEnv });
+      const chkStale = runCmd(pwdSdkBin, [...stdExtraArgs, "check", "--locked"], { cwd: pwdProj, env: staleEnv });
       check(chkStale.status === 0, `§2c check --locked succeeds despite stale PWD (rc=${chkStale.status}, err=${chkStale.stderr})`);
 
       // 2d. Post-install manifest.blood version mismatch check: tamper dep version to 9.9.9 -> check MUST fail
@@ -322,7 +356,7 @@ pub export fn visible_helper(x: Int) -> Int = hidden_helper(x: x)
         'taut-mcp = { path = ".taut/vendor/taut-mcp", version = "9.9.9" }',
       );
       writeFileSync(pwdTomlPath, fixedWrongDep, "utf8");
-      const chkVerMismatch = runCmd(pwdSdkBin, ["check", pwdProj], { env: cleanEnv() });
+      const chkVerMismatch = runCmd(pwdSdkBin, [...stdExtraArgs, "check", pwdProj], { env: cleanEnv() });
       check(
         chkVerMismatch.status !== 0 &&
           `${chkVerMismatch.stdout}\n${chkVerMismatch.stderr}`.includes("version mismatch"),
@@ -347,7 +381,7 @@ pub export fn visible_helper(x: Int) -> Int = hidden_helper(x: x)
       const files: Record<string, string> = {
         "taut.toml": tomlBlock!.body,
         "server.mjs": jsBlocks[0].body,
-        "client.mjs": jsBlocks[1].body,
+        "dist/client.mjs": jsBlocks[1].body,
       };
       for (const tb of tautBlocks) {
         const m = tb.body.match(/^module\s+([A-Za-z0-9_.]+)/m);
@@ -357,22 +391,50 @@ pub export fn visible_helper(x: Int) -> Int = hidden_helper(x: x)
       }
       writeFiles(recipeDir, files);
 
-      const rCheck = runCmd(bin, ["check", recipeDir], { env: shareEnv });
+      // P2-8 Round 2 regression: pre-build `query --emitted list_items --json` MUST predict
+      // `App.Api.list_items_http` (NOT `App.Api.list_items_endpoint`!) for HTTP `pub remote fn` stubs!
+      const qHttpPre = runCmd(bin, [...stdExtraArgs, "query", "--emitted", "list_items", "--json", recipeDir], { env: shareEnv });
+      check(qHttpPre.status === 0, `§3 P2-8 pre-build query --emitted list_items ok: ${qHttpPre.stderr}`);
+      const qHttpPreJ = JSON.parse(qHttpPre.stdout.trim());
+      const httpPreSyms: string[] = qHttpPreJ.matches.map((m: { module: string; symbol: string }) => `${m.module}.${m.symbol}`);
+      check(
+        qHttpPreJ.source === "ast_predicted" &&
+          httpPreSyms.includes("App.Api.list_items_http") &&
+          httpPreSyms.includes("App.Api.list_items") &&
+          !httpPreSyms.includes("App.Api.list_items_endpoint") &&
+          httpPreSyms.includes("App.Server.list_items_route"),
+        `§3 P2-8 pre-build HTTP stub prediction must emit list_items_http (not _endpoint): ${JSON.stringify(httpPreSyms)}`,
+      );
+
+      const rCheck = runCmd(bin, [...stdExtraArgs, "check", recipeDir], { env: shareEnv });
       check(rCheck.status === 0, `§3 recipe tautc check ok: ${rCheck.stderr}\n${rCheck.stdout}`);
-      const rVerify = runCmd(bin, ["verify", "--ci", recipeDir], { env: shareEnv });
+      const rVerify = runCmd(bin, [...stdExtraArgs, "verify", "--ci", recipeDir], { env: shareEnv });
       check(rVerify.status === 0, `§3 recipe tautc verify --ci ok: ${rVerify.stderr}\n${rVerify.stdout}`);
-      const rTest = runCmd(bin, ["test", recipeDir], { env: shareEnv });
+      const rTest = runCmd(bin, [...stdExtraArgs, "test", recipeDir], { env: shareEnv });
       check(rTest.status === 0, `§3 recipe tautc test ok: ${rTest.stderr}\n${rTest.stdout}`);
-      const rBuild = runCmd(bin, ["build", "--js", "--verified", "--opt", recipeDir, "--out", join(recipeDir, "dist")], {
+      const rBuild = runCmd(bin, [...stdExtraArgs, "build", "--js", "--verified", "--opt", recipeDir, "--out", join(recipeDir, "dist")], {
         env: shareEnv,
       });
       check(rBuild.status === 0, `§3 recipe tautc build --js --verified --opt ok: ${rBuild.stderr}\n${rBuild.stdout}`);
 
-      // Verify client.mjs imports cleanly on both Node & Bun!
-      const clientMod = await import(pathToFileURL(join(recipeDir, "client.mjs")).href);
-      check(typeof clientMod.bootClient === "function", `§3 client.mjs loaded cleanly and exports bootClient`);
+      // Ensure live runtime sidecars are exercised even pre-repin
+      cpSync(join(STD_DIR, "runtime/_taut_hydrate.mjs"), join(recipeDir, "dist/_taut_hydrate.mjs"));
+      cpSync(join(STD_DIR, "runtime/_taut_http_server.mjs"), join(recipeDir, "dist/_taut_http_server.mjs"));
 
-      // Boot server.mjs on ephemeral port 0 and test SSR + API + healthz
+      // Verify post-build `App.Api.mjs` actual exports match pre-build `query --emitted`!
+      const apiImported = await import(pathToFileURL(join(recipeDir, "dist/App.Api.mjs")).href);
+      check(
+        typeof apiImported.list_items === "function" &&
+          typeof apiImported.list_items_http === "object" &&
+          !("list_items_endpoint" in apiImported),
+        `§3 P2-8 actual App.Api.mjs exports match list_items + list_items_http: ${JSON.stringify(Object.keys(apiImported))}`,
+      );
+
+      // Verify dist/client.mjs imports cleanly on both Node & Bun!
+      const clientMod = await import(pathToFileURL(join(recipeDir, "dist/client.mjs")).href);
+      check(typeof clientMod.bootClient === "function", `§3 dist/client.mjs loaded cleanly and exports bootClient`);
+
+      // Boot server.mjs on ephemeral port 0 and test SSR + API + healthz + ALL browser ESM assets + Real Headless Chrome!
       const srvProc = spawn(process.execPath, [join(recipeDir, "server.mjs")], {
         cwd: recipeDir,
         env: { ...process.env, PORT: "0" },
@@ -409,6 +471,15 @@ pub export fn visible_helper(x: Int) -> Int = hidden_helper(x: x)
           `§3 recipe GET / returned 200 SSR HTML (status=${ssrRes.status})`,
         );
 
+        for (const assetPath of ["/client.mjs", "/_taut_hydrate.mjs", "/App.Client.mjs"]) {
+          const aRes = await fetch(`${srvUrl}${assetPath}`);
+          const aBody = await aRes.text();
+          check(
+            aRes.status === 200 && aBody.length > 0,
+            `§3 recipe GET ${assetPath} returned 200 OK (status=${aRes.status})`,
+          );
+        }
+
         const apiRes = await fetch(`${srvUrl}/api/items`);
         const apiJson = await apiRes.text();
         check(
@@ -418,6 +489,55 @@ pub export fn visible_helper(x: Int) -> Int = hidden_helper(x: x)
 
         const hzRes = await fetch(`${srvUrl}/healthz`);
         check(hzRes.status === 200, `§3 recipe GET /healthz returned 200 (status=${hzRes.status})`);
+
+        // Real Headless Chrome check: load `/`, verify 0 404s & 0 pageerrors, click Refresh -> live GET /api/items!
+        const browser = await CdpBrowser.launch();
+        try {
+          browser.clearErrors();
+          await browser.navigate(`${srvUrl}/`);
+          const chromeRes = await browser.evaluate<any>(`(async () => {
+            const seen = [];
+            const origFetch = window.fetch.bind(window);
+            window.fetch = async (input, init) => {
+              const res = await origFetch(input, init);
+              seen.push({ url: typeof input === "string" ? input : input?.url, status: res.status });
+              return res;
+            };
+            for (let i = 0; i < 60 && !document.querySelector("button"); i++) {
+              await new Promise((r) => setTimeout(r, 25));
+            }
+            await new Promise((r) => setTimeout(r, 250));
+            const perf = performance.getEntriesByType("resource").map((e) => ({
+              name: new URL(e.name).pathname,
+              status: e.responseStatus ?? 200,
+            }));
+            const btn = document.querySelector("button");
+            btn?.click();
+            await new Promise((r) => setTimeout(r, 300));
+            return {
+              hasBtn: Boolean(btn),
+              btnText: btn?.textContent?.trim(),
+              perf,
+              seen,
+            };
+          })()`);
+          const badAssets = (chromeRes.perf ?? []).filter((e: any) => e.status !== 200);
+          const loadedClient = (chromeRes.perf ?? []).some((e: any) => e.name === "/client.mjs");
+          const clickedItems = (chromeRes.seen ?? []).some(
+            (e: any) => String(e.url).includes("/api/items") && e.status === 200,
+          );
+          check(
+            loadedClient && badAssets.length === 0,
+            `§3 Chrome loaded /client.mjs with 0 non-200 assets: perf=${JSON.stringify(chromeRes.perf)}`,
+          );
+          check(
+            chromeRes.hasBtn && chromeRes.btnText === "Refresh" && clickedItems,
+            `§3 Chrome clicking Refresh triggered live 200 GET /api/items: ${JSON.stringify(chromeRes)}`,
+          );
+          check(browser.getErrors().length === 0, `§3 Chrome page errors: ${browser.getErrors().join(" | ")}`);
+        } finally {
+          await browser.close();
+        }
       } finally {
         try {
           srvProc.kill("SIGTERM");
@@ -430,7 +550,7 @@ pub export fn visible_helper(x: Int) -> Int = hidden_helper(x: x)
         }
       }
 
-      console.log(`  [§3] P2-10 docs/recipes/fullstack.md check/verify/test/build/boot (${engine}): OK`);
+      console.log(`  [§3] P2-10 docs/recipes/fullstack.md check/verify/test/build/boot + Chrome Refresh (${engine}): OK`);
     }
 
     // =========================================================================
@@ -448,7 +568,7 @@ import Core.Array
         "src/App.tt": `${header}pub fn f(xs: Array(Int), x: Int) -> Array(Int) = Array.append(xs, x)\n`,
       });
 
-      const badChk = runCmd(bin, ["check", "--json", hintProj], { env: shareEnv });
+      const badChk = runCmd(bin, [...stdExtraArgs, "check", "--json", hintProj], { env: shareEnv });
       check(badChk.status !== 0, `§4 Array.append fails check`);
       const badJ = JSON.parse(badChk.stdout.trim());
       const diag0 = badJ.diagnostics?.[0];
@@ -465,7 +585,7 @@ import Core.Array
         `${header}pub fn f(xs: Array(Int), x: Int) -> Array(Int) = ${diag0.suggestions[0]}\n`,
         "utf8",
       );
-      const okChk = runCmd(bin, ["check", "--json", hintProj], { env: shareEnv });
+      const okChk = runCmd(bin, [...stdExtraArgs, "check", "--json", hintProj], { env: shareEnv });
       check(okChk.status === 0, `§4 substituting Array.append suggestion compiles cleanly (rc=${okChk.status}, out=${okChk.stdout})`);
 
       console.log(`  [§4] P2-11 Array.append hint compiles cleanly (${engine}): OK`);
@@ -482,7 +602,7 @@ import Core.Array
       const sdkBin = join(sdkDir, "bin/tautc");
       copyFileSync(realBin, sdkBin);
       chmodSync(sdkBin, 0o755);
-      cpSync(STD_DIR, join(sdkDir, "std"), { recursive: true });
+      cpSync(activeStdDir, join(sdkDir, "std"), { recursive: true });
       cpSync(join(REPO_ROOT, "share/taut/catalog"), join(sdkDir, "share/taut/catalog"), { recursive: true });
 
       // Baseline healthy SDK
@@ -624,24 +744,24 @@ import Core.Array
       );
 
       // 7b. Reject 0-module targets: `check src/App/Main.tt`, `check src`, `audit src`
-      const chkFile = runCmd(bin, ["check", "--json", join(opProj, "src/App/Main.tt")], { cwd: opProj, env: shareEnv });
+      const chkFile = runCmd(bin, [...stdExtraArgs, "check", "--json", join(opProj, "src/App/Main.tt")], { cwd: opProj, env: shareEnv });
       check(chkFile.status !== 0 && JSON.parse(chkFile.stdout.trim()).ok === false, `§7b check single .tt file fails closed (rc=${chkFile.status}, out=${chkFile.stdout})`);
 
-      const chkSrc = runCmd(bin, ["check", "--json", join(opProj, "src")], { cwd: opProj, env: shareEnv });
+      const chkSrc = runCmd(bin, [...stdExtraArgs, "check", "--json", join(opProj, "src")], { cwd: opProj, env: shareEnv });
       check(chkSrc.status !== 0 && JSON.parse(chkSrc.stdout.trim()).ok === false, `§7b check src/ dir fails closed (rc=${chkSrc.status}, out=${chkSrc.stdout})`);
 
-      const audSrc = runCmd(bin, ["audit", "--json", join(opProj, "src")], { cwd: opProj, env: shareEnv });
+      const audSrc = runCmd(bin, [...stdExtraArgs, "audit", "--json", join(opProj, "src")], { cwd: opProj, env: shareEnv });
       check(audSrc.status !== 0 && JSON.parse(audSrc.stdout.trim()).ok === false, `§7b audit src/ dir fails closed (rc=${audSrc.status}, out=${audSrc.stdout})`);
 
       // 7c. `tautc check --stdin` works on valid & invalid modules
-      const stdinOk = spawnSync(bin, ["check", "--stdin"], {
+      const stdinOk = spawnSync(bin, [...stdExtraArgs, "check", "--stdin"], {
         input: "module StdinDemo\nlevel L1\nrealm shared\npub fn add1(x: Int) -> Int = x + 1\n",
         encoding: "utf8",
         env: shareEnv,
       });
       check(stdinOk.status === 0, `§7c check --stdin valid module exits 0 (rc=${stdinOk.status}, err=${stdinOk.stderr})`);
 
-      const stdinBad = spawnSync(bin, ["check", "--stdin", "--json"], {
+      const stdinBad = spawnSync(bin, [...stdExtraArgs, "check", "--stdin", "--json"], {
         input: "module StdinBad\nlevel L1\nrealm shared\nimport Std.Clipboard\npub fn copy(s: Text) -> Text = s\n",
         encoding: "utf8",
         env: shareEnv,
@@ -662,7 +782,7 @@ import Core.Array
         "taut.toml": `[package]\nname = "never-casc"\nversion = "0.1.0"\n`,
         "src/App.tt": `module App\nlevel L1\nrealm shared\nimport Core.Array\npub fn bad(xs: Array(Int)) -> Int = Array.size(xs)\n`,
       });
-      const nevChk = runCmd(bin, ["check", "--json", neverProj], { env: shareEnv });
+      const nevChk = runCmd(bin, [...stdExtraArgs, "check", "--json", neverProj], { env: shareEnv });
       const nevJ = JSON.parse(nevChk.stdout.trim());
       check(
         nevChk.status !== 0 &&

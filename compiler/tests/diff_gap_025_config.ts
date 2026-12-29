@@ -701,7 +701,51 @@ pub export fn raw_live_snapshot() -> Text
         `§4f strict decode_json required struct MUST reject unknown key: ${JSON.stringify(rReqExtra)}`,
       );
 
-      console.log(`  [§4] Strict decode_json compatibility (unknown keys, strict types, __proto__) (${engine}): OK`);
+      // 4g. Astra Round 2 GAP-025 repro (`config-extra.mjs`):
+      //     `decode_json` MUST stay 100% pure & strict even immediately after an identical `snapshot_json()`!
+      const explicit = '{"port":"3030"}';
+      svc.setLiveEnv({ port: "3030" });
+      const rBefore = mod.decode_env_json(explicit);
+      const rSnap = mod.raw_live_snapshot();
+      const rAfter = mod.decode_env_json(explicit);
+      const rRepeat = mod.decode_env_json(explicit);
+      const rLoad = mod.load_env_live_summary();
+      svc.setLiveEnv(null);
+      check(
+        !rBefore.ok && JSON.stringify(rBefore).includes("ValidationFailed"),
+        `§4g decode_json before snapshot_json must reject string port: ${JSON.stringify(rBefore)}`,
+      );
+      check(
+        rSnap.ok && rSnap.value === explicit,
+        `§4g raw_live_snapshot must equal explicit JSON: ${JSON.stringify(rSnap)}`,
+      );
+      check(
+        !rAfter.ok && JSON.stringify(rAfter).includes("ValidationFailed"),
+        `§4g decode_json immediately after identical snapshot_json MUST STILL reject string port: ${JSON.stringify(rAfter)}`,
+      );
+      check(
+        !rRepeat.ok && JSON.stringify(rRepeat).includes("ValidationFailed"),
+        `§4g decode_json repeat must reject string port: ${JSON.stringify(rRepeat)}`,
+      );
+      check(
+        rLoad.ok && rLoad.value[0] === 3030,
+        `§4g load_env_live_summary must still coerce env string port=3030: ${JSON.stringify(rLoad)}`,
+      );
+
+      // Same purity check for SimConfig!
+      svc.setSimConfig({ port: "4040" });
+      const rSimLoad = mod.load_env_sim_summary();
+      const rSimStrict = mod.decode_env_json('{"port":"4040"}');
+      check(
+        rSimLoad.ok && rSimLoad.value[0] === 4040,
+        `§4g SimConfig load must coerce port=4040: ${JSON.stringify(rSimLoad)}`,
+      );
+      check(
+        !rSimStrict.ok && JSON.stringify(rSimStrict).includes("ValidationFailed"),
+        `§4g decode_json after SimConfig load must stay strict: ${JSON.stringify(rSimStrict)}`,
+      );
+
+      console.log(`  [§4] Strict decode_json compatibility + snapshot-purity repro (${engine}): OK`);
     }
   } finally {
     for (const d of tmpDirs) {

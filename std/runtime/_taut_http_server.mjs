@@ -439,39 +439,47 @@ function runEncoder(encoder, value) {
   return value;
 }
 
-function pushErrorStatusCandidates(candidates, s) {
+function pushErrorStatusCandidates(qualified, types, bare, s) {
   if (typeof s !== "string" || !s) return;
-  candidates.push(s);
   const lastDot = s.lastIndexOf(".");
   if (lastDot >= 0) {
+    qualified.push(s);
     const shortVar = s.slice(lastDot + 1);
     const prefix = s.slice(0, lastDot);
     const prevDot = prefix.lastIndexOf(".");
     const errType = prevDot >= 0 ? prefix.slice(prevDot + 1) : prefix;
-    if (errType && shortVar) candidates.push(`${errType}.${shortVar}`);
-    if (shortVar) candidates.push(shortVar);
-    if (errType) candidates.push(errType);
+    if (errType && shortVar) qualified.push(`${errType}.${shortVar}`);
+    if (prefix) types.push(prefix);
+    if (errType) types.push(errType);
+    if (shortVar) bare.push(shortVar);
+  } else {
+    bare.push(s);
   }
 }
 
 function resolveErrorStatus(route, errValue, fallbackStatus = 400) {
   const statusMap = route.status || route.statusMap || {};
-  const candidates = [];
+  const qualified = [];
+  const types = [];
+  const bare = [];
+  const add = (v) => pushErrorStatusCandidates(qualified, types, bare, v);
   if (typeof errValue === "string") {
-    pushErrorStatusCandidates(candidates, errValue);
+    add(errValue);
   } else if (errValue && typeof errValue === "object") {
-    pushErrorStatusCandidates(candidates, errValue.kind);
-    pushErrorStatusCandidates(candidates, errValue._kind);
-    pushErrorStatusCandidates(candidates, errValue.tag);
-    pushErrorStatusCandidates(candidates, errValue._tag);
-    pushErrorStatusCandidates(candidates, errValue.message);
-    pushErrorStatusCandidates(candidates, errValue.error);
-    pushErrorStatusCandidates(candidates, errValue.name);
+    add(errValue.kind);
+    add(errValue._kind);
+    add(errValue.tag);
+    add(errValue._tag);
+    add(errValue.message);
+    add(errValue.error);
+    add(errValue.name);
   }
-  for (const key of candidates) {
-    if (Object.prototype.hasOwnProperty.call(statusMap, key)) {
-      const code = Number(statusMap[key]);
-      if (Number.isInteger(code) && code >= 400 && code <= 599) return code;
+  for (const list of [qualified, types, bare]) {
+    for (const key of list) {
+      if (Object.prototype.hasOwnProperty.call(statusMap, key)) {
+        const code = Number(statusMap[key]);
+        if (Number.isInteger(code) && code >= 400 && code <= 599) return code;
+      }
     }
   }
   return fallbackStatus;
