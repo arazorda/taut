@@ -220,23 +220,126 @@ function extractSelectProjections(cleanSql) {
   if (cur.trim().length > 0) items.push(cur.trim());
   return items.map((item) => {
     if (item === "*") return { kind: "star", qualifier: null };
-    const qStar = item.match(/^["`[]?([A-Za-z_][A-Za-z0-9_]*)["`\]]?\.\*$/);
-    if (qStar) return { kind: "star", qualifier: qStar[1].toLowerCase() };
-    // Simple column reference with optional table/alias qualifier and optional alias:
-    //   col | tbl.col | col AS alias | tbl.col AS alias | col alias | tbl.col alias
-    const simple = item.match(
-      /^(?:["`[]?([A-Za-z_][A-Za-z0-9_]*)["`\]]?\.)?["`[]?([A-Za-z_][A-Za-z0-9_]*)["`\]]?(?:\s+(?:as\s+)?["`[]?([A-Za-z_][A-Za-z0-9_]*)["`\]]?)?$/i,
+    const qStar = item.match(
+      /^(?:["`[]?([A-Za-z_][A-Za-z0-9_]*)["`\]]?\.)?["`[]?([A-Za-z_][A-Za-z0-9_]*)["`\]]?\.\*$/,
     );
-    if (simple) {
+    if (qStar) {
       return {
-        kind: "col",
-        qualifier: simple[1] ? simple[1].toLowerCase() : null,
-        column: simple[2].toLowerCase(),
-        alias: simple[3] ? simple[3].toLowerCase() : simple[2].toLowerCase(),
+        kind: "star",
+        qualifier: qStar[2].toLowerCase(),
+        schema: qStar[1] ? qStar[1].toLowerCase() : null,
       };
     }
-    return { kind: "expr" };
+    // Simple column reference with optional [schema.]table/alias qualifier and optional alias:
+    //   col | tbl.col | schema.tbl.col | ... [AS] alias
+    const simple = item.match(
+      /^(?:(?:["`[]?([A-Za-z_][A-Za-z0-9_]*)["`\]]?\.)?["`[]?([A-Za-z_][A-Za-z0-9_]*)["`\]]?\.)?["`[]?([A-Za-z_][A-Za-z0-9_]*)["`\]]?(?:\s+(?:as\s+)?["`[]?([A-Za-z_][A-Za-z0-9_]*)["`\]]?)?$/i,
+    );
+    if (simple) {
+      const schema = simple[1] ? simple[1].toLowerCase() : null;
+      const qualifier = simple[2] ? simple[2].toLowerCase() : null;
+      const column = simple[3].toLowerCase();
+      const alias = simple[4] ? simple[4].toLowerCase() : column;
+      return {
+        kind: "col",
+        schema,
+        qualifier,
+        column,
+        alias,
+      };
+    }
+    return { kind: "expr", isSubquery: /\bselect\b/i.test(item) };
   });
+}
+
+const SQL_CLAUSE_STOP_KEYWORDS = new Set([
+  "left", "right", "full", "inner", "cross", "outer", "natural", "join",
+  "on", "using", "where", "group", "having", "order", "limit", "offset",
+  "union", "except", "intersect", "set", "values", "into", "select", "from",
+  "window", "fetch", "for", "returning", "when", "then", "else", "end",
+]);
+
+function tokenizeCleanSql(clean) {
+  const toks = [];
+  const n = clean.length;
+  let i = 0;
+  while (i < n) {
+    const ch = clean[i];
+    if (/\s/.test(ch)) { i++; continue; }
+    if (ch === "(" || ch === ")" || ch === "," || ch === ".") {
+      toks.push({ kind: "punct", val: ch, quoted: false });
+      i++;
+      continue;
+    }
+    if (ch === '"' || ch === "`" || ch === "[") {
+      const close = ch === "[" ? "]" : ch;
+      i++;
+      let body = "";
+      while (i < n) {
+        if (clean[i] === close) {
+          if (close !== "]" && i + 1 < n && clean[i + 1] === close) {
+            body += close;
+            i += 2;
+            continue;
+          }
+          i++;
+          break;
+        }
+        body += clean[i++];
+      }
+      toks.push({ kind: "ident", val: body.toLowerCase(), quoted: true });
+      continue;
+    }
+    if (/[A-Za-z_]/.test(ch)) {
+      const start = i;
+      i++;
+      while (i < n && /[A-Za-z0-9_]/.test(clean[i])) i++;
+      toks.push({ kind: "word", val: clean.slice(start, i).toLowerCase(), quoted: false });
+      continue;
+    }
+    toks.push({ kind: "other", val: ch, quoted: false });
+    i++;
+  }
+  return toks;
+}
+
+function isIdentOrWord(t) {
+  return Boolean(t && (t.kind === "word" || t.kind === "ident"));
+}
+
+function parseOptionalAlias(toks, pos) {
+  if (pos >= toks.length) return { alias: null, next: pos };
+  const t = toks[pos];
+  if (t.kind === "word" && !t.quoted && t.val === "as") {
+    if (pos + 1 < toks.length && isIdentOrWord(toks[pos + 1])) {
+      return { alias: toks[pos + 1].val, next: pos + 2 };
+    }
+    return { alias: null, next: pos };
+  }
+  if (t.kind === "ident" && t.quoted) {
+    return { alias: t.val, next: pos + 1 };
+  }
+  if (t.kind === "word" && !t.quoted && !SQL_CLAUSE_STOP_KEYWORDS.has(t.val)) {
+    return { alias: t.val, next: pos + 1 };
+  }
+  return { alias: null, next: pos };
+}
+
+function collectInnerSubqueryTables(toks, startIdx, endIdx, targetSet) {
+  for (let i = startIdx; i < endIdx; i++) {
+    const t = toks[i];
+    if (t.kind === "word" && !t.quoted && (t.val === "from" || t.val === "join")) {
+      let p = i + 1;
+      if (p < endIdx && isIdentOrWord(toks[p])) {
+        let tbl = toks[p].val;
+        p++;
+        if (p + 1 < endIdx && toks[p].kind === "punct" && toks[p].val === "." && isIdentOrWord(toks[p + 1])) {
+          tbl = toks[p + 1].val;
+        }
+        targetSet.add(tbl);
+      }
+    }
+  }
 }
 
 function detectQueryJoinsAndTables(sql) {
@@ -246,66 +349,157 @@ function detectQueryJoinsAndTables(sql) {
   const aliasToTable = new Map();
   const seenTablesAndAliases = [];
 
-  // Detect any subquery outer joins (e.g. `LEFT JOIN (SELECT ...) sub`)
   const hasLeftJoin = /\bleft\s+(?:outer\s+)?join\b/i.test(clean);
   const hasRightJoin = /\bright\s+(?:outer\s+)?join\b/i.test(clean);
   const hasFullJoin = /\bfull\s+(?:outer\s+)?join\b/i.test(clean);
   const hasSubqueryOuterJoin = /\b(?:left|right|full)\s+(?:outer\s+)?join\s*\(/i.test(clean);
   const hasUnion = /\b(?:union|intersect|except)\b/i.test(clean);
-
-  // Match FROM/JOIN <table_name> [AS] [alias] (also track `JOIN (` subqueries)
-  const re = /\b(from|(?:left|right|full)\s+(?:outer\s+)?join|(?:inner\s+|cross\s+|natural\s+)?join)\s+(?:(\()|["`[]?([A-Za-z_][A-Za-z0-9_]*)["`\]]?(?:\s+(?:as\s+)?["`[]?([A-Za-z_][A-Za-z0-9_]*)["`\]]?)?)/gi;
-  const kwSkip = new Set(["on", "where", "group", "order", "limit", "join", "left", "right", "full", "inner", "outer", "cross", "union", "set", "values"]);
-  let m;
   let hasAnyOuterJoin = hasLeftJoin || hasRightJoin || hasFullJoin;
-  while ((m = re.exec(clean)) !== null) {
-    const clause = m[1].toLowerCase().replace(/\s+/g, " ");
-    const isSubq = Boolean(m[2]);
-    const tbl = m[3] ? m[3].toLowerCase() : null;
-    const rawAlias = m[4] ? m[4].toLowerCase() : null;
-    const alias = rawAlias && !kwSkip.has(rawAlias) ? rawAlias : null;
 
-    if (clause.startsWith("right ") || clause.startsWith("full ")) {
+  const toks = tokenizeCleanSql(clean);
+
+  function parseTableFactor(pos, joinKind, topLevel) {
+    if (pos >= toks.length) return pos;
+    if (joinKind === "right" || joinKind === "full") {
       hasAnyOuterJoin = true;
-      // Left-hand side tables seen so far can become NULL!
       for (const prev of seenTablesAndAliases) outerJoinTables.add(prev);
     }
-    if (!isSubq && tbl) {
-      referencedTables.add(tbl);
-      seenTablesAndAliases.push(tbl);
-      if (alias) {
-        aliasToTable.set(alias, tbl);
-        seenTablesAndAliases.push(alias);
+    const cur = toks[pos];
+    if (cur.kind === "punct" && cur.val === "(") {
+      let depth = 1;
+      let p = pos + 1;
+      while (p < toks.length && depth > 0) {
+        if (toks[p].kind === "punct" && toks[p].val === "(") depth++;
+        else if (toks[p].kind === "punct" && toks[p].val === ")") depth--;
+        p++;
       }
-      if (clause.startsWith("left ") || clause.startsWith("full ")) {
+      const subEnd = Math.max(pos + 1, p - 1);
+      const { alias, next } = parseOptionalAlias(toks, p);
+      if (joinKind === "left" || joinKind === "right" || joinKind === "full") {
         hasAnyOuterJoin = true;
-        outerJoinTables.add(tbl);
+        collectInnerSubqueryTables(toks, pos + 1, subEnd, outerJoinTables);
         if (alias) outerJoinTables.add(alias);
       }
-    } else if (isSubq && (clause.startsWith("left ") || clause.startsWith("right ") || clause.startsWith("full "))) {
+      if (alias) seenTablesAndAliases.push(alias);
+      // Also inspect any nested joins inside the subquery
+      scanRange(pos + 1, subEnd, false);
+      return next;
+    }
+    if (!isIdentOrWord(cur)) return pos;
+    let schema = null;
+    let tbl = cur.val;
+    let p = pos + 1;
+    if (p + 1 < toks.length && toks[p].kind === "punct" && toks[p].val === "." && isIdentOrWord(toks[p + 1])) {
+      schema = tbl;
+      tbl = toks[p + 1].val;
+      p += 2;
+    }
+    const { alias, next } = parseOptionalAlias(toks, p);
+    if (topLevel) {
+      referencedTables.add(tbl);
+    }
+    seenTablesAndAliases.push(tbl);
+    if (schema) {
+      aliasToTable.set(`${schema}.${tbl}`, tbl);
+      seenTablesAndAliases.push(`${schema}.${tbl}`);
+    }
+    if (alias) {
+      aliasToTable.set(alias, tbl);
+      seenTablesAndAliases.push(alias);
+    }
+    if (joinKind === "left" || joinKind === "full") {
       hasAnyOuterJoin = true;
-      // Scan the parenthesized subquery body and mark every table referenced inside
-      // as outer-joined (so flattened node:sqlite origin attribution `table="orders"`
-      // is still caught as nullable!).
-      let depth = 1;
-      let pos = re.lastIndex;
-      while (pos < clean.length && depth > 0) {
-        if (clean[pos] === "(") depth++;
-        else if (clean[pos] === ")") depth--;
-        pos++;
+      outerJoinTables.add(tbl);
+      if (schema) outerJoinTables.add(`${schema}.${tbl}`);
+      if (alias) outerJoinTables.add(alias);
+    }
+    return next;
+  }
+
+  function scanRange(startIdx, endIdx, topLevel) {
+    let i = startIdx;
+    let inFromList = false;
+    let depth = 0;
+    while (i < endIdx) {
+      const t = toks[i];
+      if (t.kind === "punct" && t.val === "(") {
+        depth++;
+        i++;
+        continue;
       }
-      const subBody = clean.slice(re.lastIndex, Math.max(re.lastIndex, pos - 1));
-      const subTblRe = /\b(?:from|join)\s+["`[]?([A-Za-z_][A-Za-z0-9_]*)["`\]]?/gi;
-      let sm;
-      while ((sm = subTblRe.exec(subBody)) !== null) {
-        outerJoinTables.add(sm[1].toLowerCase());
+      if (t.kind === "punct" && t.val === ")") {
+        depth = Math.max(0, depth - 1);
+        i++;
+        continue;
       }
-      const afterSub = clean.slice(pos).match(/^\s*(?:as\s+)?["`[]?([A-Za-z_][A-Za-z0-9_]*)["`\]]?/i);
-      if (afterSub && !kwSkip.has(afterSub[1].toLowerCase())) {
-        outerJoinTables.add(afterSub[1].toLowerCase());
+      if (depth > 0) {
+        // Still inspect nested subqueries/CTEs for outer joins
+        if (t.kind === "word" && !t.quoted && (t.val === "left" || t.val === "right" || t.val === "full")) {
+          const jk = t.val;
+          let k = i + 1;
+          if (k < endIdx && toks[k].kind === "word" && !toks[k].quoted && toks[k].val === "outer") k++;
+          if (k < endIdx && toks[k].kind === "word" && !toks[k].quoted && toks[k].val === "join") {
+            i = parseTableFactor(k + 1, jk, false);
+            continue;
+          }
+        }
+        i++;
+        continue;
       }
+      if (t.kind === "word" && !t.quoted) {
+        if (t.val === "from") {
+          inFromList = true;
+          i = parseTableFactor(i + 1, "from", topLevel);
+          continue;
+        }
+        if (t.val === "left" || t.val === "right" || t.val === "full") {
+          const jk = t.val;
+          let k = i + 1;
+          if (k < endIdx && toks[k].kind === "word" && !toks[k].quoted && toks[k].val === "outer") k++;
+          if (k < endIdx && toks[k].kind === "word" && !toks[k].quoted && toks[k].val === "join") {
+            inFromList = false;
+            i = parseTableFactor(k + 1, jk, topLevel);
+            continue;
+          }
+        }
+        if (t.val === "natural") {
+          let k = i + 1;
+          let jk = "inner";
+          if (k < endIdx && toks[k].kind === "word" && !toks[k].quoted && (toks[k].val === "left" || toks[k].val === "right" || toks[k].val === "full")) {
+            jk = toks[k].val;
+            k++;
+            if (k < endIdx && toks[k].kind === "word" && !toks[k].quoted && toks[k].val === "outer") k++;
+          } else if (k < endIdx && toks[k].kind === "word" && !toks[k].quoted && toks[k].val === "inner") {
+            k++;
+          }
+          if (k < endIdx && toks[k].kind === "word" && !toks[k].quoted && toks[k].val === "join") {
+            inFromList = false;
+            i = parseTableFactor(k + 1, jk, topLevel);
+            continue;
+          }
+        }
+        if ((t.val === "inner" || t.val === "cross") && i + 1 < endIdx && toks[i + 1].kind === "word" && !toks[i + 1].quoted && toks[i + 1].val === "join") {
+          inFromList = false;
+          i = parseTableFactor(i + 2, "inner", topLevel);
+          continue;
+        }
+        if (t.val === "join") {
+          inFromList = false;
+          i = parseTableFactor(i + 1, "inner", topLevel);
+          continue;
+        }
+        if (SQL_CLAUSE_STOP_KEYWORDS.has(t.val)) {
+          inFromList = false;
+        }
+      } else if (inFromList && t.kind === "punct" && t.val === ",") {
+        i = parseTableFactor(i + 1, "from", topLevel);
+        continue;
+      }
+      i++;
     }
   }
+
+  scanRange(0, toks.length, true);
   if (hasFullJoin) {
     for (const prev of seenTablesAndAliases) outerJoinTables.add(prev);
   }
@@ -543,6 +737,17 @@ function resolveColumnMeta(colEntry, colIdx, tables, queryMeta) {
       declaredType: colEntry.type || null,
     };
   }
+  const proj = Array.isArray(queryMeta.projections) ? queryMeta.projections[colIdx] : null;
+  // Scalar subqueries and computed expressions cannot be assumed NOT NULL even
+  // if a driver attaches an underlying column affinity!
+  if (proj && proj.kind === "expr") {
+    return {
+      foundTableMeta: false,
+      tableName: null,
+      notNull: false,
+      declaredType: colEntry.type || null,
+    };
+  }
   // 1. Direct table/column attribution from node:sqlite `stmt.columns()`
   if (colEntry.table && colEntry.column) {
     const tblLow = colEntry.table.toLowerCase();
@@ -590,7 +795,6 @@ function resolveColumnMeta(colEntry, colIdx, tables, queryMeta) {
       };
     }
   }
-  const proj = queryMeta.projections[colIdx];
   if (!proj || proj.kind !== "col") {
     return {
       foundTableMeta: false,
@@ -602,7 +806,8 @@ function resolveColumnMeta(colEntry, colIdx, tables, queryMeta) {
   // Resolve source column (e.g., for `SELECT b AS a FROM t`, `proj.column` is `b`, NOT `a`!)
   const srcCol = proj.column;
   if (proj.qualifier) {
-    const resolvedTbl = queryMeta.aliasToTable.get(proj.qualifier) ?? proj.qualifier;
+    const qualKey = proj.schema ? `${proj.schema}.${proj.qualifier}` : proj.qualifier;
+    const resolvedTbl = queryMeta.aliasToTable.get(qualKey) ?? queryMeta.aliasToTable.get(proj.qualifier) ?? proj.qualifier;
     const t = tables.get(resolvedTbl);
     if (t && t.has(srcCol)) {
       const m = t.get(srcCol);

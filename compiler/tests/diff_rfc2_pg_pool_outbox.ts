@@ -353,6 +353,22 @@ async function main(): Promise<void> {
         "",
         true,
       );
+      checkGuard(
+        "pool_cannot_escape_with_scope",
+        `module G.Test\nlevel L1\nrealm server\nimport Core.Outcome\nimport Std.Pool\npub fn leak() -> Std.Pool.Pool(Int) fails Std.Pool.PoolError uses { Async } = with_scope(fn(s) => {\n  let pool = Std.Pool.make(scope: s, config: Std.Pool.default_config(), open: fn() => {\n    let v: Outcome(Int, Text) = Ok(1)\n    v\n  }, validate: fn(_c) => true, destroy: fn(_c) => (),).await?\n  pool\n}).await\n`,
+        "ScopeEscapeForbidden",
+      );
+      checkGuard(
+        "pool_cannot_escape_via_outer_ref",
+        `module G.Test\nlevel L1\nrealm server\nimport Core.Option\nimport Core.Outcome\nimport Std.Pool\npub fn leak_ref() -> Unit fails Std.Pool.PoolError uses { Async } = {\n  let slot: Ref(Core.Option.Option(Std.Pool.Pool(Int))) = Ref.new(Core.Option.Option.None)\n  with_scope(fn(s) => {\n    let pool = Std.Pool.make(scope: s, config: Std.Pool.default_config(), open: fn() => {\n      let v: Outcome(Int, Text) = Ok(1)\n      v\n    }, validate: fn(_c) => true, destroy: fn(_c) => (),).await?\n    Ref.set(slot, Core.Option.Option.Some(pool))\n  }).await\n}\n`,
+        "ScopeEscapeForbidden",
+      );
+      checkGuard(
+        "pool_same_scope_borrow_allowed",
+        `module G.Test\nlevel L1\nrealm server\nimport Core.Outcome\nimport Std.Pool\npub fn ok_borrow() -> Int fails Std.Pool.PoolError uses { Async } = with_scope(fn(s) => {\n  let pool = Std.Pool.make(scope: s, config: Std.Pool.default_config(), open: fn() => {\n    let v: Outcome(Int, Text) = Ok(7)\n    v\n  }, validate: fn(_c) => true, destroy: fn(_c) => (),).await?\n  Std.Pool.with_resource(scope: s, pool: pool, use: fn(c) => c).await?\n}).await\n`,
+        "",
+        true,
+      );
 
       console.log(
         `  [§0] fmt=OK, _taut_pool.mjs=${poolBuf.length}B raw / ${poolGz}B gz9 <= 2252B, Z3 verify --ci bare Proved: ${verifySummaries.join(", ")} (${ENGINE}): OK`,
@@ -1409,9 +1425,12 @@ pub export fn test_sql_check_model() -> Int
       pg_begin_tx: (sig: AbortSignal | null, hid: number, ro: boolean) => Promise<{ err_code: number; message: string; conn_id: number; tx_id: number }>;
       pg_commit_tx: (hid: number, cid: number, tid: number) => Promise<{ status: number; err_code: number; message: string }>;
       pg_rollback_tx: (hid: number, cid: number, tid: number) => Promise<void>;
+      pg_tx_query_read: (sig: AbortSignal | null, hid: number, cid: number, tid: number, sql: string, frags: string[], params: unknown[]) => Promise<{ err_code: number; message: string; rows_json: string[] }>;
+      pg_tx_query_write: (sig: AbortSignal | null, hid: number, cid: number, tid: number, sql: string, params: unknown[]) => Promise<{ err_code: number; message: string; rows_json: string[] }>;
       pg_tx_execute: (sig: AbortSignal | null, hid: number, cid: number, tid: number, sql: string, params: unknown[]) => Promise<{ err_code: number; message: string; changes: number }>;
       pg_execute: (sig: AbortSignal | null, hid: number, sql: string, params: unknown[]) => Promise<{ err_code: number; message: string; changes: number }>;
       pg_query_read: (sig: AbortSignal | null, hid: number, sql: string, frags: string[], params: unknown[]) => Promise<{ err_code: number; message: string; rows_json: string[] }>;
+      pg_query_write: (sig: AbortSignal | null, hid: number, sql: string, params: unknown[]) => Promise<{ err_code: number; message: string; rows_json: string[] }>;
       sim_pg_reset: (k: string) => void;
     };
     const poolRt = (await import(pathToFileURL(join(distDir, "_taut_pool.mjs")).href)) as {
@@ -1419,6 +1438,7 @@ pub export fn test_sql_check_model() -> Int
       pool_with_resource: (...args: unknown[]) => Promise<unknown>;
       pool_stats: (id: number) => { opening: number; idle: number; leased: number; quarantined: number; waiters: number; total_borrows: number; total_timeouts: number };
       pool_close: (id: number) => Promise<void>;
+      pool_is_closed: (id: number) => boolean;
     };
     const asyncRt = (await import(pathToFileURL(join(distDir, "_taut_async.mjs")).href)) as {
       runAsync: <T>(fn: (ctx: any) => Promise<T>) => Promise<T>;
@@ -1678,6 +1698,63 @@ pub export fn test_sql_check_model() -> Int
         );
         check(vRes === 999 && valDestroyed.includes(999) && poolRt.pool_stats(pStuckVal.id).quarantined === 1, `§1-M1 stuck validate() must timeout & quarantine item #999, destroyed=${JSON.stringify(valDestroyed)} stats=${JSON.stringify(poolRt.pool_stats(pStuckVal.id))}`);
         await poolRt.pool_close(pStuckVal.id);
+
+        // M2 Regression (Astra P0-6): 3 sequential acquire timeouts on max_size=1 MUST keep peak simultaneous opens == 1,
+        // drain & destroy cleanly on pool_close, AND hung destroy() MUST NOT hang pool_close!
+        {
+          let pendingOpens = 0;
+          let peakOpens = 0;
+          let freedOpens = 0;
+          const pCapTimeout = await poolRt.pool_make(
+            rootCtx,
+            0,
+            1,
+            0,
+            10,
+            async () => {
+              peakOpens = Math.max(peakOpens, ++pendingOpens);
+              await new Promise((r) => setTimeout(r, 90));
+              pendingOpens--;
+              return { ok: true, value: 42 };
+            },
+            async () => true,
+            async () => { freedOpens++; },
+          );
+          check(pCapTimeout.err_code === 0, "§1-M2 timeout-cap pool_make ok");
+          for (let k = 0; k < 3; k++) {
+            const res = (await poolRt.pool_with_resource(
+              rootCtx,
+              pCapTimeout.id,
+              async () => "ok",
+              (code: number, msg: string) => ({ _poolFail: code, msg }),
+            )) as { _poolFail?: number };
+            check(res?._poolFail === 2, `§1-M2 seq acquire #${k} must fail with AcquireTimeout(2), got ${JSON.stringify(res)}`);
+          }
+          // Concurrent idempotent pool_close calls share one drain promise
+          await Promise.all([poolRt.pool_close(pCapTimeout.id), poolRt.pool_close(pCapTimeout.id)]);
+          check(peakOpens === 1, `§1-M2 peak simultaneous opens with max_size=1 MUST be 1 (never 3!), got ${peakOpens}`);
+          check(pendingOpens === 0 && freedOpens === 1, `§1-M2 pool_close must await & destroy in-flight open: pending=${pendingOpens} freed=${freedOpens}`);
+          check(poolRt.pool_is_closed(pCapTimeout.id) === true, "§1-M2 pool_is_closed true after drain");
+
+          // Hung destroy() bounded by finite cleanup timeout (never hangs pool_close!)
+          const pHungDestroy = await poolRt.pool_make(
+            rootCtx,
+            1,
+            1,
+            0,
+            10,
+            async () => ({ ok: true, value: 1 }),
+            async () => true,
+            () => new Promise<void>(() => {}),
+          );
+          check(pHungDestroy.err_code === 0, "§1-M2 hung-destroy pool_make ok");
+          const closeRace = await Promise.race([
+            poolRt.pool_close(pHungDestroy.id).then(() => "closed"),
+            new Promise<string>((r) => setTimeout(() => r("hung"), 120)),
+          ]);
+          check(closeRace === "closed", `§1-M2 hung destroy() must NOT hang pool_close, got ${closeRace}`);
+          check(poolRt.pool_is_closed(pHungDestroy.id) === true, "§1-M2 hung-destroy pool marked closed & removed from registry");
+        }
       });
 
       console.log(`  [§1] Std.Pool (Opening cap, validate race, pool_close during Opening, bounded open/validate timeout, idle_ttl, cancel/Defect quarantine, ${ENGINE}): OK`);
@@ -2015,9 +2092,181 @@ pub export fn test_sql_check_model() -> Int
 
         pgRt.pg_close_handle(liveH.handle_id);
         pgRt.unregisterPgAdapter("adv_live_pg");
+
+        // M2 Regressions:
+        // 1) Astra P1-SimPgIsolation: concurrent conditional UPDATE claims in SimPg MUST serialize/reject conflicting replay!
+        {
+          pgRt.sim_pg_reset("pg_conc_claim");
+          pgRt.pg_configure_sim_key("pg_conc_claim");
+          const cH = pgRt.pg_open_sim_pending();
+          await pgRt.pg_execute(null, cH.handle_id, "CREATE TABLE work (id INTEGER PRIMARY KEY, ready INTEGER NOT NULL)", []);
+          await pgRt.pg_execute(null, cH.handle_id, "INSERT INTO work VALUES (1, 1), (2, 1)", []);
+          // 1a. Conditional UPDATE (affected row count mismatch on replay)
+          const t1 = await pgRt.pg_begin_tx(null, cH.handle_id, false);
+          const t2 = await pgRt.pg_begin_tx(null, cH.handle_id, false);
+          const e1 = await pgRt.pg_tx_execute(null, cH.handle_id, t1.conn_id, t1.tx_id, "UPDATE work SET ready = 0 WHERE id = 1 AND ready = 1", []);
+          const e2 = await pgRt.pg_tx_execute(null, cH.handle_id, t2.conn_id, t2.tx_id, "UPDATE work SET ready = 0 WHERE id = 1 AND ready = 1", []);
+          check(e1.err_code === 0 && e1.changes === 1 && e2.err_code === 0 && e2.changes === 1, "§2g-M2 both snapshots see ready=1");
+          const cm1 = await pgRt.pg_commit_tx(cH.handle_id, t1.conn_id, t1.tx_id);
+          const cm2 = await pgRt.pg_commit_tx(cH.handle_id, t2.conn_id, t2.tx_id);
+          check(cm1.status === 0, `§2g-M2 first claim must commit, got ${JSON.stringify(cm1)}`);
+          check(cm2.status === 1 && cm2.err_code === 7, `§2g-M2 second concurrent conditional claim MUST rollback with conflict(status=1, err=7), got ${JSON.stringify(cm2)}`);
+
+          // 1b. Conditional UPDATE ... RETURNING (RETURNING row count mismatch on replay)
+          const t3 = await pgRt.pg_begin_tx(null, cH.handle_id, false);
+          const t4 = await pgRt.pg_begin_tx(null, cH.handle_id, false);
+          const r3 = await pgRt.pg_tx_query_write(null, cH.handle_id, t3.conn_id, t3.tx_id, "UPDATE work SET ready = 0 WHERE id = 2 AND ready = 1 RETURNING id", []);
+          const r4 = await pgRt.pg_tx_query_write(null, cH.handle_id, t4.conn_id, t4.tx_id, "UPDATE work SET ready = 0 WHERE id = 2 AND ready = 1 RETURNING id", []);
+          check(r3.err_code === 0 && r3.rows_json.length === 1 && r4.err_code === 0 && r4.rows_json.length === 1, "§2g-M2 both RETURNING snapshots see row 2");
+          const cm3 = await pgRt.pg_commit_tx(cH.handle_id, t3.conn_id, t3.tx_id);
+          const cm4 = await pgRt.pg_commit_tx(cH.handle_id, t4.conn_id, t4.tx_id);
+          check(cm3.status === 0, `§2g-M2 first RETURNING claim must commit, got ${JSON.stringify(cm3)}`);
+          check(cm4.status === 1 && cm4.err_code === 7, `§2g-M2 second concurrent RETURNING claim MUST rollback with conflict, got ${JSON.stringify(cm4)}`);
+          pgRt.pg_close_handle(cH.handle_id);
+        }
+
+        // 2) Astra P0-1: Local decode error in LivePg tx MUST send ROLLBACK (NEVER COMMIT!) +
+        //    authoritative COMMIT outcome preserved even if post-COMMIT release() throws!
+        {
+          const sqlLog: string[] = [];
+          let committedRows = 0;
+          let throwOnRelease = false;
+          pgRt.registerPgAdapter("m2_p0_1_pg", {
+            async connect() {
+              return {
+                async query(sql: string) {
+                  sqlLog.push(sql);
+                  if (sql === "COMMIT") {
+                    committedRows++;
+                    return { rows: [], rowCount: 0, command: "COMMIT" };
+                  }
+                  if (sql.includes("9007199254740992")) {
+                    return { rows: [{ id: "9007199254740992" }], rowCount: 1, fields: [{ name: "id", dataTypeID: 20 }] };
+                  }
+                  return { rows: [], rowCount: 1, command: sql };
+                },
+                release() {
+                  if (throwOnRelease) throw new Error("pool cleanup error after COMMIT");
+                },
+              };
+            },
+          });
+          pgRt.pg_configure_live_adapter("m2_p0_1_pg");
+          const p0H = pgRt.pg_open_live_pending();
+          const txDec = await pgRt.pg_begin_tx(null, p0H.handle_id, false);
+          const insDec = await pgRt.pg_tx_query_write(null, p0H.handle_id, txDec.conn_id, txDec.tx_id, "INSERT INTO work (id) VALUES (9007199254740992) RETURNING id", []);
+          check(insDec.err_code === 4, `§2g-M2 P0-1 unsafe int8 RETURNING must return Decode(4), got ${JSON.stringify(insDec)}`);
+          const commitAfterDec = await pgRt.pg_commit_tx(p0H.handle_id, txDec.conn_id, txDec.tx_id);
+          check(commitAfterDec.status === 1 && commitAfterDec.err_code === 7, `§2g-M2 P0-1 commit after decode error must return status=1/TransactionError, got ${JSON.stringify(commitAfterDec)}`);
+          check(committedRows === 0 && !sqlLog.includes("COMMIT") && sqlLog.includes("ROLLBACK"), `§2g-M2 P0-1 MUST send ROLLBACK and NEVER COMMIT, committedRows=${committedRows} log=${JSON.stringify(sqlLog)}`);
+
+          // Authoritative COMMIT preserved separately from post-COMMIT release() error!
+          throwOnRelease = true;
+          const txRel = await pgRt.pg_begin_tx(null, p0H.handle_id, false);
+          const commitRel = await pgRt.pg_commit_tx(p0H.handle_id, txRel.conn_id, txRel.tx_id);
+          check(commitRel.status === 0 && commitRel.err_code === 0, `§2g-M2 P0-1 authoritative COMMIT must stay status=0 even if release() throws, got ${JSON.stringify(commitRel)}`);
+          pgRt.pg_close_handle(p0H.handle_id);
+          pgRt.unregisterPgAdapter("m2_p0_1_pg");
+        }
+
+        // 3) Opus P1-2: wrapBunSql BIGINT string decoding (both with `.columns` OID 20 metadata AND without metadata!)
+        {
+          const bunMockCols = {
+            async reserve() {
+              return {
+                async unsafe(sql: string) {
+                  if (sql.includes("overflow_test")) {
+                    const rows = Object.assign([{ big_id: "9007199254740992" }], {
+                      count: 1,
+                      command: "SELECT",
+                      columns: [{ name: "big_id", type: 20 }],
+                    });
+                    return rows;
+                  }
+                  if (sql.includes("no_meta_overflow")) {
+                    return [{ big_id: "9007199254740992" }];
+                  }
+                  if (sql.includes("no_meta_ok")) {
+                    return [{ id: "42", ts: "1798540800000", zip: "01234", label: "bun_ok" }];
+                  }
+                  return Object.assign([{ id: "42", created_at_ms: "1798540800000", txt_num: "123" }], {
+                    count: 1,
+                    command: "SELECT",
+                    columns: [
+                      { name: "id", type: 20 },
+                      { name: "created_at_ms", type: 20 },
+                      { name: "txt_num", type: 25 },
+                    ],
+                  });
+                },
+                async release() {},
+                async close() {},
+              };
+            },
+          };
+          pgRt.registerPgAdapter("m2_bun_bigint", pgRt.wrapBunSql(bunMockCols));
+          pgRt.pg_configure_live_adapter("m2_bun_bigint");
+          const bH = pgRt.pg_open_live_pending();
+          const bOk = await pgRt.pg_query_read(null, bH.handle_id, "SELECT id, created_at_ms, txt_num FROM t", ["SELECT id, created_at_ms, txt_num FROM t"], []);
+          check(bOk.err_code === 0, `§2g-M2 P1-2 wrapBunSql columns BIGINT ok: ${JSON.stringify(bOk)}`);
+          const bObj = JSON.parse(bOk.rows_json[0]) as { id: unknown; created_at_ms: unknown; txt_num: unknown };
+          check(bObj.id === 42 && bObj.created_at_ms === 1798540800000 && bObj.txt_num === "123", `§2g-M2 P1-2 wrapBunSql OID 20 -> number & OID 25 TEXT preserved as string, got ${JSON.stringify(bObj)}`);
+          const bOvf = await pgRt.pg_query_read(null, bH.handle_id, "SELECT big_id FROM overflow_test", ["SELECT big_id FROM overflow_test"], []);
+          check(bOvf.err_code === 4, `§2g-M2 P1-2 wrapBunSql unsafe BIGINT overflow must fail with Decode(4), got ${JSON.stringify(bOvf)}`);
+          const bNoMeta = await pgRt.pg_query_read(null, bH.handle_id, "SELECT id, ts, zip, label FROM no_meta_ok", ["SELECT id, ts, zip, label FROM no_meta_ok"], []);
+          const bNoMetaObj = JSON.parse(bNoMeta.rows_json[0]) as { id: unknown; ts: unknown; zip: unknown; label: unknown };
+          check(bNoMeta.err_code === 0 && bNoMetaObj.id === 42 && bNoMetaObj.ts === 1798540800000 && bNoMetaObj.zip === "01234" && bNoMetaObj.label === "bun_ok", `§2g-M2 P1-2 wrapBunSql fallback BIGINT decode failed: ${JSON.stringify(bNoMetaObj)}`);
+          const bNoMetaOvf = await pgRt.pg_query_read(null, bH.handle_id, "SELECT big_id FROM no_meta_overflow", ["SELECT big_id FROM no_meta_overflow"], []);
+          check(bNoMetaOvf.err_code === 4, `§2g-M2 P1-2 wrapBunSql fallback unsafe BIGINT overflow must fail with Decode(4), got ${JSON.stringify(bNoMetaOvf)}`);
+          pgRt.pg_close_handle(bH.handle_id);
+          pgRt.unregisterPgAdapter("m2_bun_bigint");
+        }
+
+        // 4) Opus P2-3: LivePg queries MUST race AbortSignal promptly (50ms abort settles promptly, NOT 1.5s, and destroys conn!)
+        {
+          let destroyedCount = 0;
+          pgRt.registerPgAdapter("m2_abort_pg", {
+            async connect() {
+              return {
+                async query(sql: string) {
+                  if (sql.includes("SLOW_QUERY")) {
+                    await new Promise((r) => setTimeout(r, 1500));
+                  }
+                  return { rows: [{ id: 1 }], rowCount: 1, command: "SELECT" };
+                },
+                release(destroy?: boolean) {
+                  if (destroy) destroyedCount++;
+                },
+              };
+            },
+          });
+          pgRt.pg_configure_live_adapter("m2_abort_pg");
+          const abH = pgRt.pg_open_live_pending();
+
+          const acRead = new AbortController();
+          setTimeout(() => acRead.abort(new Error("timeout")), 50);
+          const t0 = Date.now();
+          const abReadRes = await pgRt.pg_query_read(acRead.signal, abH.handle_id, "SELECT 1 AS SLOW_QUERY", ["SELECT 1 AS SLOW_QUERY"], []);
+          const dtRead = Date.now() - t0;
+          check(abReadRes.err_code === 11 && abReadRes.message.includes("aborted") && dtRead < 400, `§2g-M2 P2-3 pg_query_read abort must settle promptly (<400ms), got dt=${dtRead}ms res=${JSON.stringify(abReadRes)}`);
+
+          const acExec = new AbortController();
+          setTimeout(() => acExec.abort(new Error("timeout")), 50);
+          const t1 = Date.now();
+          const abExecRes = await pgRt.pg_execute(acExec.signal, abH.handle_id, "UPDATE t SET v = 1 WHERE name = 'SLOW_QUERY'", []);
+          const dtExec = Date.now() - t1;
+          check(abExecRes.err_code === 11 && abExecRes.message.includes("aborted") && dtExec < 400, `§2g-M2 P2-3 pg_execute abort must settle promptly (<400ms), got dt=${dtExec}ms res=${JSON.stringify(abExecRes)}`);
+
+          check(destroyedCount >= 2, `§2g-M2 P2-3 aborted live PG connections must be destroyed, destroyedCount=${destroyedCount}`);
+          pgRt.pg_close_handle(abH.handle_id);
+          pgRt.unregisterPgAdapter("m2_abort_pg");
+        }
       }
 
       // 2h. Real local PostgreSQL verification (`initdb` + `pg_ctl` + `psql`) when available in PATH!
+      //     Uses actual `TautPg.Outbox.pg_migrations()` DDL + real `psql` LivePg adapter proving:
+      //     - local decode error (`9007199254740992`) sends `ROLLBACK` (NEVER `COMMIT`) -> 0 persisted rows!
+      //     - on Bun, real `Bun.SQL` wrapped with `wrapBunSql` decodes `BIGINT` cleanly!
       {
         const hasInitdb = spawnSync("which", ["initdb"], { encoding: "utf8" }).status === 0;
         const hasPgCtl = spawnSync("which", ["pg_ctl"], { encoding: "utf8" }).status === 0;
@@ -2028,23 +2277,111 @@ pub export fn test_sql_check_model() -> Int
           const initR = spawnSync("initdb", ["-D", pgDataDir, "--auth=trust", "--no-locale", "--encoding=UTF8", "-U", "postgres"], { encoding: "utf8" });
           check(initR.status === 0, `§2h real initdb failed: ${initR.stderr}`);
           if (initR.status === 0) {
-            const startR = spawnSync("pg_ctl", ["-D", pgDataDir, "-l", join(pgDataDir, "pg.log"), "-o", `-k ${pgSockDir} -h ''`, "start"], { encoding: "utf8" });
+            const startR = spawnSync("pg_ctl", ["-D", pgDataDir, "-l", join(pgDataDir, "pg.log"), "-o", `-k ${pgSockDir} -h '' -p 54398`, "start"], { encoding: "utf8" });
             check(startR.status === 0, `§2h real pg_ctl start failed: ${startR.stderr}`);
             try {
               if (startR.status === 0) {
-                const realPgSql = `
-CREATE TABLE IF NOT EXISTS _taut_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, sha256 TEXT NOT NULL, applied_at BIGINT NOT NULL);
-INSERT INTO _taut_migrations (version, name, sha256, applied_at) VALUES (1001, 'taut_outbox_table', 'abc', 1798540800000);
-CREATE TABLE IF NOT EXISTS _taut_outbox (id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, tenant TEXT NOT NULL, op_key TEXT NOT NULL, event_type TEXT NOT NULL, event_seq INTEGER NOT NULL, payload_json TEXT NOT NULL, trace_ctx TEXT NULL, status_code INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0, max_retries INTEGER NOT NULL DEFAULT 5, lease_until_ms BIGINT NOT NULL DEFAULT 0, available_at_ms BIGINT NOT NULL DEFAULT 0, worker_id TEXT NOT NULL DEFAULT '', last_error TEXT NOT NULL DEFAULT '', created_at_ms BIGINT NOT NULL, UNIQUE (tenant, op_key, event_type, event_seq));
-CREATE TABLE IF NOT EXISTS _taut_outbox_dlq (id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, outbox_id BIGINT NOT NULL, tenant TEXT NOT NULL, op_key TEXT NOT NULL, event_type TEXT NOT NULL, event_seq INTEGER NOT NULL, payload_json TEXT NOT NULL, trace_ctx TEXT NULL, attempts INTEGER NOT NULL, last_error TEXT NOT NULL, failed_at_ms BIGINT NOT NULL);
-CREATE TABLE IF NOT EXISTS _taut_outbox_consumer_dedup (consumer_id TEXT NOT NULL, tenant TEXT NOT NULL, op_key TEXT NOT NULL, event_type TEXT NOT NULL, event_seq INTEGER NOT NULL, processed_at_ms BIGINT NOT NULL, PRIMARY KEY (consumer_id, tenant, op_key, event_type, event_seq));
-INSERT INTO _taut_outbox (tenant, op_key, event_type, event_seq, payload_json, trace_ctx, max_retries, available_at_ms, created_at_ms) VALUES ('t1', 'op1', 'Ev', 0, '{}', NULL, 3, 1798540800000, 1798540800000) RETURNING id, created_at_ms;
-BEGIN;
-SELECT id, created_at_ms FROM _taut_outbox WHERE status_code = 0 AND available_at_ms <= 1798540800000 ORDER BY id ASC LIMIT 10 FOR UPDATE SKIP LOCKED;
-COMMIT;
-`;
-                const psqlR = spawnSync("psql", ["-h", pgSockDir, "-U", "postgres", "-d", "postgres", "-v", "ON_ERROR_STOP=1", "-At", "-c", realPgSql], { encoding: "utf8" });
-                check(psqlR.status === 0 && psqlR.stdout.includes("1|1798540800000"), `§2h real Postgres DDL + 1798540800000 BIGINT + FOR UPDATE SKIP LOCKED failed: rc=${psqlR.status}\nstdout=${psqlR.stdout}\nstderr=${psqlR.stderr}`);
+                // Extract actual DDL statements from `packages/taut-sql-pg/src/TautPg/Outbox.tt` `pg_migrations()`
+                const outboxSrc = readFileSync(join(PKG_PG, "src/TautPg/Outbox.tt"), "utf8");
+                const pgMigBlock = outboxSrc.split("pub fn pg_migrations()")[1]?.split("\n\n")[0] ?? "";
+                const emittedDdls = [...pgMigBlock.matchAll(/sql:\s*"([^"]+)"/g)].map((m) => m[1]);
+                check(emittedDdls.length === 3, `§2h expected 3 emitted pg_migrations DDLs in TautPg/Outbox.tt, got ${emittedDdls.length}`);
+
+                const realPgSql = [
+                  "CREATE TABLE IF NOT EXISTS _taut_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, sha256 TEXT NOT NULL, applied_at BIGINT NOT NULL);",
+                  "INSERT INTO _taut_migrations (version, name, sha256, applied_at) VALUES (1001, 'taut_outbox_table', 'abc', 1798540800000);",
+                  ...emittedDdls.map((d) => `${d};`),
+                  "INSERT INTO _taut_outbox (tenant, op_key, event_type, event_seq, payload_json, trace_ctx, max_retries, available_at_ms, created_at_ms) VALUES ('t1', 'op1', 'Ev', 0, '{}', NULL, 3, 1798540800000, 1798540800000) RETURNING id, created_at_ms;",
+                  "BEGIN;",
+                  "SELECT id, created_at_ms FROM _taut_outbox WHERE status_code = 0 AND available_at_ms <= 1798540800000 ORDER BY id ASC LIMIT 10 FOR UPDATE SKIP LOCKED;",
+                  "COMMIT;",
+                  "CREATE TABLE work (id BIGINT);",
+                ].join("\n");
+                const psqlR = spawnSync("psql", ["-h", pgSockDir, "-p", "54398", "-U", "postgres", "-d", "postgres", "-v", "ON_ERROR_STOP=1", "-At", "-c", realPgSql], { encoding: "utf8" });
+                check(psqlR.status === 0 && psqlR.stdout.includes("1|1798540800000"), `§2h real Postgres actual pg_migrations DDL + 1798540800000 BIGINT + FOR UPDATE SKIP LOCKED failed: rc=${psqlR.status}\nstdout=${psqlR.stdout}\nstderr=${psqlR.stderr}`);
+
+                // Real `psql` LivePg adapter reproducing Astra P0-1: INSERT RETURNING 9007199254740992 -> Decode(4) -> ROLLBACK -> 0 rows!
+                const { spawn } = await import("node:child_process");
+                const { createInterface } = await import("node:readline");
+                const ps = spawn("psql", ["-X", "-A", "-h", pgSockDir, "-p", "54398", "-U", "postgres", "-d", "postgres", "-v", "ON_ERROR_STOP=1"], { stdio: ["pipe", "pipe", "pipe"] });
+                const inp = createInterface({ input: ps.stdout })[Symbol.asyncIterator]();
+                const psqlQuery = async (sql: string) => {
+                  ps.stdin.write(`${sql};\n\\echo __TAUT_DONE__\n`);
+                  const lines: string[] = [];
+                  for (;;) {
+                    const { value, done } = await inp.next();
+                    if (done) throw new Error("psql exited unexpectedly");
+                    if (value === "__TAUT_DONE__") break;
+                    lines.push(value);
+                  }
+                  const command = lines[lines.length - 1] ?? "";
+                  if (lines[0] === "id") return { rows: [{ id: lines[1] }], fields: [{ name: "id", dataTypeID: 20 }], command };
+                  if (lines[0] === "count") return { rows: [{ count: lines[1] }], fields: [{ name: "count", dataTypeID: 20 }], command };
+                  return { rows: [], command };
+                };
+                try {
+                  pgRt.registerPgAdapter("real_psql_p0_1", { connect: async () => ({ query: psqlQuery, release() {} }) });
+                  pgRt.pg_configure_live_adapter("real_psql_p0_1");
+                  const rH = pgRt.pg_open_live_pending();
+                  const rTx = await pgRt.pg_begin_tx(null, rH.handle_id, false);
+                  const rIns = await pgRt.pg_tx_query_write(null, rH.handle_id, rTx.conn_id, rTx.tx_id, "INSERT INTO work (id) VALUES (9007199254740992) RETURNING id", []);
+                  check(rIns.err_code === 4, `§2h real psql unsafe int8 RETURNING must return Decode(4), got ${JSON.stringify(rIns)}`);
+                  const rCom = await pgRt.pg_commit_tx(rH.handle_id, rTx.conn_id, rTx.tx_id);
+                  check(rCom.status === 1 && rCom.err_code === 7, `§2h real psql commit after decode error must return status=1, got ${JSON.stringify(rCom)}`);
+                  const rCnt = await psqlQuery("SELECT COUNT(*) FROM work");
+                  check(rCnt.rows[0]?.count === "0", `§2h real psql MUST have 0 persisted rows after decode-error rollback, got ${JSON.stringify(rCnt)}`);
+                  pgRt.pg_close_handle(rH.handle_id);
+                  pgRt.unregisterPgAdapter("real_psql_p0_1");
+                } finally {
+                  ps.stdin.end();
+                  ps.kill();
+                }
+
+                // Real Bun.SQL (`bun`) BIGINT test against real Postgres when running under Bun!
+                if (isBun) {
+                  const bunMod = (await import("bun")) as { SQL: new (opts: Record<string, unknown>) => { close: () => Promise<void> } };
+                  const bunSql = new bunMod.SQL({
+                    path: `${pgSockDir}/.s.PGSQL.54398`,
+                    username: "postgres",
+                    database: "postgres",
+                  });
+                  try {
+                    pgRt.registerPgAdapter("real_bun_sql_pg", pgRt.wrapBunSql(bunSql));
+                    pgRt.pg_configure_live_adapter("real_bun_sql_pg");
+                    const bRealH = pgRt.pg_open_live_pending();
+                    const bRead = await pgRt.pg_query_read(
+                      null,
+                      bRealH.handle_id,
+                      "SELECT id, created_at_ms, tenant FROM _taut_outbox",
+                      ["SELECT id, created_at_ms, tenant FROM _taut_outbox"],
+                      [],
+                    );
+                    check(bRead.err_code === 0 && bRead.rows_json.length === 1, `§2h real Bun.SQL BIGINT read failed: ${JSON.stringify(bRead)}`);
+                    const bRow = JSON.parse(bRead.rows_json[0]) as { id: unknown; created_at_ms: unknown; tenant: unknown };
+                    check(bRow.id === 1 && bRow.created_at_ms === 1798540800000 && bRow.tenant === "t1", `§2h real Bun.SQL BIGINT decoded cleanly: ${JSON.stringify(bRow)}`);
+                    const bTxtNum = await pgRt.pg_query_read(
+                      null,
+                      bRealH.handle_id,
+                      "SELECT '123'::text AS txt_num, 9007199254740991::bigint AS max_safe",
+                      ["SELECT '123'::text AS txt_num, 9007199254740991::bigint AS max_safe"],
+                      [],
+                    );
+                    const bTxtObj = JSON.parse(bTxtNum.rows_json[0]) as { txt_num: unknown; max_safe: unknown };
+                    check(bTxtNum.err_code === 0 && bTxtObj.txt_num === "123" && bTxtObj.max_safe === 9007199254740991, `§2h real Bun.SQL TEXT vs BIGINT distinction: ${JSON.stringify(bTxtObj)}`);
+                    const bHuge = await pgRt.pg_query_read(
+                      null,
+                      bRealH.handle_id,
+                      "SELECT 9007199254740992::bigint AS huge",
+                      ["SELECT 9007199254740992::bigint AS huge"],
+                      [],
+                    );
+                    check(bHuge.err_code === 4, `§2h real Bun.SQL unsafe BIGINT must return Decode(4), got ${JSON.stringify(bHuge)}`);
+                    pgRt.pg_close_handle(bRealH.handle_id);
+                    pgRt.unregisterPgAdapter("real_bun_sql_pg");
+                  } finally {
+                    await bunSql.close();
+                  }
+                }
               }
             } finally {
               spawnSync("pg_ctl", ["-D", pgDataDir, "-m", "immediate", "stop"], { encoding: "utf8" });
@@ -2223,6 +2560,64 @@ COMMIT;
       check(
         repP126.status === "PartialNullability" && repP126.summary.partial_nullability === 5 && repP126.summary.verified === 0,
         `§4b-2 P1-26 all 5 edge cases must report PartialNullability (never false Verified), got ${JSON.stringify(repP126.queries.map((q) => ({ id: q.id, status: q.status })))}`,
+      );
+
+      // 4b-3. M2 Regressions (Astra P1-SqlCheck + Opus P1-1):
+      //       unaliased `FROM a LEFT JOIN b`, schema-qualified `LEFT JOIN main.orders`,
+      //       scalar subquery, CTE outer join -> ALL PartialNullability; left-side-only column -> Verified!
+      const repM2SqlCheck = sqlCheckMod.verifySqlManifest({
+        migrations: baseMigrations,
+        queries: [
+          {
+            id: "unaliased_left_join",
+            mode: "read",
+            sql: "SELECT orders.status FROM users LEFT JOIN orders ON orders.user_id = users.id",
+            params: [],
+            row_schema: { status: { type: "Text", nullable: false } },
+          },
+          {
+            id: "schema_qualified_left_join_aliased",
+            mode: "read",
+            sql: "SELECT o.status FROM main.users u LEFT JOIN main.orders o ON o.user_id = u.id",
+            params: [],
+            row_schema: { status: { type: "Text", nullable: false } },
+          },
+          {
+            id: "schema_qualified_left_join_unaliased",
+            mode: "read",
+            sql: "SELECT orders.status FROM main.users LEFT JOIN main.orders ON main.orders.user_id = main.users.id",
+            params: [],
+            row_schema: { status: { type: "Text", nullable: false } },
+          },
+          {
+            id: "scalar_subquery_nullable",
+            mode: "read",
+            sql: "SELECT u.id, (SELECT o.status FROM orders o WHERE o.user_id = u.id LIMIT 1) AS status FROM users u",
+            params: [],
+            row_schema: { id: { type: "Int", nullable: false }, status: { type: "Text", nullable: false } },
+          },
+          {
+            id: "cte_left_join_nullable",
+            mode: "read",
+            sql: "WITH joined AS (SELECT users.id, orders.status FROM users LEFT JOIN orders ON orders.user_id = users.id) SELECT id, status FROM joined",
+            params: [],
+            row_schema: { id: { type: "Int", nullable: false }, status: { type: "Text", nullable: false } },
+          },
+          {
+            id: "left_side_nonnull_only_verified",
+            mode: "read",
+            sql: "SELECT users.id, users.email FROM users LEFT JOIN orders ON orders.user_id = users.id",
+            params: [],
+            row_schema: { id: { type: "Int", nullable: false }, email: { type: "Text", nullable: false } },
+          },
+        ],
+      });
+      check(
+        repM2SqlCheck.summary.partial_nullability === 5 &&
+          repM2SqlCheck.summary.verified === 1 &&
+          repM2SqlCheck.queries[5].status === "Verified" &&
+          repM2SqlCheck.queries.slice(0, 5).every((q) => q.status === "PartialNullability"),
+        `§4b-3 M2 SQL-check regressions failed: ${JSON.stringify(repM2SqlCheck.queries.map((q) => ({ id: q.id, status: q.status })))}`,
       );
 
       // 4c. Error detection: missing column, type mismatch, param count mismatch, broken `Sql.when` branch, write in read!

@@ -540,9 +540,21 @@ function normalizeInt8Val(raw, colName) {
   return raw;
 }
 
-function normalizeForJson(v, colName = "", isInt8 = false) {
+const PG_INT64_MIN_BIG = -9223372036854775808n;
+const PG_INT64_MAX_BIG = 9223372036854775807n;
+
+function normalizeForJson(v, colName = "", isInt8 = false, int8StringFallback = false) {
   if (v === null || v === undefined) return null;
   if (isInt8) return normalizeInt8Val(v, colName);
+  if (int8StringFallback && typeof v === "string" && /^-?(?:0|[1-9]\d{0,18})$/.test(v)) {
+    const bi = BigInt(v);
+    if (bi >= PG_INT64_MIN_BIG && bi <= PG_INT64_MAX_BIG) {
+      if (bi < MIN_SAFE_BIG || bi > MAX_SAFE_BIG) {
+        throw new RangeError(`Postgres int8 column '${colName}' overflows JS safe integer range: ${v}`);
+      }
+      return Number(bi);
+    }
+  }
   if (typeof v === "bigint") {
     if (v < MIN_SAFE_BIG || v > MAX_SAFE_BIG) {
       throw new RangeError(`Postgres int8 column '${colName}' overflows JS safe integer range: ${v.toString(10)}`);
@@ -562,7 +574,8 @@ function extractInt8FieldSet(fields) {
   let set = null;
   for (let i = 0; i < fields.length; i++) {
     const f = fields[i];
-    if (f && Number(f.dataTypeID) === 20 && typeof f.name === "string") {
+    const oid = Number(f?.dataTypeID ?? f?.type ?? 0);
+    if (f && oid === 20 && typeof f.name === "string") {
       if (!set) set = new Set();
       set.add(f.name);
     }
@@ -570,14 +583,52 @@ function extractInt8FieldSet(fields) {
   return set;
 }
 
-function rowToJson(rawRow, int8Cols = null) {
+function rowToJson(rawRow, int8Cols = null, int8StringFallback = false) {
   if (rawRow === null || typeof rawRow !== "object") return JSON.stringify(rawRow);
   const plain = {};
   for (const k of Object.keys(rawRow)) {
     if (k === "__proto__" || k === "constructor" || k === "prototype") continue;
-    plain[k] = normalizeForJson(rawRow[k], k, Boolean(int8Cols && int8Cols.has(k)));
+    plain[k] = normalizeForJson(rawRow[k], k, Boolean(int8Cols && int8Cols.has(k)), int8StringFallback);
   }
   return JSON.stringify(plain);
+}
+
+const _PG_ABORT_ERR = Symbol("taut_pg_abort");
+
+function raceWithSignal(signal, promise, onAbort = null) {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    try { if (onAbort) onAbort(); } catch {}
+    const err = new Error("Query aborted");
+    err[_PG_ABORT_ERR] = true;
+    return Promise.reject(err);
+  }
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const abortHandler = () => {
+      if (settled) return;
+      settled = true;
+      try { if (onAbort) onAbort(); } catch {}
+      const err = new Error("Query aborted");
+      err[_PG_ABORT_ERR] = true;
+      reject(err);
+    };
+    signal.addEventListener("abort", abortHandler, { once: true });
+    Promise.resolve(promise).then(
+      (v) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener("abort", abortHandler);
+        resolve(v);
+      },
+      (e) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener("abort", abortHandler);
+        reject(e);
+      },
+    );
+  });
 }
 
 function classifyPgError(err) {
@@ -981,11 +1032,19 @@ function simExecWrite(inst, targetDb, sql, params, returningRows, txRecordOps = 
       const rawRows = targetDb.all(localSql, bound);
       const rows_json = new Array(rawRows.length);
       for (let i = 0; i < rawRows.length; i++) rows_json[i] = rowToJson(rawRows[i]);
-      if (txRecordOps) txRecordOps.push({ localSql, bound, returningRows: true });
+      if (txRecordOps) {
+        txRecordOps.push({
+          localSql,
+          bound,
+          returningRows: true,
+          expectedRowCount: rows_json.length,
+          expectedRowsJson: rows_json,
+        });
+      }
       return { err_code: PG_ERR.Ok, message: "", detail_int: rows_json.length, rows_json };
     }
     const changes = targetDb.run(localSql, bound);
-    if (txRecordOps) txRecordOps.push({ localSql, bound, returningRows: false });
+    if (txRecordOps) txRecordOps.push({ localSql, bound, returningRows: false, expectedChanges: changes });
     return { err_code: PG_ERR.Ok, message: "", changes };
   } catch (e) {
     const mapped = classifyPgError(e);
@@ -1001,8 +1060,37 @@ function simApplyTxWriteOps(baseDb, writeOps) {
   try {
     for (let i = 0; i < writeOps.length; i++) {
       const op = writeOps[i];
-      if (op.returningRows) baseDb.all(op.localSql, op.bound);
-      else baseDb.run(op.localSql, op.bound);
+      if (op.returningRows) {
+        const replayed = baseDb.all(op.localSql, op.bound);
+        if (replayed.length !== op.expectedRowCount) {
+          const err = new Error(
+            `could not serialize access due to concurrent update (RETURNING row count changed from ${op.expectedRowCount} to ${replayed.length})`,
+          );
+          err.code = "40001";
+          throw err;
+        }
+        if (Array.isArray(op.expectedRowsJson)) {
+          for (let j = 0; j < replayed.length; j++) {
+            const actualJson = rowToJson(replayed[j]);
+            if (actualJson !== op.expectedRowsJson[j]) {
+              const err = new Error(
+                `could not serialize access due to concurrent update (RETURNING row ${j} diverged during commit replay)`,
+              );
+              err.code = "40001";
+              throw err;
+            }
+          }
+        }
+      } else {
+        const changes = baseDb.run(op.localSql, op.bound);
+        if (changes !== op.expectedChanges) {
+          const err = new Error(
+            `could not serialize access due to concurrent update (affected row count changed from ${op.expectedChanges} to ${changes})`,
+          );
+          err.code = "40001";
+          throw err;
+        }
+      }
     }
     baseDb.exec("COMMIT");
   } catch (e) {
@@ -1070,11 +1158,17 @@ export function wrapBunSql(bunSql) {
         async query(sql, params) {
           const rows = await reserved.unsafe(sql, params);
           const arr = Array.isArray(rows) ? rows : [];
+          const fields = Array.isArray(rows?.fields)
+            ? rows.fields
+            : Array.isArray(rows?.columns)
+              ? rows.columns.map((c) => ({ name: c?.name, dataTypeID: Number(c?.dataTypeID ?? c?.type ?? 0) }))
+              : undefined;
           return {
             rows: arr,
             rowCount: Number(rows?.count ?? arr.length),
             command: typeof rows?.command === "string" ? rows.command : undefined,
-            fields: Array.isArray(rows?.fields) ? rows.fields : undefined,
+            fields,
+            int8StringFallback: fields === undefined,
           };
         },
         async release(destroy = false) {
@@ -1193,29 +1287,49 @@ export async function pg_query_read(signal, handleId, sql, fragments, params) {
   }
   let client;
   let poisoned = false;
+  let released = false;
+  const releaseOnce = (destroy) => {
+    if (released || !client) return;
+    released = true;
+    try {
+      const p = client.release(destroy);
+      if (p && typeof p.catch === "function") p.catch(() => {});
+      return p;
+    } catch {}
+  };
+  const onAbort = () => {
+    poisoned = true;
+    try { client?.cancel?.(); } catch {}
+    releaseOnce(true);
+  };
   try {
-    client = await h.adapter.connect();
+    const connP = Promise.resolve(h.adapter.connect());
+    connP.then((c) => {
+      if (signal?.aborted && !client && c) {
+        try { Promise.resolve(c.release(true)).catch(() => {}); } catch {}
+      }
+    }, () => {});
+    client = await raceWithSignal(signal, connP);
     if (signal?.aborted) {
       return { err_code: PG_ERR.DriverError, message: "Query aborted", detail_int: 0, rows_json: [] };
     }
-    await client.query("BEGIN TRANSACTION READ ONLY", []);
-    if (signal?.aborted) {
-      poisoned = true;
-      try { await client.query("ROLLBACK", []); } catch {}
-      return { err_code: PG_ERR.DriverError, message: "Query aborted", detail_int: 0, rows_json: [] };
-    }
-    const r = await client.query(rw.sql, bound);
-    await client.query("COMMIT", []);
+    await raceWithSignal(signal, client.query("BEGIN TRANSACTION READ ONLY", []), onAbort);
+    const r = await raceWithSignal(signal, client.query(rw.sql, bound), onAbort);
+    await raceWithSignal(signal, client.query("COMMIT", []), onAbort);
     const rows = Array.isArray(r?.rows) ? r.rows : [];
     const int8Cols = extractInt8FieldSet(r?.fields);
-    return { err_code: PG_ERR.Ok, message: "", detail_int: rows.length, rows_json: rows.map((row) => rowToJson(row, int8Cols)) };
+    const int8Fallback = Boolean(r?.int8StringFallback);
+    return { err_code: PG_ERR.Ok, message: "", detail_int: rows.length, rows_json: rows.map((row) => rowToJson(row, int8Cols, int8Fallback)) };
   } catch (e) {
     poisoned = true;
-    try { if (client) await client.query("ROLLBACK", []); } catch {}
+    if (e?.[_PG_ABORT_ERR]) {
+      return { err_code: PG_ERR.DriverError, message: "Query aborted", detail_int: 0, rows_json: [] };
+    }
+    try { if (client && !released) await client.query("ROLLBACK", []); } catch {}
     const mapped = classifyPgError(e);
     return { err_code: mapped.err_code, message: mapped.message, detail_int: 0, rows_json: [] };
   } finally {
-    try { if (client) await client.release(poisoned); } catch {}
+    try { await releaseOnce(poisoned); } catch {}
   }
 }
 
@@ -1238,21 +1352,47 @@ export async function pg_query_write(signal, handleId, sql, params) {
   const bound = bindParams(params, false);
   let client;
   let poisoned = false;
+  let released = false;
+  const releaseOnce = (destroy) => {
+    if (released || !client) return;
+    released = true;
+    try {
+      const p = client.release(destroy);
+      if (p && typeof p.catch === "function") p.catch(() => {});
+      return p;
+    } catch {}
+  };
+  const onAbort = () => {
+    poisoned = true;
+    try { client?.cancel?.(); } catch {}
+    releaseOnce(true);
+  };
   try {
-    client = await h.adapter.connect();
+    const connP = Promise.resolve(h.adapter.connect());
+    connP.then((c) => {
+      if (signal?.aborted && !client && c) {
+        try { Promise.resolve(c.release(true)).catch(() => {}); } catch {}
+      }
+    }, () => {});
+    client = await raceWithSignal(signal, connP);
     if (signal?.aborted) {
       return { err_code: PG_ERR.DriverError, message: "Query aborted", detail_int: 0, rows_json: [] };
     }
-    const r = await client.query(rw.sql, bound);
+    const r = await raceWithSignal(signal, client.query(rw.sql, bound), onAbort);
     const rows = Array.isArray(r?.rows) ? r.rows : [];
     const int8Cols = extractInt8FieldSet(r?.fields);
-    return { err_code: PG_ERR.Ok, message: "", detail_int: rows.length, rows_json: rows.map((row) => rowToJson(row, int8Cols)) };
+    const int8Fallback = Boolean(r?.int8StringFallback);
+    return { err_code: PG_ERR.Ok, message: "", detail_int: rows.length, rows_json: rows.map((row) => rowToJson(row, int8Cols, int8Fallback)) };
   } catch (e) {
+    if (e?.[_PG_ABORT_ERR]) {
+      poisoned = true;
+      return { err_code: PG_ERR.DriverError, message: "Query aborted", detail_int: 0, rows_json: [] };
+    }
     poisoned = !isDefiniteCommitAbortError(e);
     const mapped = classifyPgError(e);
     return { err_code: mapped.err_code, message: mapped.message, detail_int: 0, rows_json: [] };
   } finally {
-    try { if (client) await client.release(poisoned); } catch {}
+    try { await releaseOnce(poisoned); } catch {}
   }
 }
 
@@ -1275,19 +1415,44 @@ export async function pg_execute(signal, handleId, sql, params) {
   const bound = bindParams(params, false);
   let client;
   let poisoned = false;
+  let released = false;
+  const releaseOnce = (destroy) => {
+    if (released || !client) return;
+    released = true;
+    try {
+      const p = client.release(destroy);
+      if (p && typeof p.catch === "function") p.catch(() => {});
+      return p;
+    } catch {}
+  };
+  const onAbort = () => {
+    poisoned = true;
+    try { client?.cancel?.(); } catch {}
+    releaseOnce(true);
+  };
   try {
-    client = await h.adapter.connect();
+    const connP = Promise.resolve(h.adapter.connect());
+    connP.then((c) => {
+      if (signal?.aborted && !client && c) {
+        try { Promise.resolve(c.release(true)).catch(() => {}); } catch {}
+      }
+    }, () => {});
+    client = await raceWithSignal(signal, connP);
     if (signal?.aborted) {
       return { err_code: PG_ERR.DriverError, message: "Query aborted", changes: 0 };
     }
-    const r = await client.query(rw.sql, bound);
+    const r = await raceWithSignal(signal, client.query(rw.sql, bound), onAbort);
     return { err_code: PG_ERR.Ok, message: "", changes: Number(r?.rowCount ?? 0) };
   } catch (e) {
+    if (e?.[_PG_ABORT_ERR]) {
+      poisoned = true;
+      return { err_code: PG_ERR.DriverError, message: "Query aborted", changes: 0 };
+    }
     poisoned = !isDefiniteCommitAbortError(e);
     const mapped = classifyPgError(e);
     return { err_code: mapped.err_code, message: mapped.message, changes: 0 };
   } finally {
-    try { if (client) await client.release(poisoned); } catch {}
+    try { await releaseOnce(poisoned); } catch {}
   }
 }
 
@@ -1407,24 +1572,55 @@ export async function pg_commit_tx(handleId, _connId, txId) {
   if (!tx || !tx.open) return { status: 1, err_code: PG_ERR.TransactionError, message: "Transaction already finalized" };
   tx.open = false;
   h.txs.delete(txId);
+  // If any prior statement, bind, decode, or abort failed locally, NEVER send
+  // COMMIT (the server tx may still be open and COMMIT would persist writes!).
+  if (tx.failed) {
+    let poisoned = Boolean(tx.poisoned);
+    if (!poisoned) {
+      try {
+        await tx.client.query("ROLLBACK", []);
+      } catch {
+        poisoned = true;
+      }
+    }
+    if (!tx.released) {
+      tx.released = true;
+      try { await tx.client.release(poisoned); } catch {}
+    }
+    return {
+      status: 1,
+      err_code: PG_ERR.TransactionError,
+      message: "Transaction was aborted due to prior statement/decode error and rolled back",
+    };
+  }
+  let rolledBackByServer = false;
   try {
     const r = await tx.client.query("COMMIT", []);
     const cmd = typeof r?.command === "string" ? r.command.toUpperCase() : "";
-    await tx.client.release(false);
     // Postgres answers `COMMIT` on an aborted transaction with command tag `ROLLBACK`!
-    if (cmd === "ROLLBACK" || tx.failed) {
-      return { status: 1, err_code: PG_ERR.TransactionError, message: "Transaction was aborted and rolled back by Postgres (COMMIT returned ROLLBACK)" };
-    }
-    return { status: 0, err_code: PG_ERR.Ok, message: "" };
+    if (cmd === "ROLLBACK") rolledBackByServer = true;
   } catch (e) {
     const definiteAbort = isDefiniteCommitAbortError(e);
-    try { await tx.client.release(!definiteAbort); } catch {}
+    if (!tx.released) {
+      tx.released = true;
+      try { await tx.client.release(!definiteAbort); } catch {}
+    }
     if (!definiteAbort) {
       return { status: 2, err_code: PG_ERR.Ok, message: String(e?.message ?? "Commit outcome unknown") };
     }
     const mapped = classifyPgError(e);
     return { status: 1, err_code: mapped.err_code, message: mapped.message };
   }
+  // Authoritative COMMIT / ROLLBACK outcome already received from Postgres;
+  // never let a post-COMMIT release/cleanup error overwrite `Committed`!
+  if (!tx.released) {
+    tx.released = true;
+    try { await tx.client.release(false); } catch {}
+  }
+  if (rolledBackByServer) {
+    return { status: 1, err_code: PG_ERR.TransactionError, message: "Transaction was aborted and rolled back by Postgres (COMMIT returned ROLLBACK)" };
+  }
+  return { status: 0, err_code: PG_ERR.Ok, message: "" };
 }
 
 export async function pg_rollback_tx(handleId, _connId, txId) {
@@ -1449,13 +1645,18 @@ export async function pg_rollback_tx(handleId, _connId, txId) {
   if (!tx || !tx.open) return;
   tx.open = false;
   h.txs.delete(txId);
-  let poisoned = false;
-  try {
-    await tx.client.query("ROLLBACK", []);
-  } catch {
-    poisoned = true;
+  let poisoned = Boolean(tx.poisoned);
+  if (!poisoned) {
+    try {
+      await tx.client.query("ROLLBACK", []);
+    } catch {
+      poisoned = true;
+    }
   }
-  try { await tx.client.release(poisoned); } catch {}
+  if (!tx.released) {
+    tx.released = true;
+    try { await tx.client.release(poisoned); } catch {}
+  }
 }
 
 export async function pg_tx_query_read(signal, handleId, _connId, txId, sql, fragments, params) {
@@ -1473,17 +1674,31 @@ export async function pg_tx_query_read(signal, handleId, _connId, txId, sql, fra
   }
   const tx = h.txs.get(txId);
   if (!tx || !tx.open) return { err_code: PG_ERR.TransactionError, message: "Transaction is not active", detail_int: 0, rows_json: [] };
+  if (tx.failed) return { err_code: PG_ERR.TransactionError, message: "current transaction is aborted, commands ignored until end of transaction block", detail_int: 0, rows_json: [] };
   const verr = validateReadFragmentsAndQuery(sql, fragments);
   if (verr) return { err_code: PG_ERR.ReadOnlyViolation, message: verr, detail_int: 0, rows_json: [] };
   const rw = rewritePgPlaceholders(sql);
   if (!rw.ok) return { err_code: PG_ERR.SyntaxError, message: rw.error, detail_int: 0, rows_json: [] };
+  const onAbort = () => {
+    tx.failed = true;
+    tx.poisoned = true;
+    try { tx.client?.cancel?.(); } catch {}
+    if (!tx.released) {
+      tx.released = true;
+      try { Promise.resolve(tx.client.release(true)).catch(() => {}); } catch {}
+    }
+  };
   try {
-    const r = await tx.client.query(rw.sql, bindParams(params, false));
+    const r = await raceWithSignal(signal, tx.client.query(rw.sql, bindParams(params, false)), onAbort);
     const rows = Array.isArray(r?.rows) ? r.rows : [];
     const int8Cols = extractInt8FieldSet(r?.fields);
-    return { err_code: PG_ERR.Ok, message: "", detail_int: rows.length, rows_json: rows.map((row) => rowToJson(row, int8Cols)) };
+    const int8Fallback = Boolean(r?.int8StringFallback);
+    return { err_code: PG_ERR.Ok, message: "", detail_int: rows.length, rows_json: rows.map((row) => rowToJson(row, int8Cols, int8Fallback)) };
   } catch (e) {
     tx.failed = true;
+    if (e?.[_PG_ABORT_ERR]) {
+      return { err_code: PG_ERR.DriverError, message: "Query aborted", detail_int: 0, rows_json: [] };
+    }
     const mapped = classifyPgError(e);
     return { err_code: mapped.err_code, message: mapped.message, detail_int: 0, rows_json: [] };
   }
@@ -1510,15 +1725,29 @@ export async function pg_tx_query_write(signal, handleId, _connId, txId, sql, pa
   if (tx.readOnly) {
     return { err_code: PG_ERR.ReadOnlyViolation, message: "cannot execute write query in a read-only transaction", detail_int: 0, rows_json: [] };
   }
+  if (tx.failed) return { err_code: PG_ERR.TransactionError, message: "current transaction is aborted, commands ignored until end of transaction block", detail_int: 0, rows_json: [] };
   const rw = rewritePgPlaceholders(sql);
   if (!rw.ok) return { err_code: PG_ERR.SyntaxError, message: rw.error, detail_int: 0, rows_json: [] };
+  const onAbort = () => {
+    tx.failed = true;
+    tx.poisoned = true;
+    try { tx.client?.cancel?.(); } catch {}
+    if (!tx.released) {
+      tx.released = true;
+      try { Promise.resolve(tx.client.release(true)).catch(() => {}); } catch {}
+    }
+  };
   try {
-    const r = await tx.client.query(rw.sql, bindParams(params, false));
+    const r = await raceWithSignal(signal, tx.client.query(rw.sql, bindParams(params, false)), onAbort);
     const rows = Array.isArray(r?.rows) ? r.rows : [];
     const int8Cols = extractInt8FieldSet(r?.fields);
-    return { err_code: PG_ERR.Ok, message: "", detail_int: rows.length, rows_json: rows.map((row) => rowToJson(row, int8Cols)) };
+    const int8Fallback = Boolean(r?.int8StringFallback);
+    return { err_code: PG_ERR.Ok, message: "", detail_int: rows.length, rows_json: rows.map((row) => rowToJson(row, int8Cols, int8Fallback)) };
   } catch (e) {
     tx.failed = true;
+    if (e?.[_PG_ABORT_ERR]) {
+      return { err_code: PG_ERR.DriverError, message: "Query aborted", detail_int: 0, rows_json: [] };
+    }
     const mapped = classifyPgError(e);
     return { err_code: mapped.err_code, message: mapped.message, detail_int: 0, rows_json: [] };
   }
@@ -1545,13 +1774,26 @@ export async function pg_tx_execute(signal, handleId, _connId, txId, sql, params
   if (tx.readOnly) {
     return { err_code: PG_ERR.ReadOnlyViolation, message: "cannot execute write statement in a read-only transaction", changes: 0 };
   }
+  if (tx.failed) return { err_code: PG_ERR.TransactionError, message: "current transaction is aborted, commands ignored until end of transaction block", changes: 0 };
   const rw = rewritePgPlaceholders(sql);
   if (!rw.ok) return { err_code: PG_ERR.SyntaxError, message: rw.error, changes: 0 };
+  const onAbort = () => {
+    tx.failed = true;
+    tx.poisoned = true;
+    try { tx.client?.cancel?.(); } catch {}
+    if (!tx.released) {
+      tx.released = true;
+      try { Promise.resolve(tx.client.release(true)).catch(() => {}); } catch {}
+    }
+  };
   try {
-    const r = await tx.client.query(rw.sql, bindParams(params, false));
+    const r = await raceWithSignal(signal, tx.client.query(rw.sql, bindParams(params, false)), onAbort);
     return { err_code: PG_ERR.Ok, message: "", changes: Number(r?.rowCount ?? 0) };
   } catch (e) {
     tx.failed = true;
+    if (e?.[_PG_ABORT_ERR]) {
+      return { err_code: PG_ERR.DriverError, message: "Query aborted", changes: 0 };
+    }
     const mapped = classifyPgError(e);
     return { err_code: mapped.err_code, message: mapped.message, changes: 0 };
   }
@@ -1612,22 +1854,37 @@ export async function pg_open_stream(signal, handleId, sql, fragments, params, m
   }
   let client;
   let began = false;
+  let released = false;
+  const releaseOnce = (destroy) => {
+    if (released || !client) return;
+    released = true;
+    try {
+      const p = client.release(destroy);
+      if (p && typeof p.catch === "function") p.catch(() => {});
+      return p;
+    } catch {}
+  };
+  const onAbort = () => {
+    try { client?.cancel?.(); } catch {}
+    releaseOnce(true);
+  };
   try {
-    client = await h.adapter.connect();
+    const connP = Promise.resolve(h.adapter.connect());
+    connP.then((c) => {
+      if (signal?.aborted && !client && c) {
+        try { Promise.resolve(c.release(true)).catch(() => {}); } catch {}
+      }
+    }, () => {});
+    client = await raceWithSignal(signal, connP);
     if (signal?.aborted) {
-      try { await client.release(false); } catch {}
+      await releaseOnce(false);
       return { err_code: PG_ERR.DriverError, message: "Stream open aborted", cursor_id: 0 };
     }
-    await client.query("BEGIN TRANSACTION READ ONLY", []);
+    await raceWithSignal(signal, client.query("BEGIN TRANSACTION READ ONLY", []), onAbort);
     began = true;
     const cid = h.nextCursorId++;
     const cursorName = `_taut_cur_${cid}`;
-    await client.query(`DECLARE ${cursorName} NO SCROLL CURSOR FOR ${rw.sql}`, bound);
-    if (signal?.aborted) {
-      try { await client.query("ROLLBACK", []); } catch {}
-      try { await client.release(true); } catch {}
-      return { err_code: PG_ERR.DriverError, message: "Stream open aborted", cursor_id: 0 };
-    }
+    await raceWithSignal(signal, client.query(`DECLARE ${cursorName} NO SCROLL CURSOR FOR ${rw.sql}`, bound), onAbort);
     const cur = {
       id: cid,
       kind: "live",
@@ -1647,10 +1904,13 @@ export async function pg_open_stream(signal, handleId, sql, fragments, params, m
     h.cursors.set(cid, cur);
     return { err_code: PG_ERR.Ok, message: "", cursor_id: cid };
   } catch (e) {
-    if (began) {
+    if (e?.[_PG_ABORT_ERR]) {
+      return { err_code: PG_ERR.DriverError, message: "Stream open aborted", cursor_id: 0 };
+    }
+    if (began && !released) {
       try { await client.query("ROLLBACK", []); } catch {}
     }
-    try { if (client) await client.release(true); } catch {}
+    try { await releaseOnce(true); } catch {}
     const mapped = classifyPgError(e);
     return { err_code: mapped.err_code, message: mapped.message, cursor_id: 0 };
   }
@@ -1688,13 +1948,21 @@ export async function pg_stream_next(signal, handleId, cursorId) {
     if (cur.idx >= cur.buffer.length && !cur.exhausted) {
       const remaining = Math.max(1, cur.maxRows + 1 - cur.deliveredRows);
       const fetchN = Math.min(cur.batchSize, remaining);
-      const r = await cur.client.query(`FETCH ${fetchN} FROM ${cur.cursorName}`, []);
+      const onAbort = () => {
+        map.delete(cursorId);
+        cur.closed = true;
+        try { cur.client?.cancel?.(); } catch {}
+        try { Promise.resolve(cur.client?.release(true)).catch(() => {}); } catch {}
+        cur.client = null;
+      };
+      const r = await raceWithSignal(signal, cur.client.query(`FETCH ${fetchN} FROM ${cur.cursorName}`, []), onAbort);
       const rows = Array.isArray(r?.rows) ? r.rows : [];
       if (rows.length === 0) {
         cur.exhausted = true;
       } else {
         const int8Cols = extractInt8FieldSet(r?.fields);
-        cur.buffer = rows.map((row) => rowToJson(row, int8Cols));
+        const int8Fallback = Boolean(r?.int8StringFallback);
+        cur.buffer = rows.map((row) => rowToJson(row, int8Cols, int8Fallback));
         cur.idx = 0;
       }
     }
@@ -1709,6 +1977,9 @@ export async function pg_stream_next(signal, handleId, cursorId) {
     return { err_code: PG_ERR.Ok, message: "", done: false, row_json: rowJson, row_bytes: rowBytes };
   } catch (e) {
     map.delete(cursorId);
+    if (e?.[_PG_ABORT_ERR]) {
+      return { err_code: PG_ERR.DriverError, message: "Stream aborted", done: true, row_json: "", row_bytes: 0 };
+    }
     await closeLiveCursor(cur, true);
     const mapped = classifyPgError(e);
     return { err_code: mapped.err_code, message: mapped.message, done: true, row_json: "", row_bytes: 0 };

@@ -888,6 +888,123 @@ pub fn valid_one_param(uid: Int, extra: Bool) -> Array(User)
     console.log(
       `  [§2b] End-to-end pipe (tautc --emit-sql-manifest -> taut_sql_check.mjs): missing email caught (2 variants), valid 1-param accepted, table-backed find_users 4-variant strict Verified: OK`,
     );
+
+    // 2c. M2 Regression (Astra P1-SqlManifest + P1-SqlCheck):
+    //     REAL `Std.SqlAsync` transactional entrypoints (`tx_execute`, `tx_all`, `tx_one`,
+    //     `tx_maybe_one`, `tx_all_writing`, `stream`) + unaliased `FROM a LEFT JOIN b` -> PartialNullability!
+    const realAsyncTxProj = mkTmp("taut_rfc2_real_sqlasync_tx_");
+    writeFiles(realAsyncTxProj, {
+      "taut.toml": `[package]\nname = "real_sqlasync_tx"\nversion = "0.1.0"\nedition = "2026"\n`,
+      "src/App/TxRepo.tt": `module App.TxRepo
+level L1
+realm server
+
+import Core.Array
+import Core.Option
+import Core.Outcome
+import Std.Sql
+import Std.SqlAsync
+import Std.Stream
+
+@derive(Schema)
+pub struct Item {
+  id: Int,
+  title: Text,
+}
+
+pub fn run_tx_ops(item_id: Int, new_title: Text) -> Std.SqlAsync.CommitOutcome(Int, Unit)
+  fails Std.Sql.SqlError
+  uses { Std.SqlAsync.AsyncDb, Write, Async }
+= Std.SqlAsync.transaction(body: fn(tx) => {
+  let _ = Std.SqlAsync.tx_execute(
+    tx: tx,
+    q: Std.SqlAsync.write(sql: "UPDATE items SET title = ? WHERE id = ?", params: [Std.Sql.SqlParam.Text(new_title), Std.Sql.SqlParam.Int(item_id)]),
+  ).await?
+  let rows = Std.SqlAsync.tx_all(
+    tx: tx,
+    q: Std.SqlAsync.read(sql: "SELECT id, title FROM items WHERE id = ?", params: [Std.Sql.SqlParam.Int(item_id)]),
+    row: Item.schema,
+  ).await?
+  let _one = Std.SqlAsync.tx_one(
+    tx: tx,
+    q: Std.SqlAsync.read(sql: "SELECT id, title FROM items WHERE id = ?", params: [Std.Sql.SqlParam.Int(item_id)]),
+    row: Item.schema,
+  ).await?
+  let _maybe = Std.SqlAsync.tx_maybe_one(
+    tx: tx,
+    q: Std.SqlAsync.read(sql: "SELECT id, title FROM items WHERE id = ?", params: [Std.Sql.SqlParam.Int(item_id)]),
+    row: Item.schema,
+  ).await?
+  let _ret = Std.SqlAsync.tx_all_writing(
+    tx: tx,
+    q: Std.SqlAsync.write(sql: "INSERT INTO items (id, title) VALUES (?, ?) RETURNING id, title", params: [Std.Sql.SqlParam.Int(item_id), Std.Sql.SqlParam.Text(new_title)]),
+    row: Item.schema,
+  ).await?
+  let out: Outcome(Int, Unit) = Ok(Array.len(rows))
+  out
+}).await?
+
+pub fn unaliased_left_join_read() -> Array(Item)
+  fails Std.Sql.SqlError
+  uses { Std.SqlAsync.AsyncDb, Async }
+= Std.SqlAsync.all(
+  q: Std.SqlAsync.read(sql: "SELECT a.id, b.title FROM a LEFT JOIN b ON a.id = b.id", params: []),
+  row: Item.schema,
+).await?
+
+pub fn stream_items(scope: Scope(r)) -> Std.Stream.Stream(Outcome(Item, Std.Sql.SqlError))
+  fails Std.Sql.SqlError
+  uses { Std.SqlAsync.AsyncDb, Async }
+= Std.SqlAsync.stream(
+  scope: scope,
+  q: Std.SqlAsync.read(sql: "SELECT id, title FROM items", params: []),
+  row: Item.schema,
+  max_rows: 100,
+  max_bytes: 65536,
+).await?
+`,
+    });
+    const txManRes = runTautc(bin, ["check", "--emit-sql-manifest=-", realAsyncTxProj]);
+    check(txManRes.status === 0, `§2c real Std.SqlAsync tx manifest check failed:\n${txManRes.stdout}\n${txManRes.stderr}`);
+    const txMan = JSON.parse(txManRes.stdout) as SqlManifestJson;
+    check(
+      txMan.queries.length === 7,
+      `§2c expected 7 queries (5 tx_* + 1 left join + 1 stream), got ${txMan.queries.length}: ${JSON.stringify(txMan.queries.map((q) => ({ fn: q.fn, mode: q.mode, sql: q.sql })))}`,
+    );
+    const txOps = txMan.queries.filter((q) => q.fn === "run_tx_ops");
+    check(
+      txOps.length === 5 &&
+        txOps.some((q) => q.mode === "exec" && q.sql.startsWith("UPDATE items SET title = ?") && q.param_count === 2) &&
+        txOps.some((q) => q.mode === "query" && q.sql.startsWith("INSERT INTO items") && q.row_schema === "Item.schema" && q.param_count === 2) &&
+        txOps.filter((q) => q.mode === "query" && q.sql.startsWith("SELECT id, title FROM items")).length === 3,
+      `§2c expected all 5 real Std.SqlAsync tx_* queries extracted, got ${JSON.stringify(txOps)}`,
+    );
+    const joinQuery = txMan.queries.find((q) => q.fn === "unaliased_left_join_read");
+    check(Boolean(joinQuery && joinQuery.sql.includes("FROM a LEFT JOIN b")), "§2c unaliased_left_join_read emitted");
+    const streamQuery = txMan.queries.find((q) => q.fn === "stream_items");
+    check(Boolean(streamQuery && streamQuery.mode === "stream" && streamQuery.row_schema === "Item.schema"), "§2c real Std.SqlAsync.stream emitted");
+
+    // Pipe emitted unaliased LEFT JOIN query into `taut_sql_check.mjs --strict` -> MUST report PartialNullability (exit 1)!
+    const joinCheckManifest = {
+      migrations: [
+        {
+          version: 1,
+          name: "001_ab",
+          sql: "CREATE TABLE a (id INTEGER PRIMARY KEY NOT NULL); CREATE TABLE b (id INTEGER PRIMARY KEY NOT NULL, title TEXT NOT NULL);",
+        },
+      ],
+      queries: [joinQuery!],
+    };
+    const joinPipe = spawnSync(process.execPath, [sqlCheckBin, "-", "--json", "--strict"], {
+      input: JSON.stringify(joinCheckManifest),
+      encoding: "utf8",
+    });
+    check(joinPipe.status === 1, `§2c unaliased LEFT JOIN emitted by tautc MUST fail --strict with PartialNullability (rc=1), got rc=${joinPipe.status}\n${joinPipe.stdout}`);
+    const joinRep = JSON.parse(joinPipe.stdout.trim()) as { status: string };
+    check(joinRep.status === "PartialNullability", `§2c expected status=PartialNullability, got ${joinRep.status}`);
+    console.log(
+      `  [§2c] Real Std.SqlAsync tx_* extraction (tx_execute, tx_all, tx_one, tx_maybe_one, tx_all_writing, stream) + unaliased LEFT JOIN PartialNullability: OK`,
+    );
   }
 
   // =========================================================================
