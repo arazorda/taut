@@ -115,16 +115,47 @@ pub struct TransitionMetric {
 }
   invariant self.delta == 1
 
+-- Compile-time-finite machine transition edge (`StaticText` ONLY: zero payload,
+-- zero PII, zero delimiter collisions, zero dynamic cardinality).
+pub struct TransitionEdge {
+  machine: StaticText,
+  from_state: StaticText,
+  msg: StaticText,
+  to_state: StaticText,
+}
+
+-- Bounded list of tracked distinct finite machine edges.
+-- Using an explicit `Empty | NonEmpty(Array(TransitionEdge))` ADT guarantees
+-- canonical equality at `distinct_label_sets == 0` under Z3 determinacy checks.
+pub type TrackedEdges =
+  | Empty
+  | NonEmpty(Array(TransitionEdge))
+
 -- Verified cardinality tracker proving distinct emitted `(machine, from, msg, to)`
--- label sets remain strictly bounded by `edge_count <= state_count * msg_count`.
+-- label sets remain strictly bounded by `edge_count <= state_count * msg_count`
+-- by maintaining the actual tracked `seen_edges` list and an explicit
+-- `overflow_count` instead of trusting caller-supplied novelty or headroom.
 pub struct TransitionCounterTable {
   state_count: Int,
   msg_count: Int,
   edge_count: Int,
   distinct_label_sets: Int,
   total_recorded: Int,
+  seen_edges: TrackedEdges,
+  overflow_count: Int,
 }
-  invariant 1 <= self.state_count && self.state_count <= 1000 && 1 <= self.msg_count && self.msg_count <= 1000 && 1 <= self.edge_count && self.edge_count <= self.state_count * self.msg_count && 0 <= self.distinct_label_sets && self.distinct_label_sets <= self.edge_count && self.total_recorded >= self.distinct_label_sets
+  invariant 1 <= self.state_count && self.state_count <= 1000 && 1 <= self.msg_count && self.msg_count <= 1000 && 1 <= self.edge_count && self.edge_count <= self.state_count * self.msg_count && 0 <= self.distinct_label_sets && self.distinct_label_sets <= self.edge_count && match self.seen_edges {
+    TrackedEdges.Empty => self.distinct_label_sets == 0,
+    TrackedEdges.NonEmpty(xs) => self.distinct_label_sets > 0 && self.distinct_label_sets == Array.len(xs),
+  } && 0 <= self.overflow_count && self.overflow_count <= self.total_recorded - self.distinct_label_sets && self.total_recorded >= self.distinct_label_sets
+
+-- Explicit result of recording a single edge in `TransitionCounterTable`.
+pub struct TransitionRecordOutcome {
+  table: TransitionCounterTable,
+  is_new_edge: Bool,
+  overflowed: Bool,
+}
+  invariant !(self.is_new_edge && self.overflowed)
 
 -- ---------------------------------------------------------------------------
 -- 1. Saga Status Encoding & Terminal Predicates
@@ -357,6 +388,37 @@ pub fn make_step(
   }
 = DurableStep { step_seq: step_seq, state_name: state_name, action_name: action_name, payload_json: payload_json, is_compensation: is_compensation }
 
+-- Structural equality check on two optional trace context strings.
+@complete
+@commutative
+pub fn same_opt_text(
+  _ a: Core.Option.Option(Text),
+  _ b: Core.Option.Option(Text),
+) -> Bool
+  ensures match outcome {
+    Ok(eq) => eq == match a {
+      Core.Option.Option.None => match b {
+        Core.Option.Option.None => true,
+        Core.Option.Option.Some(_) => false,
+      },
+      Core.Option.Option.Some(va) => match b {
+        Core.Option.Option.None => false,
+        Core.Option.Option.Some(vb) => va == vb,
+      },
+    },
+    Fail(_) => false,
+  }
+= match a {
+  Core.Option.Option.None => match b {
+    Core.Option.Option.None => true,
+    Core.Option.Option.Some(_) => false,
+  },
+  Core.Option.Option.Some(va) => match b {
+    Core.Option.Option.None => false,
+    Core.Option.Option.Some(vb) => va == vb,
+  },
+}
+
 -- Applies one pure `StepOutcome` to a persisted `DurableEnvelope`, producing
 -- the next envelope and optional `OutboxCommand` to persist atomically in a
 -- single DB transaction.
@@ -373,6 +435,7 @@ pub fn make_step(
 --   6. Every successful transition strictly increments `step_seq` by 1,
 --      preserves `(tenant, saga_id, machine_name, schema_version, schema_hash)`,
 --      and emits `None` outbox command whenever the resulting status is terminal.
+@complete
 pub fn apply_step(
   env: DurableEnvelope,
   expected_version: Int,
@@ -392,52 +455,50 @@ pub fn apply_step(
     StepOutcome.PermanentFail { .. } => true,
   }
   ensures match outcome {
-    Ok(tr) => env.schema_version == expected_version && env.schema_hash == expected_hash && !is_terminal(env.status) && env.step_seq == expected_step_seq,
-    Fail(err) => match err {
-      DurableError.WireIncompatible { .. } => env.schema_version != expected_version || env.schema_hash != expected_hash,
-      DurableError.TerminalSaga { .. } => is_terminal(env.status),
-      DurableError.InvalidStepSeq { .. } => env.step_seq != expected_step_seq,
-      DurableError.InvalidTransition { .. } => env.schema_version == expected_version && env.schema_hash == expected_hash && !is_terminal(env.status) && env.step_seq == expected_step_seq,
-    },
-  }
-  ensures match outcome {
-    Ok(tr) => tr.from_state_code == env.state_code && tr.to_state_code == tr.next_envelope.state_code && tr.next_envelope.tenant == env.tenant && tr.next_envelope.saga_id == env.saga_id && tr.next_envelope.machine_name == env.machine_name && tr.next_envelope.schema_version == env.schema_version && tr.next_envelope.schema_hash == env.schema_hash && tr.next_envelope.step_seq == env.step_seq + 1 && tr.next_envelope.max_comp_steps == env.max_comp_steps && tr.next_envelope.comp_steps_taken >= env.comp_steps_taken && tr.next_envelope.comp_steps_taken <= env.max_comp_steps,
-    Fail(_) => true,
-  }
-  ensures match outcome {
-    Ok(tr) => if is_terminal(tr.next_envelope.status) {
-      match tr.outbox_cmd {
-        Core.Option.Option.None => true,
-        Core.Option.Option.Some(cmd) => false,
-      }
-    } else {
-      match tr.outbox_cmd {
-        Core.Option.Option.Some(cmd) => cmd.op_key.tenant == env.tenant && cmd.op_key.saga_id == env.saga_id && cmd.op_key.step_seq == env.step_seq + 1,
+    Ok(tr) => env.schema_version == expected_version && env.schema_hash == expected_hash && !is_terminal(env.status) && env.step_seq == expected_step_seq && tr.from_state_code == env.state_code && tr.to_state_code == tr.next_envelope.state_code && tr.next_envelope.tenant == env.tenant && tr.next_envelope.saga_id == env.saga_id && tr.next_envelope.machine_name == env.machine_name && tr.next_envelope.schema_version == env.schema_version && tr.next_envelope.schema_hash == env.schema_hash && tr.next_envelope.step_seq == env.step_seq + 1 && tr.next_envelope.max_comp_steps == env.max_comp_steps && tr.next_envelope.state_json == next_state_json && tr.next_envelope.comp_steps_taken >= env.comp_steps_taken && tr.next_envelope.comp_steps_taken <= env.max_comp_steps && match step_outcome {
+      StepOutcome.Advance { next_state_code, next_action, payload_json } => env.status != SagaStatus.Compensating && tr.next_envelope.status == SagaStatus.Running && tr.next_envelope.state_code == next_state_code && tr.next_envelope.comp_steps_taken == env.comp_steps_taken && tr.next_envelope.last_error == env.last_error && match tr.outbox_cmd {
+        Core.Option.Option.Some(cmd) => cmd.op_key.tenant == env.tenant && cmd.op_key.saga_id == env.saga_id && cmd.op_key.step_seq == env.step_seq + 1 && cmd.op_key.action_name == next_action && cmd.payload_json == payload_json && same_opt_text(cmd.trace_ctx, trace_ctx),
         Core.Option.Option.None => false,
+      },
+      StepOutcome.Complete { final_state_code } => env.status != SagaStatus.Compensating && tr.next_envelope.status == SagaStatus.Completed && is_terminal(tr.next_envelope.status) && tr.next_envelope.state_code == final_state_code && tr.next_envelope.comp_steps_taken == env.comp_steps_taken && tr.next_envelope.last_error == "" && match tr.outbox_cmd {
+        Core.Option.Option.None => true,
+        Core.Option.Option.Some(_cmd) => false,
+      },
+      StepOutcome.Compensate { next_state_code, comp_action, payload_json, reason } => if env.comp_steps_taken >= env.max_comp_steps {
+        tr.next_envelope.status == SagaStatus.Failed && is_terminal(tr.next_envelope.status) && tr.next_envelope.state_code == next_state_code && tr.next_envelope.comp_steps_taken == env.comp_steps_taken && tr.next_envelope.last_error == reason && match tr.outbox_cmd {
+          Core.Option.Option.None => true,
+          Core.Option.Option.Some(_cmd) => false,
+        }
+      } else {
+        tr.next_envelope.status == SagaStatus.Compensating && !is_terminal(tr.next_envelope.status) && tr.next_envelope.state_code == next_state_code && tr.next_envelope.comp_steps_taken == env.comp_steps_taken + 1 && tr.next_envelope.last_error == reason && match tr.outbox_cmd {
+          Core.Option.Option.Some(cmd) => cmd.op_key.tenant == env.tenant && cmd.op_key.saga_id == env.saga_id && cmd.op_key.step_seq == env.step_seq + 1 && cmd.op_key.action_name == comp_action && cmd.payload_json == payload_json && same_opt_text(cmd.trace_ctx, trace_ctx),
+          Core.Option.Option.None => false,
+        }
+      },
+      StepOutcome.Compensated { final_state_code } => env.status == SagaStatus.Compensating && tr.next_envelope.status == SagaStatus.Compensated && is_terminal(tr.next_envelope.status) && tr.next_envelope.state_code == final_state_code && tr.next_envelope.comp_steps_taken == env.comp_steps_taken && tr.next_envelope.last_error == env.last_error && match tr.outbox_cmd {
+        Core.Option.Option.None => true,
+        Core.Option.Option.Some(_cmd) => false,
+      },
+      StepOutcome.PermanentFail { reason } => tr.next_envelope.status == SagaStatus.Failed && is_terminal(tr.next_envelope.status) && tr.next_envelope.state_code == env.state_code && tr.next_envelope.comp_steps_taken == env.comp_steps_taken && tr.next_envelope.last_error == reason && match tr.outbox_cmd {
+        Core.Option.Option.None => true,
+        Core.Option.Option.Some(_cmd) => false,
+      },
+    },
+    Fail(err) => if env.schema_version != expected_version || env.schema_hash != expected_hash {
+      err == DurableError.WireIncompatible { expected_version: expected_version, actual_version: env.schema_version, expected_hash: expected_hash, actual_hash: env.schema_hash }
+    } else if is_terminal(env.status) {
+      err == DurableError.TerminalSaga { saga_id: env.saga_id }
+    } else if env.step_seq != expected_step_seq {
+      err == DurableError.InvalidStepSeq { expected_seq: env.step_seq, actual_seq: expected_step_seq }
+    } else {
+      match step_outcome {
+        StepOutcome.Advance { .. } => env.status == SagaStatus.Compensating && err == DurableError.InvalidTransition { reason: "cannot advance forward while compensating" },
+        StepOutcome.Complete { .. } => env.status == SagaStatus.Compensating && err == DurableError.InvalidTransition { reason: "cannot complete forward while compensating" },
+        StepOutcome.Compensated { .. } => env.status != SagaStatus.Compensating && err == DurableError.InvalidTransition { reason: "Compensated requires Compensating status" },
+        StepOutcome.Compensate { .. } => false,
+        StepOutcome.PermanentFail { .. } => false,
       }
     },
-    Fail(_) => true,
-  }
-  ensures match outcome {
-    Ok(tr) => match env.status {
-      SagaStatus.Compensating => tr.next_envelope.status == SagaStatus.Compensating || tr.next_envelope.status == SagaStatus.Compensated || tr.next_envelope.status == SagaStatus.Failed,
-      SagaStatus.Pending | SagaStatus.Running | SagaStatus.Completed | SagaStatus.Compensated | SagaStatus.Failed => true,
-    },
-    Fail(_) => true,
-  }
-  ensures match outcome {
-    Ok(tr) => match step_outcome {
-      StepOutcome.Compensate { .. } => if env.comp_steps_taken >= env.max_comp_steps {
-        tr.next_envelope.status == SagaStatus.Failed && is_terminal(tr.next_envelope.status)
-      } else {
-        tr.next_envelope.status == SagaStatus.Compensating && tr.next_envelope.comp_steps_taken == env.comp_steps_taken + 1
-      },
-      StepOutcome.Advance { .. } => tr.next_envelope.status == SagaStatus.Running,
-      StepOutcome.Complete { .. } => tr.next_envelope.status == SagaStatus.Completed && is_terminal(tr.next_envelope.status),
-      StepOutcome.Compensated { .. } => tr.next_envelope.status == SagaStatus.Compensated && is_terminal(tr.next_envelope.status),
-      StepOutcome.PermanentFail { .. } => tr.next_envelope.status == SagaStatus.Failed && is_terminal(tr.next_envelope.status),
-    },
-    Fail(_) => true,
   }
 = if env.schema_version != expected_version || env.schema_hash != expected_hash {
   fail DurableError.WireIncompatible { expected_version: expected_version, actual_version: env.schema_version, expected_hash: expected_hash, actual_hash: env.schema_hash }
@@ -448,20 +509,18 @@ pub fn apply_step(
 } else {
   let next_seq = env.step_seq + 1
   match step_outcome {
-    StepOutcome.Advance { next_state_code, next_action, payload_json } => match env.status {
-      SagaStatus.Compensating => fail DurableError.InvalidTransition { reason: "cannot advance forward while compensating" },
-      SagaStatus.Pending | SagaStatus.Running | SagaStatus.Completed | SagaStatus.Compensated | SagaStatus.Failed => {
-        let key = next_op_key(tenant: env.tenant, saga_id: env.saga_id, step_seq: next_seq, action_name: next_action)
-        let next_env = DurableEnvelope { tenant: env.tenant, saga_id: env.saga_id, machine_name: env.machine_name, schema_version: env.schema_version, schema_hash: env.schema_hash, status: SagaStatus.Running, state_code: next_state_code, step_seq: next_seq, comp_steps_taken: env.comp_steps_taken, max_comp_steps: env.max_comp_steps, state_json: next_state_json, last_error: env.last_error }
-        DurableTransition { next_envelope: next_env, outbox_cmd: Core.Option.Option.Some(OutboxCommand { op_key: key, payload_json: payload_json, trace_ctx: trace_ctx }), from_state_code: env.state_code, to_state_code: next_state_code }
-      },
+    StepOutcome.Advance { next_state_code, next_action, payload_json } => if env.status == SagaStatus.Compensating {
+      fail DurableError.InvalidTransition { reason: "cannot advance forward while compensating" }
+    } else {
+      let key = next_op_key(tenant: env.tenant, saga_id: env.saga_id, step_seq: next_seq, action_name: next_action)
+      let next_env = DurableEnvelope { tenant: env.tenant, saga_id: env.saga_id, machine_name: env.machine_name, schema_version: env.schema_version, schema_hash: env.schema_hash, status: SagaStatus.Running, state_code: next_state_code, step_seq: next_seq, comp_steps_taken: env.comp_steps_taken, max_comp_steps: env.max_comp_steps, state_json: next_state_json, last_error: env.last_error }
+      DurableTransition { next_envelope: next_env, outbox_cmd: Core.Option.Option.Some(OutboxCommand { op_key: key, payload_json: payload_json, trace_ctx: trace_ctx }), from_state_code: env.state_code, to_state_code: next_state_code }
     },
-    StepOutcome.Complete { final_state_code } => match env.status {
-      SagaStatus.Compensating => fail DurableError.InvalidTransition { reason: "cannot complete forward while compensating" },
-      SagaStatus.Pending | SagaStatus.Running | SagaStatus.Completed | SagaStatus.Compensated | SagaStatus.Failed => {
-        let next_env = DurableEnvelope { tenant: env.tenant, saga_id: env.saga_id, machine_name: env.machine_name, schema_version: env.schema_version, schema_hash: env.schema_hash, status: SagaStatus.Completed, state_code: final_state_code, step_seq: next_seq, comp_steps_taken: env.comp_steps_taken, max_comp_steps: env.max_comp_steps, state_json: next_state_json, last_error: "" }
-        DurableTransition { next_envelope: next_env, outbox_cmd: Core.Option.Option.None, from_state_code: env.state_code, to_state_code: final_state_code }
-      },
+    StepOutcome.Complete { final_state_code } => if env.status == SagaStatus.Compensating {
+      fail DurableError.InvalidTransition { reason: "cannot complete forward while compensating" }
+    } else {
+      let next_env = DurableEnvelope { tenant: env.tenant, saga_id: env.saga_id, machine_name: env.machine_name, schema_version: env.schema_version, schema_hash: env.schema_hash, status: SagaStatus.Completed, state_code: final_state_code, step_seq: next_seq, comp_steps_taken: env.comp_steps_taken, max_comp_steps: env.max_comp_steps, state_json: next_state_json, last_error: "" }
+      DurableTransition { next_envelope: next_env, outbox_cmd: Core.Option.Option.None, from_state_code: env.state_code, to_state_code: final_state_code }
     },
     StepOutcome.Compensate { next_state_code, comp_action, payload_json, reason } => if env.comp_steps_taken >= env.max_comp_steps {
       let next_env = DurableEnvelope { tenant: env.tenant, saga_id: env.saga_id, machine_name: env.machine_name, schema_version: env.schema_version, schema_hash: env.schema_hash, status: SagaStatus.Failed, state_code: next_state_code, step_seq: next_seq, comp_steps_taken: env.comp_steps_taken, max_comp_steps: env.max_comp_steps, state_json: next_state_json, last_error: reason }
@@ -471,12 +530,11 @@ pub fn apply_step(
       let next_env = DurableEnvelope { tenant: env.tenant, saga_id: env.saga_id, machine_name: env.machine_name, schema_version: env.schema_version, schema_hash: env.schema_hash, status: SagaStatus.Compensating, state_code: next_state_code, step_seq: next_seq, comp_steps_taken: env.comp_steps_taken + 1, max_comp_steps: env.max_comp_steps, state_json: next_state_json, last_error: reason }
       DurableTransition { next_envelope: next_env, outbox_cmd: Core.Option.Option.Some(OutboxCommand { op_key: key, payload_json: payload_json, trace_ctx: trace_ctx }), from_state_code: env.state_code, to_state_code: next_state_code }
     },
-    StepOutcome.Compensated { final_state_code } => match env.status {
-      SagaStatus.Compensating => {
-        let next_env = DurableEnvelope { tenant: env.tenant, saga_id: env.saga_id, machine_name: env.machine_name, schema_version: env.schema_version, schema_hash: env.schema_hash, status: SagaStatus.Compensated, state_code: final_state_code, step_seq: next_seq, comp_steps_taken: env.comp_steps_taken, max_comp_steps: env.max_comp_steps, state_json: next_state_json, last_error: env.last_error }
-        DurableTransition { next_envelope: next_env, outbox_cmd: Core.Option.Option.None, from_state_code: env.state_code, to_state_code: final_state_code }
-      },
-      SagaStatus.Pending | SagaStatus.Running | SagaStatus.Completed | SagaStatus.Compensated | SagaStatus.Failed => fail DurableError.InvalidTransition { reason: "Compensated requires Compensating status" },
+    StepOutcome.Compensated { final_state_code } => if env.status == SagaStatus.Compensating {
+      let next_env = DurableEnvelope { tenant: env.tenant, saga_id: env.saga_id, machine_name: env.machine_name, schema_version: env.schema_version, schema_hash: env.schema_hash, status: SagaStatus.Compensated, state_code: final_state_code, step_seq: next_seq, comp_steps_taken: env.comp_steps_taken, max_comp_steps: env.max_comp_steps, state_json: next_state_json, last_error: env.last_error }
+      DurableTransition { next_envelope: next_env, outbox_cmd: Core.Option.Option.None, from_state_code: env.state_code, to_state_code: final_state_code }
+    } else {
+      fail DurableError.InvalidTransition { reason: "Compensated requires Compensating status" }
     },
     StepOutcome.PermanentFail { reason } => {
       let next_env = DurableEnvelope { tenant: env.tenant, saga_id: env.saga_id, machine_name: env.machine_name, schema_version: env.schema_version, schema_hash: env.schema_hash, status: SagaStatus.Failed, state_code: env.state_code, step_seq: next_seq, comp_steps_taken: env.comp_steps_taken, max_comp_steps: env.max_comp_steps, state_json: next_state_json, last_error: reason }
@@ -507,13 +565,51 @@ pub fn record_transition(
   to_state: StaticText,
 ) -> TransitionMetric
   ensures match outcome {
-    Ok(tm) => tm.metric_name == "machine_transitions_total" && tm.delta == 1 && tm.machine == machine_name && tm.from_state == from_state && tm.msg == msg && tm.to_state == to_state && Array.len(tm.labels) == 4,
+    Ok(tm) => tm.metric_name == "machine_transitions_total" && tm.delta == 1 && tm.machine == machine_name && tm.from_state == from_state && tm.msg == msg && tm.to_state == to_state && Array.len(tm.labels) == 4 && tm.labels[0] == Std.Metrics.MetricLabel { key: "machine", value: machine_name } && tm.labels[1] == Std.Metrics.MetricLabel { key: "from", value: from_state } && tm.labels[2] == Std.Metrics.MetricLabel { key: "msg", value: msg } && tm.labels[3] == Std.Metrics.MetricLabel { key: "to", value: to_state },
     Fail(_) => false,
   }
 = {
   let labels = [Std.Metrics.MetricLabel { key: "machine", value: machine_name }, Std.Metrics.MetricLabel { key: "from", value: from_state }, Std.Metrics.MetricLabel { key: "msg", value: msg }, Std.Metrics.MetricLabel { key: "to", value: to_state }]
   TransitionMetric { metric_name: "machine_transitions_total", delta: 1, machine: machine_name, from_state: from_state, msg: msg, to_state: to_state, labels: labels }
 }
+
+-- Projects a `TransitionMetric` into strictly `StaticLabel` pairs for
+-- `Std.Metrics.counter_inc_static`.
+pub fn transition_static_labels(
+  _ tm: TransitionMetric,
+) -> Array(Std.Metrics.StaticLabel)
+  ensures match outcome {
+    Ok(ls) => Array.len(ls) == 4 && ls[0] == Std.Metrics.StaticLabel { key: "machine", value: tm.machine } && ls[1] == Std.Metrics.StaticLabel { key: "from", value: tm.from_state } && ls[2] == Std.Metrics.StaticLabel { key: "msg", value: tm.msg } && ls[3] == Std.Metrics.StaticLabel { key: "to", value: tm.to_state },
+    Fail(_) => false,
+  }
+= [Std.Metrics.StaticLabel { key: "machine", value: tm.machine }, Std.Metrics.StaticLabel { key: "from", value: tm.from_state }, Std.Metrics.StaticLabel { key: "msg", value: tm.msg }, Std.Metrics.StaticLabel { key: "to", value: tm.to_state }]
+
+-- Builds a compile-time-finite `TransitionEdge` from `StaticText` tags.
+@complete
+pub fn make_edge(
+  machine_name: StaticText,
+  from_state: StaticText,
+  msg: StaticText,
+  to_state: StaticText,
+) -> TransitionEdge
+  ensures match outcome {
+    Ok(e) => e.machine == machine_name && e.from_state == from_state && e.msg == msg && e.to_state == to_state,
+    Fail(_) => false,
+  }
+= TransitionEdge { machine: machine_name, from_state: from_state, msg: msg, to_state: to_state }
+
+-- Structural equality check on two finite `TransitionEdge` values.
+@complete
+@commutative
+pub fn same_edge(
+  _ a: TransitionEdge,
+  _ b: TransitionEdge,
+) -> Bool
+  ensures match outcome {
+    Ok(eq) => eq == (a.machine == b.machine && a.from_state == b.from_state && a.msg == b.msg && a.to_state == b.to_state),
+    Fail(_) => false,
+  }
+= a.machine == b.machine && a.from_state == b.from_state && a.msg == b.msg && a.to_state == b.to_state
 
 -- Compile-time upper bound `|State| × |Msg|` on distinct `(machine, from, msg, to)`
 -- label sets for any deterministic finite machine `State × Msg -> NextState`.
@@ -529,6 +625,23 @@ pub fn max_transition_cardinality(
   }
 = state_count * msg_count
 
+-- Returns the number of tracked edges stored in `edges`.
+@complete
+pub fn tracked_edge_count(
+  _ edges: TrackedEdges,
+) -> Int
+  ensures match outcome {
+    Ok(n) => match edges {
+      TrackedEdges.Empty => n == 0,
+      TrackedEdges.NonEmpty(xs) => n == Array.len(xs) && n >= 0,
+    },
+    Fail(_) => false,
+  }
+= match edges {
+  TrackedEdges.Empty => 0,
+  TrackedEdges.NonEmpty(xs) => Array.len(xs),
+}
+
 -- Creates a cardinality-bounded transition counter table for a finite machine
 -- with `state_count` states, `msg_count` messages, and `edge_count` reachable
 -- transitions (`1 <= edge_count <= state_count * msg_count`).
@@ -540,38 +653,86 @@ pub fn new_counter_table(
 ) -> TransitionCounterTable
   requires 1 <= state_count && state_count <= 1000 && 1 <= msg_count && msg_count <= 1000 && 1 <= edge_count && edge_count <= state_count * msg_count
   ensures match outcome {
-    Ok(t) => t.state_count == state_count && t.msg_count == msg_count && t.edge_count == edge_count && t.distinct_label_sets == 0 && t.total_recorded == 0 && t.distinct_label_sets <= t.edge_count && t.edge_count <= t.state_count * t.msg_count,
+    Ok(t) => t.state_count == state_count && t.msg_count == msg_count && t.edge_count == edge_count && t.distinct_label_sets == 0 && t.total_recorded == 0 && t.seen_edges == TrackedEdges.Empty && t.overflow_count == 0 && t.distinct_label_sets <= t.edge_count && t.edge_count <= t.state_count * t.msg_count,
     Fail(_) => false,
   }
-= TransitionCounterTable { state_count: state_count, msg_count: msg_count, edge_count: edge_count, distinct_label_sets: 0, total_recorded: 0 }
+= TransitionCounterTable { state_count: state_count, msg_count: msg_count, edge_count: edge_count, distinct_label_sets: 0, total_recorded: 0, seen_edges: TrackedEdges.Empty, overflow_count: 0 }
 
--- Advances the transition counter table by one transition event, proving that
--- `distinct_label_sets` never exceeds `edge_count` or `state_count * msg_count`.
-@complete
+fn contains_edge_from(
+  edges: Array(TransitionEdge),
+  edge: TransitionEdge,
+  idx: Int,
+) -> Bool
+  requires 0 <= idx && idx <= Array.len(edges)
+  decreases Array.len(edges) - idx
+= if idx >= Array.len(edges) {
+  false
+} else if same_edge(edges[idx], edge) {
+  true
+} else {
+  contains_edge_from(edges: edges, edge: edge, idx: idx + 1)
+}
+
+-- True iff `edge` is already tracked in `table.seen_edges`.
+pub fn has_seen_edge(
+  table: TransitionCounterTable,
+  edge: TransitionEdge,
+) -> Bool
+= match table.seen_edges {
+  TrackedEdges.Empty => false,
+  TrackedEdges.NonEmpty(xs) => contains_edge_from(edges: xs, edge: edge, idx: 0),
+}
+
+-- Advances the transition counter table by one observed `TransitionEdge`,
+-- checking membership directly against `table.seen_edges` (never trusting
+-- caller-supplied novelty or assuming headroom). If an unseen edge arrives when
+-- the table is already at `edge_count` capacity, the table refuses to grow past
+-- `edge_count`, increments `overflow_count`, and returns `overflowed == true`.
 pub fn record_table_transition(
   table: TransitionCounterTable,
-  is_new_edge: Bool,
-) -> TransitionCounterTable
+  edge: TransitionEdge,
+) -> TransitionRecordOutcome
   requires table.total_recorded < 1_000_000_000
-  requires !is_new_edge || table.distinct_label_sets < table.edge_count
   ensures match outcome {
-    Ok(next) => next.state_count == table.state_count && next.msg_count == table.msg_count && next.edge_count == table.edge_count && next.total_recorded == table.total_recorded + 1 && next.distinct_label_sets == (if is_new_edge {
-      table.distinct_label_sets + 1
+    Ok(res) => res.table.state_count == table.state_count && res.table.msg_count == table.msg_count && res.table.edge_count == table.edge_count && res.table.total_recorded == table.total_recorded + 1 && res.table.distinct_label_sets >= table.distinct_label_sets && res.table.distinct_label_sets <= res.table.edge_count && res.table.distinct_label_sets <= res.table.state_count * res.table.msg_count && res.table.distinct_label_sets <= res.table.total_recorded && tracked_edge_count(res.table.seen_edges) == res.table.distinct_label_sets && res.table.overflow_count >= table.overflow_count && (if has_seen_edge(table: table, edge: edge) {
+      !res.is_new_edge && !res.overflowed && res.table.distinct_label_sets == table.distinct_label_sets && res.table.overflow_count == table.overflow_count && res.table.seen_edges == table.seen_edges
+    } else if table.distinct_label_sets < table.edge_count {
+      res.is_new_edge && !res.overflowed && res.table.distinct_label_sets == table.distinct_label_sets + 1 && res.table.overflow_count == table.overflow_count && match res.table.seen_edges {
+        TrackedEdges.Empty => false,
+        TrackedEdges.NonEmpty(xs) => Array.len(xs) == table.distinct_label_sets + 1 && xs[table.distinct_label_sets] == edge,
+      }
     } else {
-      table.distinct_label_sets
-    }) && next.distinct_label_sets <= next.edge_count && next.distinct_label_sets <= next.state_count * next.msg_count && next.distinct_label_sets <= next.total_recorded,
+      !res.is_new_edge && res.overflowed && res.table.distinct_label_sets == table.distinct_label_sets && res.table.overflow_count == table.overflow_count + 1 && res.table.seen_edges == table.seen_edges
+    }),
     Fail(_) => false,
   }
-= TransitionCounterTable {
-  state_count: table.state_count,
-  msg_count: table.msg_count,
-  edge_count: table.edge_count,
-  distinct_label_sets: if is_new_edge {
-    table.distinct_label_sets + 1
-  } else {
-    table.distinct_label_sets
-  },
-  total_recorded: table.total_recorded + 1,
+= if has_seen_edge(table: table, edge: edge) {
+  TransitionRecordOutcome { table: TransitionCounterTable { state_count: table.state_count, msg_count: table.msg_count, edge_count: table.edge_count, distinct_label_sets: table.distinct_label_sets, total_recorded: table.total_recorded + 1, seen_edges: table.seen_edges, overflow_count: table.overflow_count }, is_new_edge: false, overflowed: false }
+} else if table.distinct_label_sets < table.edge_count {
+  let next_edges = match table.seen_edges {
+    TrackedEdges.Empty => TrackedEdges.NonEmpty([edge]),
+    TrackedEdges.NonEmpty(xs) => TrackedEdges.NonEmpty(Array.push(xs, value: edge)),
+  }
+  TransitionRecordOutcome { table: TransitionCounterTable { state_count: table.state_count, msg_count: table.msg_count, edge_count: table.edge_count, distinct_label_sets: table.distinct_label_sets + 1, total_recorded: table.total_recorded + 1, seen_edges: next_edges, overflow_count: table.overflow_count }, is_new_edge: true, overflowed: false }
+} else {
+  TransitionRecordOutcome { table: TransitionCounterTable { state_count: table.state_count, msg_count: table.msg_count, edge_count: table.edge_count, distinct_label_sets: table.distinct_label_sets, total_recorded: table.total_recorded + 1, seen_edges: table.seen_edges, overflow_count: table.overflow_count + 1 }, is_new_edge: false, overflowed: true }
+}
+
+-- Records a `TransitionMetric`'s canonical `(machine, from, msg, to)` edge
+-- directly in `table`, enforcing the finite cardinality bound without trusting
+-- any caller-supplied novelty flag.
+pub fn record_metric_transition(
+  table: TransitionCounterTable,
+  metric: TransitionMetric,
+) -> TransitionRecordOutcome
+  requires table.total_recorded < 1_000_000_000
+  ensures match outcome {
+    Ok(res) => res.table.state_count == table.state_count && res.table.msg_count == table.msg_count && res.table.edge_count == table.edge_count && res.table.total_recorded == table.total_recorded + 1 && res.table.distinct_label_sets >= table.distinct_label_sets && res.table.distinct_label_sets <= res.table.edge_count && res.table.distinct_label_sets <= res.table.state_count * res.table.msg_count && tracked_edge_count(res.table.seen_edges) == res.table.distinct_label_sets && res.table.overflow_count >= table.overflow_count,
+    Fail(_) => false,
+  }
+= {
+  let edge = make_edge(machine_name: metric.machine, from_state: metric.from_state, msg: metric.msg, to_state: metric.to_state)
+  record_table_transition(table: table, edge: edge)
 }
 
 -- Remaining compensation steps available before bounded termination to `Failed`.
@@ -591,27 +752,26 @@ pub fn is_cardinality_bounded(
   _ table: TransitionCounterTable,
 ) -> Bool
   ensures match outcome {
-    Ok(ok) => ok == true && table.distinct_label_sets <= table.edge_count && table.edge_count <= table.state_count * table.msg_count && table.distinct_label_sets <= table.total_recorded,
+    Ok(ok) => ok == true && tracked_edge_count(table.seen_edges) == table.distinct_label_sets && table.distinct_label_sets <= table.edge_count && table.edge_count <= table.state_count * table.msg_count && table.distinct_label_sets <= table.total_recorded && table.overflow_count >= 0,
     Fail(_) => false,
   }
-= table.distinct_label_sets <= table.edge_count && table.edge_count <= table.state_count * table.msg_count && table.distinct_label_sets <= table.total_recorded
+= tracked_edge_count(table.seen_edges) == table.distinct_label_sets && table.distinct_label_sets <= table.edge_count && table.edge_count <= table.state_count * table.msg_count && table.distinct_label_sets <= table.total_recorded && table.overflow_count >= 0
 
--- Induction step over an arbitrary execution trace of `trace_steps >= 0`
--- transitions discovering `new_edges_discovered` previously unseen edges from
--- the finite `State × Msg -> NextState` graph: proves that for ANY trace length
--- `trace_steps`, distinct emitted label sets remain strictly bounded by
--- `edge_count <= state_count * msg_count`.
-@complete
-pub fn record_trace_summary(
+-- Replays an arbitrary sequence of observed `TransitionEdge`s through
+-- `record_table_transition`, proving by loop-invariant induction over the
+-- actual trace that `distinct_label_sets == tracked_edge_count(seen_edges) <= edge_count <= state_count * msg_count`
+-- for ANY trace, with unseen edges beyond `edge_count` accounted in `overflow_count`.
+pub fn record_trace(
   table: TransitionCounterTable,
-  trace_steps: Int,
-  new_edges_discovered: Int,
+  edges: Array(TransitionEdge),
 ) -> TransitionCounterTable
-  requires trace_steps >= 0 && trace_steps <= 1_000_000_000 && table.total_recorded <= 1_000_000_000
-  requires new_edges_discovered >= 0 && new_edges_discovered <= trace_steps
-  requires table.distinct_label_sets + new_edges_discovered <= table.edge_count
+  requires Array.len(edges) <= 1_000_000
+  requires table.total_recorded + Array.len(edges) <= 1_000_000_000
   ensures match outcome {
-    Ok(next) => next.state_count == table.state_count && next.msg_count == table.msg_count && next.edge_count == table.edge_count && next.total_recorded == table.total_recorded + trace_steps && next.distinct_label_sets == table.distinct_label_sets + new_edges_discovered && next.distinct_label_sets <= next.edge_count && next.distinct_label_sets <= next.state_count * next.msg_count && next.distinct_label_sets <= next.total_recorded,
+    Ok(next) => next.state_count == table.state_count && next.msg_count == table.msg_count && next.edge_count == table.edge_count && next.total_recorded == table.total_recorded + Array.len(edges) && next.distinct_label_sets >= table.distinct_label_sets && next.distinct_label_sets <= next.edge_count && next.distinct_label_sets <= next.state_count * next.msg_count && next.distinct_label_sets <= next.total_recorded && next.overflow_count >= table.overflow_count && match next.seen_edges {
+      TrackedEdges.Empty => next.distinct_label_sets == 0,
+      TrackedEdges.NonEmpty(xs) => next.distinct_label_sets > 0 && next.distinct_label_sets == Array.len(xs),
+    },
     Fail(_) => false,
   }
-= TransitionCounterTable { state_count: table.state_count, msg_count: table.msg_count, edge_count: table.edge_count, distinct_label_sets: table.distinct_label_sets + new_edges_discovered, total_recorded: table.total_recorded + trace_steps }
+= Array.fold(edges, init: table, invariant (i, acc) => 0 <= i && i <= Array.len(edges) && acc.state_count == table.state_count && acc.msg_count == table.msg_count && acc.edge_count == table.edge_count && acc.total_recorded == table.total_recorded + i && acc.distinct_label_sets >= table.distinct_label_sets && acc.distinct_label_sets <= acc.edge_count && acc.distinct_label_sets <= acc.state_count * acc.msg_count && acc.distinct_label_sets <= acc.total_recorded && acc.overflow_count >= table.overflow_count, step: fn(acc, edge) => record_table_transition(table: acc, edge: edge).table)

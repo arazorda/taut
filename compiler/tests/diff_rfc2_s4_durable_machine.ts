@@ -206,9 +206,17 @@ function runTautc(bin: string, args: string[], cwd?: string) {
 }
 
 function countLiveZ3(): number {
-  const r = spawnSync("pgrep", ["-x", "z3"], { encoding: "utf8" });
-  if (r.status !== 0 || !r.stdout.trim()) return 0;
-  return r.stdout.trim().split(/\s+/).filter(Boolean).length;
+  const r = spawnSync("ps", ["-eo", "ppid=,comm="], { encoding: "utf8" });
+  if (r.status !== 0 || !r.stdout) return 0;
+  let orphans = 0;
+  for (const line of r.stdout.split(/\r?\n/)) {
+    const m = /^\s*(\d+)\s+(.+)$/.exec(line);
+    if (!m) continue;
+    const ppid = Number(m[1]);
+    const comm = m[2].trim();
+    if (ppid === 1 && (comm === "z3" || comm.endsWith("/z3"))) orphans++;
+  }
+  return orphans;
 }
 
 interface VerifyJson {
@@ -222,6 +230,7 @@ interface VerifyJson {
     functions: Array<{
       fnName: string;
       status: string;
+      determinacy?: { status: string };
       assumedDeps?: string[];
       unverifiedDeps?: string[];
       vcs: Array<{ id: string; passed: boolean }>;
@@ -1943,12 +1952,65 @@ pub export fn test_sim_pg_durable_saga_matrix(pg_key: Text) -> Text
     },
   )
 }
+
+-- Pure runtime regression exercising tracked TransitionCounterTable membership
+-- + overflow accounting and apply_step exact payload/trace_ctx propagation.
+pub export fn test_counter_table_and_trace_propagation() -> Text = {
+  let e1 = Std.Durable.make_edge(machine_name: "order_saga", from_state: "Init", msg: "StartOrder", to_state: "Reserved")
+  let e2 = Std.Durable.make_edge(machine_name: "order_saga", from_state: "Reserved", msg: "InventoryReserved", to_state: "Charged")
+  let e3 = Std.Durable.make_edge(machine_name: "order_saga", from_state: "Charged", msg: "PaymentCharged", to_state: "Dispatched")
+  let t0 = Std.Durable.new_counter_table(state_count: 3, msg_count: 3, edge_count: 2)
+  let r1 = Std.Durable.record_table_transition(table: t0, edge: e1)
+  let r2 = Std.Durable.record_table_transition(table: r1.table, edge: e1)
+  let r3 = Std.Durable.record_table_transition(table: r2.table, edge: e2)
+  let r4 = Std.Durable.record_table_transition(table: r3.table, edge: e1)
+  let r5 = Std.Durable.record_table_transition(table: r4.table, edge: e3)
+  let tr_batch = Std.Durable.record_trace(table: t0, edges: [e1, e2, e1, e3, e2, e3])
+  let seen_ok = Std.Durable.has_seen_edge(table: r5.table, edge: e1) && Std.Durable.has_seen_edge(table: r5.table, edge: e2) && !Std.Durable.has_seen_edge(table: r5.table, edge: e3)
+  let env0 = Std.Durable.init_envelope(
+    tenant: "acme",
+    saga_id: "trace-1",
+    machine_name: "order_saga",
+    schema_version: 1,
+    schema_hash: "sha256:v1",
+    initial_state_code: 0,
+    max_comp_steps: 2,
+    initial_state_json: "{}",
+  )
+  let tp = Core.Option.Option.Some("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+  let step_ok = try {
+    let tr = Std.Durable.apply_step(
+      env: env0,
+      expected_version: 1,
+      expected_hash: "sha256:v1",
+      expected_step_seq: 0,
+      step_outcome: Std.Durable.StepOutcome.Advance {
+        next_state_code: 1,
+        next_action: "reserve_inventory",
+        payload_json: "{\\"sku\\":\\"w-9\\"}",
+      },
+      next_state_json: "{\\"phase\\":\\"Reserved\\"}",
+      trace_ctx: tp,
+    )?
+    match tr.outbox_cmd {
+      Core.Option.Option.Some(cmd) => cmd.op_key.action_name == "reserve_inventory" && cmd.payload_json == "{\\"sku\\":\\"w-9\\"}" && Std.Durable.same_opt_text(cmd.trace_ctx, tp),
+      Core.Option.Option.None => false,
+    }
+  } catch {
+    Std.Durable.DurableError.WireIncompatible { .. } => false,
+    Std.Durable.DurableError.TerminalSaga { .. } => false,
+    Std.Durable.DurableError.InvalidStepSeq { .. } => false,
+    Std.Durable.DurableError.InvalidTransition { .. } => false,
+  }
+  "r1=" ++ (if r1.is_new_edge && !r1.overflowed { "1" } else { "0" }) ++ "|r2=" ++ (if !r2.is_new_edge && !r2.overflowed { "1" } else { "0" }) ++ "|r3=" ++ (if r3.is_new_edge && !r3.overflowed { "1" } else { "0" }) ++ "|r4=" ++ (if !r4.is_new_edge && !r4.overflowed { "1" } else { "0" }) ++ "|r5=" ++ (if !r5.is_new_edge && r5.overflowed { "1" } else { "0" }) ++ "|d=" ++ Int.to_text(r5.table.distinct_label_sets) ++ "|tot=" ++ Int.to_text(r5.table.total_recorded) ++ "|ovf=" ++ Int.to_text(r5.table.overflow_count) ++ "|seen=" ++ (if seen_ok { "1" } else { "0" }) ++ "|bd=" ++ Int.to_text(tr_batch.distinct_label_sets) ++ "|btot=" ++ Int.to_text(tr_batch.total_recorded) ++ "|bovf=" ++ Int.to_text(tr_batch.overflow_count) ++ "|step=" ++ (if step_ok { "1" } else { "0" })
+}
 `;
 
 const CONSUMER_LAWS_SOURCE = `module Verify.OrderSagaLaws
 level L3
 realm shared
 
+import Core.Array
 import Core.Option
 import Core.Text
 import Verify.Durable
@@ -2007,21 +2069,20 @@ pub fn compensation_budget_exhaustion_terminates(
 = Verify.Durable.compensation_remaining(env) == 0 && Verify.Durable.can_advance(env: env, expected_version: env.schema_version, expected_hash: env.schema_hash) && !Verify.Durable.is_terminal(env.status)
 
 -- Law 4: Finite 8-edge order saga transition counter table stays strictly
--- bounded (distinct_label_sets <= 8 <= 64) over an arbitrary 1,000,000-step trace.
+-- bounded (distinct_label_sets <= 8 <= 64) over an arbitrary trace of real
+-- observed TransitionEdges (without trusting caller-supplied novelty/headroom).
 pub fn finite_order_saga_cardinality_bound(
-  trace_steps: Int,
-  new_edges: Int,
+  edges: Array(Verify.Durable.TransitionEdge),
 ) -> Bool
-  requires trace_steps >= 0 && trace_steps <= 1_000_000
-  requires new_edges >= 0 && new_edges <= 8 && new_edges <= trace_steps
+  requires Array.len(edges) <= 1_000_000
   ensures match outcome {
     Ok(ok) => ok == true,
     Fail(_) => false,
   }
 = {
   let t0 = Verify.Durable.new_counter_table(state_count: 8, msg_count: 8, edge_count: 8)
-  let t1 = Verify.Durable.record_trace_summary(table: t0, trace_steps: trace_steps, new_edges_discovered: new_edges)
-  Verify.Durable.is_cardinality_bounded(t1) && t1.distinct_label_sets <= 8 && t1.distinct_label_sets <= Verify.Durable.max_transition_cardinality(state_count: 8, msg_count: 8)
+  let t1 = Verify.Durable.record_trace(table: t0, edges: edges)
+  Verify.Durable.is_cardinality_bounded(t1) && t1.distinct_label_sets <= 8 && t1.distinct_label_sets <= Verify.Durable.max_transition_cardinality(state_count: 8, msg_count: 8) && t1.total_recorded == Array.len(edges)
 }
 `;
 
@@ -2151,8 +2212,64 @@ pub fn bad(order_id: Text) -> Std.Durable.TransitionMetric =
       const durMod = rep.modules.find((m) => m.module === "Verify.Durable");
       const durFns = durMod ? durMod.functions.length : 0;
       const durVcs = durMod ? durMod.functions.reduce((a, f) => a + f.vcs.length, 0) : 0;
+      const applyFn = durMod?.functions.find((f) => f.fnName === "apply_step");
+      check(
+        applyFn?.determinacy?.status === "Complete",
+        `§0 apply_step MUST be Complete (not Underdetermined), got ${JSON.stringify(applyFn?.determinacy)}`,
+      );
+
+      // Astra P1-DurableProofs mutation-refutation regression tests:
+      // Mutating `OutboxCommand.payload_json` to `""`, `trace_ctx` to `None`, or
+      // `action_name` MUST be REFUTED by `tautc verify --ci --no-cache`!
+      const verifyMutantRefuted = (label: string, mutatedSrc: string, targetFn: string) => {
+        const mutDir = mkTmp(`taut_dur_mut_${label}_`);
+        writeFiles(mutDir, { "src/Verify/Durable.tt": mutatedSrc });
+        const mr = runTautc(bin, [
+          "--std-dir",
+          pinnedStd,
+          "verify",
+          "--ci",
+          "--no-cache",
+          "--json",
+          mutDir,
+        ]);
+        check(mr.status !== 0, `§0 mutant '${label}' MUST fail verify --ci, got rc=${mr.status}`);
+        const mrep = JSON.parse(mr.stdout.trim()) as VerifyJson;
+        check(mrep.allProved === false, `§0 mutant '${label}' must have allProved=false`);
+        const mfn = mrep.modules.find((m) => m.module === "Verify.Durable")?.functions.find((f) => f.fnName === targetFn);
+        check(
+          mfn?.status === "Refuted",
+          `§0 mutant '${label}' expected ${targetFn} status=Refuted, got ${mfn?.status}`,
+        );
+      };
+
+      const baseVerifySrc = src.replace("module Std.Durable", "module Verify.Durable");
+      verifyMutantRefuted(
+        "empty_payload",
+        baseVerifySrc.replaceAll("payload_json: payload_json", 'payload_json: ""'),
+        "apply_step",
+      );
+      verifyMutantRefuted(
+        "dropped_trace_ctx",
+        baseVerifySrc.replaceAll("trace_ctx: trace_ctx", "trace_ctx: Core.Option.Option.None"),
+        "apply_step",
+      );
+      verifyMutantRefuted(
+        "wrong_action_name",
+        baseVerifySrc.replace(
+          "next_op_key(tenant: env.tenant, saga_id: env.saga_id, step_seq: next_seq, action_name: next_action)",
+          'next_op_key(tenant: env.tenant, saga_id: env.saga_id, step_seq: next_seq, action_name: "wrong_action")',
+        ),
+        "apply_step",
+      );
+      verifyMutantRefuted(
+        "wrong_metric_label",
+        baseVerifySrc.replace('{ key: "machine", value: machine_name }', '{ key: "machine", value: "tampered" }'),
+        "record_transition",
+      );
+
       console.log(
-        `  [§0] fmt=OK, purity=OK, multi-realm=OK, static PII/StaticText guard=OK, Z3 verify --ci bare Proved: Std.Durable(${durFns} fns, ${durVcs} VCs) + OrderSagaLaws(${sum.fns - durFns} fns, ${sum.vcs - durVcs} VCs) = ${sum.fns} fns / ${sum.vcs} VCs, 0 ProvedModulo (${ENGINE}): OK`,
+        `  [§0] fmt=OK, purity=OK, multi-realm=OK, static PII/StaticText guard=OK, Z3 verify --ci bare Proved: Std.Durable(${durFns} fns, ${durVcs} VCs, apply_step=Complete) + OrderSagaLaws(${sum.fns - durFns} fns, ${sum.vcs - durVcs} VCs) = ${sum.fns} fns / ${sum.vcs} VCs, 0 ProvedModulo, 4/4 Z3 mutants REFUTED (${ENGINE}): OK`,
       );
     }
 
@@ -2200,6 +2317,7 @@ taut-sql-pg = { path = "${relPg}", version = "0.1.0" }
     const appMod = (await import(pathToFileURL(join(distDir, "App.OrderSaga.mjs")).href)) as {
       test_sqlite_durable_saga_matrix: () => { ok: boolean; value?: string; error?: unknown };
       test_sim_pg_durable_saga_matrix: (pgKey: string) => Promise<{ ok: boolean; value?: string; error?: unknown }>;
+      test_counter_table_and_trace_propagation: () => { ok: boolean; value?: string; error?: unknown };
     };
     const svcRt = (await import(pathToFileURL(join(distDir, "_taut_services.mjs")).href)) as {
       resetSimMetrics: (opts?: Record<string, unknown>) => void;
@@ -2216,6 +2334,26 @@ taut-sql-pg = { path = "${relPg}", version = "0.1.0" }
 
     // Reset SimMetrics cleanly before exercising BOTH SQLite and SimPg matrices
     svcRt.resetSimMetrics({ maxCardinality: 64, maxBufferSize: 4096 });
+
+    // Runtime regression for tracked TransitionCounterTable (self-checked membership
+    // + explicit overflow accounting) and apply_step payload/trace_ctx propagation.
+    {
+      const rawCt = unwrapStr(appMod.test_counter_table_and_trace_propagation(), "§0b counter table & trace_ctx");
+      const kv = parseKv(rawCt);
+      check(
+        kv.r1 === "1" && kv.r2 === "1" && kv.r3 === "1" && kv.r4 === "1" && kv.r5 === "1",
+        `§0b TransitionCounterTable transitions mismatch: ${rawCt}`,
+      );
+      check(
+        kv.d === "2" && kv.tot === "5" && kv.ovf === "1" && kv.seen === "1",
+        `§0b TransitionCounterTable tracked-edge bound/overflow mismatch: ${rawCt}`,
+      );
+      check(
+        kv.bd === "2" && kv.btot === "6" && kv.bovf === "2",
+        `§0b TransitionCounterTable record_trace batch mismatch: ${rawCt}`,
+      );
+      check(kv.step === "1", `§0b apply_step payload/trace_ctx/action propagation mismatch: ${rawCt}`);
+    }
 
     // =========================================================================
     // §1. SQLite `:memory:` 5-Step Crash-at-Every-Step Matrix + Compensation +

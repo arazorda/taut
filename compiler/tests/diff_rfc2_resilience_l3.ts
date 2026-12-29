@@ -351,6 +351,19 @@ pub fn schedule_stops_at_budget(
   }
 }
 
+pub fn schedule_elapsed_phase_monotonic(
+  a1: Int,
+  a2: Int,
+  left_budget: Int,
+) -> Bool
+  requires 0 <= a1 && a1 < a2 && a2 <= 1_000_000_000
+  requires -2 <= left_budget && left_budget < 0
+  ensures match outcome {
+    Ok(ok) => ok == true,
+    Fail(_) => false,
+  }
+= VerifyRes.Schedule.next_phase_attempt(attempt: a1, left_budget: left_budget) < VerifyRes.Schedule.next_phase_attempt(attempt: a2, left_budget: left_budget)
+
 pub fn stale_epoch_cannot_mutate_open_circuit(
   opened_at_ms: Int,
   cooldown_ms: Int,
@@ -596,6 +609,43 @@ export fn sched_and_then_after_intersect(attempt: Int) -> Int
   let tail = Std.Schedule.intersect(left: Std.Schedule.fixed(delay_ms: 99), right: Std.Schedule.max_attempts(limit: 2))
   let s = Std.Schedule.and_then(first: capped, second: tail)
   Std.Schedule.delay_or(Std.Schedule.step(s, attempt: attempt, elapsed_ms: 0, jitter_permille: 1000), fallback_ms: -1)
+}
+
+-- Astra P1-ScheduleElapsedPhase regressions: elapsed-capped left phase in AndThen
+-- must advance right phase attempt monotonically (NEVER reset to 0 on every step!).
+export fn sched_elapsed_then_attempts(attempt: Int, elapsed_ms: Int) -> Int
+  requires 0 <= attempt && attempt <= 1_000_000_000
+  requires 0 <= elapsed_ms && elapsed_ms <= 315_576_000_000_000
+= {
+  let s = Std.Schedule.and_then(
+    first: Std.Schedule.max_elapsed(max_ms: 0),
+    second: Std.Schedule.max_attempts(limit: 1),
+  )
+  Std.Schedule.delay_or(Std.Schedule.step(s, attempt: attempt, elapsed_ms: elapsed_ms, jitter_permille: 0), fallback_ms: -1)
+}
+
+export fn sched_elapsed_then_exp_attempts(attempt: Int, elapsed_ms: Int) -> Int
+  requires 0 <= attempt && attempt <= 1_000_000_000
+  requires 0 <= elapsed_ms && elapsed_ms <= 315_576_000_000_000
+= {
+  let p2 = Std.Schedule.intersect(
+    left: Std.Schedule.exponential_with_jitter(base_ms: 100, cap_ms: 1000, jitter: Std.Schedule.JitterMode.None),
+    right: Std.Schedule.max_attempts(limit: 3),
+  )
+  let s = Std.Schedule.and_then(first: Std.Schedule.max_elapsed(max_ms: 0), second: p2)
+  Std.Schedule.delay_or(Std.Schedule.step(s, attempt: attempt, elapsed_ms: elapsed_ms, jitter_permille: 1000), fallback_ms: -1)
+}
+
+export fn sched_mixed_elapsed_attempts_then_attempts(attempt: Int, elapsed_ms: Int) -> Int
+  requires 0 <= attempt && attempt <= 1_000_000_000
+  requires 0 <= elapsed_ms && elapsed_ms <= 315_576_000_000_000
+= {
+  let p1 = Std.Schedule.intersect(
+    left: Std.Schedule.max_attempts(limit: 5),
+    right: Std.Schedule.max_elapsed(max_ms: 100),
+  )
+  let s = Std.Schedule.and_then(first: p1, second: Std.Schedule.max_attempts(limit: 2))
+  Std.Schedule.delay_or(Std.Schedule.step(s, attempt: attempt, elapsed_ms: elapsed_ms, jitter_permille: 0), fallback_ms: -1)
 }
 
 -- ---- CircuitBreaker wrappers ----
@@ -856,6 +906,31 @@ export fn rl_is_evictable(last_ms: Int, debt_ticks: Int, evictable_at_ms: Int, n
         `§3a P1-9 and_then(intersect(and_then, max_attempts(4)), tail) mismatch: ${JSON.stringify(p19AfterInt)}`,
       );
 
+      // Astra P1-ScheduleElapsedPhase regressions:
+      // and_then(max_elapsed(0), max_attempts(1)) MUST wait ONCE (attempt 0) and Stop at attempt >= 1 (including 1000!)
+      const elAtSeq = [0, 1, 2, 10, 1000, 1_000_000_000].map((a) =>
+        unwrap(mod.sched_elapsed_then_attempts(a, 0), `el_at_${a}`),
+      );
+      check(
+        JSON.stringify(elAtSeq) === JSON.stringify([0, -1, -1, -1, -1, -1]),
+        `§3a P1-ScheduleElapsedPhase and_then(max_elapsed(0), max_attempts(1)) mismatch: ${JSON.stringify(elAtSeq)}`,
+      );
+      const elExpSeq = [0, 1, 2, 3, 1000].map((a) =>
+        unwrap(mod.sched_elapsed_then_exp_attempts(a, 0), `el_exp_${a}`),
+      );
+      check(
+        JSON.stringify(elExpSeq) === JSON.stringify([100, 200, 400, -1, -1]),
+        `§3a P1-ScheduleElapsedPhase and_then(max_elapsed(0), exp∩max_attempts(3)) mismatch: ${JSON.stringify(elExpSeq)}`,
+      );
+      // Mixed left phase (max_attempts(5) ∩ max_elapsed(100)) stopping early on elapsed=100 must NEVER revive at attempt=5!
+      const elMixSeq = [0, 1, 2, 3, 4, 5, 6, 1000].map((a) =>
+        unwrap(mod.sched_mixed_elapsed_attempts_then_attempts(a, 100), `el_mix_${a}`),
+      );
+      check(
+        JSON.stringify(elMixSeq) === JSON.stringify([0, 0, -1, -1, -1, -1, -1, -1]),
+        `§3a P1-ScheduleElapsedPhase mixed left phase revival check failed: ${JSON.stringify(elMixSeq)}`,
+      );
+
       // --- 3b. Std.CircuitBreaker tests ---
       const cbRes = unwrap<[number, number, number, boolean, boolean, number]>(
         mod.cb_lifecycle_scenario(),
@@ -984,6 +1059,30 @@ export fn rl_is_evictable(last_ms: Int, debt_ticks: Int, evictable_at_ms: Int, n
         check(iP19Mid.status === "ok" && Number(iP19Mid.value.v) === 20, `§3 interp P1-9 3-phase middle mismatch: ${JSON.stringify(iP19Mid)}`);
         const iP19End = runInterp("Harness.sched_and_then_3phase_right", [{ k: "Int", v: 4 }]);
         check(iP19End.status === "ok" && Number(iP19End.value.v) === 30, `§3 interp P1-9 3-phase tail mismatch: ${JSON.stringify(iP19End)}`);
+        // Astra P1-ScheduleElapsedPhase interpreter parity
+        for (const [att, expected] of [
+          [0, 0],
+          [1, -1],
+          [2, -1],
+          [1000, -1],
+        ] as const) {
+          const iEl = runInterp("Harness.sched_elapsed_then_attempts", [
+            { k: "Int", v: att },
+            { k: "Int", v: 0 },
+          ]);
+          check(
+            iEl.status === "ok" && Number(iEl.value.v) === expected,
+            `§3 interp P1-ScheduleElapsedPhase att=${att} expected ${expected}, got ${JSON.stringify(iEl)}`,
+          );
+        }
+        const iMix5 = runInterp("Harness.sched_mixed_elapsed_attempts_then_attempts", [
+          { k: "Int", v: 5 },
+          { k: "Int", v: 100 },
+        ]);
+        check(
+          iMix5.status === "ok" && Number(iMix5.value.v) === -1,
+          `§3 interp P1-ScheduleElapsedPhase mixed left att=5 expected -1, got ${JSON.stringify(iMix5)}`,
+        );
         const iCb = runInterp("Harness.cb_lifecycle_scenario", []);
         check(
           iCb.status === "ok" &&
@@ -1020,20 +1119,72 @@ export fn rl_is_evictable(last_ms: Int, debt_ticks: Int, evictable_at_ms: Int, n
     // -------------------------------------------------------------------------
     {
       // 4a. Full C99 compilation of all 3 resilience modules + `cc -std=c99 -O2 -Wall -Wextra`
+      //     AND native C99 execution parity for P1-ScheduleElapsedPhase!
       const cProj = mkTmp("taut_res_c99_");
       for (const m of ["Schedule", "CircuitBreaker", "RateLimiter"]) {
         const src = readFileSync(join(STD_DIR, `Std/${m}.tt`), "utf8").replace(`module Std.${m}`, `module ResC.${m}`);
         writeProjFile(cProj, `src/ResC/${m}.tt`, src);
       }
+      writeProjFile(
+        cProj,
+        "src/ResC/Probe.tt",
+        `module ResC.Probe
+level L3
+realm shared
+
+import ResC.Schedule
+
+pub export fn elapsed_then_one(attempt: Int) -> Int
+  requires 0 <= attempt && attempt <= 1_000_000_000
+= {
+  let s = ResC.Schedule.and_then(
+    first: ResC.Schedule.max_elapsed(max_ms: 0),
+    second: ResC.Schedule.max_attempts(limit: 1),
+  )
+  ResC.Schedule.delay_or(ResC.Schedule.step(s, attempt: attempt, elapsed_ms: 0, jitter_permille: 0), fallback_ms: -1)
+}
+`,
+      );
       const cOut = join(cProj, "out_c");
       const cr = runBin(bin, ["--std-dir", pinCiStd, "build", "--c", cProj, "--out", cOut, "--json"]);
       check(cr.status === 0, `§4a tautc build --c failed: ${cr.stdout}\n${cr.stderr}`);
       const cMod = join(cOut, "taut_module.c");
       check(existsSync(cMod), "§4a expected taut_module.c");
-      const cc = spawnSync("cc", ["-std=c99", "-O2", "-Wall", "-Wextra", "-c", cMod, "-o", join(cOut, "taut_module.o")], {
-        encoding: "utf8",
-      });
-      check(cc.status === 0, `§4a cc -std=c99 -O2 -Wall -Wextra failed:\n${cc.stderr}`);
+      const cHdr = readFileSync(join(cOut, "taut_module.h"), "utf8");
+      const cFnMatch = /int64_t\s+(taut_[A-Za-z0-9_]*elapsed__then__one)\s*\(/.exec(cHdr);
+      check(cFnMatch !== null, `§4a expected exported C99 symbol for elapsed_then_one in taut_module.h:\n${cHdr}`);
+      const cCaller = join(cOut, "probe_main.c");
+      const cBin = join(cOut, "probe_main");
+      const cSym = cFnMatch ? cFnMatch[1] : "taut_m_11_ResC_dProbe_elapsed__then__one";
+      writeFileSync(
+        cCaller,
+        `#include <stdio.h>
+#include <stdint.h>
+#include "taut_module.h"
+int main(void) {
+  int64_t a0 = ${cSym}(0);
+  int64_t a1 = ${cSym}(1);
+  int64_t a2 = ${cSym}(2);
+  int64_t a1000 = ${cSym}(1000);
+  printf("%lld,%lld,%lld,%lld\\n", (long long)a0, (long long)a1, (long long)a2, (long long)a1000);
+  return (a0 == 0 && a1 == -1 && a2 == -1 && a1000 == -1) ? 0 : 1;
+}
+`,
+        "utf8",
+      );
+      const cc = spawnSync(
+        "cc",
+        ["-std=c99", "-O2", "-Wall", "-Wextra", "-I", cOut, cCaller, cMod, "-o", cBin],
+        { encoding: "utf8" },
+      );
+      check(cc.status === 0, `§4a cc -std=c99 -O2 -Wall -Wextra link failed:\n${cc.stderr}`);
+      if (cc.status === 0) {
+        const cRun = spawnSync(cBin, [], { encoding: "utf8" });
+        check(
+          cRun.status === 0 && cRun.stdout.trim() === "0,-1,-1,-1",
+          `§4a C99 native elapsed_then_one mismatch: rc=${cRun.status} out=${cRun.stdout.trim()} err=${cRun.stderr}`,
+        );
+      }
 
       // 4b. Standalone WebAssembly 1.0 MVP (`tautc build --wasm`) on pure scalar resilience math
       const wProj = mkTmp("taut_res_wasm_");
@@ -1155,6 +1306,47 @@ pub fn cb_remaining_cooldown_ms(
 } else {
   cooldown_ms - (now_ms - opened_at_ms)
 }
+
+pub fn next_phase_attempt(
+  attempt: Int,
+  left_budget: Int,
+) -> Int
+  requires 0 <= attempt && attempt <= 1_000_000_000
+  requires -2 <= left_budget && left_budget <= 1_000_000_000
+  ensures match outcome {
+    Ok(next_att) => 0 <= next_att && next_att <= attempt,
+    Fail(_) => false,
+  }
+= if left_budget >= 0 && attempt >= left_budget {
+  attempt - left_budget
+} else {
+  attempt
+}
+
+pub fn elapsed_then_attempts_step(
+  max_elapsed_ms: Int,
+  elapsed_ms: Int,
+  attempt: Int,
+  right_limit: Int,
+) -> Int
+  requires 0 <= max_elapsed_ms && max_elapsed_ms <= 315_576_000_000_000
+  requires 0 <= elapsed_ms && elapsed_ms <= 315_576_000_000_000
+  requires 0 <= attempt && attempt <= 1_000_000_000
+  requires 0 <= right_limit && right_limit <= 1_000_000_000
+  ensures match outcome {
+    Ok(r) => r == -1 || r == 0,
+    Fail(_) => false,
+  }
+= if elapsed_ms < max_elapsed_ms {
+  0
+} else {
+  let next_att = next_phase_attempt(attempt: attempt, left_budget: -2)
+  if next_att >= right_limit {
+    -1
+  } else {
+    0
+  }
+}
 `,
       );
       const wOut = join(wProj, "out_wasm");
@@ -1173,6 +1365,13 @@ pub fn cb_remaining_cooldown_ms(
       check(wInst.ceil_div(1000, 300) === 4, "§4b wasm ceil_div(1000,300)==4");
       check(wInst.ceil_div(1000, 2000) === 1, "§4b wasm ceil_div(1000,2000)==1");
       check(wInst.cb_remaining_cooldown_ms(200, 1000, 700) === 500, "§4b wasm cb_remaining_cooldown_ms==500");
+      check(wInst.next_phase_attempt(0, -2) === 0, "§4b wasm next_phase_attempt(0, -2)==0");
+      check(wInst.next_phase_attempt(1, -2) === 1, "§4b wasm next_phase_attempt(1, -2)==1");
+      check(wInst.next_phase_attempt(1000, -2) === 1000, "§4b wasm next_phase_attempt(1000, -2)==1000");
+      check(wInst.next_phase_attempt(5, 2) === 3, "§4b wasm next_phase_attempt(5, 2)==3");
+      check(wInst.elapsed_then_attempts_step(0, 0, 0, 1) === 0, "§4b wasm elapsed_then_attempts att=0 => Wait(0)");
+      check(wInst.elapsed_then_attempts_step(0, 0, 1, 1) === -1, "§4b wasm elapsed_then_attempts att=1 => Stop");
+      check(wInst.elapsed_then_attempts_step(0, 0, 1000, 1) === -1, "§4b wasm elapsed_then_attempts att=1000 => Stop");
 
       // Check freestanding wasm32 C99 compiles cleanly with clang --target=wasm32
       const wasmC = join(wOut, "ResWasm.wasm.c");
