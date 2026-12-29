@@ -27,8 +27,8 @@ Each cell gives JS requests followed by raw / gzip-9 / Brotli-11 bytes. The firs
 | 1. Precompression | 26 · 214,048 / 47,128 / 38,068 | 4 · 5,290 / 2,986 / 2,675 | 7 · 23,127 / 10,155 / 9,180 |
 | 2. Client-only DOM | 26 · 174,765 / 41,366 / 34,919 | 4 · 4,300 / 2,632 / 2,343 | 7 · 22,137 / 9,799 / 8,851 |
 | 3. Native link | 1 · 144,559 / 30,678 / 24,440 | 1 · 3,844 / 2,141 / 1,917 | 1 · 11,062 / 4,944 / 4,458 |
-| 4. Checked readers and smaller helpers | 1 · 85,393 / 24,598 / 21,069 | 1 · 3,242 / 1,773 / 1,578 | 1 · 11,905 / 5,197 / 4,675 |
-| 4 with Spliit opting into date-only parsing | 1 · 82,484 / 23,707 / 20,183 | unchanged | unchanged |
+| 4. Checked readers and smaller helpers | 1 · 85,338 / 24,594 / 21,100 | 1 · 3,239 / 1,770 / 1,576 | 1 · 11,886 / 5,193 / 4,675 |
+| 4 with Spliit opting into date-only parsing | 1 · 82,429 / 23,701 / 20,255 | unchanged | unchanged |
 
 The unmodified app builds with the new SDK. In a second copy, change the calendar input in Spliit.Dates from adding midnight and parsing a UTC instant to calling `Core.Time.parse_iso_date(raw: raw)`. Use the returned year, month and day with the same 1970 through 9998 bounds. Keep the instant conversion for other callers. Test both the unchanged and opted-in app with `bun run build:js`, `bun run build:spa` and `bun run test:e2e`, pointing TAUTC and TAUT_STD to the matching release and standard library.
 

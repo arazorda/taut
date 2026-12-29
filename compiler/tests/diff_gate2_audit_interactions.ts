@@ -485,15 +485,18 @@ function main(): void {
   try {
     const tmp = mkTmp("taut_g2_audit_");
 
-    // Check --help advertises new flags
+    // Check audit --help advertises new flags (and global --help lists audit)
     {
       const help = runBin(bin, ["--help"]);
+      const auditHelp = runBin(bin, ["audit", "--help"]);
       check(
         help.status === 0 &&
-          help.stdout.includes("--interactions") &&
-          help.stdout.includes("--filmstrip") &&
-          help.stdout.includes("--separated"),
-        `--help must advertise --interactions, --filmstrip, --separated`,
+          help.stdout.includes("audit") &&
+          auditHelp.status === 0 &&
+          auditHelp.stdout.includes("--interactions") &&
+          auditHelp.stdout.includes("--filmstrip") &&
+          auditHelp.stdout.includes("--separated"),
+        `audit --help must advertise --interactions, --filmstrip, --separated`,
       );
     }
 

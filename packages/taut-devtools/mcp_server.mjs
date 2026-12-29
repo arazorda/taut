@@ -20,7 +20,7 @@
  */
 
 import { spawn } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -984,10 +984,18 @@ function parseCliArgs(argv) {
   return { bin, cwd };
 }
 
+function safeRealpath(p) {
+  try {
+    return realpathSync(p);
+  } catch {
+    return resolve(p);
+  }
+}
+
 const isMain =
   typeof process !== "undefined" &&
-  process.argv[1] &&
-  resolve(process.argv[1]) === resolve(__filename);
+  Boolean(process.argv[1]) &&
+  safeRealpath(process.argv[1]) === safeRealpath(__filename);
 
 if (isMain) {
   const { bin, cwd } = parseCliArgs(process.argv.slice(2));
