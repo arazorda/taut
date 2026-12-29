@@ -1172,18 +1172,606 @@ pub fn report_missing_decreases(mut env: TypeEnv, mod_idx: u32, ast: taut_syntax
     }
 }
 
-// --- `pub export machine` Validation (SPEC §5.4) ---
+// --- `machine` & `app` Validation (SPEC §5.4 + RFC-0001 §4.1 + SPEC v3.4 §D) ---
+
+fn short_def_name(qname: view str) -> view str {
+    let i: u64 = qname.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if qname.byte(i) == 46u8 {
+            return qname[(i + 1u64)..qname.len()]
+        }
+    }
+    qname
+}
+
+fn ty_contains_sub_rec(
+    pool: TypePool,
+    payloads: NominalPayloadTable,
+    ty: TypeId,
+    mut seen: std.Set<u32>,
+    depth: u32,
+) -> bool {
+    if depth > 24u32 || ty.raw == NO_TYPE { return false }
+    match pool.kind(ty) {
+        TypeKind.Struct { def, args } => {
+            if short_def_name(pool.def_name(def)) == "Sub" { return true }
+            let i: u32 = 0u32
+            while i < args.len {
+                if ty_contains_sub_rec(pool, payloads, pool.id_at(args, i), mut seen, depth + 1u32) { return true }
+                i = i + 1u32
+            }
+            if !seen.contains(def.raw) {
+                let _ = seen.insert(def.raw)
+                match payloads.struct_fields.get_view(def.raw) {
+                    .Some(fs) => {
+                        let pi: u64 = 0u64
+                        while pi < fs.len() {
+                            if ty_contains_sub_rec(pool, payloads, fs[pi], mut seen, depth + 1u32) { return true }
+                            pi = pi + 1u64
+                        }
+                    },
+                    .None => {},
+                }
+            }
+            false
+        },
+        TypeKind.Adt { def, args, .. } => {
+            if short_def_name(pool.def_name(def)) == "Sub" { return true }
+            let i: u32 = 0u32
+            while i < args.len {
+                if ty_contains_sub_rec(pool, payloads, pool.id_at(args, i), mut seen, depth + 1u32) { return true }
+                i = i + 1u32
+            }
+            if !seen.contains(def.raw) {
+                let _ = seen.insert(def.raw)
+                match payloads.adt_payloads.get_view(def.raw) {
+                    .Some(ps) => {
+                        let pi: u64 = 0u64
+                        while pi < ps.len() {
+                            if ty_contains_sub_rec(pool, payloads, ps[pi], mut seen, depth + 1u32) { return true }
+                            pi = pi + 1u64
+                        }
+                    },
+                    .None => {},
+                }
+            }
+            false
+        },
+        TypeKind.Opaque { def, args } => {
+            if short_def_name(pool.def_name(def)) == "Sub" { return true }
+            let i: u32 = 0u32
+            while i < args.len {
+                if ty_contains_sub_rec(pool, payloads, pool.id_at(args, i), mut seen, depth + 1u32) { return true }
+                i = i + 1u32
+            }
+            false
+        },
+        TypeKind.Array { elem } => ty_contains_sub_rec(pool, payloads, elem, mut seen, depth + 1u32),
+        TypeKind.Tuple { elems } => {
+            let i: u32 = 0u32
+            while i < elems.len {
+                if ty_contains_sub_rec(pool, payloads, pool.id_at(elems, i), mut seen, depth + 1u32) { return true }
+                i = i + 1u32
+            }
+            false
+        },
+        TypeKind.Record { fields } => {
+            let i: u32 = 0u32
+            while i < fields.len {
+                if ty_contains_sub_rec(pool, payloads, pool.field_at(fields, i).ty, mut seen, depth + 1u32) { return true }
+                i = i + 1u32
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+fn ty_contains_sub(pool: TypePool, payloads: NominalPayloadTable, ty: TypeId) -> bool {
+    let seen: std.Set<u32> = std.Set.new()
+    ty_contains_sub_rec(pool, payloads, ty, mut seen, 0u32)
+}
+
+fn ty_contains_op_key_rec(
+    env: view TypeEnv,
+    ty: TypeId,
+    mut seen: std.Set<u32>,
+    depth: u32,
+) -> bool {
+    if depth > 16u32 || ty.raw == NO_TYPE { return false }
+    match env.pool.kind(ty) {
+        TypeKind.Domain { def } => short_def_name(env.pool.def_name(def)) == "OpKey",
+        TypeKind.Opaque { def, args } => {
+            if short_def_name(env.pool.def_name(def)) == "OpKey" { return true }
+            let i: u32 = 0u32
+            while i < args.len {
+                if ty_contains_op_key_rec(env, env.pool.id_at(args, i), mut seen, depth + 1u32) { return true }
+                i = i + 1u32
+            }
+            if !seen.contains(def.raw) {
+                let _ = seen.insert(def.raw)
+                match env.opaque_by_def.get_view(def.raw) {
+                    Option.Some(oi) => {
+                        let op: view OpaqueInfo = env.opaques[oi.to_u64()]
+                        if !op.is_foreign { return ty_contains_op_key_rec(env, op.base_ty, mut seen, depth + 1u32) }
+                    },
+                    Option.None => {},
+                }
+            }
+            false
+        },
+        TypeKind.Struct { def, args } => {
+            if short_def_name(env.pool.def_name(def)) == "OpKey" { return true }
+            let i: u32 = 0u32
+            while i < args.len {
+                if ty_contains_op_key_rec(env, env.pool.id_at(args, i), mut seen, depth + 1u32) { return true }
+                i = i + 1u32
+            }
+            if !seen.contains(def.raw) {
+                let _ = seen.insert(def.raw)
+                match env.struct_by_def.get_view(def.raw) {
+                    Option.Some(si) => {
+                        let st: view StructInfo = env.structs[si.to_u64()]
+                        let fi: u64 = 0u64
+                        while fi < st.field_types.len() {
+                            if ty_contains_op_key_rec(env, st.field_types[fi], mut seen, depth + 1u32) { return true }
+                            fi = fi + 1u64
+                        }
+                    },
+                    Option.None => {},
+                }
+            }
+            false
+        },
+        TypeKind.Adt { def, args, .. } => {
+            if short_def_name(env.pool.def_name(def)) == "OpKey" { return true }
+            let i: u32 = 0u32
+            while i < args.len {
+                if ty_contains_op_key_rec(env, env.pool.id_at(args, i), mut seen, depth + 1u32) { return true }
+                i = i + 1u32
+            }
+            false
+        },
+        TypeKind.Tuple { elems } => {
+            let i: u32 = 0u32
+            while i < elems.len {
+                if ty_contains_op_key_rec(env, env.pool.id_at(elems, i), mut seen, depth + 1u32) { return true }
+                i = i + 1u32
+            }
+            false
+        },
+        TypeKind.Record { fields } => {
+            let i: u32 = 0u32
+            while i < fields.len {
+                if ty_contains_op_key_rec(env, env.pool.field_at(fields, i).ty, mut seen, depth + 1u32) { return true }
+                i = i + 1u32
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+fn ty_contains_op_key(env: view TypeEnv, ty: TypeId) -> bool {
+    let seen: std.Set<u32> = std.Set.new()
+    ty_contains_op_key_rec(env, ty, mut seen, 0u32)
+}
+
+fn variant_contains_op_key(env: view TypeEnv, v: view VariantInfo) -> bool {
+    if v.is_tuple {
+        let i: u64 = 0u64
+        while i < v.tuple_types.len() {
+            if ty_contains_op_key(env, v.tuple_types[i]) { return true }
+            i = i + 1u64
+        }
+        false
+    } else if v.is_record {
+        let i: u64 = 0u64
+        while i < v.field_types.len() {
+            if ty_contains_op_key(env, v.field_types[i]) { return true }
+            i = i + 1u64
+        }
+        false
+    } else {
+        false
+    }
+}
+
+fn str_vec_has(xs: [str], target: view str) -> bool {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i] == target { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+/// Scans an expression (within module `mod_idx`, AST `ast`) to check whether it invokes
+/// any function, foreign fn, or capability operation whose `uses` includes `NonIdempotent`.
+fn expr_invokes_non_idempotent(
+    env: view TypeEnv,
+    mod_idx: u32,
+    ast: view taut_syntax.Ast,
+    eid: u32,
+    mut visited_fns: std.Set<u32>,
+    depth: u32,
+) -> bool {
+    if depth > 48u32 || eid == taut_syntax.NO_ID || eid.to_u64() >= ast.exprs.len() { return false }
+    match ast.exprs[eid.to_u64()].kind {
+        taut_syntax.ExprKind.Call { callee, args, .. } => {
+            let cid: u32 = unwrap_paren_expr(ast, callee)
+            match ast.exprs[cid.to_u64()].kind {
+                taut_syntax.ExprKind.Var { name: vn } => {
+                    let segs: Vec<str> = Vec.new()
+                    segs.push(ast.idents[vn.to_u64()].name.clone())
+                    let lk: SymbolLookup = resolve_symbol_path(env, mod_idx, segs)
+                    if lk.found && !lk.is_private && lk.kind == DECL_KIND_FN && lk.idx.to_u64() < env.fns.len() {
+                        if str_vec_has(env.fns[lk.idx.to_u64()].uses_names.view_of(), "NonIdempotent") {
+                            return true
+                        }
+                        if env.fns[lk.idx.to_u64()].mod_idx == mod_idx && !visited_fns.contains(lk.idx) {
+                            let _ = visited_fns.insert(lk.idx)
+                            if expr_invokes_non_idempotent(env, mod_idx, ast, env.fns[lk.idx.to_u64()].body_expr, mut visited_fns, depth + 1u32) {
+                                return true
+                            }
+                        }
+                    }
+                },
+                taut_syntax.ExprKind.PathExpr { path } => {
+                    let segs: Vec<str> = path_to_segs(ast, path)
+                    let lk: SymbolLookup = resolve_symbol_path(env, mod_idx, segs)
+                    if lk.found && !lk.is_private && lk.kind == DECL_KIND_FN && lk.idx.to_u64() < env.fns.len() {
+                        if str_vec_has(env.fns[lk.idx.to_u64()].uses_names.view_of(), "NonIdempotent") {
+                            return true
+                        }
+                        if env.fns[lk.idx.to_u64()].mod_idx == mod_idx && !visited_fns.contains(lk.idx) {
+                            let _ = visited_fns.insert(lk.idx)
+                            if expr_invokes_non_idempotent(env, mod_idx, ast, env.fns[lk.idx.to_u64()].body_expr, mut visited_fns, depth + 1u32) {
+                                return true
+                            }
+                        }
+                    }
+                    // Check capability operation call `Cap.op(...)` / `Mod.Cap.op(...)`
+                    if segs.len() >= 2u64 {
+                        let cap_segs: Vec<str> = Vec.with_capacity(segs.len() - 1u64)
+                        let ci: u64 = 0u64
+                        while ci + 1u64 < segs.len() { cap_segs.push(segs[ci].clone()); ci = ci + 1u64 }
+                        let op_nm: view str = segs[segs.len() - 1u64]
+                        let clk: SymbolLookup = resolve_symbol_path(env, mod_idx, cap_segs)
+                        if clk.found && !clk.is_private && clk.kind == DECL_KIND_CAP && clk.idx.to_u64() < env.caps.len() {
+                            let cinfo: view CapInfo = env.caps[clk.idx.to_u64()]
+                            let oi: u64 = 0u64
+                            while oi < cinfo.ops.len() {
+                                if cinfo.ops[oi].name == op_nm && str_vec_has(cinfo.ops[oi].uses_names.view_of(), "NonIdempotent") {
+                                    return true
+                                }
+                                oi = oi + 1u64
+                            }
+                        }
+                    }
+                },
+                taut_syntax.ExprKind.Field { target: base, field } => {
+                    let b_id: u32 = unwrap_paren_expr(ast, base)
+                    let f_nm: view str = ast.idents[field.to_u64()].name
+                    match ast.exprs[b_id.to_u64()].kind {
+                        taut_syntax.ExprKind.PathExpr { path } => {
+                            let segs: Vec<str> = path_to_segs(ast, path)
+                            let full_segs: Vec<str> = Vec.with_capacity(segs.len() + 1u64)
+                            let si: u64 = 0u64
+                            while si < segs.len() { full_segs.push(segs[si].clone()); si = si + 1u64 }
+                            full_segs.push(f_nm.to_owned())
+                            let lk: SymbolLookup = resolve_symbol_path(env, mod_idx, full_segs)
+                            if lk.found && !lk.is_private && lk.kind == DECL_KIND_FN && lk.idx.to_u64() < env.fns.len() {
+                                if str_vec_has(env.fns[lk.idx.to_u64()].uses_names.view_of(), "NonIdempotent") {
+                                    return true
+                                }
+                            }
+                            let clk: SymbolLookup = resolve_symbol_path(env, mod_idx, segs)
+                            if clk.found && !clk.is_private && clk.kind == DECL_KIND_CAP && clk.idx.to_u64() < env.caps.len() {
+                                let cinfo: view CapInfo = env.caps[clk.idx.to_u64()]
+                                let oi: u64 = 0u64
+                                while oi < cinfo.ops.len() {
+                                    if cinfo.ops[oi].name == f_nm && str_vec_has(cinfo.ops[oi].uses_names.view_of(), "NonIdempotent") {
+                                        return true
+                                    }
+                                    oi = oi + 1u64
+                                }
+                            }
+                        },
+                        _ => {},
+                    }
+                },
+                _ => {},
+            }
+            if expr_invokes_non_idempotent(env, mod_idx, ast, callee, mut visited_fns, depth + 1u32) { return true }
+            let ai: u32 = 0u32
+            while ai < args.len {
+                let ca: view taut_syntax.CallArg = ast.call_args[(args.start + ai).to_u64()]
+                if expr_invokes_non_idempotent(env, mod_idx, ast, ca.value, mut visited_fns, depth + 1u32) { return true }
+                ai = ai + 1u32
+            }
+            false
+        },
+        taut_syntax.ExprKind.Block { stmts, tail, .. } => {
+            let si: u32 = 0u32
+            while si < stmts.len {
+                match ast.stmts[(stmts.start + si).to_u64()].kind {
+                    taut_syntax.StmtKind.Let { value, .. } => {
+                        if expr_invokes_non_idempotent(env, mod_idx, ast, value, mut visited_fns, depth + 1u32) { return true }
+                    },
+                    taut_syntax.StmtKind.Expr { expr: se } => {
+                        if expr_invokes_non_idempotent(env, mod_idx, ast, se, mut visited_fns, depth + 1u32) { return true }
+                    },
+                }
+                si = si + 1u32
+            }
+            expr_invokes_non_idempotent(env, mod_idx, ast, tail, mut visited_fns, depth + 1u32)
+        },
+        taut_syntax.ExprKind.If { cond, then_blk, else_expr } => {
+            expr_invokes_non_idempotent(env, mod_idx, ast, cond, mut visited_fns, depth + 1u32)
+                || expr_invokes_non_idempotent(env, mod_idx, ast, then_blk, mut visited_fns, depth + 1u32)
+                || expr_invokes_non_idempotent(env, mod_idx, ast, else_expr, mut visited_fns, depth + 1u32)
+        },
+        taut_syntax.ExprKind.Match { scrutinee, arms } => {
+            if expr_invokes_non_idempotent(env, mod_idx, ast, scrutinee, mut visited_fns, depth + 1u32) { return true }
+            let ai: u32 = 0u32
+            while ai < arms.len {
+                let arm: view taut_syntax.MatchArm = ast.match_arms[(arms.start + ai).to_u64()]
+                if expr_invokes_non_idempotent(env, mod_idx, ast, arm.body, mut visited_fns, depth + 1u32) {
+                    return true
+                }
+                ai = ai + 1u32
+            }
+            false
+        },
+        taut_syntax.ExprKind.TryCatch { body, arms } => {
+            if expr_invokes_non_idempotent(env, mod_idx, ast, body, mut visited_fns, depth + 1u32) { return true }
+            let ai: u32 = 0u32
+            while ai < arms.len {
+                let arm: view taut_syntax.MatchArm = ast.match_arms[(arms.start + ai).to_u64()]
+                if expr_invokes_non_idempotent(env, mod_idx, ast, arm.body, mut visited_fns, depth + 1u32) { return true }
+                ai = ai + 1u32
+            }
+            false
+        },
+        taut_syntax.ExprKind.Await { target: e } | taut_syntax.ExprKind.TryProp { target: e } | taut_syntax.ExprKind.Paren { inner: e } | taut_syntax.ExprKind.Unary { operand: e, .. } | taut_syntax.ExprKind.Fail { error: e } => {
+            expr_invokes_non_idempotent(env, mod_idx, ast, e, mut visited_fns, depth + 1u32)
+        },
+        taut_syntax.ExprKind.Binary { left, right, .. } | taut_syntax.ExprKind.Pipe { left, right } => {
+            expr_invokes_non_idempotent(env, mod_idx, ast, left, mut visited_fns, depth + 1u32)
+                || expr_invokes_non_idempotent(env, mod_idx, ast, right, mut visited_fns, depth + 1u32)
+        },
+        taut_syntax.ExprKind.Lambda { body, .. } => {
+            expr_invokes_non_idempotent(env, mod_idx, ast, body, mut visited_fns, depth + 1u32)
+        },
+        taut_syntax.ExprKind.Field { target, .. } => {
+            expr_invokes_non_idempotent(env, mod_idx, ast, target, mut visited_fns, depth + 1u32)
+        },
+        taut_syntax.ExprKind.Tuple { elems: es } | taut_syntax.ExprKind.Array { elems: es } => {
+            let i: u32 = 0u32
+            while i < es.len {
+                if expr_invokes_non_idempotent(env, mod_idx, ast, ast.id_pool[(es.start + i).to_u64()], mut visited_fns, depth + 1u32) { return true }
+                i = i + 1u32
+            }
+            false
+        },
+        taut_syntax.ExprKind.RecordLit { spread, fields } | taut_syntax.ExprKind.StructLit { spread, fields, .. } => {
+            if expr_invokes_non_idempotent(env, mod_idx, ast, spread, mut visited_fns, depth + 1u32) { return true }
+            let i: u32 = 0u32
+            while i < fields.len {
+                if expr_invokes_non_idempotent(env, mod_idx, ast, ast.field_inits[(fields.start + i).to_u64()].value, mut visited_fns, depth + 1u32) { return true }
+                i = i + 1u32
+            }
+            false
+        },
+        taut_syntax.ExprKind.For { iter, body, .. } => {
+            expr_invokes_non_idempotent(env, mod_idx, ast, iter, mut visited_fns, depth + 1u32)
+                || expr_invokes_non_idempotent(env, mod_idx, ast, body, mut visited_fns, depth + 1u32)
+        },
+        _ => false,
+    }
+}
+
+fn collect_pat_ctor_names(ast: view taut_syntax.Ast, pat_id: u32, mut out: Vec<str>, has_wild: bool) -> bool {
+    if pat_id == taut_syntax.NO_ID || pat_id.to_u64() >= ast.pats.len() { return has_wild }
+    match ast.pats[pat_id.to_u64()].kind {
+        taut_syntax.PatKind.Wildcard | taut_syntax.PatKind.Var { .. } => true,
+        taut_syntax.PatKind.Ctor { path, .. } => {
+            let segs: Vec<str> = path_to_segs(ast, path)
+            if segs.len() > 0u64 {
+                out.push(segs[segs.len() - 1u64].clone())
+            }
+            has_wild
+        },
+        taut_syntax.PatKind.Or { alts } => {
+            let acc: bool = has_wild
+            let i: u32 = 0u32
+            while i < alts.len {
+                let aid: u32 = ast.id_pool[(alts.start + i).to_u64()]
+                acc = collect_pat_ctor_names(ast, aid, mut out, acc)
+                i = i + 1u32
+            }
+            acc
+        },
+        _ => has_wild,
+    }
+}
+
+fn check_perform_non_idempotent_op_key(
+    mut ctx: CheckCtx,
+    aname: view str,
+    cmd_ty: TypeId,
+    perf_expr: u32,
+    perf_fn_idx: u32,
+    sp: taut_syntax.NodeSpan,
+) {
+    // Locate the perform body & cmd parameter name if defined in this module (or inline lambda).
+    let body_eid: u32 = taut_syntax.NO_ID
+    let cmd_param_nm: str = ""
+    let pe_u: u32 = unwrap_paren_expr(ctx.ast, perf_expr)
+    match ctx.ast.exprs[pe_u.to_u64()].kind {
+        taut_syntax.ExprKind.Lambda { params, body, .. } => {
+            body_eid = body
+            if params.len == 1u32 {
+                cmd_param_nm = ctx.ast.idents[ctx.ast.lambda_params[params.start.to_u64()].name.to_u64()].name.clone()
+            }
+        },
+        _ => {
+            if perf_fn_idx != taut_syntax.NO_ID && perf_fn_idx.to_u64() < ctx.env.fns.len() {
+                let pf: view FnInfo = ctx.env.fns[perf_fn_idx.to_u64()]
+                if pf.mod_idx == ctx.mod_idx && pf.body_expr != taut_syntax.NO_ID {
+                    body_eid = pf.body_expr
+                    if pf.param_names.len() == 1u64 {
+                        cmd_param_nm = pf.param_names[0u64].clone()
+                    }
+                }
+            }
+        },
+    }
+
+    match ctx.env.pool.kind(cmd_ty) {
+        TypeKind.Adt { def, .. } => {
+            let adt_idx: u64 = match ctx.env.adt_by_def.get_view(def.raw) {
+                Option.Some(ai) => ai.to_u64(),
+                Option.None => return,
+            }
+            let adt_name: str = ctx.env.adts[adt_idx].name.clone()
+            let n_vars: u64 = ctx.env.adts[adt_idx].variants.len()
+            // Unwrap outer blocks to find a top-level `match cmd { ... }` on the cmd parameter.
+            let tail_id: u32 = body_eid
+            while tail_id != taut_syntax.NO_ID && tail_id.to_u64() < ctx.ast.exprs.len() {
+                tail_id = unwrap_paren_expr(ctx.ast, tail_id)
+                match ctx.ast.exprs[tail_id.to_u64()].kind {
+                    taut_syntax.ExprKind.Block { tail, .. } => {
+                        if tail != taut_syntax.NO_ID { tail_id = tail } else { break }
+                    },
+                    _ => break,
+                }
+            }
+            let checked_per_arm: bool = false
+            if tail_id != taut_syntax.NO_ID && cmd_param_nm.len() > 0u64 {
+                match ctx.ast.exprs[tail_id.to_u64()].kind {
+                    taut_syntax.ExprKind.Match { scrutinee, arms } => {
+                        let sc_u: u32 = unwrap_paren_expr(ctx.ast, scrutinee)
+                        let scrut_is_cmd: bool = match ctx.ast.exprs[sc_u.to_u64()].kind {
+                            taut_syntax.ExprKind.Var { name: vn } => ctx.ast.idents[vn.to_u64()].name == cmd_param_nm,
+                            taut_syntax.ExprKind.PathExpr { path } => {
+                                let segs: Vec<str> = path_to_segs(ctx.ast, path)
+                                segs.len() == 1u64 && segs[0u64] == cmd_param_nm
+                            },
+                            _ => false,
+                        }
+                        if scrut_is_cmd {
+                            checked_per_arm = true
+                            let matched_vars: std.Set<str> = std.Set.new()
+                            let ai: u32 = 0u32
+                            while ai < arms.len {
+                                let arm: view taut_syntax.MatchArm = ctx.ast.match_arms[(arms.start + ai).to_u64()]
+                                let ctors: Vec<str> = Vec.new()
+                                let is_wild: bool = collect_pat_ctor_names(ctx.ast, arm.pat, mut ctors, false)
+                                let vset: std.Set<u32> = std.Set.new()
+                                let arm_ni: bool = expr_invokes_non_idempotent(ctx.env, ctx.mod_idx, ctx.ast, arm.body, mut vset, 0u32)
+                                if arm_ni {
+                                    let ci: u64 = 0u64
+                                    while ci < ctors.len() {
+                                        let vnm: str = ctors[ci].clone()
+                                        let vi: u64 = 0u64
+                                        while vi < n_vars {
+                                            if ctx.env.adts[adt_idx].variants[vi].name == vnm {
+                                                if !variant_contains_op_key(ctx.env, ctx.env.adts[adt_idx].variants[vi]) {
+                                                    ctx.diag(
+                                                        "MissingOpKeyOnNonIdempotentCmd",
+                                                        arm.span,
+                                                        "App '${aname}' perform invokes NonIdempotent on command '${adt_name}.${vnm}', which must carry an 'OpKey' field/value",
+                                                    )
+                                                }
+                                            }
+                                            vi = vi + 1u64
+                                        }
+                                        ci = ci + 1u64
+                                    }
+                                    if is_wild {
+                                        let vi: u64 = 0u64
+                                        while vi < n_vars {
+                                            let vnm2: str = ctx.env.adts[adt_idx].variants[vi].name.clone()
+                                            if !matched_vars.contains(vnm2.clone()) {
+                                                if !variant_contains_op_key(ctx.env, ctx.env.adts[adt_idx].variants[vi]) {
+                                                    ctx.diag(
+                                                        "MissingOpKeyOnNonIdempotentCmd",
+                                                        arm.span,
+                                                        "App '${aname}' perform invokes NonIdempotent on command '${adt_name}.${vnm2}', which must carry an 'OpKey' field/value",
+                                                    )
+                                                }
+                                            }
+                                            vi = vi + 1u64
+                                        }
+                                    }
+                                }
+                                let ci2: u64 = 0u64
+                                while ci2 < ctors.len() {
+                                    let _ = matched_vars.insert(ctors[ci2].clone())
+                                    ci2 = ci2 + 1u64
+                                }
+                                ai = ai + 1u32
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            if !checked_per_arm {
+                // Non-match perform body (or cross-module fn): every variant of Cmd can reach NonIdempotent.
+                let vi: u64 = 0u64
+                while vi < n_vars {
+                    let vnm3: str = ctx.env.adts[adt_idx].variants[vi].name.clone()
+                    if !variant_contains_op_key(ctx.env, ctx.env.adts[adt_idx].variants[vi]) {
+                        ctx.diag(
+                            "MissingOpKeyOnNonIdempotentCmd",
+                            sp,
+                            "App '${aname}' perform uses NonIdempotent, so command '${adt_name}.${vnm3}' must carry an 'OpKey' field/value",
+                        )
+                    }
+                    vi = vi + 1u64
+                }
+            }
+        },
+        _ => {
+            if !ty_contains_op_key(ctx.env, cmd_ty) {
+                let cs: str = format_type(ctx.env.pool, ctx.env.interner, cmd_ty)
+                ctx.diag(
+                    "MissingOpKeyOnNonIdempotentCmd",
+                    sp,
+                    "App '${aname}' perform uses NonIdempotent, so command type '${cs}' must carry an 'OpKey' field/value",
+                )
+            }
+        },
+    }
+}
 
 fn check_machine_decl(mut ctx: CheckCtx, m: taut_syntax.MachineDecl) {
     let mname: str = ctx.ast.idents[m.name.to_u64()].name.clone()
-    if m.state_ty == taut_syntax.NO_ID
-        || m.msg_ty == taut_syntax.NO_ID
-        || m.cmd_ty == taut_syntax.NO_ID
-        || m.init_expr == taut_syntax.NO_ID
-        || m.update_expr == taut_syntax.NO_ID
-    {
-        ctx.diag("InvalidMachineDecl", m.span, "Machine '${mname}' must specify 'state', 'msg', 'cmd', 'init', and 'update'")
-        return
+    if m.is_split {
+        if m.state_ty == taut_syntax.NO_ID
+            || m.msg_ty == taut_syntax.NO_ID
+            || m.server_msg_ty == taut_syntax.NO_ID
+            || m.cmd_ty == taut_syntax.NO_ID
+            || m.init_expr == taut_syntax.NO_ID
+            || m.update_expr == taut_syntax.NO_ID
+        {
+            ctx.diag("InvalidMachineDecl", m.span, "Split-channel machine '${mname}' must specify 'state', 'ui_msg', 'server_msg', 'cmd', 'init', and 'on_ui'")
+            return
+        }
+    } else {
+        if m.state_ty == taut_syntax.NO_ID
+            || m.msg_ty == taut_syntax.NO_ID
+            || m.cmd_ty == taut_syntax.NO_ID
+            || m.init_expr == taut_syntax.NO_ID
+            || m.update_expr == taut_syntax.NO_ID
+        {
+            ctx.diag("InvalidMachineDecl", m.span, "Machine '${mname}' must specify 'state', 'msg', 'cmd', 'init', and 'update'")
+            return
+        }
     }
     let tps: Vec<str> = Vec.new()
     let tvars: Vec<TypeId> = Vec.new()
@@ -1192,11 +1780,41 @@ fn check_machine_decl(mut ctx: CheckCtx, m: taut_syntax.MachineDecl) {
     if ty_contains_view(ctx.env.pool, ctx.env.payloads, state_ty) {
         ctx.diag("ViewInStateForbidden", m.span, "Machine '${mname}' state type cannot contain 'View(...)' (views are derived from state, never stored)")
     }
+    if ty_contains_sub(ctx.env.pool, ctx.env.payloads, state_ty) {
+        ctx.diag("SubInStateForbidden", m.span, "Machine '${mname}' state type cannot contain 'Sub(...)' (subscriptions are derived from state, never stored)")
+    }
+    let has_flags: bool = m.flags_ty != taut_syntax.NO_ID
+    let flags_ty: TypeId = if has_flags {
+        resolve_type_node(mut ctx.env, ctx.ast, ctx.mod_idx, mpath, m.flags_ty, mut tps, mut tvars, false)
+    } else {
+        TY_UNIT
+    }
+    if has_flags && flags_ty.raw != TY_UNIT.raw && flags_ty.raw != TY_ERROR.raw {
+        let f_sp: taut_syntax.NodeSpan = ctx.ast.types[m.flags_ty.to_u64()].span
+        let f_lbl: str = format_type(ctx.env.pool, ctx.env.interner, flags_ty)
+        let f_elig: SchemaEligibility = check_schema_eligibility_full(
+            ctx.env,
+            flags_ty,
+            SchemaMode.StandardWire,
+            ctx.env.auth_principal_defs,
+            ctx.env.derived_schema_opaques,
+        )
+        let _ = emit_schema_eligibility_diag(mut ctx, f_elig, f_sp, f_lbl)
+    }
     let msg_ty: TypeId = resolve_type_node(mut ctx.env, ctx.ast, ctx.mod_idx, mpath, m.msg_ty, mut tps, mut tvars, false)
+    let server_msg_ty: TypeId = if m.is_split {
+        resolve_type_node(mut ctx.env, ctx.ast, ctx.mod_idx, mpath, m.server_msg_ty, mut tps, mut tvars, false)
+    } else {
+        TY_NEVER
+    }
     let cmd_ty: TypeId = resolve_type_node(mut ctx.env, ctx.ast, ctx.mod_idx, mpath, m.cmd_ty, mut tps, mut tvars, false)
     let arr_cmd_ty: TypeId = ctx.env.pool.mk_array(cmd_ty)
     let pair_elems: [TypeId; 2] = [state_ty, arr_cmd_ty]
     let step_ret_ty: TypeId = ctx.env.pool.mk_tuple(pair_elems)
+
+    if m.is_split && server_msg_ty.raw != TY_NEVER.raw && m.on_server_expr == taut_syntax.NO_ID {
+        ctx.diag("InvalidMachineDecl", m.span, "Split-channel machine '${mname}' must specify 'on_server' unless 'server_msg' is 'Never'")
+    }
 
     let init_sp: taut_syntax.NodeSpan = ctx.ast.exprs[m.init_expr.to_u64()].span
     ctx.current_uses = Vec.new()
@@ -1204,7 +1822,19 @@ fn check_machine_decl(mut ctx: CheckCtx, m: taut_syntax.MachineDecl) {
     ctx.current_fails_defs = Vec.new()
 
     let init_ty: TypeId = check_expr(mut ctx, m.init_expr, TypeId { raw: NO_TYPE })
-    let init_ok: bool = if type_eq_strict(ctx.env.pool, init_ty, state_ty)
+    let init_ok: bool = if has_flags && flags_ty.raw != TY_UNIT.raw {
+        match ctx.env.pool.kind(init_ty) {
+            TypeKind.Fn { params, ret, fails, uses, .. } => {
+                if uses.len > 0u32 || fails.len > 0u32 {
+                    ctx.diag("InvalidMachineDecl", init_sp, "Machine '${mname}' init function must be pure (uses {}) and infallible (fails {})")
+                }
+                params.len == 1u32
+                    && type_eq_strict(ctx.env.pool, ctx.env.pool.id_at(params, 0u32), flags_ty)
+                    && (type_eq_strict(ctx.env.pool, ret, state_ty) || type_eq_strict(ctx.env.pool, ret, step_ret_ty))
+            },
+            _ => false,
+        }
+    } else if type_eq_strict(ctx.env.pool, init_ty, state_ty)
         || type_eq_strict(ctx.env.pool, init_ty, step_ret_ty)
     {
         true
@@ -1214,7 +1844,9 @@ fn check_machine_decl(mut ctx: CheckCtx, m: taut_syntax.MachineDecl) {
                 if uses.len > 0u32 || fails.len > 0u32 {
                     ctx.diag("InvalidMachineDecl", init_sp, "Machine '${mname}' init function must be pure (uses {}) and infallible (fails {})")
                 }
-                params.len == 0u32 && (type_eq_strict(ctx.env.pool, ret, state_ty) || type_eq_strict(ctx.env.pool, ret, step_ret_ty))
+                let p_ok: bool = params.len == 0u32
+                    || (params.len == 1u32 && type_eq_strict(ctx.env.pool, ctx.env.pool.id_at(params, 0u32), TY_UNIT))
+                p_ok && (type_eq_strict(ctx.env.pool, ret, state_ty) || type_eq_strict(ctx.env.pool, ret, step_ret_ty))
             },
             _ => false,
         }
@@ -1223,15 +1855,21 @@ fn check_machine_decl(mut ctx: CheckCtx, m: taut_syntax.MachineDecl) {
         let is: str = format_type(ctx.env.pool, ctx.env.interner, init_ty)
         let ss: str = format_type(ctx.env.pool, ctx.env.interner, state_ty)
         let rs: str = format_type(ctx.env.pool, ctx.env.interner, step_ret_ty)
-        ctx.diag("InvalidMachineDecl", init_sp, "Machine '${mname}' init must have type '${ss}', '${rs}', 'fn() -> ${ss}', or 'fn() -> ${rs}', got '${is}'")
+        if has_flags && flags_ty.raw != TY_UNIT.raw {
+            let fs: str = format_type(ctx.env.pool, ctx.env.interner, flags_ty)
+            ctx.diag("InvalidMachineDecl", init_sp, "Machine '${mname}' init must have type 'fn(${fs}) -> ${ss}' or 'fn(${fs}) -> ${rs}', got '${is}'")
+        } else {
+            ctx.diag("InvalidMachineDecl", init_sp, "Machine '${mname}' init must have type '${ss}', '${rs}', 'fn() -> ${ss}', or 'fn() -> ${rs}', got '${is}'")
+        }
     }
 
     let update_sp: taut_syntax.NodeSpan = ctx.ast.exprs[m.update_expr.to_u64()].span
     let update_ty: TypeId = check_expr(mut ctx, m.update_expr, TypeId { raw: NO_TYPE })
+    let upd_label: view str = if m.is_split { "on_ui" } else { "update" }
     let update_ok: bool = match ctx.env.pool.kind(update_ty) {
         TypeKind.Fn { params, ret, fails, uses, .. } => {
             if uses.len > 0u32 || fails.len > 0u32 {
-                ctx.diag("InvalidMachineDecl", update_sp, "Machine '${mname}' update function must be pure (uses {}) and infallible (fails {})")
+                ctx.diag("InvalidMachineDecl", update_sp, "Machine '${mname}' ${upd_label} function must be pure (uses {}) and infallible (fails {})")
             }
             params.len == 2u32
                 && type_eq_strict(ctx.env.pool, ctx.env.pool.id_at(params, 0u32), state_ty)
@@ -1245,7 +1883,31 @@ fn check_machine_decl(mut ctx: CheckCtx, m: taut_syntax.MachineDecl) {
         let ss: str = format_type(ctx.env.pool, ctx.env.interner, state_ty)
         let ms: str = format_type(ctx.env.pool, ctx.env.interner, msg_ty)
         let rs: str = format_type(ctx.env.pool, ctx.env.interner, step_ret_ty)
-        ctx.diag("InvalidMachineDecl", update_sp, "Machine '${mname}' update must have type 'fn(${ss}, ${ms}) -> ${rs}', got '${us}'")
+        ctx.diag("InvalidMachineDecl", update_sp, "Machine '${mname}' ${upd_label} must have type 'fn(${ss}, ${ms}) -> ${rs}', got '${us}'")
+    }
+
+    if m.is_split && m.on_server_expr != taut_syntax.NO_ID {
+        let srv_sp: taut_syntax.NodeSpan = ctx.ast.exprs[m.on_server_expr.to_u64()].span
+        let srv_ty: TypeId = check_expr(mut ctx, m.on_server_expr, TypeId { raw: NO_TYPE })
+        let srv_ok: bool = match ctx.env.pool.kind(srv_ty) {
+            TypeKind.Fn { params, ret, fails, uses, .. } => {
+                if uses.len > 0u32 || fails.len > 0u32 {
+                    ctx.diag("InvalidMachineDecl", srv_sp, "Machine '${mname}' on_server function must be pure (uses {}) and infallible (fails {})")
+                }
+                params.len == 2u32
+                    && type_eq_strict(ctx.env.pool, ctx.env.pool.id_at(params, 0u32), state_ty)
+                    && type_eq_strict(ctx.env.pool, ctx.env.pool.id_at(params, 1u32), server_msg_ty)
+                    && type_eq_strict(ctx.env.pool, ret, step_ret_ty)
+            },
+            _ => false,
+        }
+        if !srv_ok && srv_ty.raw != TY_ERROR.raw && srv_ty.raw != TY_NEVER.raw {
+            let svs: str = format_type(ctx.env.pool, ctx.env.interner, srv_ty)
+            let ss: str = format_type(ctx.env.pool, ctx.env.interner, state_ty)
+            let sms: str = format_type(ctx.env.pool, ctx.env.interner, server_msg_ty)
+            let rs: str = format_type(ctx.env.pool, ctx.env.interner, step_ret_ty)
+            ctx.diag("InvalidMachineDecl", srv_sp, "Machine '${mname}' on_server must have type 'fn(${ss}, ${sms}) -> ${rs}', got '${svs}'")
+        }
     }
 
     ctx.current_uses = Vec.new()
@@ -1255,16 +1917,440 @@ fn check_machine_decl(mut ctx: CheckCtx, m: taut_syntax.MachineDecl) {
     let midx: u32 = ctx.env.machines.len().to_u32()
     ctx.env.machines.push(MachineInfo {
         mod_idx: ctx.mod_idx,
-        name: mname,
+        name: mname.clone(),
         is_pub: m.is_pub,
         is_export: m.is_export,
+        is_split: m.is_split,
         state_ty,
+        flags_ty,
+        has_flags,
         msg_ty,
+        server_msg_ty,
         cmd_ty,
         init_expr: m.init_expr,
         update_expr: m.update_expr,
+        on_server_expr: m.on_server_expr,
     })
     ctx.env.modules[ctx.mod_idx.to_u64()].machine_ids.push(midx)
+    ctx.env.modules[ctx.mod_idx.to_u64()].name_to_idx.insert(mname, midx)
+}
+
+fn expr_to_symbol_segs_rec(ast: view taut_syntax.Ast, eid: u32, mut out: Vec<str>) -> bool {
+    if eid == taut_syntax.NO_ID || eid.to_u64() >= ast.exprs.len() { return false }
+    let u: u32 = unwrap_paren_expr(ast, eid)
+    match ast.exprs[u.to_u64()].kind {
+        taut_syntax.ExprKind.Var { name } => {
+            out.push(ast.idents[name.to_u64()].name.clone())
+            true
+        },
+        taut_syntax.ExprKind.PathExpr { path } => {
+            let p: view taut_syntax.Path = ast.paths[path.to_u64()]
+            let i: u32 = 0u32
+            while i < p.segs.len {
+                out.push(ast.idents[(p.segs.start + i).to_u64()].name.clone())
+                i = i + 1u32
+            }
+            true
+        },
+        taut_syntax.ExprKind.Field { target, field } => {
+            if !expr_to_symbol_segs_rec(ast, target, mut out) { return false }
+            out.push(ast.idents[field.to_u64()].name.clone())
+            true
+        },
+        _ => false,
+    }
+}
+
+fn resolve_fn_idx_from_expr(ctx: view CheckCtx, eid: u32) -> u32 {
+    let segs: Vec<str> = Vec.new()
+    if !expr_to_symbol_segs_rec(ctx.ast, eid, mut segs) || segs.len() == 0u64 { return taut_syntax.NO_ID }
+    let lk: SymbolLookup = resolve_symbol_path(ctx.env, ctx.mod_idx, segs)
+    if lk.found && !lk.is_private && lk.kind == DECL_KIND_FN { lk.idx } else { taut_syntax.NO_ID }
+}
+
+fn check_app_decl(mut ctx: CheckCtx, a: taut_syntax.AppDecl) {
+    let aname: str = ctx.ast.idents[a.name.to_u64()].name.clone()
+    let mod_realm: taut_syntax.Realm = ctx.env.modules[ctx.mod_idx.to_u64()].realm
+    if mod_realm != taut_syntax.Realm.Client {
+        ctx.diag("AppRealmViolation", a.span, "App '${aname}' must be declared in 'realm client'")
+    }
+    if a.machine_expr == taut_syntax.NO_ID
+        || a.view_expr == taut_syntax.NO_ID
+        || a.on_defect_expr == taut_syntax.NO_ID
+    {
+        ctx.diag("InvalidAppDecl", a.span, "App '${aname}' must specify required fields 'machine', 'view', and 'on_defect'")
+        return
+    }
+    if (a.needs_expr != taut_syntax.NO_ID) != (a.load_expr != taut_syntax.NO_ID) {
+        ctx.diag("InvalidAppDecl", a.span, "App '${aname}' must specify both 'needs' and 'load' together or omit both")
+    }
+
+    // 1. Resolve `machine:` target to a split-channel `MachineDecl`.
+    let m_sp: taut_syntax.NodeSpan = ctx.ast.exprs[a.machine_expr.to_u64()].span
+    let machine_idx: u32 = taut_syntax.NO_ID
+    let m_segs: Vec<str> = Vec.new()
+    if expr_to_symbol_segs_rec(ctx.ast, a.machine_expr, mut m_segs) && m_segs.len() > 0u64 {
+        let lk: SymbolLookup = resolve_symbol_path(ctx.env, ctx.mod_idx, m_segs)
+        if lk.found && !lk.is_private && lk.kind == DECL_KIND_MACHINE && lk.idx.to_u64() < ctx.env.machines.len() {
+            machine_idx = lk.idx
+        } else if lk.found && lk.is_private {
+            ctx.diag("PrivateSymbol", m_sp, "Machine referenced by app '${aname}' is private")
+            return
+        } else {
+            ctx.diag("InvalidAppDecl", m_sp, "App '${aname}' machine field must reference a declared 'machine'")
+            return
+        }
+    } else {
+        ctx.diag("InvalidAppDecl", m_sp, "App '${aname}' machine field must reference a declared 'machine'")
+        return
+    }
+    let minfo: MachineInfo = ctx.env.machines[machine_idx.to_u64()].clone()
+    if !minfo.is_split {
+        ctx.diag(
+            "SingleMsgMachineForbiddenInApp",
+            m_sp,
+            "App '${aname}' requires a split-channel machine ('ui_msg' / 'server_msg'); legacy single-'msg' machine '${minfo.name}' is forbidden in 'app'",
+        )
+    }
+    if minfo.has_flags && minfo.flags_ty.raw != TY_UNIT.raw && minfo.flags_ty.raw != TY_ERROR.raw {
+        let f_lbl: str = format_type(ctx.env.pool, ctx.env.interner, minfo.flags_ty)
+        let f_elig: SchemaEligibility = check_schema_eligibility_full(
+            ctx.env,
+            minfo.flags_ty,
+            SchemaMode.StandardWire,
+            ctx.env.auth_principal_defs,
+            ctx.env.derived_schema_opaques,
+        )
+        let _ = emit_schema_eligibility_diag(mut ctx, f_elig, m_sp, f_lbl)
+    }
+
+    let state_ty: TypeId = minfo.state_ty
+    let ui_msg_ty: TypeId = minfo.msg_ty
+    let server_msg_ty: TypeId = minfo.server_msg_ty
+    let cmd_ty: TypeId = minfo.cmd_ty
+
+    // 2. Check `view:` target (`fn(State) -> View(UiMsg) uses {} fails {}` or `view` decl).
+    let v_sp: taut_syntax.NodeSpan = ctx.ast.exprs[a.view_expr.to_u64()].span
+    let view_idx: u32 = taut_syntax.NO_ID
+    let view_is_fn: bool = false
+    let view_fn_idx: u32 = taut_syntax.NO_ID
+    let resolved_view_decl: bool = false
+    let v_segs: Vec<str> = Vec.new()
+    if expr_to_symbol_segs_rec(ctx.ast, a.view_expr, mut v_segs) && v_segs.len() > 0u64 {
+        let lk: SymbolLookup = resolve_symbol_path(ctx.env, ctx.mod_idx, v_segs)
+        if lk.found && !lk.is_private && lk.kind == DECL_KIND_VIEW && lk.idx.to_u64() < ctx.env.views.len() {
+            resolved_view_decl = true
+            view_idx = lk.idx
+            let vinfo: view ViewInfo = ctx.env.views[view_idx.to_u64()]
+            if vinfo.param_types.len() != 1u64 || !type_eq_strict(ctx.env.pool, vinfo.param_types[0u64], state_ty) {
+                let ss: str = format_type(ctx.env.pool, ctx.env.interner, state_ty)
+                ctx.diag("InvalidAppDecl", v_sp, "App '${aname}' view '${vinfo.name}' must take a single parameter of type '${ss}'")
+            }
+            if !type_eq_strict(ctx.env.pool, vinfo.msg_ty, ui_msg_ty) {
+                let ums: str = format_type(ctx.env.pool, ctx.env.interner, ui_msg_ty)
+                let vms: str = format_type(ctx.env.pool, ctx.env.interner, vinfo.msg_ty)
+                ctx.diag("InvalidAppDecl", v_sp, "App '${aname}' view '${vinfo.name}' must emit 'View(${ums})' (UiMsg only), got 'View(${vms})'")
+            }
+        }
+    }
+    if !resolved_view_decl {
+        view_is_fn = true
+        view_fn_idx = resolve_fn_idx_from_expr(ctx, a.view_expr)
+        let vty: TypeId = check_expr(mut ctx, a.view_expr, TypeId { raw: NO_TYPE })
+        let v_ok: bool = match ctx.env.pool.kind(vty) {
+            TypeKind.Fn { params, ret, fails, uses, .. } => {
+                if uses.len > 0u32 || fails.len > 0u32 {
+                    ctx.diag("InvalidAppDecl", v_sp, "App '${aname}' view function must be pure (uses {}) and infallible (fails {})")
+                }
+                let ret_ok: bool = match ctx.env.pool.kind(ret) {
+                    TypeKind.View { msg, .. } => type_eq_strict(ctx.env.pool, msg, ui_msg_ty),
+                    _ => false,
+                }
+                params.len == 1u32
+                    && type_eq_strict(ctx.env.pool, ctx.env.pool.id_at(params, 0u32), state_ty)
+                    && ret_ok
+            },
+            _ => false,
+        }
+        if !v_ok && vty.raw != TY_ERROR.raw && vty.raw != TY_NEVER.raw {
+            let ss: str = format_type(ctx.env.pool, ctx.env.interner, state_ty)
+            let ums: str = format_type(ctx.env.pool, ctx.env.interner, ui_msg_ty)
+            let vs: str = format_type(ctx.env.pool, ctx.env.interner, vty)
+            ctx.diag("InvalidAppDecl", v_sp, "App '${aname}' view must have type 'fn(${ss}) -> View(${ums})', got '${vs}'")
+        }
+    }
+
+    // 3. Check `on_defect:` target (`fn(DefectInfo) -> ServerMsg uses {} fails {}`).
+    let od_sp: taut_syntax.NodeSpan = ctx.ast.exprs[a.on_defect_expr.to_u64()].span
+    let on_defect_fn_idx: u32 = resolve_fn_idx_from_expr(ctx, a.on_defect_expr)
+    let od_ty: TypeId = check_expr(mut ctx, a.on_defect_expr, TypeId { raw: NO_TYPE })
+    let od_ok: bool = match ctx.env.pool.kind(od_ty) {
+        TypeKind.Fn { params, ret, fails, uses, .. } => {
+            if uses.len > 0u32 || fails.len > 0u32 {
+                ctx.diag("InvalidAppDecl", od_sp, "App '${aname}' on_defect must be pure (uses {}) and infallible (fails {})")
+            }
+            let p0_ok: bool = if params.len == 1u32 {
+                let p0: TypeId = ctx.env.pool.id_at(params, 0u32)
+                match ctx.env.pool.kind(p0) {
+                    TypeKind.Text => true,
+                    TypeKind.Struct { def, .. } | TypeKind.Adt { def, .. } | TypeKind.Opaque { def, .. } => {
+                        short_def_name(ctx.env.pool.def_name(def)) == "DefectInfo"
+                    },
+                    _ => false,
+                }
+            } else {
+                false
+            }
+            let ret_ok: bool = if server_msg_ty.raw == TY_NEVER.raw {
+                ret.raw == TY_NEVER.raw || ret.raw == TY_UNIT.raw
+            } else {
+                type_eq_strict(ctx.env.pool, ret, server_msg_ty)
+            }
+            p0_ok && ret_ok
+        },
+        _ => false,
+    }
+    if !od_ok && od_ty.raw != TY_ERROR.raw && od_ty.raw != TY_NEVER.raw {
+        let sms: str = format_type(ctx.env.pool, ctx.env.interner, server_msg_ty)
+        let ods: str = format_type(ctx.env.pool, ctx.env.interner, od_ty)
+        ctx.diag("InvalidAppDecl", od_sp, "App '${aname}' on_defect must have type 'fn(DefectInfo) -> ${sms}' (uses {} fails {}), got '${ods}'")
+    }
+
+    // 4. Check optional paired `needs:` and `load:`.
+    let needs_fn_idx: u32 = taut_syntax.NO_ID
+    let load_fn_idx: u32 = taut_syntax.NO_ID
+    let need_ty: TypeId = TypeId { raw: NO_TYPE }
+    if a.needs_expr != taut_syntax.NO_ID {
+        let n_sp: taut_syntax.NodeSpan = ctx.ast.exprs[a.needs_expr.to_u64()].span
+        needs_fn_idx = resolve_fn_idx_from_expr(ctx, a.needs_expr)
+        let nty: TypeId = check_expr(mut ctx, a.needs_expr, TypeId { raw: NO_TYPE })
+        let n_ok: bool = match ctx.env.pool.kind(nty) {
+            TypeKind.Fn { params, ret, fails, uses, .. } => {
+                if uses.len > 0u32 || fails.len > 0u32 {
+                    ctx.diag("InvalidAppDecl", n_sp, "App '${aname}' needs must be pure (uses {}) and infallible (fails {})")
+                }
+                let arr_ok: bool = match ctx.env.pool.kind(ret) {
+                    TypeKind.Array { elem } => { need_ty = elem; true },
+                    _ => false,
+                }
+                params.len == 1u32
+                    && type_eq_strict(ctx.env.pool, ctx.env.pool.id_at(params, 0u32), state_ty)
+                    && arr_ok
+            },
+            _ => false,
+        }
+        if !n_ok && nty.raw != TY_ERROR.raw && nty.raw != TY_NEVER.raw {
+            let ss: str = format_type(ctx.env.pool, ctx.env.interner, state_ty)
+            let ns: str = format_type(ctx.env.pool, ctx.env.interner, nty)
+            ctx.diag("InvalidAppDecl", n_sp, "App '${aname}' needs must have type 'fn(${ss}) -> Array(Need)' (uses {} fails {}), got '${ns}'")
+        }
+    }
+    if a.load_expr != taut_syntax.NO_ID {
+        let l_sp: taut_syntax.NodeSpan = ctx.ast.exprs[a.load_expr.to_u64()].span
+        load_fn_idx = resolve_fn_idx_from_expr(ctx, a.load_expr)
+        let lty: TypeId = check_expr(mut ctx, a.load_expr, TypeId { raw: NO_TYPE })
+        let l_ok: bool = match ctx.env.pool.kind(lty) {
+            TypeKind.Fn { params, ret, fails, uses, .. } => {
+                // SPEC v3.4 §D.2: Write ∉ E AND NonIdempotent ∉ E, outward fails {}
+                let ui: u32 = 0u32
+                while ui < uses.len {
+                    let usym: u32 = ctx.env.pool.u32_at(uses, ui)
+                    let ustr: view str = ctx.env.interner.resolve(taut_base.Sym { raw: usym })
+                    if ustr == "Write" || ustr == "NonIdempotent" {
+                        ctx.diag("LoadEffectForbidden", l_sp, "App '${aname}' load role cannot use '${ustr}' (move mutations to 'perform')")
+                    }
+                    ui = ui + 1u32
+                }
+                if fails.len > 0u32 {
+                    ctx.diag("LoadOutwardFailsForbidden", l_sp, "App '${aname}' load role must have outward 'fails {}' (catch errors into ServerMsg)")
+                }
+                let p_ok: bool = params.len == 1u32
+                    && (need_ty.raw == NO_TYPE || type_eq_strict(ctx.env.pool, ctx.env.pool.id_at(params, 0u32), need_ty))
+                p_ok && type_eq_strict(ctx.env.pool, ret, server_msg_ty)
+            },
+            _ => false,
+        }
+        if !l_ok && lty.raw != TY_ERROR.raw && lty.raw != TY_NEVER.raw {
+            let sms: str = format_type(ctx.env.pool, ctx.env.interner, server_msg_ty)
+            let ls: str = format_type(ctx.env.pool, ctx.env.interner, lty)
+            ctx.diag("InvalidAppDecl", l_sp, "App '${aname}' load must have type 'fn(Need) -> ${sms}' (fails {}), got '${ls}'")
+        }
+    }
+
+    // 5. Check optional `perform:` (`fn(Cmd) -> ServerMsg uses E fails {}`) + P0-2b `OpKey` lint!
+    let perform_fn_idx: u32 = taut_syntax.NO_ID
+    if a.perform_expr != taut_syntax.NO_ID {
+        let p_sp: taut_syntax.NodeSpan = ctx.ast.exprs[a.perform_expr.to_u64()].span
+        perform_fn_idx = resolve_fn_idx_from_expr(ctx, a.perform_expr)
+        let pty: TypeId = check_expr(mut ctx, a.perform_expr, TypeId { raw: NO_TYPE })
+        let perf_uses_non_idempotent: bool = false
+        let p_ok: bool = match ctx.env.pool.kind(pty) {
+            TypeKind.Fn { params, ret, fails, uses, .. } => {
+                if fails.len > 0u32 {
+                    ctx.diag("PerformOutwardFailsForbidden", p_sp, "App '${aname}' perform role must have outward 'fails {}' (catch errors into ServerMsg)")
+                }
+                let ui: u32 = 0u32
+                while ui < uses.len {
+                    let usym: u32 = ctx.env.pool.u32_at(uses, ui)
+                    if ctx.env.interner.resolve(taut_base.Sym { raw: usym }) == "NonIdempotent" {
+                        perf_uses_non_idempotent = true
+                    }
+                    ui = ui + 1u32
+                }
+                params.len == 1u32
+                    && type_eq_strict(ctx.env.pool, ctx.env.pool.id_at(params, 0u32), cmd_ty)
+                    && type_eq_strict(ctx.env.pool, ret, server_msg_ty)
+            },
+            _ => false,
+        }
+        if !p_ok && pty.raw != TY_ERROR.raw && pty.raw != TY_NEVER.raw {
+            let cs: str = format_type(ctx.env.pool, ctx.env.interner, cmd_ty)
+            let sms: str = format_type(ctx.env.pool, ctx.env.interner, server_msg_ty)
+            let ps: str = format_type(ctx.env.pool, ctx.env.interner, pty)
+            ctx.diag("InvalidAppDecl", p_sp, "App '${aname}' perform must have type 'fn(${cs}) -> ${sms}' (fails {}), got '${ps}'")
+        }
+        if perf_uses_non_idempotent && cmd_ty.raw != TY_NEVER.raw && cmd_ty.raw != TY_ERROR.raw {
+            check_perform_non_idempotent_op_key(mut ctx, aname, cmd_ty, a.perform_expr, perform_fn_idx, p_sp)
+        }
+    }
+
+    // 6. Check optional `subscriptions:` (`fn(State) -> Array(Sub(ServerMsg)) uses {} fails {}`).
+    let subscriptions_fn_idx: u32 = taut_syntax.NO_ID
+    if a.subscriptions_expr != taut_syntax.NO_ID {
+        let s_sp: taut_syntax.NodeSpan = ctx.ast.exprs[a.subscriptions_expr.to_u64()].span
+        subscriptions_fn_idx = resolve_fn_idx_from_expr(ctx, a.subscriptions_expr)
+        let sty: TypeId = check_expr(mut ctx, a.subscriptions_expr, TypeId { raw: NO_TYPE })
+        let s_ok: bool = match ctx.env.pool.kind(sty) {
+            TypeKind.Fn { params, ret, fails, uses, .. } => {
+                if uses.len > 0u32 || fails.len > 0u32 {
+                    ctx.diag("InvalidAppDecl", s_sp, "App '${aname}' subscriptions must be pure (uses {}) and infallible (fails {})")
+                }
+                let arr_sub_ok: bool = match ctx.env.pool.kind(ret) {
+                    TypeKind.Array { elem } => match ctx.env.pool.kind(elem) {
+                        TypeKind.Struct { def, args } | TypeKind.Adt { def, args, .. } | TypeKind.Opaque { def, args } => {
+                            short_def_name(ctx.env.pool.def_name(def)) == "Sub"
+                                && (args.len == 0u32 || (args.len == 1u32 && type_eq_strict(ctx.env.pool, ctx.env.pool.id_at(args, 0u32), server_msg_ty)))
+                        },
+                        _ => false,
+                    },
+                    _ => false,
+                }
+                params.len == 1u32
+                    && type_eq_strict(ctx.env.pool, ctx.env.pool.id_at(params, 0u32), state_ty)
+                    && arr_sub_ok
+            },
+            _ => false,
+        }
+        if !s_ok && sty.raw != TY_ERROR.raw && sty.raw != TY_NEVER.raw {
+            let ss: str = format_type(ctx.env.pool, ctx.env.interner, state_ty)
+            let sms: str = format_type(ctx.env.pool, ctx.env.interner, server_msg_ty)
+            let sts: str = format_type(ctx.env.pool, ctx.env.interner, sty)
+            ctx.diag("InvalidAppDecl", s_sp, "App '${aname}' subscriptions must have type 'fn(${ss}) -> Array(Sub(${sms}))' (uses {} fails {}), got '${sts}'")
+        }
+    }
+
+    // 7. Check optional `route:` (`RouteCodec(Route)` / pure parse+print codec).
+    if a.route_expr != taut_syntax.NO_ID {
+        let r_sp: taut_syntax.NodeSpan = ctx.ast.exprs[a.route_expr.to_u64()].span
+        let prev_u: Vec<str> = std.mem.replace(mut ctx.current_uses, Vec.new())
+        let prev_f: Vec<str> = std.mem.replace(mut ctx.current_fails, Vec.new())
+        let prev_fd: Vec<DefId> = std.mem.replace(mut ctx.current_fails_defs, Vec.new())
+        let rty: TypeId = check_expr(mut ctx, a.route_expr, TypeId { raw: NO_TYPE })
+        ctx.current_uses = prev_u
+        ctx.current_fails = prev_f
+        ctx.current_fails_defs = prev_fd
+        if rty.raw != TY_ERROR.raw && rty.raw != TY_NEVER.raw {
+            let r_ok: bool = match ctx.env.pool.kind(rty) {
+                TypeKind.Struct { def, .. } => {
+                    let ok_f: bool = true
+                    match ctx.env.struct_by_def.get_view(def.raw) {
+                        Option.Some(si) => {
+                            let st: view StructInfo = ctx.env.structs[si.to_u64()]
+                            let has_parse: bool = false
+                            let has_print: bool = false
+                            let fi: u64 = 0u64
+                            while fi < st.field_names.len() {
+                                if st.field_names[fi] == "parse" {
+                                    has_parse = true
+                                    match ctx.env.pool.kind(st.field_types[fi]) {
+                                        TypeKind.Fn { uses, fails, .. } => {
+                                            if uses.len > 0u32 || fails.len > 0u32 { ok_f = false }
+                                        },
+                                        _ => { ok_f = false },
+                                    }
+                                } else if st.field_names[fi] == "print" {
+                                    has_print = true
+                                    match ctx.env.pool.kind(st.field_types[fi]) {
+                                        TypeKind.Fn { uses, fails, .. } => {
+                                            if uses.len > 0u32 || fails.len > 0u32 { ok_f = false }
+                                        },
+                                        _ => { ok_f = false },
+                                    }
+                                }
+                                fi = fi + 1u64
+                            }
+                            ok_f && has_parse && has_print
+                        },
+                        Option.None => false,
+                    }
+                },
+                TypeKind.Record { fields } => {
+                    let has_parse: bool = false
+                    let has_print: bool = false
+                    let ok_f: bool = true
+                    let fi: u32 = 0u32
+                    while fi < fields.len {
+                        let f = ctx.env.pool.field_at(fields, fi)
+                        let fnm: view str = ctx.env.interner.resolve(f.name)
+                        if fnm == "parse" || fnm == "print" {
+                            if fnm == "parse" { has_parse = true } else { has_print = true }
+                            match ctx.env.pool.kind(f.ty) {
+                                TypeKind.Fn { uses, fails, .. } => {
+                                    if uses.len > 0u32 || fails.len > 0u32 { ok_f = false }
+                                },
+                                _ => { ok_f = false },
+                            }
+                        }
+                        fi = fi + 1u32
+                    }
+                    ok_f && has_parse && has_print
+                },
+                _ => false,
+            }
+            if !r_ok {
+                let rs: str = format_type(ctx.env.pool, ctx.env.interner, rty)
+                ctx.diag("InvalidAppDecl", r_sp, "App '${aname}' route must be a RouteCodec with pure 'parse' and 'print' functions, got '${rs}'")
+            }
+        }
+    }
+
+    let aidx: u32 = ctx.env.apps.len().to_u32()
+    ctx.env.apps.push(AppInfo {
+        mod_idx: ctx.mod_idx,
+        name: aname.clone(),
+        is_pub: a.is_pub,
+        is_export: a.is_export,
+        machine_idx,
+        view_idx,
+        view_is_fn,
+        view_fn_idx,
+        machine_expr: a.machine_expr,
+        view_expr: a.view_expr,
+        needs_expr: a.needs_expr,
+        load_expr: a.load_expr,
+        perform_expr: a.perform_expr,
+        subscriptions_expr: a.subscriptions_expr,
+        on_defect_expr: a.on_defect_expr,
+        route_expr: a.route_expr,
+        needs_fn_idx,
+        load_fn_idx,
+        perform_fn_idx,
+        subscriptions_fn_idx,
+        on_defect_fn_idx,
+        span: a.span,
+    })
+    ctx.env.modules[ctx.mod_idx.to_u64()].app_ids.push(aidx)
+    ctx.env.modules[ctx.mod_idx.to_u64()].name_to_idx.insert(aname, aidx)
 }
 
 // --- `assume` Declaration Validation & TCB Metadata (SPEC §4.4) ---

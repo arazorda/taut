@@ -40,7 +40,7 @@ fn is_machine_init_pair(
     }
 }
 
-/// Emits `export function _mach$<mprefix>$<Name>() { ... }` into the internal module context.
+/// Emits `export function _mach$<mprefix>$<Name>(_flags) { ... }` into the internal module context.
 /// Returns `(helper_sym, init_is_pair)`.
 pub fn emit_machine_internal_init(
     mut ctx: JsEmitCtx,
@@ -61,6 +61,13 @@ pub fn emit_machine_internal_init(
                     taut_syntax.ExprKind.PathExpr { path } => {
                         let (pre, last) = path_parts(ctx.ast, path)
                         match lookup_fn_info(ctx, pre, last) {
+                            .Some(fi) => ctx.type_env.fns[fi.to_u64()].ret_type,
+                            .None => js_no_type(),
+                        }
+                    }
+                    taut_syntax.ExprKind.Var { name } => {
+                        let nm = ctx.ast.idents[name.to_u64()].name
+                        match lookup_fn_info(ctx, "", nm) {
                             .Some(fi) => ctx.type_env.fns[fi.to_u64()].ret_type,
                             .None => js_no_type(),
                         }
@@ -87,17 +94,45 @@ pub fn emit_machine_internal_init(
 
     let upd_js: str = capture_expr_js(mut ctx, minfo.update_expr)
     let upd_p: str = bytes_to_str_lossy(ctx.pending_stmts)
+    ctx.pending_stmts = std.bytes.Bytes.new()
+
+    let srv_js: str = if minfo.is_split && minfo.on_server_expr != taut_syntax.NO_ID {
+        capture_expr_js(mut ctx, minfo.on_server_expr)
+    } else {
+        "null"
+    }
+    let srv_p: str = bytes_to_str_lossy(ctx.pending_stmts)
 
     ctx.pending_stmts = move saved_p
     ctx.in_contract = saved_ic
     ctx.contract_mode = saved_cm
 
-    ctx.emit_str("export function ${sym}() {\n")
+    let uses_flags_arg: bool = minfo.has_flags && minfo.flags_ty.raw != taut_typecheck.TY_UNIT.raw
+    if uses_flags_arg {
+        ctx.emit_str("export function ${sym}(_flags) {\n")
+    } else {
+        ctx.emit_str("export function ${sym}() {\n")
+    }
     if !init_p.is_empty() { ctx.emit_str(init_p) }
     ctx.emit_str("  const _iv = ${init_js};\n")
     if !upd_p.is_empty() { ctx.emit_str(upd_p) }
     ctx.emit_str("  const _uf = ${upd_js};\n")
-    ctx.emit_str("  return [typeof _iv === \"function\" ? _iv() : _iv, _uf];\n")
+    if minfo.is_split {
+        if !srv_p.is_empty() { ctx.emit_str(srv_p) }
+        ctx.emit_str("  const _sf = ${srv_js};\n")
+        if uses_flags_arg {
+            ctx.emit_str("  const _ri = typeof _iv === \"function\" ? _iv(_flags) : _iv;\n")
+        } else {
+            ctx.emit_str("  const _ri = typeof _iv === \"function\" ? _iv() : _iv;\n")
+        }
+        if init_is_pair {
+            ctx.emit_str("  return [_ri[0], _uf, _sf, _ri[1]];\n")
+        } else {
+            ctx.emit_str("  return [_ri, _uf, _sf, []];\n")
+        }
+    } else {
+        ctx.emit_str("  return [typeof _iv === \"function\" ? _iv() : _iv, _uf];\n")
+    }
     ctx.emit_str("}\n")
     (sym, init_is_pair)
 }
@@ -372,8 +407,9 @@ fn emit_snap_expr(
     fg_emit_egress_call(mut fg, env, ty, var_js)
 }
 
-/// Emits public factory `create<Name>()` and `export const <Name> = Object.freeze({ create: create<Name> });`
-/// into the public facade `<Mod>.mjs`. Returns the 0-based line number of `export function create<Name>`.
+/// Emits public factory `create<Name>(rawFlags)` and `export const <Name> = Object.freeze({ create: create<Name> });`
+/// into the public facade `<Mod>.mjs` implementing RFC-0001 §4.2's canonical 6-step transition contract.
+/// Returns the 0-based line number of `export function create<Name>`.
 pub fn emit_machine_facade(
     mut ctx: JsEmitCtx,
     minfo: view taut_typecheck.MachineInfo,
@@ -388,6 +424,20 @@ pub fn emit_machine_facade(
     let msg_in_call = fg_emit_ingress_call(mut fg, ctx.type_env, minfo.msg_ty, "rawMsg", "0", budget_js, "false")
     let msg_fail_gd = fg_ingress_fail_guard(ctx.type_env, fg.pool, minfo.msg_ty, "_d")
 
+    let has_non_unit_flags: bool = minfo.has_flags && minfo.flags_ty.raw != taut_typecheck.TY_UNIT.raw
+    let flags_needs_budget: bool = if has_non_unit_flags { fg_needs_budget(ctx.type_env, minfo.flags_ty, 0u32) } else { false }
+    let flags_budget_js: view str = if flags_needs_budget { "_fb" } else { "null" }
+    let flags_in_call: str = if has_non_unit_flags {
+        fg_emit_ingress_call(mut fg, ctx.type_env, minfo.flags_ty, "rawFlags", "0", flags_budget_js, "false")
+    } else {
+        "undefined"
+    }
+    let flags_fail_gd: str = if has_non_unit_flags {
+        fg_ingress_fail_guard(ctx.type_env, fg.pool, minfo.flags_ty, "_fd")
+    } else {
+        "false"
+    }
+
     let snap_gen: std.Set<str> = std.Set.new()
     let snap_fns: Vec<str> = Vec.new()
     let state_snap_expr = emit_snap_expr(mut fg, ctx.type_env, minfo.state_ty, "_state", mut snap_gen, mut snap_fns)
@@ -396,20 +446,38 @@ pub fn emit_machine_facade(
     let cmd_eg_expr = fg_emit_egress_call(mut fg, ctx.type_env, arr_cmd_ty, "_rawCmds")
 
     let b = std.bytes.Bytes.new()
-    b.push_str("export function create${minfo.name}() {\n")
-    b.push_str("  const _initPair = ${mach_sym}();\n")
-    b.push_str("  const _update = _initPair[1];\n")
+    if has_non_unit_flags {
+        b.push_str("export function create${minfo.name}(rawFlags) {\n")
+        b.push_str("  let _flags;\n")
+        b.push_str("  try {\n")
+        if flags_needs_budget { b.push_str("    const _fb = new _Budget();\n") }
+        b.push_str("    const _fd = ${flags_in_call};\n")
+        b.push_str("    if (${flags_fail_gd}) { const _be = _toBndErr(_fd.root(\"flags\")); const _e = new TypeError(_be.error.message); _e.boundaryError = _be.error; throw _e; }\n")
+        b.push_str("    _flags = _fd;\n")
+        b.push_str("  } catch (_fe) {\n")
+        b.push_str("    if (_fe && _fe.boundaryError) throw _fe;\n")
+        b.push_str("    const _be = _toBndErr(_bfType(\"valid flags\", false)); const _e = new TypeError(_be.error.message); _e.boundaryError = _be.error; throw _e;\n")
+        b.push_str("  }\n")
+        b.push_str("  const _initPair = ${mach_sym}(_flags);\n")
+    } else {
+        b.push_str("export function create${minfo.name}() {\n")
+        b.push_str("  const _initPair = ${mach_sym}();\n")
+    }
+    b.push_str("  const _onUi = _initPair[1];\n")
     b.push_str("  const _wm = new WeakMap();\n")
-    if init_is_pair {
+    if !minfo.is_split && init_is_pair {
         b.push_str("  let _state = _initPair[0][0];\n")
     } else {
         b.push_str("  let _state = _initPair[0];\n")
     }
+    b.push_str("  let _rev = 0;\n")
     b.push_str("  const _serverSnap = ${state_snap_expr};\n")
     b.push_str("  let _curSnap = _serverSnap;\n")
     b.push_str("  const _subs = [];\n")
-    b.push_str("  const _queue = [];\n")
+    b.push_str("  const _msgQueue = [];\n")
+    b.push_str("  const _cmdQueue = [];\n")
     b.push_str("  let _dispatching = false;\n")
+    b.push_str("  let _destroyed = false;\n")
     b.push_str("  function _notify() {\n")
     b.push_str("    const _arr = _subs.slice();\n")
     b.push_str("    for (let _i = 0; _i < _arr.length; _i++) {\n")
@@ -419,28 +487,40 @@ pub fn emit_machine_facade(
     b.push_str("      }\n")
     b.push_str("    }\n")
     b.push_str("  }\n")
-    b.push_str("  function _apply(_msg) {\n")
-    b.push_str("    const _step = _update(_state, _msg);\n")
+    b.push_str("  function _applyUi(_msg) {\n")
+    b.push_str("    const _step = _onUi(_state, _msg);\n")
     b.push_str("    const _nextState = _step[0];\n")
     b.push_str("    const _rawCmds = _step[1];\n")
-    b.push_str("    const _changed = _nextState !== _state && !_tautEq(_nextState, _state);\n")
+    b.push_str("    const _changed = _nextState !== _state;\n")
     b.push_str("    if (_changed) {\n")
     b.push_str("      _state = _nextState;\n")
+    b.push_str("      _rev += 1;\n")
     b.push_str("      _curSnap = ${state_snap_expr};\n")
     b.push_str("    }\n")
     b.push_str("    const _cmds = ${cmd_eg_expr};\n")
+    b.push_str("    for (let _ci = 0; _ci < _cmds.length; _ci++) _cmdQueue.push(_cmds[_ci]);\n")
     b.push_str("    if (_changed) _notify();\n")
-    b.push_str("    return _cmds;\n")
     b.push_str("  }\n")
     b.push_str("  function getSnapshot() { return _curSnap; }\n")
     b.push_str("  function getServerSnapshot() { return _serverSnap; }\n")
     b.push_str("  function subscribe(listener) {\n")
     b.push_str("    if (typeof listener !== \"function\") throw new TypeError(\"subscribe listener must be a function\");\n")
+    b.push_str("    if (_destroyed) return function unsubscribe() {};\n")
     b.push_str("    const _entry = { fn: listener, active: true };\n")
     b.push_str("    _subs.push(_entry);\n")
     b.push_str("    return function unsubscribe() { if (_entry.active) { _entry.active = false; const _idx = _subs.indexOf(_entry); if (_idx !== -1) _subs.splice(_idx, 1); } };\n")
     b.push_str("  }\n")
+    b.push_str("  function destroy() {\n")
+    b.push_str("    _destroyed = true;\n")
+    b.push_str("    for (let _i = 0; _i < _subs.length; _i++) _subs[_i].active = false;\n")
+    b.push_str("    _subs.length = 0;\n")
+    b.push_str("    _msgQueue.length = 0;\n")
+    b.push_str("    _cmdQueue.length = 0;\n")
+    b.push_str("  }\n")
     b.push_str("  function dispatch(rawMsg) {\n")
+    b.push_str("    if (_destroyed) {\n")
+    b.push_str("      return Object.freeze(new _Ok(Object.freeze({ state: _curSnap, commands: Object.freeze([]) })));\n")
+    b.push_str("    }\n")
     b.push_str("    let _msg;\n")
     b.push_str("    try {\n")
     if needs_budget {
@@ -453,33 +533,362 @@ pub fn emit_machine_facade(
     b.push_str("      return _toBndErr(_bfType(\"valid input\", false));\n")
     b.push_str("    }\n")
     b.push_str("    if (_dispatching) {\n")
-    b.push_str("      _queue.push(_msg);\n")
+    b.push_str("      _msgQueue.push(_msg);\n")
     b.push_str("      return Object.freeze(new _Ok(Object.freeze({ state: _curSnap, commands: Object.freeze([]) })));\n")
     b.push_str("    }\n")
     b.push_str("    _dispatching = true;\n")
     b.push_str("    let _allCmds;\n")
     b.push_str("    try {\n")
-    b.push_str("      const _firstCmds = _apply(_msg);\n")
-    b.push_str("      if (_queue.length === 0) {\n")
-    b.push_str("        _allCmds = _firstCmds;\n")
-    b.push_str("      } else {\n")
-    b.push_str("        const _merged = [];\n")
-    b.push_str("        for (let _i = 0; _i < _firstCmds.length; _i++) _merged.push(_firstCmds[_i]);\n")
-    b.push_str("        while (_queue.length > 0) {\n")
-    b.push_str("          const _nc = _apply(_queue.shift());\n")
-    b.push_str("          for (let _j = 0; _j < _nc.length; _j++) _merged.push(_nc[_j]);\n")
-    b.push_str("        }\n")
-    b.push_str("        _allCmds = Object.freeze(_merged);\n")
+    b.push_str("      _cmdQueue.length = 0;\n")
+    b.push_str("      _applyUi(_msg);\n")
+    b.push_str("      while (_msgQueue.length > 0 && !_destroyed) {\n")
+    b.push_str("        _applyUi(_msgQueue.shift());\n")
     b.push_str("      }\n")
+    b.push_str("      _allCmds = Object.freeze(_cmdQueue.slice());\n")
+    b.push_str("      _cmdQueue.length = 0;\n")
     b.push_str("    } finally {\n")
     b.push_str("      _dispatching = false;\n")
-    b.push_str("      _queue.length = 0;\n")
+    b.push_str("      _msgQueue.length = 0;\n")
+    b.push_str("      _cmdQueue.length = 0;\n")
     b.push_str("    }\n")
     b.push_str("    return Object.freeze(new _Ok(Object.freeze({ state: _curSnap, commands: _allCmds })));\n")
     b.push_str("  }\n")
-    b.push_str("  return Object.freeze({ getSnapshot, getServerSnapshot, dispatch, subscribe });\n")
+    b.push_str("  return Object.freeze({ getSnapshot, getServerSnapshot, dispatch, subscribe, destroy });\n")
     b.push_str("}\n")
     b.push_str("export const ${minfo.name} = Object.freeze({ create: create${minfo.name} });\n\n")
+
+    if fg.uses_ui_runtime { ctx.uses_ui_runtime = true }
+    let ii: u64 = 0u64
+    while ii < fg.ingress_fns.len() {
+        ctx.emit_str(fg.ingress_fns[ii])
+        ii = ii + 1u64
+    }
+    let ei: u64 = 0u64
+    while ei < fg.egress_fns.len() {
+        ctx.emit_str(fg.egress_fns[ei])
+        ei = ei + 1u64
+    }
+    let si: u64 = 0u64
+    while si < snap_fns.len() {
+        ctx.emit_str(snap_fns[si])
+        si = si + 1u64
+    }
+    let export_line: u32 = count_newlines_u32(ctx.out.view_of())
+    ctx.out.push_bytes(b.view_of())
+    export_line
+}
+
+fn app_fn_uses_need_ctx(env: taut_typecheck.TypeEnv, fn_idx: u32, expr_ty: taut_typecheck.TypeId) -> bool {
+    if fn_idx != taut_syntax.NO_ID && fn_idx.to_u64() < env.fns.len() {
+        let f = env.fns[fn_idx.to_u64()]
+        let i: u64 = 0u64
+        while i < f.uses_names.len() {
+            let u: view str = f.uses_names[i]
+            if u != "Write" && u != "NonIdempotent" && u != "Div" && u != "Host" {
+                return true
+            }
+            i = i + 1u64
+        }
+        return false
+    }
+    if expr_ty.raw != taut_typecheck.NO_TYPE {
+        match env.pool.kind(expr_ty) {
+            taut_typecheck.TypeKind.Fn { uses, .. } => {
+                let ui: u32 = 0u32
+                while ui < uses.len {
+                    let usym: u32 = env.pool.u32_at(uses, ui)
+                    let u: view str = env.interner.resolve(taut_base.Sym { raw: usym })
+                    if u != "Write" && u != "NonIdempotent" && u != "Div" && u != "Host" {
+                        return true
+                    }
+                    ui = ui + 1u32
+                }
+            },
+            _ => {},
+        }
+    }
+    false
+}
+
+/// Emits `export function _app$<mp>$<Name>(_flags)` into `_internal/<Mod>.mjs` returning
+/// the wired internal machine, view, and role functions for `app` declarations (SPEC v3.4 §D.4).
+pub fn emit_app_internal_init(
+    mut ctx: JsEmitCtx,
+    ainfo: view taut_typecheck.AppInfo,
+    mprefix: view str,
+) -> (str, bool) {
+    let sym: str = "_app$$${mprefix}$$${ainfo.name}"
+    if ainfo.machine_idx == taut_syntax.NO_ID || ainfo.machine_idx.to_u64() >= ctx.type_env.machines.len() {
+        ctx.emit_str("export function ${sym}() { return null; }\n")
+        return (sym, false)
+    }
+    let minfo = ctx.type_env.machines[ainfo.machine_idx.to_u64()].clone()
+    let mach_mod_name = mod_name_of_idx(ctx.type_env, minfo.mod_idx)
+    let mach_mp = mangle_mod_prefix(mach_mod_name)
+    let mach_call: str = if minfo.mod_idx == ctx.mod_idx {
+        "_mach$$${mach_mp}$$${minfo.name}(_flags)"
+    } else {
+        "_M$$${mach_mp}._mach$$${mach_mp}$$${minfo.name}(_flags)"
+    }
+    let init_is_pair: bool = is_machine_init_pair(ctx.type_env, ctx.expr_ty(minfo.init_expr), minfo.state_ty)
+
+    let saved_p = clone_bytes(ctx.pending_stmts)
+    let saved_ic = ctx.in_contract
+    let saved_cm = ctx.contract_mode
+    ctx.pending_stmts = std.bytes.Bytes.new()
+    ctx.in_contract = false
+    ctx.contract_mode = false
+
+    let view_js: str = if !ainfo.view_is_fn && ainfo.view_idx != taut_syntax.NO_ID && ainfo.view_idx.to_u64() < ctx.type_env.views.len() {
+        let vinfo = ctx.type_env.views[ainfo.view_idx.to_u64()]
+        let vmp = mangle_mod_prefix(mod_name_of_idx(ctx.type_env, vinfo.mod_idx))
+        if vinfo.mod_idx == ctx.mod_idx { "_view$$${vmp}$$${vinfo.name}" } else { "_M$$${vmp}._view$$${vmp}$$${vinfo.name}" }
+    } else {
+        capture_expr_js(mut ctx, ainfo.view_expr)
+    }
+    let needs_js: str = if ainfo.needs_expr != taut_syntax.NO_ID { capture_expr_js(mut ctx, ainfo.needs_expr) } else { "null" }
+    let load_js: str = if ainfo.load_expr != taut_syntax.NO_ID { capture_expr_js(mut ctx, ainfo.load_expr) } else { "null" }
+    let perform_js: str = if ainfo.perform_expr != taut_syntax.NO_ID { capture_expr_js(mut ctx, ainfo.perform_expr) } else { "null" }
+    let subs_js: str = if ainfo.subscriptions_expr != taut_syntax.NO_ID { capture_expr_js(mut ctx, ainfo.subscriptions_expr) } else { "null" }
+    let on_defect_js: str = if ainfo.on_defect_expr != taut_syntax.NO_ID { capture_expr_js(mut ctx, ainfo.on_defect_expr) } else { "null" }
+    let route_js: str = if ainfo.route_expr != taut_syntax.NO_ID { capture_expr_js(mut ctx, ainfo.route_expr) } else { "null" }
+    let cap_p: str = bytes_to_str_lossy(ctx.pending_stmts)
+
+    ctx.pending_stmts = move saved_p
+    ctx.in_contract = saved_ic
+    ctx.contract_mode = saved_cm
+
+    let load_ctx: bool = if ainfo.load_expr != taut_syntax.NO_ID {
+        app_fn_uses_need_ctx(ctx.type_env, ainfo.load_fn_idx, ctx.expr_ty(ainfo.load_expr))
+    } else {
+        false
+    }
+    let perf_ctx: bool = if ainfo.perform_expr != taut_syntax.NO_ID {
+        app_fn_uses_need_ctx(ctx.type_env, ainfo.perform_fn_idx, ctx.expr_ty(ainfo.perform_expr))
+    } else {
+        false
+    }
+
+    ctx.emit_str("export function ${sym}(_flags) {\n")
+    if !cap_p.is_empty() { ctx.emit_str(cap_p) }
+    ctx.emit_str("  const _mp = ${mach_call};\n")
+    ctx.emit_str("  return {\n")
+    ctx.emit_str("    initState: _mp[0],\n")
+    ctx.emit_str("    initCmds: _mp.length > 3 ? _mp[3] : [],\n")
+    ctx.emit_str("    onUi: _mp[1],\n")
+    ctx.emit_str("    onServer: _mp.length > 2 ? _mp[2] : null,\n")
+    ctx.emit_str("    view: ${view_js},\n")
+    ctx.emit_str("    needs: ${needs_js},\n")
+    ctx.emit_str("    load: ${load_js},\n")
+    ctx.emit_str("    loadHasCtx: ${if load_ctx { "true" } else { "false" }},\n")
+    ctx.emit_str("    perform: ${perform_js},\n")
+    ctx.emit_str("    performHasCtx: ${if perf_ctx { "true" } else { "false" }},\n")
+    ctx.emit_str("    subscriptions: ${subs_js},\n")
+    ctx.emit_str("    onDefect: ${on_defect_js},\n")
+    ctx.emit_str("    route: ${route_js},\n")
+    ctx.emit_str("  };\n")
+    ctx.emit_str("}\n")
+    (sym, init_is_pair)
+}
+
+/// Emits public `create<Name>Controller(flags)`, `mount<Name>(element, flags)`,
+/// `export const <Name> = Object.freeze({ createController, mount })`, and (when `emit_top_aliases`)
+/// top-level `export { createController, mount }` into `<Mod>.mjs` (SPEC v3.4 §D.4).
+pub fn emit_app_facade(
+    mut ctx: JsEmitCtx,
+    ainfo: view taut_typecheck.AppInfo,
+    mprefix: view str,
+    app_sym: view str,
+    init_is_pair: bool,
+    emit_top_aliases: bool,
+) -> u32 {
+    if ainfo.machine_idx == taut_syntax.NO_ID || ainfo.machine_idx.to_u64() >= ctx.type_env.machines.len() {
+        return 0u32
+    }
+    let minfo = ctx.type_env.machines[ainfo.machine_idx.to_u64()].clone()
+    let fg: FacadeGen = FacadeGen.new(ctx.type_env, ctx.mod_name, mprefix, "app$$${ainfo.name}", ctx.mod_idx, ctx.runtime_check_specs)
+    let needs_budget = fg_needs_budget(ctx.type_env, minfo.msg_ty, 0u32)
+    let budget_js: view str = if needs_budget { "_b" } else { "null" }
+    let msg_in_call = fg_emit_ingress_call(mut fg, ctx.type_env, minfo.msg_ty, "rawMsg", "0", budget_js, "false")
+    let msg_fail_gd = fg_ingress_fail_guard(ctx.type_env, fg.pool, minfo.msg_ty, "_d")
+
+    let has_non_unit_flags: bool = minfo.has_flags && minfo.flags_ty.raw != taut_typecheck.TY_UNIT.raw
+    let flags_needs_budget: bool = if has_non_unit_flags { fg_needs_budget(ctx.type_env, minfo.flags_ty, 0u32) } else { false }
+    let flags_budget_js: view str = if flags_needs_budget { "_fb" } else { "null" }
+    let flags_in_call: str = if has_non_unit_flags {
+        fg_emit_ingress_call(mut fg, ctx.type_env, minfo.flags_ty, "rawFlags", "0", flags_budget_js, "false")
+    } else {
+        "undefined"
+    }
+    let flags_fail_gd: str = if has_non_unit_flags {
+        fg_ingress_fail_guard(ctx.type_env, fg.pool, minfo.flags_ty, "_fd")
+    } else {
+        "false"
+    }
+
+    let snap_gen: std.Set<str> = std.Set.new()
+    let snap_fns: Vec<str> = Vec.new()
+    let state_snap_expr = emit_snap_expr(mut fg, ctx.type_env, minfo.state_ty, "_state", mut snap_gen, mut snap_fns)
+
+    let arr_cmd_ty = fg.pool.mk_array(minfo.cmd_ty)
+    let cmd_eg_expr = fg_emit_egress_call(mut fg, ctx.type_env, arr_cmd_ty, "_rawCmds")
+
+    let b = std.bytes.Bytes.new()
+    b.push_str("export function create${ainfo.name}Controller(rawFlags) {\n")
+    if has_non_unit_flags {
+        b.push_str("  let _flags;\n")
+        b.push_str("  try {\n")
+        if flags_needs_budget { b.push_str("    const _fb = new _Budget();\n") }
+        b.push_str("    const _fd = ${flags_in_call};\n")
+        b.push_str("    if (${flags_fail_gd}) { const _be = _toBndErr(_fd.root(\"flags\")); const _e = new TypeError(_be.error.message); _e.boundaryError = _be.error; throw _e; }\n")
+        b.push_str("    _flags = _fd;\n")
+        b.push_str("  } catch (_fe) {\n")
+        b.push_str("    if (_fe && _fe.boundaryError) throw _fe;\n")
+        b.push_str("    const _be = _toBndErr(_bfType(\"valid flags\", false)); const _e = new TypeError(_be.error.message); _e.boundaryError = _be.error; throw _e;\n")
+        b.push_str("  }\n")
+        b.push_str("  const _spec = ${app_sym}(_flags);\n")
+    } else {
+        b.push_str("  const _spec = ${app_sym}();\n")
+    }
+    b.push_str("  const _wm = new WeakMap();\n")
+    b.push_str("  let _state = _spec.initState;\n")
+    b.push_str("  const _initRawCmds = _spec.initCmds || [];\n")
+    b.push_str("  let _rev = 0;\n")
+    b.push_str("  const _serverSnap = ${state_snap_expr};\n")
+    b.push_str("  let _curSnap = _serverSnap;\n")
+    b.push_str("  const _subs = [];\n")
+    b.push_str("  const _msgQueue = [];\n")
+    b.push_str("  const _cmdQueue = [];\n")
+    b.push_str("  let _dispatching = false;\n")
+    b.push_str("  let _started = false;\n")
+    b.push_str("  let _destroyed = false;\n")
+    b.push_str("  const _appCtx = Object.freeze({ caps: Object.freeze(Object.create(null)) });\n")
+    b.push_str("  function _notify() {\n")
+    b.push_str("    const _arr = _subs.slice();\n")
+    b.push_str("    for (let _i = 0; _i < _arr.length; _i++) {\n")
+    b.push_str("      const _e = _arr[_i];\n")
+    b.push_str("      if (_e.active) { try { _e.fn(); } catch (_se) {} }\n")
+    b.push_str("    }\n")
+    b.push_str("  }\n")
+    b.push_str("  function _handleDefect(_err) {\n")
+    b.push_str("    if (_destroyed || typeof _spec.onDefect !== \"function\") return;\n")
+    b.push_str("    try {\n")
+    b.push_str("      const _sm = _spec.onDefect(String(_err && _err.message ? _err.message : _err));\n")
+    b.push_str("      _dispatchServer(_sm);\n")
+    b.push_str("    } catch (_de) {}\n")
+    b.push_str("  }\n")
+    b.push_str("  function _runCmd(_cmd) {\n")
+    b.push_str("    if (_destroyed || typeof _spec.perform !== \"function\") return;\n")
+    b.push_str("    try {\n")
+    b.push_str("      const _res = _spec.performHasCtx ? _spec.perform(_appCtx, _cmd) : _spec.perform(_cmd);\n")
+    b.push_str("      if (_res && typeof _res.then === \"function\") {\n")
+    b.push_str("        _res.then((_sm) => { if (!_destroyed) _dispatchServer(_sm); }, (_err) => _handleDefect(_err));\n")
+    b.push_str("      } else if (_res !== undefined) {\n")
+    b.push_str("        _dispatchServer(_res);\n")
+    b.push_str("      }\n")
+    b.push_str("    } catch (_err) {\n")
+    b.push_str("      _handleDefect(_err);\n")
+    b.push_str("    }\n")
+    b.push_str("  }\n")
+    b.push_str("  function _step(_kind, _msg) {\n")
+    b.push_str("    const _h = _kind === 1 ? _spec.onServer : _spec.onUi;\n")
+    b.push_str("    if (typeof _h !== \"function\") return;\n")
+    b.push_str("    const _res = _h(_state, _msg);\n")
+    b.push_str("    const _nextState = _res[0];\n")
+    b.push_str("    const _rawCmds = _res[1];\n")
+    b.push_str("    const _changed = _nextState !== _state;\n")
+    b.push_str("    if (_changed) {\n")
+    b.push_str("      _state = _nextState;\n")
+    b.push_str("      _rev += 1;\n")
+    b.push_str("      _curSnap = ${state_snap_expr};\n")
+    b.push_str("    }\n")
+    b.push_str("    const _egCmds = ${cmd_eg_expr};\n")
+    b.push_str("    for (let _ci = 0; _ci < _rawCmds.length; _ci++) _cmdQueue.push([_rawCmds[_ci], _egCmds[_ci]]);\n")
+    b.push_str("    if (_changed) _notify();\n")
+    b.push_str("  }\n")
+    b.push_str("  function _enqueue(_kind, _msg) {\n")
+    b.push_str("    if (_destroyed) return Object.freeze(new _Ok(Object.freeze({ state: _curSnap, commands: Object.freeze([]) })));\n")
+    b.push_str("    if (_dispatching) {\n")
+    b.push_str("      _msgQueue.push([_kind, _msg]);\n")
+    b.push_str("      return Object.freeze(new _Ok(Object.freeze({ state: _curSnap, commands: Object.freeze([]) })));\n")
+    b.push_str("    }\n")
+    b.push_str("    _dispatching = true;\n")
+    b.push_str("    let _batch = [];\n")
+    b.push_str("    try {\n")
+    b.push_str("      _cmdQueue.length = 0;\n")
+    b.push_str("      _step(_kind, _msg);\n")
+    b.push_str("      while (_msgQueue.length > 0 && !_destroyed) {\n")
+    b.push_str("        const _nx = _msgQueue.shift();\n")
+    b.push_str("        _step(_nx[0], _nx[1]);\n")
+    b.push_str("      }\n")
+    b.push_str("      _batch = _cmdQueue.slice();\n")
+    b.push_str("      _cmdQueue.length = 0;\n")
+    b.push_str("    } finally {\n")
+    b.push_str("      _dispatching = false;\n")
+    b.push_str("      _msgQueue.length = 0;\n")
+    b.push_str("      _cmdQueue.length = 0;\n")
+    b.push_str("    }\n")
+    b.push_str("    const _egOut = [];\n")
+    b.push_str("    for (let _bi = 0; _bi < _batch.length; _bi++) {\n")
+    b.push_str("      _egOut.push(_batch[_bi][1]);\n")
+    b.push_str("      if (_started) _runCmd(_batch[_bi][0]);\n")
+    b.push_str("    }\n")
+    b.push_str("    return Object.freeze(new _Ok(Object.freeze({ state: _curSnap, commands: Object.freeze(_egOut) })));\n")
+    b.push_str("  }\n")
+    b.push_str("  function _dispatchServer(_serverMsg) {\n")
+    b.push_str("    if (_destroyed || typeof _spec.onServer !== \"function\") return;\n")
+    b.push_str("    _enqueue(1, _serverMsg);\n")
+    b.push_str("  }\n")
+    b.push_str("  function getSnapshot() { return _curSnap; }\n")
+    b.push_str("  function getServerSnapshot() { return _serverSnap; }\n")
+    b.push_str("  function subscribe(listener) {\n")
+    b.push_str("    if (typeof listener !== \"function\") throw new TypeError(\"subscribe listener must be a function\");\n")
+    b.push_str("    if (_destroyed) return function unsubscribe() {};\n")
+    b.push_str("    const _entry = { fn: listener, active: true };\n")
+    b.push_str("    _subs.push(_entry);\n")
+    b.push_str("    return function unsubscribe() { if (_entry.active) { _entry.active = false; const _idx = _subs.indexOf(_entry); if (_idx !== -1) _subs.splice(_idx, 1); } };\n")
+    b.push_str("  }\n")
+    b.push_str("  function dispatch(rawMsg) {\n")
+    b.push_str("    if (_destroyed) return Object.freeze(new _Ok(Object.freeze({ state: _curSnap, commands: Object.freeze([]) })));\n")
+    b.push_str("    let _msg;\n")
+    b.push_str("    try {\n")
+    if needs_budget { b.push_str("      const _b = new _Budget();\n") }
+    b.push_str("      const _d = ${msg_in_call};\n")
+    b.push_str("      if (${msg_fail_gd}) return _toBndErr(_d.root(\"msg\"));\n")
+    b.push_str("      _msg = _d;\n")
+    b.push_str("    } catch {\n")
+    b.push_str("      return _toBndErr(_bfType(\"valid input\", false));\n")
+    b.push_str("    }\n")
+    b.push_str("    return _enqueue(0, _msg);\n")
+    b.push_str("  }\n")
+    b.push_str("  function start() {\n")
+    b.push_str("    if (_started || _destroyed) return;\n")
+    b.push_str("    _started = true;\n")
+    b.push_str("    for (let _ci = 0; _ci < _initRawCmds.length; _ci++) _runCmd(_initRawCmds[_ci]);\n")
+    b.push_str("  }\n")
+    b.push_str("  function render() { return _spec.view(_state); }\n")
+    b.push_str("  function destroy() {\n")
+    b.push_str("    _destroyed = true;\n")
+    b.push_str("    for (let _i = 0; _i < _subs.length; _i++) _subs[_i].active = false;\n")
+    b.push_str("    _subs.length = 0;\n")
+    b.push_str("    _msgQueue.length = 0;\n")
+    b.push_str("    _cmdQueue.length = 0;\n")
+    b.push_str("  }\n")
+    b.push_str("  return Object.freeze({ getSnapshot, getServerSnapshot, dispatch, subscribe, start, destroy, render });\n")
+    b.push_str("}\n")
+    b.push_str("export function mount${ainfo.name}(element, rawFlags) {\n")
+    b.push_str("  const _ctrl = create${ainfo.name}Controller(rawFlags);\n")
+    b.push_str("  _ctrl.start();\n")
+    b.push_str("  const _unsub = _ctrl.subscribe(() => { if (element && typeof element === \"object\") { element.__tautVNode = _ctrl.render(); } });\n")
+    b.push_str("  if (element && typeof element === \"object\") { element.__tautVNode = _ctrl.render(); }\n")
+    b.push_str("  return Object.freeze({ controller: _ctrl, unmount() { _unsub(); _ctrl.destroy(); } });\n")
+    b.push_str("}\n")
+    b.push_str("export const ${ainfo.name} = Object.freeze({ createController: create${ainfo.name}Controller, mount: mount${ainfo.name} });\n")
+    if emit_top_aliases {
+        b.push_str("export const createController = create${ainfo.name}Controller;\n")
+        b.push_str("export const mount = mount${ainfo.name};\n")
+    }
+    b.push_str("\n")
 
     if fg.uses_ui_runtime { ctx.uses_ui_runtime = true }
     let ii: u64 = 0u64

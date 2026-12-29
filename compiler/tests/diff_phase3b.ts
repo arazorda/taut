@@ -1597,15 +1597,16 @@ pub remote fn charge(n: Int) -> Int uses { Async, Write } = n
       check(payMsg !== null, "checkout_ui Ready view must render Pay button with onClick");
       payMsg.onClick({});
       const snap1 = flow.getSnapshot();
-      check(snap1.tag === "Submitting" && snap1.order_id === 1 && snap1.total === 1999, `expected Submitting(1,1999), got ${JSON.stringify(snap1)}`);
+      check(snap1.tag === "Sending" && snap1.value.order_id === 1 && snap1.value.total === 1999 && snap1.value.attempt.seq === 1, `expected Sending(Intent(1,1999,seq=1)), got ${JSON.stringify(snap1)}`);
 
-      // Submitting -> SubmitFailed -> Ambiguous -> Reset -> Ready preserves order_id: 1, total: 1999
-      flow.dispatch({ tag: "SubmitFailed", value: "timeout" });
-      const snap2 = flow.getSnapshot();
-      check(snap2.tag === "Ambiguous" && snap2.order_id === 1 && snap2.total === 1999, `expected Ambiguous(1,1999), got ${JSON.stringify(snap2)}`);
-      flow.dispatch({ tag: "Reset" });
-      const snap3 = flow.getSnapshot();
-      check(snap3.tag === "Ready" && snap3.order_id === 1 && snap3.total === 1999, `expected Ready(1,1999) after Reset, got ${JSON.stringify(snap3)}`);
+      // Structural split-channel isolation: dispatching forged ServerMsg on public dispatch() MUST be rejected!
+      const forgedRes = flow.dispatch({ tag: "Accepted", value: "RCPT-FAKE" });
+      check(forgedRes.ok === false, `public dispatch must reject forged ServerMsg, got ${JSON.stringify(forgedRes)}`);
+      check(flow.getSnapshot().tag === "Sending", `forged ServerMsg must not mutate state, got ${JSON.stringify(flow.getSnapshot())}`);
+
+      // Repeat PayPressed in Sending is a pure no-op (zero duplicate commands)
+      const dupPay = flow.dispatch("PayPressed");
+      check(dupPay.ok === true && dupPay.value.commands.length === 0 && flow.getSnapshot().tag === "Sending", `repeat PayPressed in Sending must be no-op, got ${JSON.stringify(dupPay)}`);
 
       // Bad wire arg to public checkout_view must throw TypeError with boundaryError
       let badViewErr: any = null;

@@ -2567,6 +2567,9 @@ fn check_module_bodies(mut ctx: CheckCtx) {
             taut_syntax.TopDecl.Machine(mc) => {
                 check_machine_decl(mut ctx, mc)
             },
+            taut_syntax.TopDecl.App(_) => {
+                // Checked in pass 2 after all machines, views, and functions in this module are registered.
+            },
             taut_syntax.TopDecl.Layer(ld) => {
                 check_layer_decl(mut ctx, ld)
             },
@@ -2579,6 +2582,17 @@ fn check_module_bodies(mut ctx: CheckCtx) {
             _ => {},
         }
         di = di + 1u64
+    }
+    // Pass 2: Check `app` declarations now that all module machines, views, and functions are checked.
+    let ai_d: u64 = 0u64
+    while ai_d < ctx.ast.decls.len() {
+        match ctx.ast.decls[ai_d] {
+            taut_syntax.TopDecl.App(ap) => {
+                check_app_decl(mut ctx, ap)
+            },
+            _ => {},
+        }
+        ai_d = ai_d + 1u64
     }
     if ctx.env.modules[ctx.mod_idx.to_u64()].layer_ids.len() > 0u64 {
         check_layer_cycles(mut ctx)
@@ -2982,23 +2996,35 @@ fn check_fn_decl(mut ctx: CheckCtx, f: taut_syntax.FnDecl) {
     ctx.cur_fn_idx = fidx.to_u32()
     ctx.cur_fn_has_assume = false
     ctx.current_fn_name = fname.clone()
-    // Phase 3B: `load` cannot use Write/NonIdempotent and must have outward fails {};
-    // `perform` must have outward fails {}.
-    if fname == "load" {
-        let li_u: u64 = 0u64
-        while li_u < finfo.uses_names.len() {
-            let u: view str = finfo.uses_names[li_u]
-            if u == "Write" || u == "NonIdempotent" {
-                ctx.diag("LoadEffectForbidden", f.span, "UI 'load' function cannot use '${u}' (move mutations to 'perform')")
-            }
-            li_u = li_u + 1u64
+    // P0-7c: Role-based checking replaces brittle function-name heuristics (`load`/`perform`) in
+    // any module declaring an `app` (checked in `check_app_decl` on whichever functions are bound
+    // to `load:` / `perform:`). Keep legacy name fallback ONLY for pre-`app` Phase 3B modules.
+    let mod_has_app: bool = false
+    let ah_i: u64 = 0u64
+    while ah_i < ctx.ast.decls.len() {
+        match ctx.ast.decls[ah_i] {
+            taut_syntax.TopDecl.App(_) => { mod_has_app = true; break },
+            _ => {},
         }
-        if finfo.fails_names.len() > 0u64 {
-            ctx.diag("LoadOutwardFailsForbidden", f.span, "UI 'load' function must have outward 'fails {}' (catch errors into ServerMsg)")
-        }
+        ah_i = ah_i + 1u64
     }
-    if fname == "perform" && finfo.fails_names.len() > 0u64 {
-        ctx.diag("PerformOutwardFailsForbidden", f.span, "UI 'perform' function must have outward 'fails {}' (catch errors into ServerMsg)")
+    if !mod_has_app {
+        if fname == "load" {
+            let li_u: u64 = 0u64
+            while li_u < finfo.uses_names.len() {
+                let u: view str = finfo.uses_names[li_u]
+                if u == "Write" || u == "NonIdempotent" {
+                    ctx.diag("LoadEffectForbidden", f.span, "UI 'load' function cannot use '${u}' (move mutations to 'perform')")
+                }
+                li_u = li_u + 1u64
+            }
+            if finfo.fails_names.len() > 0u64 {
+                ctx.diag("LoadOutwardFailsForbidden", f.span, "UI 'load' function must have outward 'fails {}' (catch errors into ServerMsg)")
+            }
+        }
+        if fname == "perform" && finfo.fails_names.len() > 0u64 {
+            ctx.diag("PerformOutwardFailsForbidden", f.span, "UI 'perform' function must have outward 'fails {}' (catch errors into ServerMsg)")
+        }
     }
     if f.modifier == taut_syntax.FnModifier.Remote && f.body == taut_syntax.NO_ID {
         return
@@ -3084,6 +3110,8 @@ fn check_fn_decl(mut ctx: CheckCtx, f: taut_syntax.FnDecl) {
     }
 
     ctx.push_scope()
+    let fn_tx_param_regs: Vec<u32> = Vec.new()
+    let opt_tx_def_fn: Option<DefId> = lookup_any_std_sql_tx_def(ctx.env)
     let p_i: u64 = 0u64
     while p_i < finfo.param_names.len() {
         let pnm: view str = finfo.param_names[p_i]
@@ -3092,6 +3120,21 @@ fn check_fn_decl(mut ctx: CheckCtx, f: taut_syntax.FnDecl) {
             ctx.diag("VariableShadowingForbidden", f.span, "Parameter '${pnm}' shadows top-level declaration '${pnm}'")
         }
         let stamped_pt: TypeId = stamp_implicit_outer_sinks(mut ctx.env.pool, ctx.env.payloads, finfo.param_types[p_i])
+        // 6B-FU2: Stamp a fresh synthetic region onto explicitly-annotated `Std.Sql.Tx(...)` parameters
+        // of named functions so returning/escaping closures or values capturing `tx` are tracked!
+        match opt_tx_def_fn {
+            Option.Some(tx_def_p) => {
+                if ty_contains_opaque_def(ctx.env.pool, ctx.env.payloads, stamped_pt, tx_def_p, false) {
+                    let tx_pr: u32 = ctx.alloc_region()
+                    let _ = ctx.scoped_cap_regions.insert(tx_pr)
+                    ctx.active_tx_regions.push(tx_pr)
+                    fn_tx_param_regs.push(tx_pr)
+                    let tx_prs: RegionSetId = region_set_from_single(mut ctx.env.pool, tx_pr)
+                    stamped_pt = propagate_regions_into_ty(mut ctx.env.pool, stamped_pt, tx_prs)
+                }
+            },
+            Option.None => {},
+        }
         ctx.bind_local(pnm, stamped_pt, f.span)
         p_i = p_i + 1u64
     }
@@ -3150,6 +3193,7 @@ fn check_fn_decl(mut ctx: CheckCtx, f: taut_syntax.FnDecl) {
     check_decreases_and_unspecified(mut ctx, f, finfo.ret_type)
 
     // Check executable body (spec/proof/law bodies run in contract mode).
+    let ret_captured_tx: bool = false
     if f.body != taut_syntax.NO_ID {
         let is_contract_fn: bool = finfo.is_spec || finfo.is_proof || finfo.is_proof_law
         let prev_ic_body: bool = ctx.in_contract
@@ -3157,11 +3201,43 @@ fn check_fn_decl(mut ctx: CheckCtx, f: taut_syntax.FnDecl) {
             ctx.in_contract = true
         }
         let bty: TypeId = check_expr(mut ctx, f.body, finfo.ret_type)
+        if fn_tx_param_regs.len() > 0u64 {
+            let ret_all_r: RegionSetId = ctx.env.pool.union_regions(
+                collect_ty_regions(mut ctx.env.pool, bty),
+                collect_nominal_captured_regions(mut ctx.env.pool, bty),
+            )
+            if ret_all_r.raw != 0u32 {
+                let rslice: [u32] = ctx.env.pool.region_sets[ret_all_r.raw.to_u64()].view_of()
+                let tx_ri: u64 = 0u64
+                while tx_ri < fn_tx_param_regs.len() {
+                    let target_r: u32 = fn_tx_param_regs[tx_ri]
+                    let rsi: u64 = 0u64
+                    while rsi < rslice.len() {
+                        if rslice[rsi] == target_r {
+                            ret_captured_tx = true
+                        }
+                        rsi = rsi + 1u64
+                    }
+                    tx_ri = tx_ri + 1u64
+                }
+            }
+        }
         if ctx.has_ret_ty {
             let _ = ctx.check_assign(finfo.ret_type, bty, ctx.ast.exprs[f.body.to_u64()].span, "return")
         }
         ctx.in_contract = prev_ic_body
     }
+    let tx_pop_i: u64 = 0u64
+    while tx_pop_i < fn_tx_param_regs.len() {
+        if ctx.active_tx_regions.len() > 0u64 {
+            let _ = try { ctx.active_tx_regions.pop()? } catch { _ => 0u32 }
+        }
+        tx_pop_i = tx_pop_i + 1u64
+    }
+    if ret_captured_tx {
+        ctx.env.fns[fidx].ret_captures_tx_param = true
+    }
+    ctx.env.fns[fidx].body_checked = true
     if ctx.cur_fn_has_assume {
         ctx.env.fns[fidx].has_assume = true
     }

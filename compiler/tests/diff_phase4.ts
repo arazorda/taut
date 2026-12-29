@@ -933,11 +933,31 @@ pub export fn count_scaled(xs: Array(ItemBox)) -> Int =
       const machErased = parseErasedList(machInt) ?? [];
       check(!machErased.some((f) => f.includes("CheckoutFlow")), `CheckoutFlow machine must not be erased`);
 
+      const intentVal: TaggedVal = {
+        k: "Struct",
+        def: "Checkout.Machine.Intent",
+        v: [
+          ["order_id", { k: "Domain", def: "Checkout.Machine.OrderId", inner: { k: "Int", v: "101" } }],
+          [
+            "attempt",
+            {
+              k: "Struct",
+              def: "Checkout.Machine.OpKey",
+              v: [
+                ["install_id", { k: "Text", v: "inst-1" }],
+                ["seq", { k: "Domain", def: "Checkout.Machine.OpSeq", inner: { k: "Int", v: "1" } }],
+              ],
+            },
+          ],
+          ["total", { k: "Domain", def: "Checkout.Machine.AmountCents", inner: { k: "Int", v: "1999" } }],
+        ],
+      };
       const testStates: Array<[string, TaggedVal]> = [
-        ["Ready", { k: "Variant", owner: "Checkout.Machine.CheckoutState", tag: "Ready", payload: { k: "Record", v: [["order_id", { k: "Domain", def: "Checkout.Machine.OrderId", inner: { k: "Int", v: "101" } }], ["total", { k: "Domain", def: "Checkout.Machine.AmountCents", inner: { k: "Int", v: "1999" } }]] } }],
-        ["Submitting", { k: "Variant", owner: "Checkout.Machine.CheckoutState", tag: "Submitting", payload: { k: "Record", v: [["order_id", { k: "Domain", def: "Checkout.Machine.OrderId", inner: { k: "Int", v: "101" } }], ["total", { k: "Domain", def: "Checkout.Machine.AmountCents", inner: { k: "Int", v: "1999" } }]] } }],
-        ["Confirmed", { k: "Variant", owner: "Checkout.Machine.CheckoutState", tag: "Confirmed", payload: { k: "Record", v: [["order_id", { k: "Domain", def: "Checkout.Machine.OrderId", inner: { k: "Int", v: "101" } }], ["receipt", { k: "Text", v: "rcpt-1" }]] } }],
-        ["Ambiguous", { k: "Variant", owner: "Checkout.Machine.CheckoutState", tag: "Ambiguous", payload: { k: "Record", v: [["order_id", { k: "Domain", def: "Checkout.Machine.OrderId", inner: { k: "Int", v: "101" } }], ["total", { k: "Domain", def: "Checkout.Machine.AmountCents", inner: { k: "Int", v: "1999" } }], ["reason", { k: "Text", v: "timeout" }]] } }],
+        ["Ready", { k: "Variant", owner: "Checkout.Machine.CheckoutState", tag: "Ready", payload: { k: "Tuple", v: [intentVal] } }],
+        ["Sending", { k: "Variant", owner: "Checkout.Machine.CheckoutState", tag: "Sending", payload: { k: "Tuple", v: [intentVal] } }],
+        ["Uncertain", { k: "Variant", owner: "Checkout.Machine.CheckoutState", tag: "Uncertain", payload: { k: "Record", v: [["intent", intentVal], ["reason", { k: "Text", v: "timeout" }]] } }],
+        ["Paid", { k: "Variant", owner: "Checkout.Machine.CheckoutState", tag: "Paid", payload: { k: "Record", v: [["intent", intentVal], ["receipt", { k: "Text", v: "rcpt-1" }]] } }],
+        ["Declined", { k: "Variant", owner: "Checkout.Machine.CheckoutState", tag: "Declined", payload: { k: "Record", v: [["intent", intentVal], ["reason", { k: "Text", v: "insufficient funds" }]] } }],
       ];
       for (const [stName, stVal] of testStates) {
         const iRes = runInterp(bin, mach.proj, "Checkout.Machine.can_pay", [stVal]);

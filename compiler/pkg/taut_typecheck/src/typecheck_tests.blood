@@ -2942,3 +2942,31 @@ test "commit 139: 1050-field wide Packet, 1050 distinct composites, 5-level acyc
     let n_acyc24 = tc_check_one(a24_src)
     assert tc_has_diag(n_acyc24, "WireIncompatible")
 }
+
+test "gate0: split machine, app role checking, opkey lint, non-app fallback" {
+    // 1. Valid split-channel machine + app in realm client
+    let ok_p: Vec<str> = Vec.new()
+    ok_p.push("src/Demo/Mach.tt")
+    ok_p.push("src/Demo/App.tt")
+    let ok_s: Vec<str> = Vec.new()
+    ok_s.push("module Demo.Mach\nlevel L1\nrealm shared\npub struct OpKey { install_id: Text, seq: Int }\npub struct Flags { initial: Int }\npub type State = | Ready(Int) | Done(Text)\npub type UiMsg = | Go\npub type ServerMsg = | Settled(Text) | Failed(Text)\npub type Cmd = | Charge(OpKey) | Ping(Int)\npub fn init(f: Flags) -> (State, Array(Cmd)) = (Ready(f.initial), [])\npub fn on_ui(s: State, m: UiMsg) -> (State, Array(Cmd)) = (s, [])\npub fn on_server(s: State, m: ServerMsg) -> (State, Array(Cmd)) = (s, [])\npub machine DemoMachine {\n  state: State,\n  flags: Flags,\n  ui_msg: UiMsg,\n  server_msg: ServerMsg,\n  cmd: Cmd,\n  init: init,\n  on_ui: on_ui,\n  on_server: on_server,\n}\npub view demo_view(s: State) -> View(UiMsg) content { Flow, Phrasing, Interactive } = {\n  div() {\n    button(kind: Button, on_click: UiMsg.Go) { \"Go\" }\n  }\n}\n")
+    ok_s.push("module Demo.App\nlevel L1\nrealm client\nimport Demo.Mach\npub fn do_charge(k: Demo.Mach.OpKey) -> Text uses { Async, Write, NonIdempotent } = \"ok\"\npub fn my_needs(s: Demo.Mach.State) -> Array(Int) = []\npub fn my_load(n: Int) -> Demo.Mach.ServerMsg uses { Async } = Demo.Mach.ServerMsg.Settled(\"ok\")\npub fn my_perform(c: Demo.Mach.Cmd) -> Demo.Mach.ServerMsg uses { Async, Write, NonIdempotent } = match c {\n  Charge(k) => Demo.Mach.ServerMsg.Settled(do_charge(k: k).await),\n  Ping(_) => Demo.Mach.ServerMsg.Settled(\"pong\"),\n}\npub fn on_def(d: Text) -> Demo.Mach.ServerMsg = Demo.Mach.ServerMsg.Failed(d)\n-- Arbitrary helper named `load` in an app module is NOT subject to legacy name heuristic!\npub fn load(x: Int) -> Int uses { Write } = x\npub export app DemoApp {\n  machine: Demo.Mach.DemoMachine,\n  view: Demo.Mach.demo_view,\n  needs: my_needs,\n  load: my_load,\n  perform: my_perform,\n  on_defect: on_def,\n}\n")
+    let r_ok = tc_check_multi(ok_p, ok_s)
+    assert r_ok.env.diagnostics.len() == 0u64
+
+    // 2. Legacy single-msg machine forbidden inside `app`
+    let n_single = tc_check_one("module Demo.SingleApp\nlevel L1\nrealm client\npub type S = | A\npub type M = | B\npub type C = | D\npub fn upd(s: S, m: M) -> (S, Array(C)) = (s, [])\npub export machine OldM {\n  state: S,\n  msg: M,\n  cmd: C,\n  init: A,\n  update: upd,\n}\npub view v(s: S) -> View(M) content { Flow } = { div() { \"x\" } }\npub fn od(d: Text) -> M = B\npub export app BadApp {\n  machine: OldM,\n  view: v,\n  on_defect: od,\n}\n")
+    assert tc_has_diag(n_single, "SingleMsgMachineForbiddenInApp")
+
+    // 3. Role-based `load` with Write / NonIdempotent rejected (even when NOT named `load`)
+    let n_load_w = tc_check_one("module Demo.LoadRole\nlevel L1\nrealm client\npub type S = | A\npub type U = | Click\npub type Sm = | Done\npub fn ou(s: S, m: U) -> (S, Array(Never)) = (s, [])\npub fn os(s: S, m: Sm) -> (S, Array(Never)) = (s, [])\npub machine M {\n  state: S,\n  ui_msg: U,\n  server_msg: Sm,\n  cmd: Never,\n  init: A,\n  on_ui: ou,\n  on_server: os,\n}\npub view v(s: S) -> View(U) content { Flow } = { div() { \"x\" } }\npub fn ns(s: S) -> Array(Int) = []\npub fn fetch_data(n: Int) -> Sm uses { Async, Write } = Done\npub fn od(d: Text) -> Sm = Done\npub export app BadLoad {\n  machine: M,\n  view: v,\n  needs: ns,\n  load: fetch_data,\n  on_defect: od,\n}\n")
+    assert tc_has_diag(n_load_w, "LoadEffectForbidden")
+
+    // 4. Perform invoking NonIdempotent without OpKey on Cmd variant fails with MissingOpKeyOnNonIdempotentCmd
+    let n_no_opk = tc_check_one("module Demo.NoOpKey\nlevel L1\nrealm client\npub type S = | A\npub type U = | Click\npub type Sm = | Done\npub type Cmd = | Charge(Int)\npub fn ou(s: S, m: U) -> (S, Array(Cmd)) = (s, [])\npub fn os(s: S, m: Sm) -> (S, Array(Cmd)) = (s, [])\npub machine M {\n  state: S,\n  ui_msg: U,\n  server_msg: Sm,\n  cmd: Cmd,\n  init: A,\n  on_ui: ou,\n  on_server: os,\n}\npub view v(s: S) -> View(U) content { Flow } = { div() { \"x\" } }\npub fn do_charge(n: Int) -> Sm uses { Async, Write, NonIdempotent } = Done\npub fn run_cmd(c: Cmd) -> Sm uses { Async, Write, NonIdempotent } = match c {\n  Charge(n) => do_charge(n: n),\n}\npub fn od(d: Text) -> Sm = Done\npub export app BadPerf {\n  machine: M,\n  view: v,\n  perform: run_cmd,\n  on_defect: od,\n}\n")
+    assert tc_has_diag(n_no_opk, "MissingOpKeyOnNonIdempotentCmd")
+
+    // 5. Non-schema-eligible Flags (Secret) rejected
+    let n_sec_flags = tc_check_one("module Demo.SecFlags\nlevel L1\nrealm shared\npub struct BadFlags { key: Secret(Text) }\npub type S = | A\npub type U = | Go\npub fn init(f: BadFlags) -> S = A\npub fn ou(s: S, m: U) -> (S, Array(Never)) = (s, [])\npub machine M {\n  state: S,\n  flags: BadFlags,\n  ui_msg: U,\n  server_msg: Never,\n  cmd: Never,\n  init: init,\n  on_ui: ou,\n}\n")
+    assert tc_has_diag(n_sec_flags, "SecretInSchema")
+}

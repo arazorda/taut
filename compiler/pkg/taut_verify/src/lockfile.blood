@@ -74,6 +74,23 @@ pub struct LayerContractLock {
     pub body_hash: str,
 }
 
+pub struct AppContractLock {
+    pub name: str,
+    pub is_pub: bool,
+    pub is_export: bool,
+    pub machine_target: str,
+    pub view_target: str,
+    pub needs_target: str,
+    pub load_target: str,
+    pub perform_target: str,
+    pub subscriptions_target: str,
+    pub on_defect_target: str,
+    pub route_target: str,
+    pub flags_schema_hash: str,
+    pub view_witness_hash: str,
+    pub providers_hash: str,
+}
+
 pub struct ModuleContractLock {
     pub module_name: str,
     pub realm: str,
@@ -85,6 +102,7 @@ pub struct ModuleContractLock {
     pub ffi_approvals: Vec<FfiApprovalLock>,
     pub caps: Vec<CapContractLock>,
     pub layers: Vec<LayerContractLock>,
+    pub apps: Vec<AppContractLock>,
     pub functions: Vec<FunctionContractLock>,
 }
 
@@ -849,7 +867,14 @@ priv fn compute_types_and_invariants_hash(tenv: taut_typecheck.TypeEnv, mod_idx:
             let cm_s = format_type_lock(tenv, mc.cmd_ty)
             let init_s = machine_fn_target_hash(ast, mc.init_expr)
             let upd_s = machine_fn_target_hash(ast, mc.update_expr)
-            type_parts.push("machine:${mc.name}:state=${st_s},msg=${mg_s},cmd=${cm_s},init=${init_s},update=${upd_s}")
+            if mc.is_split {
+                let fl_s = if mc.has_flags { format_type_lock(tenv, mc.flags_ty) } else { "Unit" }
+                let sm_s = format_type_lock(tenv, mc.server_msg_ty)
+                let os_s = if mc.on_server_expr != taut_syntax.NO_ID { machine_fn_target_hash(ast, mc.on_server_expr) } else { "" }
+                type_parts.push("machine:${mc.name}:state=${st_s},flags=${fl_s},ui_msg=${mg_s},server_msg=${sm_s},cmd=${cm_s},init=${init_s},on_ui=${upd_s},on_server=${os_s}")
+            } else {
+                type_parts.push("machine:${mc.name}:state=${st_s},msg=${mg_s},cmd=${cm_s},init=${init_s},update=${upd_s}")
+            }
         }
         mci = mci + 1u64
     }
@@ -1815,6 +1840,123 @@ pub fn build_module_lock(
         li1 = li1 + 1u64
     }
 
+    // SPEC v3.4 §D.5: Lock every `pub app` AND every `export app` in this module.
+    let app_locks: Vec<AppContractLock> = Vec.new()
+    let api_l: u64 = 0u64
+    while api_l < tenv.apps.len() {
+        let ap = tenv.apps[api_l]
+        if ap.mod_idx.to_u64() == mod_idx && (ap.is_pub || ap.is_export) {
+            let m_t: str = if ap.machine_expr != taut_syntax.NO_ID { canon_lock_expr(ast, ap.machine_expr) } else { "" }
+            let v_t: str = if ap.view_expr != taut_syntax.NO_ID { canon_lock_expr(ast, ap.view_expr) } else { "" }
+            let n_t: str = if ap.needs_expr != taut_syntax.NO_ID { canon_lock_expr(ast, ap.needs_expr) } else { "" }
+            let l_t: str = if ap.load_expr != taut_syntax.NO_ID { canon_lock_expr(ast, ap.load_expr) } else { "" }
+            let p_t: str = if ap.perform_expr != taut_syntax.NO_ID { canon_lock_expr(ast, ap.perform_expr) } else { "" }
+            let s_t: str = if ap.subscriptions_expr != taut_syntax.NO_ID { canon_lock_expr(ast, ap.subscriptions_expr) } else { "" }
+            let od_t: str = if ap.on_defect_expr != taut_syntax.NO_ID { canon_lock_expr(ast, ap.on_defect_expr) } else { "" }
+            let r_t: str = if ap.route_expr != taut_syntax.NO_ID { canon_lock_expr(ast, ap.route_expr) } else { "" }
+
+            // Flags wire schema fingerprint (recursive structural shape)
+            let flags_desc: str = if ap.machine_idx != taut_syntax.NO_ID && ap.machine_idx.to_u64() < tenv.machines.len() {
+                let mc_a = tenv.machines[ap.machine_idx.to_u64()]
+                if mc_a.has_flags && mc_a.flags_ty.raw != taut_typecheck.TY_UNIT.raw {
+                    let fseen: std.Set<u32> = std.Set.new()
+                    canon_flags_schema_desc(tenv, mc_a.flags_ty, mut fseen, 0u32)
+                } else {
+                    "Unit"
+                }
+            } else {
+                "Unit"
+            }
+            let flags_schema_hash: str = sha256_hex_safe(flags_desc)
+
+            // View witness fingerprint
+            let vb_w = std.bytes.Bytes.new()
+            vb_w.push_str("view:")
+            vb_w.push_str(v_t)
+            if !ap.view_is_fn && ap.view_idx != taut_syntax.NO_ID && ap.view_idx.to_u64() < tenv.views.len() {
+                let vi_a = tenv.views[ap.view_idx.to_u64()]
+                vb_w.push_str("|mask=${vi_a.content_mask}|msg=")
+                vb_w.push_str(format_type_lock(tenv, vi_a.msg_ty))
+                if vi_a.mod_idx.to_u64() == mod_idx && vi_a.body_expr != taut_syntax.NO_ID {
+                    vb_w.push_str("|body=")
+                    vb_w.push_str(canon_lock_expr(ast, vi_a.body_expr))
+                }
+            } else if ap.view_expr != taut_syntax.NO_ID {
+                vb_w.push_str("|fn=")
+                vb_w.push_str(machine_fn_target_hash(ast, ap.view_expr))
+            }
+            let vw_s = try { std.bytes.Bytes.into_str(move vb_w)? } catch { std.Malformed { .. } => "" }
+            let view_witness_hash: str = sha256_hex_safe(vw_s)
+
+            // Transitive provider hashes (`needs`, `load`, `perform`, `subscriptions`, `on_defect`, `route`)
+            let pb = std.bytes.Bytes.new()
+            if ap.needs_expr != taut_syntax.NO_ID {
+                pb.push_str("needs=")
+                pb.push_str(machine_fn_target_hash(ast, ap.needs_expr))
+                pb.push_byte(59u8)
+            }
+            if ap.load_expr != taut_syntax.NO_ID {
+                pb.push_str("load=")
+                pb.push_str(machine_fn_target_hash(ast, ap.load_expr))
+                pb.push_byte(59u8)
+            }
+            if ap.perform_expr != taut_syntax.NO_ID {
+                pb.push_str("perform=")
+                pb.push_str(machine_fn_target_hash(ast, ap.perform_expr))
+                pb.push_byte(59u8)
+            }
+            if ap.subscriptions_expr != taut_syntax.NO_ID {
+                pb.push_str("subscriptions=")
+                pb.push_str(machine_fn_target_hash(ast, ap.subscriptions_expr))
+                pb.push_byte(59u8)
+            }
+            if ap.on_defect_expr != taut_syntax.NO_ID {
+                pb.push_str("on_defect=")
+                pb.push_str(machine_fn_target_hash(ast, ap.on_defect_expr))
+                pb.push_byte(59u8)
+            }
+            if ap.route_expr != taut_syntax.NO_ID {
+                pb.push_str("route=")
+                pb.push_str(machine_fn_target_hash(ast, ap.route_expr))
+                pb.push_byte(59u8)
+            }
+            let prov_s = try { std.bytes.Bytes.into_str(move pb)? } catch { std.Malformed { .. } => "" }
+            let providers_hash: str = sha256_hex_safe(prov_s)
+
+            app_locks.push(AppContractLock {
+                name: ap.name.clone(),
+                is_pub: ap.is_pub,
+                is_export: ap.is_export,
+                machine_target: m_t,
+                view_target: v_t,
+                needs_target: n_t,
+                load_target: l_t,
+                perform_target: p_t,
+                subscriptions_target: s_t,
+                on_defect_target: od_t,
+                route_target: r_t,
+                flags_schema_hash,
+                view_witness_hash,
+                providers_hash,
+            })
+        }
+        api_l = api_l + 1u64
+    }
+    let an_l = app_locks.len()
+    let ai1: u64 = 0u64
+    while ai1 < an_l {
+        let ai2 = ai1 + 1u64
+        while ai2 < an_l {
+            if app_locks[ai2].name < app_locks[ai1].name {
+                let tmp_a = clone_app_lock(app_locks[ai1])
+                app_locks[ai1] = clone_app_lock(app_locks[ai2])
+                app_locks[ai2] = tmp_a
+            }
+            ai2 = ai2 + 1u64
+        }
+        ai1 = ai1 + 1u64
+    }
+
     sort_str_vec(mut assumes)
     sort_str_vec(mut machines)
     ModuleContractLock {
@@ -1828,7 +1970,107 @@ pub fn build_module_lock(
         ffi_approvals,
         caps: cap_locks,
         layers: layer_locks,
+        apps: app_locks,
         functions: fn_locks,
+    }
+}
+
+priv fn canon_flags_schema_desc(
+    tenv: taut_typecheck.TypeEnv,
+    ty: taut_typecheck.TypeId,
+    mut seen: std.Set<u32>,
+    depth: u32,
+) -> str {
+    if depth > 16u32 || ty.raw == taut_typecheck.NO_TYPE { return "" }
+    match tenv.pool.kind(ty) {
+        taut_typecheck.TypeKind.Struct { def, .. } => {
+            if seen.contains(def.raw) { return format_type_lock(tenv, ty) }
+            let _ = seen.insert(def.raw)
+            match tenv.struct_by_def.get_view(def.raw) {
+                Option.Some(si) => {
+                    let s = tenv.structs[si.to_u64()]
+                    let b = std.bytes.Bytes.new()
+                    b.push_str("struct:")
+                    b.push_str(s.name)
+                    b.push_byte(123u8)
+                    let fi: u64 = 0u64
+                    while fi < s.field_names.len() {
+                        if fi > 0u64 { b.push_byte(44u8) }
+                        b.push_str(s.field_names[fi])
+                        b.push_byte(58u8)
+                        b.push_str(canon_flags_schema_desc(tenv, s.field_types[fi], mut seen, depth + 1u32))
+                        fi = fi + 1u64
+                    }
+                    b.push_byte(125u8)
+                    try { std.bytes.Bytes.into_str(move b)? } catch { std.Malformed { .. } => s.name.clone() }
+                },
+                Option.None => format_type_lock(tenv, ty),
+            }
+        },
+        taut_typecheck.TypeKind.Adt { def, .. } => {
+            if seen.contains(def.raw) { return format_type_lock(tenv, ty) }
+            let _ = seen.insert(def.raw)
+            match tenv.adt_by_def.get_view(def.raw) {
+                Option.Some(ai) => {
+                    let a = tenv.adts[ai.to_u64()]
+                    let b = std.bytes.Bytes.new()
+                    b.push_str("adt:")
+                    b.push_str(a.name)
+                    b.push_byte(123u8)
+                    let vi: u64 = 0u64
+                    while vi < a.variants.len() {
+                        if vi > 0u64 { b.push_byte(124u8) }
+                        b.push_str(canon_variant_info(tenv, a.variants[vi]))
+                        vi = vi + 1u64
+                    }
+                    b.push_byte(125u8)
+                    try { std.bytes.Bytes.into_str(move b)? } catch { std.Malformed { .. } => a.name.clone() }
+                },
+                Option.None => format_type_lock(tenv, ty),
+            }
+        },
+        taut_typecheck.TypeKind.Domain { def } => {
+            match tenv.domain_by_def.get_view(def.raw) {
+                Option.Some(di) => {
+                    let d = tenv.domains[di.to_u64()]
+                    "domain:${d.name}=${d.base_str}[${d.min_str}..=${d.max_str}]"
+                },
+                Option.None => format_type_lock(tenv, ty),
+            }
+        },
+        taut_typecheck.TypeKind.Array { elem } => "Array(${canon_flags_schema_desc(tenv, elem, mut seen, depth + 1u32)})",
+        taut_typecheck.TypeKind.Tuple { elems } => {
+            let b = std.bytes.Bytes.new()
+            b.push_byte(40u8)
+            let i: u32 = 0u32
+            while i < elems.len {
+                if i > 0u32 { b.push_byte(44u8) }
+                b.push_str(canon_flags_schema_desc(tenv, tenv.pool.id_at(elems, i), mut seen, depth + 1u32))
+                i = i + 1u32
+            }
+            b.push_byte(41u8)
+            try { std.bytes.Bytes.into_str(move b)? } catch { std.Malformed { .. } => "()" }
+        },
+        _ => format_type_lock(tenv, ty),
+    }
+}
+
+pub fn clone_app_lock(al: AppContractLock) -> AppContractLock {
+    AppContractLock {
+        name: al.name.clone(),
+        is_pub: al.is_pub,
+        is_export: al.is_export,
+        machine_target: al.machine_target.clone(),
+        view_target: al.view_target.clone(),
+        needs_target: al.needs_target.clone(),
+        load_target: al.load_target.clone(),
+        perform_target: al.perform_target.clone(),
+        subscriptions_target: al.subscriptions_target.clone(),
+        on_defect_target: al.on_defect_target.clone(),
+        route_target: al.route_target.clone(),
+        flags_schema_hash: al.flags_schema_hash.clone(),
+        view_witness_hash: al.view_witness_hash.clone(),
+        providers_hash: al.providers_hash.clone(),
     }
 }
 
@@ -1928,6 +2170,9 @@ pub fn clone_mod_lock(ml: ModuleContractLock) -> ModuleContractLock {
     let layers_c: Vec<LayerContractLock> = Vec.with_capacity(ml.layers.len())
     let li_c: u64 = 0u64
     while li_c < ml.layers.len() { layers_c.push(clone_layer_lock(ml.layers[li_c])); li_c = li_c + 1u64 }
+    let apps_c: Vec<AppContractLock> = Vec.with_capacity(ml.apps.len())
+    let ai_c: u64 = 0u64
+    while ai_c < ml.apps.len() { apps_c.push(clone_app_lock(ml.apps[ai_c])); ai_c = ai_c + 1u64 }
     ModuleContractLock {
         module_name: ml.module_name.clone(),
         realm: ml.realm.clone(),
@@ -1939,6 +2184,7 @@ pub fn clone_mod_lock(ml: ModuleContractLock) -> ModuleContractLock {
         ffi_approvals: ffis,
         caps: caps_c,
         layers: layers_c,
+        apps: apps_c,
         functions: fns,
     }
 }
@@ -2066,6 +2312,42 @@ pub fn serialize_lockfile(lf: ContractLockfile) -> str {
             push_ljson_str(mut out, ly.body_hash)
             out.push_byte(125u8)
             lay_i = lay_i + 1u64
+        }
+        out.push_str("],\"apps\":[")
+        let app_i: u64 = 0u64
+        while app_i < m.apps.len() {
+            if app_i > 0u64 { out.push_byte(44u8) }
+            let ap = m.apps[app_i]
+            out.push_str("{\"name\":")
+            push_ljson_str(mut out, ap.name)
+            out.push_str(",\"isPub\":")
+            out.push_str(if ap.is_pub { "true" } else { "false" })
+            out.push_str(",\"isExport\":")
+            out.push_str(if ap.is_export { "true" } else { "false" })
+            out.push_str(",\"machineTarget\":")
+            push_ljson_str(mut out, ap.machine_target)
+            out.push_str(",\"viewTarget\":")
+            push_ljson_str(mut out, ap.view_target)
+            out.push_str(",\"needsTarget\":")
+            push_ljson_str(mut out, ap.needs_target)
+            out.push_str(",\"loadTarget\":")
+            push_ljson_str(mut out, ap.load_target)
+            out.push_str(",\"performTarget\":")
+            push_ljson_str(mut out, ap.perform_target)
+            out.push_str(",\"subscriptionsTarget\":")
+            push_ljson_str(mut out, ap.subscriptions_target)
+            out.push_str(",\"onDefectTarget\":")
+            push_ljson_str(mut out, ap.on_defect_target)
+            out.push_str(",\"routeTarget\":")
+            push_ljson_str(mut out, ap.route_target)
+            out.push_str(",\"flagsSchemaHash\":")
+            push_ljson_str(mut out, ap.flags_schema_hash)
+            out.push_str(",\"viewWitnessHash\":")
+            push_ljson_str(mut out, ap.view_witness_hash)
+            out.push_str(",\"providersHash\":")
+            push_ljson_str(mut out, ap.providers_hash)
+            out.push_byte(125u8)
+            app_i = app_i + 1u64
         }
         out.push_str("],\"functions\":{")
         let fi: u64 = 0u64
@@ -2404,11 +2686,46 @@ priv fn parse_layer_lock_obj(mut p: LJson) -> LayerContractLock {
     ly
 }
 
+priv fn parse_app_lock_obj(mut p: LJson) -> AppContractLock {
+    let ap = AppContractLock {
+        name: "", is_pub: false, is_export: false,
+        machine_target: "", view_target: "", needs_target: "", load_target: "",
+        perform_target: "", subscriptions_target: "", on_defect_target: "", route_target: "",
+        flags_schema_hash: "", view_witness_hash: "", providers_hash: "",
+    }
+    if !p.expect(123u8) { return ap }
+    p.skip_ws()
+    if p.pos < p.s.len() && p.s.byte(p.pos) == 125u8 { p.pos = p.pos + 1u64; return ap }
+    while p.pos < p.s.len() {
+        let key = match p.read_str() { Option.Some(k) => k, Option.None => break }
+        let _ = p.expect(58u8)
+        if key == "name" { ap.name = p.read_str() ?? "" }
+        else if key == "isPub" { ap.is_pub = p.read_bool() }
+        else if key == "isExport" { ap.is_export = p.read_bool() }
+        else if key == "machineTarget" { ap.machine_target = p.read_str() ?? "" }
+        else if key == "viewTarget" { ap.view_target = p.read_str() ?? "" }
+        else if key == "needsTarget" { ap.needs_target = p.read_str() ?? "" }
+        else if key == "loadTarget" { ap.load_target = p.read_str() ?? "" }
+        else if key == "performTarget" { ap.perform_target = p.read_str() ?? "" }
+        else if key == "subscriptionsTarget" { ap.subscriptions_target = p.read_str() ?? "" }
+        else if key == "onDefectTarget" { ap.on_defect_target = p.read_str() ?? "" }
+        else if key == "routeTarget" { ap.route_target = p.read_str() ?? "" }
+        else if key == "flagsSchemaHash" { ap.flags_schema_hash = p.read_str() ?? "" }
+        else if key == "viewWitnessHash" { ap.view_witness_hash = p.read_str() ?? "" }
+        else if key == "providersHash" { ap.providers_hash = p.read_str() ?? "" }
+        else { p.skip_any() }
+        p.skip_ws()
+        if p.pos < p.s.len() && p.s.byte(p.pos) == 44u8 { p.pos = p.pos + 1u64 } else { break }
+    }
+    let _ = p.expect(125u8)
+    ap
+}
+
 priv fn parse_mod_lock_obj(mut p: LJson) -> ModuleContractLock {
     let ml = ModuleContractLock {
         module_name: "", realm: "", level: "L0", types_hash: "", invariants_hash: "",
         assumes: Vec.new(), machines: Vec.new(), ffi_approvals: Vec.new(),
-        caps: Vec.new(), layers: Vec.new(), functions: Vec.new(),
+        caps: Vec.new(), layers: Vec.new(), apps: Vec.new(), functions: Vec.new(),
     }
     if !p.expect(123u8) { return ml }
     p.skip_ws()
@@ -2455,6 +2772,19 @@ priv fn parse_mod_lock_obj(mut p: LJson) -> ModuleContractLock {
                 if !(p.pos < p.s.len() && p.s.byte(p.pos) == 93u8) {
                     while p.pos < p.s.len() {
                         ml.layers.push(parse_layer_lock_obj(mut p))
+                        p.skip_ws()
+                        if p.pos < p.s.len() && p.s.byte(p.pos) == 44u8 { p.pos = p.pos + 1u64 } else { break }
+                    }
+                }
+                let _ = p.expect(93u8)
+            }
+        }
+        else if key == "apps" {
+            if p.expect(91u8) {
+                p.skip_ws()
+                if !(p.pos < p.s.len() && p.s.byte(p.pos) == 93u8) {
+                    while p.pos < p.s.len() {
+                        ml.apps.push(parse_app_lock_obj(mut p))
                         p.skip_ws()
                         if p.pos < p.s.len() && p.s.byte(p.pos) == 44u8 { p.pos = p.pos + 1u64 } else { break }
                     }
