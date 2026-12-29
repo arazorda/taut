@@ -423,7 +423,7 @@ pub fn do_wrap(x: Int) -> Int = {
     // §5. GAP-006: `print_verify_human` explains EVERY non-Proved status!
     // =========================================================================
     {
-      // 5a. Unknown with 0 failed VCs (effectful L3 fn + Text.scalars)
+      // 5a. Unknown with 0 failed VCs (unmodeled Text.lines builtin + effectful L3 fn)
       const unkProj = mkTmp("taut_gap006_unk_");
       writeProjFile(
         unkProj,
@@ -438,8 +438,8 @@ pub cap ClockCap in realm server {
   pub fn tick() -> Int
 }
 
-pub fn with_scalars(s: Text) -> Int = {
-  let _ = Core.Text.scalars(s)
+pub fn with_unmodeled_builtin(s: Text) -> Int = {
+  let _ = Core.Text.lines(s)
   0
 }
 
@@ -448,11 +448,14 @@ pub fn with_effect() -> Int uses { ClockCap } = 42
       );
       const rUnk = runCmd(bin, ["verify", "--ci", unkProj]);
       check(rUnk.status === 1, `§5a Unknown L3 functions must exit 1, got ${rUnk.status}`);
-      check(rUnk.stdout.includes("Unknown with_scalars"), `§5a missing Unknown with_scalars line:\n${rUnk.stdout}`);
+      check(
+        rUnk.stdout.includes("Unknown with_unmodeled_builtin"),
+        `§5a missing Unknown with_unmodeled_builtin line:\n${rUnk.stdout}`,
+      );
       check(rUnk.stdout.includes("Unknown with_effect"), `§5a missing Unknown with_effect line:\n${rUnk.stdout}`);
       // Every Unknown line MUST be immediately followed by an indented reason line!
       const unkLines = rUnk.stdout.split("\n");
-      for (const fn of ["with_scalars", "with_effect"]) {
+      for (const fn of ["with_unmodeled_builtin", "with_effect"]) {
         const idx = unkLines.findIndex((l) => l.includes(`Unknown ${fn} (`));
         const nextLine = idx >= 0 ? (unkLines[idx + 1] ?? "") : "";
         check(
