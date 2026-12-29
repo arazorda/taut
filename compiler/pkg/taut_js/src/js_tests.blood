@@ -1724,3 +1724,96 @@ test "phase 3B.1: emit_ui_runtime_js and emit_rpc_runtime_js exports and size bu
     assert rpc_js.contains("__proto__")
     assert rpc_js.contains("bigint")
 }
+
+test "gate0_6b_fu1_and_p0_7a_schema_internal_codec_and_hardening" {
+    let src = r#"module Gate0Codec
+level L1
+realm shared
+import Core.Text
+
+pub type Option(a) =
+  | None
+  | Some(a)
+
+pub type Status =
+  | Draft
+  | Active
+  | Archived
+
+pub type Action =
+  | Ping
+  | Add(Int)
+  | Pair(Int, Text)
+  | Update { id: Int, tag: Text }
+
+pub struct Job {
+  status: Status,
+  action: Action,
+  note: Option(Text),
+}
+  invariant match self.status {
+    Active => match self.note { Some(s) => !Text.is_empty(s), None => false },
+    Draft | Archived => true,
+  }
+
+pub export fn get_job_schema() -> Schema(Job) = Job.schema
+pub export fn get_status_schema() -> Schema(Status) = Status.schema
+pub export fn get_action_schema() -> Schema(Action) = Action.schema
+pub export fn decode_action_json(raw: Text) -> Action = Json.decode_string(Action.schema, raw)
+pub export fn echo_job(j: Job) -> Job = j
+"#
+    let built = build_js_files(["src/Gate0Codec.tt"], [src], false)
+    assert built.ok
+    assert !built.needs_async_runtime
+    let int_js = bytes_to_str_lossy(built.files[0].internal_js)
+    let pub_js = bytes_to_str_lossy(built.files[0].js)
+
+    // 6B-FU1: Schema decoders emit exact internal runtime constructors (SMIs, _V$$, _A$$, _S$$)
+    assert int_js.contains("if (raw === \"Draft\") return 0;")
+    assert int_js.contains("if (raw === \"Active\") return 1;")
+    assert int_js.contains("return _V$$Gate0Codec$$Action$$Ping;")
+    assert int_js.contains("Object.freeze(new _A$$Gate0Codec$$Action$$Add(_dv))")
+    assert int_js.contains("Object.freeze(new _A$$Gate0Codec$$Action$$Pair(_dv0, _dv1))")
+    assert int_js.contains("Object.freeze(new _A$$Gate0Codec$$Action$$Update(_dv0, _dv1))")
+    assert int_js.contains("return _scOptNone(_V$$Gate0Codec$$Option$$None);")
+    assert int_js.contains("_scOptSome(new _A$$Gate0Codec$$Option$$Some(_dv))")
+    assert int_js.contains("Object.freeze(new _S$$Gate0Codec$$Job(_f0, _f1, _f2))")
+    // 6B-FU1: Schema encoders dispatch on internal `_tag` & `_0` (as well as public `tag`)
+    assert int_js.contains("Object.hasOwn(val, \"_tag\")")
+    assert int_js.contains("val._tag === 0")
+    assert int_js.contains("val._tag === 1")
+
+    // P0-7a: Lexeme-preserving _decodeJson, _JNum rejection in _scDecInt/_scDecInt32,
+    // __proto__/constructor/prototype rejection, depth from _p.length, zero __taut_bigint, zero Object.create(null)
+    assert int_js.contains("_decodeJson(rawJson, budget, path)")
+    assert int_js.contains("_scIsJNum(raw)")
+    assert int_js.contains("Forbidden own 'constructor' property")
+    assert int_js.contains("Forbidden own 'prototype' property")
+    assert int_js.contains("_p.length")
+    assert !int_js.contains("__taut_bigint")
+    assert !pub_js.contains("__taut_bigint")
+    assert !int_js.contains("Object.create(null)")
+    assert !pub_js.contains("Object.create(null)")
+    assert !int_js.contains("new Array(")
+    assert !pub_js.contains("new Array(")
+    // Facade rejects undeclared own constructor/prototype and unknown fields in json_mode ADT
+    assert pub_js.contains("Object.hasOwn(raw, \"constructor\")")
+    assert pub_js.contains("Object.hasOwn(raw, \"prototype\")")
+    assert int_js.contains("Unexpected fields on variant Ping")
+
+    // 0 B pure sync overhead check when <Type>.schema is unused
+    let pure_src = r#"module Gate0Pure
+level L2
+realm shared
+pub export fn mul2(x: Int) -> Int = x * 2
+"#
+    let pure_built = build_js_files(["src/Gate0Pure.tt"], [pure_src], false)
+    assert pure_built.ok
+    assert !pure_built.needs_async_runtime
+    let pure_int = bytes_to_str_lossy(pure_built.files[0].internal_js)
+    let pure_pub = bytes_to_str_lossy(pure_built.files[0].js)
+    assert !pure_int.contains("_scDecInt")
+    assert !pure_int.contains("_scParseJsonBounded")
+    assert !pure_pub.contains("_scDecInt")
+    assert !pure_pub.contains("_taut_async")
+}

@@ -103,6 +103,59 @@ fn sc_inv_chk_sym(
     }
 }
 
+fn sc_mod_is_reachable(env: taut_typecheck.TypeEnv, cur_mod_idx: u32, target_mod_idx: u32) -> bool {
+    if cur_mod_idx == SC_NO_MOD_IDX || target_mod_idx.to_u64() >= env.modules.len() {
+        return false
+    }
+    if cur_mod_idx == target_mod_idx {
+        return true
+    }
+    let target_nm = env.modules[target_mod_idx.to_u64()].name
+    if taut_core.is_core_module(target_nm) && !env.mod_name_to_idx.contains(target_nm.clone()) {
+        return false
+    }
+    let trans = collect_transitive_imports(env, cur_mod_idx.to_u64())
+    let i: u64 = 0u64
+    while i < trans.len() {
+        if trans[i] == target_nm {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+fn sc_mod_sym(env: taut_typecheck.TypeEnv, cur_mod_idx: u32, target_mod_idx: u32, sym: view str) -> str {
+    if target_mod_idx == cur_mod_idx {
+        sym.to_owned()
+    } else {
+        let mn = mod_name_of_idx(env, target_mod_idx)
+        let mp = mangle_mod_prefix(mn)
+        "_M$$${mp}.${sym}"
+    }
+}
+
+fn sc_option_variant_indices(env: taut_typecheck.TypeEnv, pool: taut_typecheck.TypePool, ty: taut_typecheck.TypeId) -> (u64, u64) {
+    match pool.kind(ty) {
+        taut_typecheck.TypeKind.Adt { def, .. } => match fg_find_adt_idx(env, def) {
+            Option.Some(ai) => {
+                let a = env.adts[ai]
+                let none_vi: u64 = 0u64
+                let some_vi: u64 = 1u64
+                let vi: u64 = 0u64
+                while vi < a.variants.len() {
+                    if a.variants[vi].name == "None" { none_vi = vi }
+                    else if a.variants[vi].name == "Some" { some_vi = vi }
+                    vi = vi + 1u64
+                }
+                (none_vi, some_vi)
+            },
+            Option.None => (0u64, 1u64),
+        },
+        _ => (0u64, 1u64),
+    }
+}
+
 fn sc_record_dom_check(mut gen: SchemaCodecGen, di: u32) {
     let k = "D:${di}"
     if !gen.seen_inv_checks.contains(k) {
@@ -191,10 +244,34 @@ function _scOk(v) {
 function _scFail(errs) {
   return Object.freeze({ ok: false, errors: Object.freeze(errs) });
 }
+function _scOptNone(v) {
+  if (v !== null && typeof v === "object" && !Object.hasOwn(v, "tag") && Object.isExtensible(v)) {
+    Object.defineProperty(v, "tag", { value: "None", enumerable: false, writable: false, configurable: false });
+  }
+  return v;
+}
+function _scOptSome(v) {
+  if (v !== null && typeof v === "object" && !Object.hasOwn(v, "tag") && Object.isExtensible(v)) {
+    Object.defineProperty(v, "tag", { value: "Some", enumerable: false, writable: false, configurable: false });
+    Object.defineProperty(v, "value", { value: v._0, enumerable: false, writable: false, configurable: false });
+  }
+  return Object.freeze(v);
+}
 function _scEncFail(kind, message, path) {
   return Object.freeze({ kind, message, path: Object.freeze(Array.isArray(path) ? path.slice() : []) });
 }
+class _ScJNum {
+  constructor(v, raw) { this.v = v; this.raw = raw; }
+}
+Object.freeze(_ScJNum.prototype);
+function _scIsJNum(raw) {
+  return (typeof _JNum === "function" && raw instanceof _JNum) || (raw instanceof _ScJNum);
+}
 function _scDecInt(raw, min, max, label, path, redacted, errs) {
+  if (_scIsJNum(raw)) {
+    _scPushErr(errs, "Taut.Boundary.InvalidNumber", "Expected exact integer lexeme for " + label, path, redacted);
+    return undefined;
+  }
   if (typeof raw !== "number") {
     _scPushErr(errs, "Taut.Boundary.TypeMismatch", "Expected " + label, path, redacted);
     return undefined;
@@ -211,6 +288,10 @@ function _scDecInt(raw, min, max, label, path, redacted, errs) {
   return v;
 }
 function _scDecInt32(raw, min, max, label, path, redacted, errs) {
+  if (_scIsJNum(raw)) {
+    _scPushErr(errs, "Taut.Boundary.InvalidNumber", "Expected exact 32-bit integer lexeme for " + label, path, redacted);
+    return undefined;
+  }
   if (typeof raw !== "number") {
     _scPushErr(errs, "Taut.Boundary.TypeMismatch", "Expected " + label, path, redacted);
     return undefined;
@@ -252,7 +333,7 @@ function _scDecBigInt(raw, min, max, label, budget, path, redacted, errs) {
   return v;
 }
 function _scDecFloat64(raw, path, redacted, errs) {
-  const num = (typeof _JNum === "function" && raw instanceof _JNum) ? raw.v : raw;
+  const num = ((typeof _JNum === "function" && raw instanceof _JNum) || (raw instanceof _ScJNum)) ? raw.v : raw;
   if (typeof num !== "number") {
     _scPushErr(errs, "Taut.Boundary.TypeMismatch", "Expected Float64", path, redacted);
     return undefined;
@@ -413,7 +494,7 @@ function _scEncText(v, path) {
 function _scEncUnit(_v, _path) {
   return null;
 }
-function _scCheckPlainObj(raw, label, depth, budget, path, redacted, errs) {
+function _scCheckPlainObj(raw, label, depth, budget, path, redacted, errs, allowCtor, allowProto) {
   if (depth >= 32) {
     _scPushErr(errs, "Taut.Boundary.DepthLimitExceeded", "Maximum nesting depth (32) exceeded", path, redacted);
     return false;
@@ -435,7 +516,217 @@ function _scCheckPlainObj(raw, label, depth, budget, path, redacted, errs) {
     _scPushErr(errs, "Taut.Boundary.PrototypePollution", "Forbidden own '__proto__' property", path, redacted);
     return false;
   }
+  if (!allowCtor && Object.hasOwn(raw, "constructor")) {
+    _scPushErr(errs, "Taut.Boundary.PrototypePollution", "Forbidden own 'constructor' property", path, redacted);
+    return false;
+  }
+  if (!allowProto && Object.hasOwn(raw, "prototype")) {
+    _scPushErr(errs, "Taut.Boundary.PrototypePollution", "Forbidden own 'prototype' property", path, redacted);
+    return false;
+  }
   return true;
+}
+function _scExactSafeIntLex(lex) {
+  let i = 0, neg = false;
+  if (lex.charCodeAt(0) === 45) { neg = true; i = 1; }
+  const n = lex.length;
+  const i0 = i;
+  while (i < n && lex.charCodeAt(i) >= 48 && lex.charCodeAt(i) <= 57) i++;
+  const intS = lex.slice(i0, i);
+  let fracS = "", exp = 0;
+  if (i < n && lex.charCodeAt(i) === 46) {
+    i++;
+    const f0 = i;
+    while (i < n && lex.charCodeAt(i) >= 48 && lex.charCodeAt(i) <= 57) i++;
+    fracS = lex.slice(f0, i);
+  }
+  if (i < n && (lex.charCodeAt(i) === 101 || lex.charCodeAt(i) === 69)) {
+    i++;
+    let eneg = false;
+    if (i < n && (lex.charCodeAt(i) === 43 || lex.charCodeAt(i) === 45)) { eneg = lex.charCodeAt(i) === 45; i++; }
+    let ev = 0;
+    while (i < n) { ev = Math.min(1000000, ev * 10 + (lex.charCodeAt(i) - 48)); i++; }
+    exp = eneg ? -ev : ev;
+  }
+  const ds = intS + fracS;
+  let eff = exp - fracS.length;
+  let lz = 0;
+  while (lz < ds.length && ds.charCodeAt(lz) === 48) lz++;
+  let tz = ds.length;
+  while (tz > lz && ds.charCodeAt(tz - 1) === 48) { tz--; eff++; }
+  if (lz === tz) return true;
+  if (eff < 0) return false;
+  const sig = ds.slice(lz, tz);
+  if (sig.length + eff > 16) return false;
+  const bv = BigInt(sig + "0".repeat(eff)) * (neg ? -1n : 1n);
+  return bv >= -9007199254740991n && bv <= 9007199254740991n;
+}
+function _scParseJsonBounded(raw, path, redacted, errs) {
+  if (typeof _jsonParseBounded === "function") {
+    try {
+      return { ok: true, value: _jsonParseBounded(raw) };
+    } catch (e) {
+      const kind = (e && typeof e === "object" && typeof e.boundaryKind === "string") ? e.boundaryKind : "Taut.Boundary.InvalidJson";
+      const msg = (e && typeof e === "object" && typeof e.message === "string") ? e.message : "Invalid JSON payload";
+      _scPushErr(errs, kind, msg, path, redacted);
+      return { ok: false, value: undefined };
+    }
+  }
+  if (typeof raw !== "string") {
+    _scPushErr(errs, "Taut.Boundary.TypeMismatch", "Expected JSON string", path, redacted);
+    return { ok: false, value: undefined };
+  }
+  const len = raw.length;
+  if (len > 16777216) {
+    _scPushErr(errs, "Taut.Boundary.StringLimitExceeded", "JSON string exceeds 2^24 UTF-16 code units", path, redacted);
+    return { ok: false, value: undefined };
+  }
+  let utf8 = 0;
+  for (let i = 0; i < len; i++) {
+    const c = raw.charCodeAt(i);
+    if (c < 0x80) utf8 += 1;
+    else if (c < 0x800) utf8 += 2;
+    else if (c >= 0xd800 && c <= 0xdbff) {
+      if (i + 1 >= len) { _scPushErr(errs, "Taut.Boundary.InvalidUtf16", "String contains lone UTF-16 surrogate", path, redacted); return { ok: false, value: undefined }; }
+      const c2 = raw.charCodeAt(++i);
+      if (c2 < 0xdc00 || c2 > 0xdfff) { _scPushErr(errs, "Taut.Boundary.InvalidUtf16", "String contains lone UTF-16 surrogate", path, redacted); return { ok: false, value: undefined }; }
+      utf8 += 4;
+    } else if (c >= 0xdc00 && c <= 0xdfff) {
+      _scPushErr(errs, "Taut.Boundary.InvalidUtf16", "String contains lone UTF-16 surrogate", path, redacted);
+      return { ok: false, value: undefined };
+    } else utf8 += 3;
+    if (utf8 > 33554432) {
+      _scPushErr(errs, "Taut.Boundary.ByteLimitExceeded", "JSON payload exceeds 32 MiB UTF-8 limit", path, redacted);
+      return { ok: false, value: undefined };
+    }
+  }
+  let p = 0, nodes = 0;
+  const failJ = (kind, msg) => { throw { _scJErr: true, kind, msg }; };
+  const ws = () => { while (p < len) { const c = raw.charCodeAt(p); if (c === 32 || c === 9 || c === 10 || c === 13) p++; else break; } };
+  const parseStr = () => {
+    p++;
+    let out = "", seg = p;
+    while (p < len) {
+      const c = raw.charCodeAt(p);
+      if (c === 34) {
+        out += raw.slice(seg, p);
+        p++;
+        if (!out.isWellFormed()) failJ("Taut.Boundary.InvalidUtf16", "String contains lone UTF-16 surrogate");
+        return out;
+      }
+      if (c < 0x20) failJ("Taut.Boundary.InvalidJson", "Unescaped control character in string");
+      if (c === 92) {
+        out += raw.slice(seg, p);
+        p++;
+        if (p >= len) failJ("Taut.Boundary.InvalidJson", "Unterminated escape");
+        const e = raw.charCodeAt(p++);
+        if (e === 34) out += "\"";
+        else if (e === 92) out += "\\";
+        else if (e === 47) out += "/";
+        else if (e === 98) out += "\b";
+        else if (e === 102) out += "\f";
+        else if (e === 110) out += "\n";
+        else if (e === 114) out += "\r";
+        else if (e === 116) out += "\t";
+        else if (e === 117) {
+          if (p + 4 > len) failJ("Taut.Boundary.InvalidJson", "Invalid unicode escape");
+          const h = raw.slice(p, p + 4);
+          if (!/^[0-9a-fA-F]{4}$/.test(h)) failJ("Taut.Boundary.InvalidJson", "Invalid unicode escape");
+          p += 4;
+          out += String.fromCharCode(parseInt(h, 16));
+        } else failJ("Taut.Boundary.InvalidJson", "Invalid escape sequence");
+        seg = p;
+      } else p++;
+    }
+    failJ("Taut.Boundary.InvalidJson", "Unterminated string");
+  };
+  const parseVal = (depth) => {
+    ws();
+    if (++nodes > 250000) failJ("Taut.Boundary.NodeLimitExceeded", "Maximum node count (250000) exceeded");
+    if (p >= len) failJ("Taut.Boundary.InvalidJson", "Unexpected end of JSON");
+    const c = raw.charCodeAt(p);
+    if (c === 34) return parseStr();
+    if (c === 123) {
+      if (depth >= 32) failJ("Taut.Boundary.DepthLimitExceeded", "Maximum nesting depth (32) exceeded");
+      p++; ws();
+      const obj = {};
+      if (p < len && raw.charCodeAt(p) === 125) { p++; return obj; }
+      while (true) {
+        ws();
+        if (p >= len || raw.charCodeAt(p) !== 34) failJ("Taut.Boundary.InvalidJson", "Expected object key string");
+        const k = parseStr();
+        if (k === "__proto__") failJ("Taut.Boundary.PrototypePollution", "Forbidden own '__proto__' property");
+        if (Object.hasOwn(obj, k)) failJ("Taut.Boundary.DuplicateKey", "Duplicate JSON object key '" + k + "'");
+        ws();
+        if (p >= len || raw.charCodeAt(p) !== 58) failJ("Taut.Boundary.InvalidJson", "Expected ':' after object key");
+        p++;
+        const v = parseVal(depth + 1);
+        if (k === "constructor" || k === "prototype") Object.defineProperty(obj, k, { value: v, enumerable: true, writable: true, configurable: true });
+        else obj[k] = v;
+        ws();
+        if (p >= len) failJ("Taut.Boundary.InvalidJson", "Unterminated object");
+        const sep = raw.charCodeAt(p);
+        if (sep === 125) { p++; return obj; }
+        if (sep !== 44) failJ("Taut.Boundary.InvalidJson", "Expected ',' or '}' in object");
+        p++;
+      }
+    }
+    if (c === 91) {
+      if (depth >= 32) failJ("Taut.Boundary.DepthLimitExceeded", "Maximum nesting depth (32) exceeded");
+      p++; ws();
+      const arr = [];
+      if (p < len && raw.charCodeAt(p) === 93) { p++; return arr; }
+      while (true) {
+        if (arr.length >= 1000000) failJ("Taut.Boundary.ArrayLimitExceeded", "Array length exceeds 1000000 limit");
+        arr.push(parseVal(depth + 1));
+        ws();
+        if (p >= len) failJ("Taut.Boundary.InvalidJson", "Unterminated array");
+        const sep = raw.charCodeAt(p);
+        if (sep === 93) { p++; return arr; }
+        if (sep !== 44) failJ("Taut.Boundary.InvalidJson", "Expected ',' or ']' in array");
+        p++;
+      }
+    }
+    if (c === 116 && raw.startsWith("true", p)) { p += 4; return true; }
+    if (c === 102 && raw.startsWith("false", p)) { p += 5; return false; }
+    if (c === 110 && raw.startsWith("null", p)) { p += 4; return null; }
+    if (c === 45 || (c >= 48 && c <= 57)) {
+      const s0 = p;
+      if (raw.charCodeAt(p) === 45) p++;
+      if (p >= len) failJ("Taut.Boundary.InvalidJson", "Invalid JSON number");
+      if (raw.charCodeAt(p) === 48) p++;
+      else if (raw.charCodeAt(p) >= 49 && raw.charCodeAt(p) <= 57) { while (p < len && raw.charCodeAt(p) >= 48 && raw.charCodeAt(p) <= 57) p++; }
+      else failJ("Taut.Boundary.InvalidJson", "Invalid JSON number");
+      if (p < len && raw.charCodeAt(p) === 46) {
+        p++; const f0 = p;
+        while (p < len && raw.charCodeAt(p) >= 48 && raw.charCodeAt(p) <= 57) p++;
+        if (p === f0) failJ("Taut.Boundary.InvalidJson", "Invalid JSON number fraction");
+      }
+      if (p < len && (raw.charCodeAt(p) === 101 || raw.charCodeAt(p) === 69)) {
+        p++;
+        if (p < len && (raw.charCodeAt(p) === 43 || raw.charCodeAt(p) === 45)) p++;
+        const e0 = p;
+        while (p < len && raw.charCodeAt(p) >= 48 && raw.charCodeAt(p) <= 57) p++;
+        if (p === e0) failJ("Taut.Boundary.InvalidJson", "Invalid JSON number exponent");
+      }
+      const lex = raw.slice(s0, p);
+      const num = Number(lex);
+      if (!Number.isFinite(num)) failJ("Taut.Boundary.InvalidNumber", "Non-finite JSON number");
+      return _scExactSafeIntLex(lex) ? num : new _ScJNum(num, lex);
+    }
+    failJ("Taut.Boundary.InvalidJson", "Invalid JSON token");
+  };
+  try {
+    const val = parseVal(0);
+    ws();
+    if (p !== len) failJ("Taut.Boundary.InvalidJson", "Trailing characters after JSON value");
+    return { ok: true, value: val };
+  } catch (e) {
+    const kind = (e && e._scJErr) ? e.kind : "Taut.Boundary.InvalidJson";
+    const msg = (e && e._scJErr) ? e.msg : "Invalid JSON payload";
+    _scPushErr(errs, kind, msg, path, redacted);
+    return { ok: false, value: undefined };
+  }
 }
 "#
 }
@@ -690,6 +981,24 @@ fn sc_ensure_option_dec(
     let is_sec: bool = gen.pool.kind(inner_ty) is taut_typecheck.TypeKind.Secret { .. }
     let sub_red: view str = if is_sec { "true" } else { "redacted" }
     let can_null: bool = taut_typecheck.option_inner_can_be_null(env, inner_ty)
+    let (none_expr, some_expr): (str, str) = match gen.pool.kind(ty) {
+        taut_typecheck.TypeKind.Adt { def, .. } => match fg_find_adt_idx(env, def) {
+            Option.Some(ai) => {
+                let a = env.adts[ai]
+                if !gen.emit_inline_checks && sc_mod_is_reachable(env, gen.mod_idx, a.mod_idx) {
+                    let mn = mod_name_of_idx(env, a.mod_idx)
+                    let mp = mangle_mod_prefix(mn)
+                    let none_s = sc_mod_sym(env, gen.mod_idx, a.mod_idx, "_V$$${mp}$$${a.name}$$None")
+                    let some_c = sc_mod_sym(env, gen.mod_idx, a.mod_idx, "_A$$${mp}$$${a.name}$$Some")
+                    ("_scOptNone(${none_s})", "_scOptSome(new ${some_c}(_dv))")
+                } else {
+                    ("Object.freeze({ _tag: 0, tag: \"None\" })", "Object.freeze({ _tag: 1, _0: _dv, tag: \"Some\", value: _dv })")
+                }
+            },
+            Option.None => ("Object.freeze({ _tag: 0, tag: \"None\" })", "Object.freeze({ _tag: 1, _0: _dv, tag: \"Some\", value: _dv })"),
+        },
+        _ => ("Object.freeze({ _tag: 0, tag: \"None\" })", "Object.freeze({ _tag: 1, _0: _dv, tag: \"Some\", value: _dv })"),
+    }
     let b = std.bytes.Bytes.new()
     if !can_null {
         // SPEC_V3_4_DRAFT.md §E.3: Non-nullable inner uses JSON `null` for `None` and bare `T` for `Some(v)`.
@@ -704,12 +1013,12 @@ fn sc_ensure_option_dec(
         b.push_str("    return undefined;\n")
         b.push_str("  }\n")
         b.push_str("  if (raw === null) {\n")
-        b.push_str("    return Object.freeze({ tag: \"None\" });\n")
+        b.push_str("    return ${none_expr};\n")
         b.push_str("  }\n")
         b.push_str("  const _n0 = errs.length;\n")
         b.push_str("  const _dv = ${dec_inner};\n")
         b.push_str("  if (errs.length > _n0) return undefined;\n")
-        b.push_str("  return Object.freeze({ tag: \"Some\", value: _dv });\n")
+        b.push_str("  return ${some_expr};\n")
         b.push_str("}\n")
         gen.helper_fns.push(try { std.bytes.Bytes.into_str(move b)? } catch { _ => "" })
         return fn_nm
@@ -728,7 +1037,7 @@ fn sc_ensure_option_dec(
     b.push_str("      _scPushErr(errs, \"Taut.Boundary.UnknownField\", \"Unexpected fields on Option.None\", path, redacted);\n")
     b.push_str("      return undefined;\n")
     b.push_str("    }\n")
-    b.push_str("    return Object.freeze({ tag: \"None\" });\n")
+    b.push_str("    return ${none_expr};\n")
     b.push_str("  }\n")
     b.push_str("  if (_tag === \"Some\") {\n")
     b.push_str("    if (!Object.hasOwn(raw, \"value\")) {\n")
@@ -743,7 +1052,7 @@ fn sc_ensure_option_dec(
     b.push_str("    const _n0 = errs.length;\n")
     b.push_str("    const _dv = ${dec_inner};\n")
     b.push_str("    if (errs.length > _n0) return undefined;\n")
-    b.push_str("    return Object.freeze({ tag: \"Some\", value: _dv });\n")
+    b.push_str("    return ${some_expr};\n")
     b.push_str("  }\n")
     b.push_str("  _scPushErr(errs, \"Taut.Boundary.TypeMismatch\", \"Expected Option tag 'None' or 'Some'\", path.concat([\"tag\"]), redacted);\n")
     b.push_str("  return undefined;\n")
@@ -879,9 +1188,24 @@ fn sc_ensure_struct_dec(
     if has_inv {
         sc_record_st_check(mut gen, si)
     }
+    let has_ctor_field: bool = false
+    let has_proto_field: bool = false
+    let cfi: u64 = 0u64
+    while cfi < s.field_names.len() {
+        if s.field_names[cfi] == "constructor" { has_ctor_field = true }
+        if s.field_names[cfi] == "prototype" { has_proto_field = true }
+        cfi = cfi + 1u64
+    }
+    let use_real_ctor: bool = !gen.emit_inline_checks && sc_mod_is_reachable(env, gen.mod_idx, s.mod_idx)
     let b = std.bytes.Bytes.new()
     b.push_str("function ${fn_nm}(raw, depth, budget, path, redacted, errs) {\n")
-    b.push_str("  if (!_scCheckPlainObj(raw, ${fg_json_str(s.name)}, depth, budget, path, redacted, errs)) return undefined;\n")
+    if has_ctor_field || has_proto_field {
+        let ac = if has_ctor_field { "true" } else { "false" }
+        let ap = if has_proto_field { "true" } else { "false" }
+        b.push_str("  if (!_scCheckPlainObj(raw, ${fg_json_str(s.name)}, depth, budget, path, redacted, errs, ${ac}, ${ap})) return undefined;\n")
+    } else {
+        b.push_str("  if (!_scCheckPlainObj(raw, ${fg_json_str(s.name)}, depth, budget, path, redacted, errs)) return undefined;\n")
+    }
     b.push_str("  const _n0 = errs.length;\n")
     let fi: u64 = 0u64
     let any_mangled: bool = false
@@ -901,6 +1225,12 @@ fn sc_ensure_struct_dec(
             b.push_str("    _scPushErr(errs, \"Taut.Boundary.MissingField\", \"Missing required field '\" + ${fg_json_str(fnm)} + \"'\", ${fpath_expr}, redacted);\n")
         }
         b.push_str("  } else {\n")
+        if !fg_is_container_ty(env, gen.pool, fty) {
+            b.push_str("    if (++budget.nodes > ${MAX_BOUNDARY_NODES}) {\n")
+            b.push_str("      _scPushErr(errs, \"Taut.Boundary.NodeLimitExceeded\", \"Maximum node count (250000) exceeded\", ${fpath_expr}, ${sub_red});\n")
+            b.push_str("      return undefined;\n")
+            b.push_str("    }\n")
+        }
         b.push_str("    const _r${fi} = ${fg_prop_access("raw", fnm)};\n")
         b.push_str("    _f${fi} = ${dec_f};\n")
         b.push_str("  }\n")
@@ -925,43 +1255,65 @@ fn sc_ensure_struct_dec(
     b.push_str("    }\n")
     b.push_str("  }\n")
     b.push_str("  if (errs.length > _n0) return undefined;\n")
-    b.push_str("  const _st = Object.freeze({ ")
-    fi = 0u64
-    while fi < s.field_names.len() {
-        if fi > 0u64 { b.push_str(", ") }
-        let fnm = s.field_names[fi]
-        if is_simple_js_prop(fnm) {
-            b.push_str("${fnm}: _f${fi}")
-        } else {
-            b.push_str("${fg_json_str(fnm)}: _f${fi}")
+    if use_real_ctor {
+        let mn = mod_name_of_idx(env, s.mod_idx)
+        let mp = mangle_mod_prefix(mn)
+        let ctor_sym = sc_mod_sym(env, gen.mod_idx, s.mod_idx, "_S$$${mp}$$${s.name}")
+        b.push_str("  const _st = Object.freeze(new ${ctor_sym}(")
+        fi = 0u64
+        while fi < s.field_names.len() {
+            if fi > 0u64 { b.push_str(", ") }
+            b.push_str("_f${fi}")
+            fi = fi + 1u64
         }
-        fi = fi + 1u64
-    }
-    b.push_str(" });\n")
-    if has_inv {
-        let chk_sym = sc_inv_chk_sym(gen, env, "_checkStruct", s.mod_idx, s.name)
-        let lbl = fg_json_str(s.name)
-        if any_mangled {
-            b.push_str("  const _chkSt = { ")
-            fi = 0u64
-            while fi < s.field_names.len() {
-                if fi > 0u64 { b.push_str(", ") }
-                let mf = mangle_js_field(s.field_names[fi])
-                if is_simple_js_prop(mf) {
-                    b.push_str("${mf}: _f${fi}")
-                } else {
-                    b.push_str("${fg_json_str(mf)}: _f${fi}")
-                }
-                fi = fi + 1u64
-            }
-            b.push_str(" };\n")
-            b.push_str("  try { ${chk_sym}(_chkSt); } catch {\n")
-        } else {
+        b.push_str("));\n")
+        if has_inv {
+            let chk_sym = sc_inv_chk_sym(gen, env, "_checkStruct", s.mod_idx, s.name)
+            let lbl = fg_json_str(s.name)
             b.push_str("  try { ${chk_sym}(_st); } catch {\n")
+            b.push_str("    _scPushErr(errs, \"Taut.Boundary.InvariantViolation\", \"Struct invariant violated: \" + ${lbl}, path, redacted);\n")
+            b.push_str("    return undefined;\n")
+            b.push_str("  }\n")
         }
-        b.push_str("    _scPushErr(errs, \"Taut.Boundary.InvariantViolation\", \"Struct invariant violated: \" + ${lbl}, path, redacted);\n")
-        b.push_str("    return undefined;\n")
-        b.push_str("  }\n")
+    } else {
+        b.push_str("  const _st = Object.freeze({ ")
+        fi = 0u64
+        while fi < s.field_names.len() {
+            if fi > 0u64 { b.push_str(", ") }
+            let fnm = s.field_names[fi]
+            if is_simple_js_prop(fnm) {
+                b.push_str("${fnm}: _f${fi}")
+            } else {
+                b.push_str("${fg_json_str(fnm)}: _f${fi}")
+            }
+            fi = fi + 1u64
+        }
+        b.push_str(" });\n")
+        if has_inv {
+            let chk_sym = sc_inv_chk_sym(gen, env, "_checkStruct", s.mod_idx, s.name)
+            let lbl = fg_json_str(s.name)
+            if any_mangled {
+                b.push_str("  const _chkSt = { ")
+                fi = 0u64
+                while fi < s.field_names.len() {
+                    if fi > 0u64 { b.push_str(", ") }
+                    let mf = mangle_js_field(s.field_names[fi])
+                    if is_simple_js_prop(mf) {
+                        b.push_str("${mf}: _f${fi}")
+                    } else {
+                        b.push_str("${fg_json_str(mf)}: _f${fi}")
+                    }
+                    fi = fi + 1u64
+                }
+                b.push_str(" };\n")
+                b.push_str("  try { ${chk_sym}(_chkSt); } catch {\n")
+            } else {
+                b.push_str("  try { ${chk_sym}(_st); } catch {\n")
+            }
+            b.push_str("    _scPushErr(errs, \"Taut.Boundary.InvariantViolation\", \"Struct invariant violated: \" + ${lbl}, path, redacted);\n")
+            b.push_str("    return undefined;\n")
+            b.push_str("  }\n")
+        }
     }
     b.push_str("  return _st;\n}\n")
     gen.helper_fns.push(try { std.bytes.Bytes.into_str(move b)? } catch { _ => "" })
@@ -980,9 +1332,25 @@ fn sc_ensure_record_dec(
     let fn_nm = "_scDec$$${gen.helper_ns}$$Rec$$${id}"
     if gen.emitted_dec.contains(key) { return fn_nm }
     gen.emitted_dec.insert(key)
+    let has_ctor_field: bool = false
+    let has_proto_field: bool = false
+    let cfi: u32 = 0u32
+    while cfi < fields.len {
+        let fnm_c = env.interner.resolve(gen.pool.field_at(fields, cfi).name)
+        if fnm_c == "constructor" { has_ctor_field = true }
+        if fnm_c == "prototype" { has_proto_field = true }
+        cfi = cfi + 1u32
+    }
+    let use_internal_mangle: bool = !gen.emit_inline_checks && gen.mod_idx != SC_NO_MOD_IDX
     let b = std.bytes.Bytes.new()
     b.push_str("function ${fn_nm}(raw, depth, budget, path, redacted, errs) {\n")
-    b.push_str("  if (!_scCheckPlainObj(raw, \"Record\", depth, budget, path, redacted, errs)) return undefined;\n")
+    if has_ctor_field || has_proto_field {
+        let ac = if has_ctor_field { "true" } else { "false" }
+        let ap = if has_proto_field { "true" } else { "false" }
+        b.push_str("  if (!_scCheckPlainObj(raw, \"Record\", depth, budget, path, redacted, errs, ${ac}, ${ap})) return undefined;\n")
+    } else {
+        b.push_str("  if (!_scCheckPlainObj(raw, \"Record\", depth, budget, path, redacted, errs)) return undefined;\n")
+    }
     b.push_str("  const _n0 = errs.length;\n")
     let fi: u32 = 0u32
     while fi < fields.len {
@@ -1000,6 +1368,12 @@ fn sc_ensure_record_dec(
             b.push_str("    _scPushErr(errs, \"Taut.Boundary.MissingField\", \"Missing required field '\" + ${fg_json_str(fnm)} + \"'\", ${fpath_expr}, redacted);\n")
         }
         b.push_str("  } else {\n")
+        if !fg_is_container_ty(env, gen.pool, f.ty) {
+            b.push_str("    if (++budget.nodes > ${MAX_BOUNDARY_NODES}) {\n")
+            b.push_str("      _scPushErr(errs, \"Taut.Boundary.NodeLimitExceeded\", \"Maximum node count (250000) exceeded\", ${fpath_expr}, ${sub_red});\n")
+            b.push_str("      return undefined;\n")
+            b.push_str("    }\n")
+        }
         b.push_str("    const _r${fi} = ${fg_prop_access("raw", fnm)};\n")
         b.push_str("    _f${fi} = ${dec_f};\n")
         b.push_str("  }\n")
@@ -1031,10 +1405,11 @@ fn sc_ensure_record_dec(
         if fi > 0u32 { b.push_str(", ") }
         let f = gen.pool.field_at(fields, fi)
         let fnm = env.interner.resolve(f.name)
-        if is_simple_js_prop(fnm) {
-            b.push_str("${fnm}: _f${fi}")
+        let out_fnm = if use_internal_mangle { mangle_js_field(fnm) } else { fnm.to_owned() }
+        if is_simple_js_prop(out_fnm) {
+            b.push_str("${out_fnm}: _f${fi}")
         } else {
-            b.push_str("${fg_json_str(fnm)}: _f${fi}")
+            b.push_str("${fg_json_str(out_fnm)}: _f${fi}")
         }
         fi = fi + 1u32
     }
@@ -1057,17 +1432,33 @@ fn sc_ensure_adt_dec(
     gen.emitted_dec.insert(key)
     let arg_tys = fg_collect_args(gen.pool, ty)
     let all_nullary: bool = true
+    let any_ctor_field: bool = false
+    let any_proto_field: bool = false
     let vi: u64 = 0u64
     while vi < a.variants.len() {
         if a.variants[vi].is_tuple || a.variants[vi].is_record {
             all_nullary = false
-            break
+        }
+        if a.variants[vi].is_record {
+            let rfi: u64 = 0u64
+            while rfi < a.variants[vi].field_names.len() {
+                if a.variants[vi].field_names[rfi] == "constructor" { any_ctor_field = true }
+                if a.variants[vi].field_names[rfi] == "prototype" { any_proto_field = true }
+                rfi = rfi + 1u64
+            }
         }
         vi = vi + 1u64
     }
+    let use_real_ctors: bool = !gen.emit_inline_checks && sc_mod_is_reachable(env, gen.mod_idx, a.mod_idx)
+    let mn = mod_name_of_idx(env, a.mod_idx)
+    let mp = mangle_mod_prefix(mn)
     let b = std.bytes.Bytes.new()
     b.push_str("function ${fn_nm}(raw, depth, budget, path, redacted, errs) {\n")
     if all_nullary {
+        b.push_str("  if (depth >= ${MAX_BOUNDARY_DEPTH}) {\n")
+        b.push_str("    _scPushErr(errs, \"Taut.Boundary.DepthLimitExceeded\", \"Maximum nesting depth (32) exceeded\", path, redacted);\n")
+        b.push_str("    return undefined;\n")
+        b.push_str("  }\n")
         b.push_str("  if (++budget.nodes > ${MAX_BOUNDARY_NODES}) {\n")
         b.push_str("    _scPushErr(errs, \"Taut.Boundary.NodeLimitExceeded\", \"Maximum node count (250000) exceeded\", path, redacted);\n")
         b.push_str("    return undefined;\n")
@@ -1078,7 +1469,7 @@ fn sc_ensure_adt_dec(
         b.push_str("  }\n")
         vi = 0u64
         while vi < a.variants.len() {
-            b.push_str("  if (raw === ${fg_json_str(a.variants[vi].name)}) return raw;\n")
+            b.push_str("  if (raw === ${fg_json_str(a.variants[vi].name)}) return ${vi};\n")
             vi = vi + 1u64
         }
         b.push_str("  _scPushErr(errs, \"Taut.Boundary.TypeMismatch\", \"Unknown variant for ${a.name}\", path, redacted);\n")
@@ -1086,7 +1477,13 @@ fn sc_ensure_adt_dec(
         gen.helper_fns.push(try { std.bytes.Bytes.into_str(move b)? } catch { _ => "" })
         return fn_nm
     }
-    b.push_str("  if (!_scCheckPlainObj(raw, ${fg_json_str(a.name)}, depth, budget, path, redacted, errs)) return undefined;\n")
+    if any_ctor_field || any_proto_field {
+        let ac = if any_ctor_field { "true" } else { "false" }
+        let ap = if any_proto_field { "true" } else { "false" }
+        b.push_str("  if (!_scCheckPlainObj(raw, ${fg_json_str(a.name)}, depth, budget, path, redacted, errs, ${ac}, ${ap})) return undefined;\n")
+    } else {
+        b.push_str("  if (!_scCheckPlainObj(raw, ${fg_json_str(a.name)}, depth, budget, path, redacted, errs)) return undefined;\n")
+    }
     b.push_str("  if (!Object.hasOwn(raw, \"tag\")) {\n")
     b.push_str("    _scPushErr(errs, \"Taut.Boundary.MissingField\", \"Missing required field 'tag'\", path.concat([\"tag\"]), redacted);\n")
     b.push_str("    return undefined;\n")
@@ -1096,13 +1493,19 @@ fn sc_ensure_adt_dec(
     vi = 0u64
     while vi < a.variants.len() {
         let v = a.variants[vi]
+        let vcls = sc_mod_sym(env, gen.mod_idx, a.mod_idx, "_A$$${mp}$$${a.name}$$${v.name}")
+        let vsing = sc_mod_sym(env, gen.mod_idx, a.mod_idx, "_V$$${mp}$$${a.name}$$${v.name}")
         b.push_str("  if (_tag === ${fg_json_str(v.name)}) {\n")
         if !v.is_tuple && !v.is_record {
             b.push_str("    if (Object.keys(raw).length !== 1) {\n")
             b.push_str("      _scPushErr(errs, \"Taut.Boundary.UnknownField\", \"Unexpected fields on variant ${v.name}\", path, redacted);\n")
             b.push_str("      return undefined;\n")
             b.push_str("    }\n")
-            b.push_str("    return Object.freeze({ tag: ${fg_json_str(v.name)} });\n")
+            if use_real_ctors {
+                b.push_str("    return ${vsing};\n")
+            } else {
+                b.push_str("    return Object.freeze({ _tag: ${vi} });\n")
+            }
         } else if v.is_tuple {
             if v.tuple_types.len() == 1u64 {
                 let vt = fg_subst_ty_rec(mut gen.pool, v.tuple_types[0u64], a.type_params.view_of(), arg_tys.view_of(), 0u32)
@@ -1120,7 +1523,11 @@ fn sc_ensure_adt_dec(
                 b.push_str("    }\n")
                 b.push_str("    const _rv = raw.value;\n")
                 b.push_str("    const _dv = ${cs};\n")
-                b.push_str("    return errs.length > _n0 ? undefined : Object.freeze({ tag: ${fg_json_str(v.name)}, value: _dv });\n")
+                if use_real_ctors {
+                    b.push_str("    return errs.length > _n0 ? undefined : Object.freeze(new ${vcls}(_dv));\n")
+                } else {
+                    b.push_str("    return errs.length > _n0 ? undefined : Object.freeze({ _tag: ${vi}, _0: _dv });\n")
+                }
             } else {
                 b.push_str("    if (!Object.hasOwn(raw, \"values\")) {\n")
                 b.push_str("      _scPushErr(errs, \"Taut.Boundary.MissingField\", \"Missing required field 'values'\", path.concat([\"values\"]), redacted);\n")
@@ -1151,29 +1558,40 @@ fn sc_ensure_adt_dec(
                     b.push_str("    }\n")
                     ti = ti + 1u64
                 }
-                b.push_str("    return errs.length > _n0 ? undefined : Object.freeze({ tag: ${fg_json_str(v.name)}, values: Object.freeze([")
-                ti = 0u64
-                while ti < v.tuple_types.len() {
-                    if ti > 0u64 { b.push_str(", ") }
-                    b.push_str("_dv${ti}")
-                    ti = ti + 1u64
+                if use_real_ctors {
+                    b.push_str("    return errs.length > _n0 ? undefined : Object.freeze(new ${vcls}(")
+                    ti = 0u64
+                    while ti < v.tuple_types.len() {
+                        if ti > 0u64 { b.push_str(", ") }
+                        b.push_str("_dv${ti}")
+                        ti = ti + 1u64
+                    }
+                    b.push_str("));\n")
+                } else {
+                    b.push_str("    return errs.length > _n0 ? undefined : Object.freeze({ _tag: ${vi}")
+                    ti = 0u64
+                    while ti < v.tuple_types.len() {
+                        b.push_str(", _${ti}: _dv${ti}")
+                        ti = ti + 1u64
+                    }
+                    b.push_str(" });\n")
                 }
-                b.push_str("]) });\n")
             }
         } else {
             let fi: u64 = 0u64
             while fi < v.field_names.len() {
                 let fnm = v.field_names[fi]
+                let wk = if fnm == "tag" { "$$tag" } else if fnm == "__proto__" { "$$__proto__" } else { fnm }
                 let fty = fg_subst_ty_rec(mut gen.pool, v.field_types[fi], a.type_params.view_of(), arg_tys.view_of(), 0u32)
                 let is_sec: bool = gen.pool.kind(fty) is taut_typecheck.TypeKind.Secret { .. }
                 let sub_red: view str = if is_sec { "true" } else { "redacted" }
-                let fpath: str = if is_sec { "path.concat([\"<redacted>\"])" } else { "path.concat([${fg_json_str(fnm)}])" }
+                let fpath: str = if is_sec { "path.concat([\"<redacted>\"])" } else { "path.concat([${fg_json_str(wk)}])" }
                 let cs = sc_emit_decode_call(mut gen, env, fty, "_rv${fi}", "depth + 1", "budget", fpath, sub_red, "errs")
                 b.push_str("    let _dv${fi} = undefined;\n")
-                b.push_str("    if (!Object.hasOwn(raw, ${fg_json_str(fnm)})) {\n")
-                b.push_str("      _scPushErr(errs, \"Taut.Boundary.MissingField\", \"Missing required field '\" + ${fg_json_str(fnm)} + \"'\", ${fpath}, ${sub_red});\n")
+                b.push_str("    if (!Object.hasOwn(raw, ${fg_json_str(wk)})) {\n")
+                b.push_str("      _scPushErr(errs, \"Taut.Boundary.MissingField\", \"Missing required field '\" + ${fg_json_str(wk)} + \"'\", ${fpath}, ${sub_red});\n")
                 b.push_str("    } else {\n")
-                b.push_str("      const _rv${fi} = ${fg_prop_access("raw", fnm)};\n")
+                b.push_str("      const _rv${fi} = ${fg_prop_access("raw", wk)};\n")
                 b.push_str("      _dv${fi} = ${cs};\n")
                 b.push_str("    }\n")
                 fi = fi + 1u64
@@ -1184,25 +1602,38 @@ fn sc_ensure_adt_dec(
             b.push_str("      if (_ek !== \"tag\"")
             let kfi: u64 = 0u64
             while kfi < v.field_names.len() {
-                b.push_str(" && _ek !== ${fg_json_str(v.field_names[kfi])}")
+                let fnm_k = v.field_names[kfi]
+                let wk_k = if fnm_k == "tag" { "$$tag" } else if fnm_k == "__proto__" { "$$__proto__" } else { fnm_k }
+                b.push_str(" && _ek !== ${fg_json_str(wk_k)}")
                 kfi = kfi + 1u64
             }
             b.push_str(") {\n")
             b.push_str("        _scPushErr(errs, \"Taut.Boundary.UnknownField\", \"Unknown field '\" + _ek + \"'\", path.concat([_ek]), redacted);\n")
             b.push_str("      }\n")
             b.push_str("    }\n")
-            b.push_str("    return errs.length > _n0 ? undefined : Object.freeze({ tag: ${fg_json_str(v.name)}")
-            fi = 0u64
-            while fi < v.field_names.len() {
-                let fnm = v.field_names[fi]
-                if is_simple_js_prop(fnm) {
-                    b.push_str(", ${fnm}: _dv${fi}")
-                } else {
-                    b.push_str(", ${fg_json_str(fnm)}: _dv${fi}")
+            if use_real_ctors {
+                b.push_str("    return errs.length > _n0 ? undefined : Object.freeze(new ${vcls}(")
+                fi = 0u64
+                while fi < v.field_names.len() {
+                    if fi > 0u64 { b.push_str(", ") }
+                    b.push_str("_dv${fi}")
+                    fi = fi + 1u64
                 }
-                fi = fi + 1u64
+                b.push_str("));\n")
+            } else {
+                b.push_str("    return errs.length > _n0 ? undefined : Object.freeze({ _tag: ${vi}")
+                fi = 0u64
+                while fi < v.field_names.len() {
+                    let mf = mangle_js_field(v.field_names[fi])
+                    if is_simple_js_prop(mf) {
+                        b.push_str(", ${mf}: _dv${fi}")
+                    } else {
+                        b.push_str(", ${fg_json_str(mf)}: _dv${fi}")
+                    }
+                    fi = fi + 1u64
+                }
+                b.push_str(" });\n")
             }
-            b.push_str(" });\n")
         }
         b.push_str("  }\n")
         vi = vi + 1u64
@@ -1423,9 +1854,18 @@ fn sc_emit_ord_cmp_rec(
                     let fi: u64 = 0u64
                     while fi < s.field_names.len() {
                         let fnm = s.field_names[fi]
+                        let mf = mangle_js_field(fnm)
                         let fc = sc_emit_ord_cmp_rec(env, pool, s.field_types[fi], mb_sym, depth + 1u32)
-                        let ap = fg_prop_access("a", fnm)
-                        let bp = fg_prop_access("b", fnm)
+                        let ap: str = if mf != fnm {
+                            "(${mb_sym}.hasOwn(a, ${fg_json_str(mf)}) ? ${fg_prop_access("a", mf)} : ${fg_prop_access("a", fnm)})"
+                        } else {
+                            fg_prop_access("a", fnm)
+                        }
+                        let bp: str = if mf != fnm {
+                            "(${mb_sym}.hasOwn(b, ${fg_json_str(mf)}) ? ${fg_prop_access("b", mf)} : ${fg_prop_access("b", fnm)})"
+                        } else {
+                            fg_prop_access("b", fnm)
+                        }
                         b.push_str(" _c = (${fc})(${ap}, ${bp}); if (_c !== 0) return _c;")
                         fi = fi + 1u64
                     }
@@ -1843,16 +2283,25 @@ fn sc_ensure_option_enc(
     if gen.emitted_enc.contains(key) { return fn_nm }
     gen.emitted_enc.insert(key)
     let can_null: bool = taut_typecheck.option_inner_can_be_null(env, inner_ty)
+    let (none_vi, some_vi) = sc_option_variant_indices(env, gen.pool, ty)
     let b = std.bytes.Bytes.new()
     if !can_null {
         let enc_inner = sc_emit_encode_call(mut gen, env, inner_ty, "_iv", "path")
         b.push_str("function ${fn_nm}(val, path) {\n")
-        b.push_str("  if (val !== null && typeof val === \"object\" && val.tag === \"None\") {\n")
-        b.push_str("    return null;\n")
-        b.push_str("  }\n")
-        b.push_str("  if (val !== null && typeof val === \"object\" && val.tag === \"Some\") {\n")
-        b.push_str("    const _iv = Object.hasOwn(val, \"_0\") ? val._0 : val.value;\n")
-        b.push_str("    return ${enc_inner};\n")
+        b.push_str("  if (val !== null && typeof val === \"object\") {\n")
+        b.push_str("    if (Object.hasOwn(val, \"_tag\")) {\n")
+        b.push_str("      if (val._tag === ${none_vi}) return null;\n")
+        b.push_str("      if (val._tag === ${some_vi} && Object.hasOwn(val, \"_0\")) {\n")
+        b.push_str("        const _iv = val._0;\n")
+        b.push_str("        return ${enc_inner};\n")
+        b.push_str("      }\n")
+        b.push_str("    } else if (Object.hasOwn(val, \"tag\")) {\n")
+        b.push_str("      if (val.tag === \"None\") return null;\n")
+        b.push_str("      if (val.tag === \"Some\" && Object.hasOwn(val, \"value\")) {\n")
+        b.push_str("        const _iv = val.value;\n")
+        b.push_str("        return ${enc_inner};\n")
+        b.push_str("      }\n")
+        b.push_str("    }\n")
         b.push_str("  }\n")
         b.push_str("  throw _scEncFail(\"Taut.Boundary.TypeMismatch\", \"Expected Option value\", path);\n")
         b.push_str("}\n")
@@ -1861,12 +2310,20 @@ fn sc_ensure_option_enc(
     }
     let enc_inner = sc_emit_encode_call(mut gen, env, inner_ty, "_iv", "path.concat([\"value\"])")
     b.push_str("function ${fn_nm}(val, path) {\n")
-    b.push_str("  if (val !== null && typeof val === \"object\" && val.tag === \"None\") {\n")
-    b.push_str("    return Object.freeze({ tag: \"None\" });\n")
-    b.push_str("  }\n")
-    b.push_str("  if (val !== null && typeof val === \"object\" && val.tag === \"Some\") {\n")
-    b.push_str("    const _iv = Object.hasOwn(val, \"_0\") ? val._0 : val.value;\n")
-    b.push_str("    return Object.freeze({ tag: \"Some\", value: ${enc_inner} });\n")
+    b.push_str("  if (val !== null && typeof val === \"object\") {\n")
+    b.push_str("    if (Object.hasOwn(val, \"_tag\")) {\n")
+    b.push_str("      if (val._tag === ${none_vi}) return Object.freeze({ tag: \"None\" });\n")
+    b.push_str("      if (val._tag === ${some_vi} && Object.hasOwn(val, \"_0\")) {\n")
+    b.push_str("        const _iv = val._0;\n")
+    b.push_str("        return Object.freeze({ tag: \"Some\", value: ${enc_inner} });\n")
+    b.push_str("      }\n")
+    b.push_str("    } else if (Object.hasOwn(val, \"tag\")) {\n")
+    b.push_str("      if (val.tag === \"None\") return Object.freeze({ tag: \"None\" });\n")
+    b.push_str("      if (val.tag === \"Some\" && Object.hasOwn(val, \"value\")) {\n")
+    b.push_str("        const _iv = val.value;\n")
+    b.push_str("        return Object.freeze({ tag: \"Some\", value: ${enc_inner} });\n")
+    b.push_str("      }\n")
+    b.push_str("    }\n")
     b.push_str("  }\n")
     b.push_str("  throw _scEncFail(\"Taut.Boundary.TypeMismatch\", \"Expected Option value\", path);\n")
     b.push_str("}\n")
@@ -1945,8 +2402,14 @@ fn sc_ensure_struct_enc(
     while fi < s.field_names.len() {
         if fi > 0u64 { b.push_str(", ") }
         let fnm = s.field_names[fi]
+        let mf = mangle_js_field(fnm)
         let fty = fg_subst_ty_rec(mut gen.pool, s.field_types[fi], s.type_params.view_of(), arg_tys.view_of(), 0u32)
-        let enc_f = sc_emit_encode_call(mut gen, env, fty, fg_prop_access("val", fnm), "path.concat([${fg_json_str(fnm)}])")
+        let fval: str = if mf != fnm {
+            "(Object.hasOwn(val, ${fg_json_str(mf)}) ? ${fg_prop_access("val", mf)} : ${fg_prop_access("val", fnm)})"
+        } else {
+            fg_prop_access("val", fnm)
+        }
+        let enc_f = sc_emit_encode_call(mut gen, env, fty, fval, "path.concat([${fg_json_str(fnm)}])")
         if is_simple_js_prop(fnm) {
             b.push_str("${fnm}: ${enc_f}")
         } else {
@@ -1980,7 +2443,13 @@ fn sc_ensure_record_enc(
         if fi > 0u32 { b.push_str(", ") }
         let f = gen.pool.field_at(fields, fi)
         let fnm = env.interner.resolve(f.name)
-        let enc_f = sc_emit_encode_call(mut gen, env, f.ty, fg_prop_access("val", fnm), "path.concat([${fg_json_str(fnm)}])")
+        let mf = mangle_js_field(fnm)
+        let fval: str = if mf != fnm {
+            "(Object.hasOwn(val, ${fg_json_str(mf)}) ? ${fg_prop_access("val", mf)} : ${fg_prop_access("val", fnm)})"
+        } else {
+            fg_prop_access("val", fnm)
+        }
+        let enc_f = sc_emit_encode_call(mut gen, env, f.ty, fval, "path.concat([${fg_json_str(fnm)}])")
         if is_simple_js_prop(fnm) {
             b.push_str("${fnm}: ${enc_f}")
         } else {
@@ -2029,25 +2498,30 @@ fn sc_ensure_adt_enc(
         return fn_nm
     }
     b.push_str("  if (val === null || typeof val !== \"object\") throw _scEncFail(\"Taut.Boundary.TypeMismatch\", \"Expected ${a.name}\", path);\n")
+    b.push_str("  const _hasITag = Object.hasOwn(val, \"_tag\");\n")
+    b.push_str("  const _hasWTag = !_hasITag && Object.hasOwn(val, \"tag\");\n")
     vi = 0u64
     while vi < a.variants.len() {
         let v = a.variants[vi]
         let vn = fg_json_str(v.name)
-        b.push_str("  if (val.tag === ${vn}) {\n")
+        b.push_str("  if ((_hasITag && val._tag === ${vi}) || (_hasWTag && val.tag === ${vn})) {\n")
         if !v.is_tuple && !v.is_record {
             b.push_str("    return Object.freeze({ tag: ${vn} });\n")
         } else if v.is_tuple {
             if v.tuple_types.len() == 1u64 {
                 let vt = fg_subst_ty_rec(mut gen.pool, v.tuple_types[0u64], a.type_params.view_of(), arg_tys.view_of(), 0u32)
-                let enc_v = sc_emit_encode_call(mut gen, env, vt, "(Object.hasOwn(val, \"_0\") ? val._0 : val.value)", "path.concat([\"value\"])")
+                let enc_v = sc_emit_encode_call(mut gen, env, vt, "_iv", "path.concat([\"value\"])")
+                b.push_str("    if (_hasITag ? !Object.hasOwn(val, \"_0\") : !Object.hasOwn(val, \"value\")) throw _scEncFail(\"Taut.Boundary.TypeMismatch\", \"Missing payload on ${v.name}\", path);\n")
+                b.push_str("    const _iv = _hasITag ? val._0 : val.value;\n")
                 b.push_str("    return Object.freeze({ tag: ${vn}, value: ${enc_v} });\n")
             } else {
+                b.push_str("    if (!_hasITag && (!Array.isArray(val.values) || val.values.length !== ${v.tuple_types.len()})) throw _scEncFail(\"Taut.Boundary.TypeMismatch\", \"Missing tuple values on ${v.name}\", path);\n")
                 b.push_str("    return Object.freeze({ tag: ${vn}, values: Object.freeze([")
                 let ti: u64 = 0u64
                 while ti < v.tuple_types.len() {
                     if ti > 0u64 { b.push_str(", ") }
                     let vt = fg_subst_ty_rec(mut gen.pool, v.tuple_types[ti], a.type_params.view_of(), arg_tys.view_of(), 0u32)
-                    b.push_str(sc_emit_encode_call(mut gen, env, vt, "(Object.hasOwn(val, \"_${ti}\") ? val._${ti} : val.values[${ti}])", "path.concat([\"values\", \"${ti}\"])"))
+                    b.push_str(sc_emit_encode_call(mut gen, env, vt, "(_hasITag ? val._${ti} : val.values[${ti}])", "path.concat([\"values\", \"${ti}\"])"))
                     ti = ti + 1u64
                 }
                 b.push_str("]) });\n")
@@ -2057,12 +2531,19 @@ fn sc_ensure_adt_enc(
             let fi: u64 = 0u64
             while fi < v.field_names.len() {
                 let fnm = v.field_names[fi]
+                let mf = mangle_js_field(fnm)
+                let wk = if fnm == "tag" { "$$tag" } else if fnm == "__proto__" { "$$__proto__" } else { fnm }
                 let fty = fg_subst_ty_rec(mut gen.pool, v.field_types[fi], a.type_params.view_of(), arg_tys.view_of(), 0u32)
-                let enc_f = sc_emit_encode_call(mut gen, env, fty, fg_prop_access("val", fnm), "path.concat([${fg_json_str(fnm)}])")
-                if is_simple_js_prop(fnm) {
-                    b.push_str(", ${fnm}: ${enc_f}")
+                let fval: str = if mf != wk {
+                    "(_hasITag ? ${fg_prop_access("val", mf)} : ${fg_prop_access("val", wk)})"
                 } else {
-                    b.push_str(", ${fg_json_str(fnm)}: ${enc_f}")
+                    fg_prop_access("val", mf)
+                }
+                let enc_f = sc_emit_encode_call(mut gen, env, fty, fval, "path.concat([${fg_json_str(wk)}])")
+                if is_simple_js_prop(wk) {
+                    b.push_str(", ${wk}: ${enc_f}")
+                } else {
+                    b.push_str(", ${fg_json_str(wk)}: ${enc_f}")
                 }
                 fi = fi + 1u64
             }
@@ -2314,7 +2795,7 @@ fn emit_schema_descriptor_impl(
     let root_is_sec: bool = gen.pool.kind(ty) is taut_typecheck.TypeKind.Secret { .. }
     let root_red: view str = if root_is_sec { "true" } else { "false" }
     let root_nullable: bool = taut_typecheck.option_inner_can_be_null(env, ty)
-    let dec_call = sc_emit_decode_call(mut gen, env, ty, "raw", "0", "_b", "_p", root_red, "_errs")
+    let dec_call = sc_emit_decode_call(mut gen, env, ty, "raw", "_p.length", "_b", "_p", root_red, "_errs")
 
     let desc = std.bytes.Bytes.new()
     desc.push_str("Object.freeze({\n")
@@ -2335,6 +2816,14 @@ fn emit_schema_descriptor_impl(
     desc.push_str("      return _scFail(_errs);\n")
     desc.push_str("    }\n")
     desc.push_str("    return _errs.length > 0 ? _scFail(_errs) : _scOk(_v);\n")
+    desc.push_str("  },\n")
+    desc.push_str("  _decodeJson(rawJson, budget, path) {\n")
+    desc.push_str("    const _b = _scMkBudget(budget);\n")
+    desc.push_str("    const _p = _scMkPath(path);\n")
+    desc.push_str("    const _errs = [];\n")
+    desc.push_str("    const _pr = _scParseJsonBounded(rawJson, _p, ${root_red}, _errs);\n")
+    desc.push_str("    if (!_pr.ok) return _scFail(_errs);\n")
+    desc.push_str("    return this._decode(_pr.value, _b, _p);\n")
     desc.push_str("  },\n")
     if mode == taut_typecheck.SchemaMode.StandardWire {
         let enc_call = sc_emit_encode_call(mut gen, env, ty, "val", "_p")
@@ -2430,7 +2919,7 @@ pub fn emit_schema_descriptor_inline_helpers(
     let root_is_sec: bool = gen.pool.kind(ty) is taut_typecheck.TypeKind.Secret { .. }
     let root_red: view str = if root_is_sec { "true" } else { "false" }
     let root_nullable: bool = taut_typecheck.option_inner_can_be_null(env, ty)
-    let dec_call = sc_emit_decode_call(mut gen, env, ty, "raw", "0", "_b", "_p", root_red, "_errs")
+    let dec_call = sc_emit_decode_call(mut gen, env, ty, "raw", "_p.length", "_b", "_p", root_red, "_errs")
 
     let desc = std.bytes.Bytes.new()
     desc.push_str("Object.freeze({\n")
@@ -2451,6 +2940,14 @@ pub fn emit_schema_descriptor_inline_helpers(
     desc.push_str("      return _scFail(_errs);\n")
     desc.push_str("    }\n")
     desc.push_str("    return _errs.length > 0 ? _scFail(_errs) : _scOk(_v);\n")
+    desc.push_str("  },\n")
+    desc.push_str("  _decodeJson(rawJson, budget, path) {\n")
+    desc.push_str("    const _b = _scMkBudget(budget);\n")
+    desc.push_str("    const _p = _scMkPath(path);\n")
+    desc.push_str("    const _errs = [];\n")
+    desc.push_str("    const _pr = _scParseJsonBounded(rawJson, _p, ${root_red}, _errs);\n")
+    desc.push_str("    if (!_pr.ok) return _scFail(_errs);\n")
+    desc.push_str("    return this._decode(_pr.value, _b, _p);\n")
     desc.push_str("  },\n")
     if mode == taut_typecheck.SchemaMode.StandardWire {
         let enc_call = sc_emit_encode_call(mut gen, env, ty, "val", "_p")
@@ -2577,14 +3074,14 @@ pub fn emit_decimal_schema_js(scale: u8) -> Option<str> {
 
 /// Emits a composable JS descriptor expression for `Array.schema(elem_schema_expr)`.
 pub fn emit_array_schema_combinator_js(elem_schema_expr: view str) -> str {
-    "((_es) => Object.freeze({\n  _tautSchema: \"Array(\" + _es._tautSchema + \")\",\n  _mode: \"wire\",\n  _decode(raw, budget, path) {\n    const _b = _scMkBudget(budget);\n    const _p = _scMkPath(path);\n    const _errs = [];\n    try {\n      if (_p.length >= 32) { _scPushErr(_errs, \"Taut.Boundary.DepthLimitExceeded\", \"Maximum nesting depth (32) exceeded\", _p, false); return _scFail(_errs); }\n      if (++_b.nodes > 250000) { _scPushErr(_errs, \"Taut.Boundary.NodeLimitExceeded\", \"Maximum node count (250000) exceeded\", _p, false); return _scFail(_errs); }\n      if (!Array.isArray(raw)) { _scPushErr(_errs, \"Taut.Boundary.TypeMismatch\", \"Expected Array\", _p, false); return _scFail(_errs); }\n      const _len = raw.length;\n      if (typeof _len !== \"number\" || !Number.isSafeInteger(_len) || _len < 0 || _len > 1000000) { _scPushErr(_errs, \"Taut.Boundary.ArrayLimitExceeded\", \"Array length exceeds 1000000 limit\", _p, false); return _scFail(_errs); }\n      const _out = [];\n      for (let _i = 0; _i < _len; _i++) {\n        if (++_b.nodes > 250000) { _scPushErr(_errs, \"Taut.Boundary.NodeLimitExceeded\", \"Maximum node count (250000) exceeded\", _p.concat([String(_i)]), false); return _scFail(_errs); }\n        if (!Object.hasOwn(raw, _i)) { _scPushErr(_errs, \"Taut.Boundary.SparseArray\", \"Sparse array hole at index \" + _i, _p.concat([String(_i)]), false); continue; }\n        const _el = raw[_i];\n        const _r = _es._decode(_el, _b, _p.concat([String(_i)]));\n        if (_r.ok) _out.push(_r.value); else for (let _j = 0; _j < _r.errors.length; _j++) _errs.push(_r.errors[_j]);\n      }\n      return _errs.length > 0 ? _scFail(_errs) : _scOk(Object.freeze(_out));\n    } catch {\n      _scPushErr(_errs, \"Taut.Boundary.TypeMismatch\", \"Hostile or unreadable input value\", _p, false);\n      return _scFail(_errs);\n    }\n  },\n  _encode(val, path) {\n    const _p = _scMkPath(path);\n    if (!Array.isArray(val)) throw _scEncFail(\"Taut.Boundary.TypeMismatch\", \"Expected Array\", _p);\n    const _out = [];\n    for (let _i = 0; _i < val.length; _i++) _out.push(_es._encode(val[_i], _p.concat([String(_i)])));\n    return Object.freeze(_out);\n  },\n}))(${elem_schema_expr})"
+    "((_es) => Object.freeze({\n  _tautSchema: \"Array(\" + _es._tautSchema + \")\",\n  _mode: \"wire\",\n  _decode(raw, budget, path) {\n    const _b = _scMkBudget(budget);\n    const _p = _scMkPath(path);\n    const _errs = [];\n    try {\n      if (_p.length >= 32) { _scPushErr(_errs, \"Taut.Boundary.DepthLimitExceeded\", \"Maximum nesting depth (32) exceeded\", _p, false); return _scFail(_errs); }\n      if (++_b.nodes > 250000) { _scPushErr(_errs, \"Taut.Boundary.NodeLimitExceeded\", \"Maximum node count (250000) exceeded\", _p, false); return _scFail(_errs); }\n      if (!Array.isArray(raw)) { _scPushErr(_errs, \"Taut.Boundary.TypeMismatch\", \"Expected Array\", _p, false); return _scFail(_errs); }\n      const _len = raw.length;\n      if (typeof _len !== \"number\" || !Number.isSafeInteger(_len) || _len < 0 || _len > 1000000) { _scPushErr(_errs, \"Taut.Boundary.ArrayLimitExceeded\", \"Array length exceeds 1000000 limit\", _p, false); return _scFail(_errs); }\n      const _out = [];\n      for (let _i = 0; _i < _len; _i++) {\n        if (++_b.nodes > 250000) { _scPushErr(_errs, \"Taut.Boundary.NodeLimitExceeded\", \"Maximum node count (250000) exceeded\", _p.concat([String(_i)]), false); return _scFail(_errs); }\n        if (!Object.hasOwn(raw, _i)) { _scPushErr(_errs, \"Taut.Boundary.SparseArray\", \"Sparse array hole at index \" + _i, _p.concat([String(_i)]), false); continue; }\n        const _el = raw[_i];\n        const _r = _es._decode(_el, _b, _p.concat([String(_i)]));\n        if (_r.ok) _out.push(_r.value); else for (let _j = 0; _j < _r.errors.length; _j++) _errs.push(_r.errors[_j]);\n      }\n      return _errs.length > 0 ? _scFail(_errs) : _scOk(Object.freeze(_out));\n    } catch {\n      _scPushErr(_errs, \"Taut.Boundary.TypeMismatch\", \"Hostile or unreadable input value\", _p, false);\n      return _scFail(_errs);\n    }\n  },\n  _decodeJson(rawJson, budget, path) {\n    const _b = _scMkBudget(budget);\n    const _p = _scMkPath(path);\n    const _errs = [];\n    const _pr = _scParseJsonBounded(rawJson, _p, false, _errs);\n    if (!_pr.ok) return _scFail(_errs);\n    return this._decode(_pr.value, _b, _p);\n  },\n  _encode(val, path) {\n    const _p = _scMkPath(path);\n    if (!Array.isArray(val)) throw _scEncFail(\"Taut.Boundary.TypeMismatch\", \"Expected Array\", _p);\n    const _out = [];\n    for (let _i = 0; _i < val.length; _i++) _out.push(_es._encode(val[_i], _p.concat([String(_i)])));\n    return Object.freeze(_out);\n  },\n}))(${elem_schema_expr})"
 }
 
 /// Emits a composable JS descriptor expression for `Option.schema(elem_schema_expr)`:
 /// uses JSON `null` / bare `T` when inner cannot serialize to `null`, and canonical tagged
 /// `{ tag: "None" } | { tag: "Some", value: ... }` when inner can be `null` (`Unit`, nested `Option`).
 pub fn emit_option_schema_combinator_js(elem_schema_expr: view str) -> str {
-    "((_es) => { const _tagged = _es._nullable === true || _es._tautSchema === \"Unit\" || _es._tautSchema.startsWith(\"Option(\"); return Object.freeze({\n  _tautSchema: \"Option(\" + _es._tautSchema + \")\",\n  _mode: \"wire\",\n  _nullable: true,\n  _decode(raw, budget, path) {\n    const _b = _scMkBudget(budget);\n    const _p = _scMkPath(path);\n    const _errs = [];\n    try {\n      if (!_tagged) {\n        if (_p.length >= 32) { _scPushErr(_errs, \"Taut.Boundary.DepthLimitExceeded\", \"Maximum nesting depth (32) exceeded\", _p, false); return _scFail(_errs); }\n        if (++_b.nodes > 250000) { _scPushErr(_errs, \"Taut.Boundary.NodeLimitExceeded\", \"Maximum node count (250000) exceeded\", _p, false); return _scFail(_errs); }\n        if (raw === null) return _scOk(Object.freeze({ tag: \"None\" }));\n        const _r = _es._decode(raw, _b, _p);\n        return _r.ok ? _scOk(Object.freeze({ tag: \"Some\", value: _r.value })) : _r;\n      }\n      if (!_scCheckPlainObj(raw, \"Option\", _p.length, _b, _p, false, _errs)) return _scFail(_errs);\n      if (!Object.hasOwn(raw, \"tag\")) { _scPushErr(_errs, \"Taut.Boundary.MissingField\", \"Missing required field 'tag'\", _p.concat([\"tag\"]), false); return _scFail(_errs); }\n      const _tag = raw.tag;\n      const _ks = Object.keys(raw);\n      if (_tag === \"None\") {\n        if (_ks.length !== 1) { _scPushErr(_errs, \"Taut.Boundary.UnknownField\", \"Unexpected fields on Option.None\", _p, false); return _scFail(_errs); }\n        return _scOk(Object.freeze({ tag: \"None\" }));\n      }\n      if (_tag === \"Some\") {\n        if (!Object.hasOwn(raw, \"value\")) { _scPushErr(_errs, \"Taut.Boundary.MissingField\", \"Missing required field 'value'\", _p.concat([\"value\"]), false); return _scFail(_errs); }\n        if (_ks.length !== 2) { _scPushErr(_errs, \"Taut.Boundary.UnknownField\", \"Unexpected fields on Option.Some\", _p, false); return _scFail(_errs); }\n        const _rv = raw.value;\n        const _r = _es._decode(_rv, _b, _p.concat([\"value\"]));\n        return _r.ok ? _scOk(Object.freeze({ tag: \"Some\", value: _r.value })) : _r;\n      }\n      _scPushErr(_errs, \"Taut.Boundary.TypeMismatch\", \"Expected Option tag 'None' or 'Some'\", _p.concat([\"tag\"]), false);\n      return _scFail(_errs);\n    } catch {\n      _scPushErr(_errs, \"Taut.Boundary.TypeMismatch\", \"Hostile or unreadable input value\", _p, false);\n      return _scFail(_errs);\n    }\n  },\n  _encode(val, path) {\n    const _p = _scMkPath(path);\n    if (val !== null && typeof val === \"object\" && val.tag === \"None\") return _tagged ? Object.freeze({ tag: \"None\" }) : null;\n    if (val !== null && typeof val === \"object\" && val.tag === \"Some\") {\n      const _iv = Object.hasOwn(val, \"_0\") ? val._0 : val.value;\n      return _tagged ? Object.freeze({ tag: \"Some\", value: _es._encode(_iv, _p.concat([\"value\"])) }) : _es._encode(_iv, _p);\n    }\n    throw _scEncFail(\"Taut.Boundary.TypeMismatch\", \"Expected Option value\", _p);\n  },\n}); })(${elem_schema_expr})"
+    "((_es) => { const _tagged = _es._nullable === true || _es._tautSchema === \"Unit\" || _es._tautSchema.startsWith(\"Option(\"); return Object.freeze({\n  _tautSchema: \"Option(\" + _es._tautSchema + \")\",\n  _mode: \"wire\",\n  _nullable: true,\n  _decode(raw, budget, path) {\n    const _b = _scMkBudget(budget);\n    const _p = _scMkPath(path);\n    const _errs = [];\n    try {\n      if (!_tagged) {\n        if (_p.length >= 32) { _scPushErr(_errs, \"Taut.Boundary.DepthLimitExceeded\", \"Maximum nesting depth (32) exceeded\", _p, false); return _scFail(_errs); }\n        if (++_b.nodes > 250000) { _scPushErr(_errs, \"Taut.Boundary.NodeLimitExceeded\", \"Maximum node count (250000) exceeded\", _p, false); return _scFail(_errs); }\n        if (raw === null) return _scOk(Object.freeze({ _tag: 0, tag: \"None\" }));\n        const _r = _es._decode(raw, _b, _p);\n        return _r.ok ? _scOk(Object.freeze({ _tag: 1, _0: _r.value, tag: \"Some\", value: _r.value })) : _r;\n      }\n      if (!_scCheckPlainObj(raw, \"Option\", _p.length, _b, _p, false, _errs)) return _scFail(_errs);\n      if (!Object.hasOwn(raw, \"tag\")) { _scPushErr(_errs, \"Taut.Boundary.MissingField\", \"Missing required field 'tag'\", _p.concat([\"tag\"]), false); return _scFail(_errs); }\n      const _tag = raw.tag;\n      const _ks = Object.keys(raw);\n      if (_tag === \"None\") {\n        if (_ks.length !== 1) { _scPushErr(_errs, \"Taut.Boundary.UnknownField\", \"Unexpected fields on Option.None\", _p, false); return _scFail(_errs); }\n        return _scOk(Object.freeze({ _tag: 0, tag: \"None\" }));\n      }\n      if (_tag === \"Some\") {\n        if (!Object.hasOwn(raw, \"value\")) { _scPushErr(_errs, \"Taut.Boundary.MissingField\", \"Missing required field 'value'\", _p.concat([\"value\"]), false); return _scFail(_errs); }\n        if (_ks.length !== 2) { _scPushErr(_errs, \"Taut.Boundary.UnknownField\", \"Unexpected fields on Option.Some\", _p, false); return _scFail(_errs); }\n        const _rv = raw.value;\n        const _r = _es._decode(_rv, _b, _p.concat([\"value\"]));\n        return _r.ok ? _scOk(Object.freeze({ _tag: 1, _0: _r.value, tag: \"Some\", value: _r.value })) : _r;\n      }\n      _scPushErr(_errs, \"Taut.Boundary.TypeMismatch\", \"Expected Option tag 'None' or 'Some'\", _p.concat([\"tag\"]), false);\n      return _scFail(_errs);\n    } catch {\n      _scPushErr(_errs, \"Taut.Boundary.TypeMismatch\", \"Hostile or unreadable input value\", _p, false);\n      return _scFail(_errs);\n    }\n  },\n  _decodeJson(rawJson, budget, path) {\n    const _b = _scMkBudget(budget);\n    const _p = _scMkPath(path);\n    const _errs = [];\n    const _pr = _scParseJsonBounded(rawJson, _p, false, _errs);\n    if (!_pr.ok) return _scFail(_errs);\n    return this._decode(_pr.value, _b, _p);\n  },\n  _encode(val, path) {\n    const _p = _scMkPath(path);\n    if (val !== null && typeof val === \"object\") {\n      if (Object.hasOwn(val, \"_tag\")) {\n        if (val._tag === 0) return _tagged ? Object.freeze({ tag: \"None\" }) : null;\n        if (val._tag === 1 && Object.hasOwn(val, \"_0\")) return _tagged ? Object.freeze({ tag: \"Some\", value: _es._encode(val._0, _p.concat([\"value\"])) }) : _es._encode(val._0, _p);\n      } else if (Object.hasOwn(val, \"tag\")) {\n        if (val.tag === \"None\") return _tagged ? Object.freeze({ tag: \"None\" }) : null;\n        if (val.tag === \"Some\" && Object.hasOwn(val, \"value\")) return _tagged ? Object.freeze({ tag: \"Some\", value: _es._encode(val.value, _p.concat([\"value\"])) }) : _es._encode(val.value, _p);\n      }\n    }\n    throw _scEncFail(\"Taut.Boundary.TypeMismatch\", \"Expected Option value\", _p);\n  },\n}); })(${elem_schema_expr})"
 }
 
 // ============================================================================
