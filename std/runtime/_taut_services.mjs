@@ -939,8 +939,81 @@ export function withSuppressedTracing(ctx, fn) {
   return fn(nextCtx);
 }
 
+const TAUT_TEL_LOG_RAW = Symbol.for("taut.telLogRaw");
+let _currentSyncLogTel = null;
+
+function wrapLogCapForTel(logCap) {
+  if (!logCap || typeof logCap !== "object") return logCap;
+  if (logCap[TAUT_TEL_LOG_RAW]) return logCap;
+  const raw = logCap;
+  const callWithTel = (method, cc, args) => {
+    const prev = _currentSyncLogTel;
+    _currentSyncLogTel = cc && typeof cc === "object" && cc.tel ? cc.tel : null;
+    try {
+      return raw[method](cc, ...args);
+    } finally {
+      _currentSyncLogTel = prev;
+    }
+  };
+  return Object.freeze({
+    [TAUT_TEL_LOG_RAW]: raw,
+    debug: (cc, message, fields) => callWithTel("debug", cc, [message, fields]),
+    info: (cc, message, fields) => callWithTel("info", cc, [message, fields]),
+    warn: (cc, message, fields) => callWithTel("warn", cc, [message, fields]),
+    err: (cc, message, fields) => callWithTel("err", cc, [message, fields]),
+    emit: (cc, level, message, fields) => callWithTel("emit", cc, [level, message, fields]),
+    enabled: (cc, level) => raw.enabled(cc, level),
+  });
+}
+
+function attachTelToScope(scope, telPatch) {
+  if (!scope || typeof scope !== "object") return;
+  const baseTel = scope.tel && typeof scope.tel === "object" ? scope.tel : {};
+  const nextTel = Object.freeze({ ...baseTel, ...telPatch });
+  if (Object.isExtensible(scope)) {
+    scope.tel = nextTel;
+    const caps = scope.caps;
+    if (caps && typeof caps === "object") {
+      let nextCaps = null;
+      for (const k of Object.keys(caps)) {
+        if (
+          k.endsWith(".Log.Log") &&
+          caps[k] &&
+          typeof caps[k].info === "function" &&
+          !caps[k][TAUT_TEL_LOG_RAW]
+        ) {
+          if (!nextCaps) nextCaps = { ...caps };
+          nextCaps[k] = wrapLogCapForTel(caps[k]);
+        }
+      }
+      if (nextCaps) {
+        scope.caps = Object.freeze(nextCaps);
+      }
+    }
+  }
+}
+
+export function trace_bind_scope_span(scope, handle) {
+  const spanObj =
+    handle &&
+    isValidLowerHexNonZero(handle.trace_id, 32) &&
+    isValidLowerHexNonZero(handle.span_id, 16)
+      ? Object.freeze({
+          trace_id: handle.trace_id,
+          span_id: handle.span_id,
+          trace_flags: 1,
+        })
+      : null;
+  attachTelToScope(scope, { span: spanObj, suppressed: false });
+}
+
+export function trace_bind_scope_suppressed(scope) {
+  attachTelToScope(scope, { span: null, suppressed: true });
+}
+
 export function isTracingSuppressed(ctx) {
-  return Boolean(ctx && typeof ctx === "object" && ctx.tel && ctx.tel.suppressed === true);
+  const tel = ctx && typeof ctx === "object" && ctx.tel ? ctx.tel : _currentSyncLogTel;
+  return Boolean(tel && tel.suppressed === true);
 }
 
 export function createTelSpanContext(ctx, spanCtx) {
@@ -1274,7 +1347,8 @@ function collectMergedLogFields(callFields, ctx, activeSpanCtx) {
 
   // 1. `_ctx.tel.fields` linked chain (outermost -> innermost, bounded depth 16)
   const telFrames = [];
-  let curTel = ctx && typeof ctx === "object" && ctx.tel ? ctx.tel.fields : null;
+  const telObj = ctx && typeof ctx === "object" && ctx.tel ? ctx.tel : _currentSyncLogTel;
+  let curTel = telObj ? telObj.fields : null;
   while (curTel && telFrames.length < MAX_LOG_FIELD_DEPTH) {
     if (Array.isArray(curTel.fields)) telFrames.push(curTel.fields);
     curTel = curTel.parent ?? null;
@@ -1306,29 +1380,20 @@ function collectMergedLogFields(callFields, ctx, activeSpanCtx) {
   return out;
 }
 
-function resolveActiveSpanForLog(ctx, simEnv) {
-  if (isTracingSuppressed(ctx)) return null;
-  const telSpan = ctx && typeof ctx === "object" && ctx.tel ? ctx.tel.span : null;
-  if (telSpan && isValidLowerHexNonZero(telSpan.trace_id, 32) && isValidLowerHexNonZero(telSpan.span_id, 16)) {
+function resolveActiveSpanForLog(ctx, _simEnv) {
+  const tel = ctx && typeof ctx === "object" && ctx.tel ? ctx.tel : _currentSyncLogTel;
+  if (!tel || tel.suppressed === true) return null;
+  const telSpan = tel.span;
+  if (
+    telSpan &&
+    isValidLowerHexNonZero(telSpan.trace_id, 32) &&
+    isValidLowerHexNonZero(telSpan.span_id, 16)
+  ) {
     return {
       trace_id: telSpan.trace_id,
       span_id: telSpan.span_id,
       trace_flags: typeof telSpan.trace_flags === "number" ? telSpan.trace_flags : 1,
     };
-  }
-  if (_activeTelSpanStack.length > 0) {
-    for (let i = _activeTelSpanStack.length - 1; i >= 0; i--) {
-      const entry = _activeTelSpanStack[i];
-      if (!simEnv || !entry.simEnv || entry.simEnv === simEnv) {
-        if (isValidLowerHexNonZero(entry.trace_id, 32) && isValidLowerHexNonZero(entry.span_id, 16)) {
-          return {
-            trace_id: entry.trace_id,
-            span_id: entry.span_id,
-            trace_flags: entry.trace_flags ?? 1,
-          };
-        }
-      }
-    }
   }
   return null;
 }
@@ -1500,9 +1565,6 @@ const _openSpansByKey = new Map();
 let _nextSpanGuardId = 1;
 const _activeSpanGuards = new Map();
 let _stagedSpanGuardId = 0;
-
-// Active span stack for automatic Log <-> Trace correlation (removed by exact guard ID on exit)
-const _activeTelSpanStack = [];
 
 // Staged span opts (`kind`, `links`) consumed synchronously in `trace_start_span_owned`
 let _activeSpanOpts = null;
@@ -1685,7 +1747,7 @@ export function resetLiveTracing(opts) {
   _legacyLiveActiveSpans.clear();
   _legacyLivePendingHandle = null;
   _openSpansByKey.clear();
-  _activeTelSpanStack.length = 0;
+  _currentSyncLogTel = null;
   _activeSpanOpts = null;
   _stagedExitCause = null;
   configureTracing(opts);
@@ -1778,7 +1840,7 @@ export function resetSimTraces(seed = 0, ctxOrEnv) {
     _activeSpanGuards.clear();
     _stagedSpanGuardId = 0;
     _activeParentHint = null;
-    _activeTelSpanStack.length = 0;
+    _currentSyncLogTel = null;
     _activeSpanOpts = null;
     _stagedExitCause = null;
   }
@@ -2052,21 +2114,6 @@ export function trace_begin_active_span_opts(handle, kind) {
   const normKind = normalizeSpanKind(kind);
   _activeSpanGuards.set(id, { handle, kind: normKind });
   _stagedSpanGuardId = id;
-  if (
-    handle &&
-    isValidLowerHexNonZero(handle.trace_id, 32) &&
-    isValidLowerHexNonZero(handle.span_id, 16)
-  ) {
-    const key = `${handle.trace_id}:${handle.span_id}`;
-    const openSpan = _openSpansByKey.get(key);
-    _activeTelSpanStack.push({
-      guard: id,
-      trace_id: handle.trace_id,
-      span_id: handle.span_id,
-      trace_flags: 1,
-      simEnv: openSpan && (openSpan.tracerId & 1) === 0 ? resolveSimEnv() : null,
-    });
-  }
   return id;
 }
 
@@ -2090,19 +2137,13 @@ export function trace_guard_kind(guard) {
   return entry ? entry.kind : 1;
 }
 
-export function trace_pop_active_span_ctx(guard) {
-  for (let i = _activeTelSpanStack.length - 1; i >= 0; i--) {
-    if (_activeTelSpanStack[i].guard === guard) {
-      _activeTelSpanStack.splice(i, 1);
-      return;
-    }
-  }
+export function trace_pop_active_span_ctx(_guard) {
+  // Active span correlation is strictly bound per-fiber on `_ctx.tel.span` (no global stack).
 }
 
 export function trace_claim_guard_close(guard) {
   if (!_activeSpanGuards.has(guard)) return false;
   _activeSpanGuards.delete(guard);
-  trace_pop_active_span_ctx(guard);
   return true;
 }
 

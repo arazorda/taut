@@ -289,6 +289,36 @@ pub fn bad(dyn_key: Text) -> Std.Trace.TraceAttr =
   Std.Trace.attr_static(key: dyn_key, value: "v")
 `,
         ],
+        [
+          "raw_logfield_runtime_key",
+          `module App.NegRawLogFieldKey
+level L1
+realm server
+import Std.Log
+pub fn bad(dyn_key: Text) -> Std.Log.LogField =
+  Std.Log.LogField.Str(dyn_key, "v")
+`,
+        ],
+        [
+          "raw_traceattr_runtime_key",
+          `module App.NegRawTraceAttrKey
+level L1
+realm server
+import Std.Trace
+pub fn bad(dyn_key: Text) -> Std.Trace.TraceAttr =
+  Std.Trace.TraceAttr.Str(dyn_key, "v")
+`,
+        ],
+        [
+          "raw_metriclabel_runtime_key",
+          `module App.NegRawMetricLabelKey
+level L1
+realm server
+import Std.Metrics
+pub fn bad(dyn_key: Text) -> Std.Metrics.MetricLabel =
+  Std.Metrics.MetricLabel { key: dyn_key, value: "v" }
+`,
+        ],
       ];
 
       for (const [label, src] of negCases) {
@@ -637,6 +667,32 @@ pub export fn trace_without_tracing_scenario() -> (Bool, Bool, Bool) =
           (before_has, during_has, after_has)
         },
       )
+    })
+  })
+
+-- Concurrent async overlapping spans log correlation (Astra P1-CrossFiberLogs):
+-- Fiber A and Fiber B overlap in time with distinct trace_ids; each fiber's logs
+-- MUST receive ONLY its own trace_id/span_id (zero cross-fiber contamination!).
+pub export fn trace_cross_fiber_overlapping_logs() -> (Int, Int) uses { Async } =
+  with_layer(Std.Trace.SimTrace, fn() => {
+    with_layer(Std.Log.SimLog, fn() => {
+      with_scope(fn(s) => {
+        let fa = Scope.spawn(s, fn() => {
+          Std.Trace.with_span(name: "span_A", attrs: [], body: fn() => {
+            Scope.sleep(10).await
+            Std.Log.Log.info(message: "from_A", fields: [])
+            1
+          }).await
+        })
+        let fb = Scope.spawn(s, fn() => {
+          Std.Trace.with_span(name: "span_B", attrs: [], body: fn() => {
+            Scope.sleep(25).await
+            Std.Log.Log.info(message: "from_B", fields: [])
+            2
+          }).await
+        })
+        (Task.join(fa).await, Task.join(fb).await)
+      }).await
     })
   })
 
@@ -1006,7 +1062,30 @@ pub fn sim_biz_telemetry_off(x: Int) -> Int uses { Async } =
         `§3 combined debug_with + with_fields + with_span_opts mismatch: logs=${JSON.stringify(comboLogs)} spans=${JSON.stringify(comboSpans)}`,
       );
 
-      console.log(`  [§3] Std.Log with_fields (sync, async spawn, fail/defect pop, trace correlation, _ctx.tel O(1), ${engine}): OK`);
+      // Astra P1-CrossFiberLogs: concurrent overlapping spans MUST keep per-fiber log trace_id isolated!
+      svc.resetAllSimServices({ seed: 919, logMinLevel: "debug" });
+      const cfRes = await mod.trace_cross_fiber_overlapping_logs();
+      check(cfRes.ok && JSON.stringify(cfRes.value) === "[1,2]", `§3 cross-fiber overlapping logs ok: ${JSON.stringify(cfRes)}`);
+      const cfLogs = svc.getSimLogs();
+      const cfSpans = svc.getSimSpans();
+      const spanA = cfSpans.find((s: any) => s.name === "span_A");
+      const spanB = cfSpans.find((s: any) => s.name === "span_B");
+      const logA = cfLogs.find((l: any) => l.message === "from_A");
+      const logB = cfLogs.find((l: any) => l.message === "from_B");
+      check(
+        spanA &&
+          spanB &&
+          spanA.traceId !== spanB.traceId &&
+          logA &&
+          logB &&
+          logA.trace_id === spanA.traceId &&
+          logA.span_id === spanA.spanId &&
+          logB.trace_id === spanB.traceId &&
+          logB.span_id === spanB.spanId,
+        `§3 Astra P1-CrossFiberLogs: Fiber A/B logs contaminated! spans=${JSON.stringify(cfSpans.map((s: any) => [s.name, s.traceId, s.spanId]))} logs=${JSON.stringify(cfLogs.map((l: any) => [l.message, l.trace_id, l.span_id]))}`,
+      );
+
+      console.log(`  [§3] Std.Log with_fields (sync, async spawn, cross-fiber trace correlation, fail/defect pop, _ctx.tel O(1), ${engine}): OK`);
     }
 
     // -------------------------------------------------------------------------

@@ -100,13 +100,29 @@ pub struct ServerStats {
   shed_requests: Int,
 }
 
-pub struct ServerHandle {
+struct ServerHandleInner {
   id: Int,
 }
 
-pub struct SamplerHandle {
+-- Unforgeable opaque server lifecycle handle.
+pub opaque type ServerHandle = ServerHandleInner
+
+struct SamplerHandleInner {
   id: Int,
 }
+
+-- Unforgeable opaque ingress trace sampler handle.
+pub opaque type SamplerHandle = SamplerHandleInner
+
+fn unwrap_server(
+  _ srv: ServerHandle,
+) -> ServerHandleInner
+= srv
+
+fn unwrap_sampler(
+  _ sampler: SamplerHandle,
+) -> SamplerHandleInner
+= sampler
 
 struct RawParsedTp {
   valid: Bool,
@@ -222,46 +238,61 @@ pub fn default_ingress_config() -> IngressTraceConfig
 pub fn create(
   config: LifecycleConfig,
 ) -> ServerHandle
-= ServerHandle { id: ServerRt.h_mk(kind: 0, a: config.drain_timeout_ms, b: config.flush_timeout_ms, c: config.max_in_flight, d: 0, e: 0) }
+= ServerHandleInner { id: ServerRt.h_mk(kind: 0, a: config.drain_timeout_ms, b: config.flush_timeout_ms, c: config.max_in_flight, d: 0, e: 0) }
 
 -- Liveness probe (`/healthz`): `200 OK` while running or draining, `503` after stop.
 pub fn probe_healthz(
   srv: ServerHandle,
 ) -> ProbeResult
-= ServerRt.h_op(id: srv.id, method: "healthz", a: (), b: (), c: ())
+= ServerRt.h_op(id: unwrap_server(srv).id, method: "healthz", a: (), b: (), c: ())
 
 -- Readiness probe (`/readyz`): `200 OK` when running, immediately `503` on shutdown.
 pub fn probe_readyz(
   srv: ServerHandle,
 ) -> ProbeResult
-= ServerRt.h_op(id: srv.id, method: "readyz", a: (), b: (), c: ())
+= ServerRt.h_op(id: unwrap_server(srv).id, method: "readyz", a: (), b: (), c: ())
 
 -- Admits an incoming request (`false` when draining/stopped or over `max_in_flight`).
 pub fn begin_request(
   srv: ServerHandle,
 ) -> Bool
-= ServerRt.h_op(id: srv.id, method: "beginRequest", a: (), b: (), c: ())
+= ServerRt.h_op(id: unwrap_server(srv).id, method: "beginRequest", a: (), b: (), c: ())
 
 -- Marks an admitted in-flight request completed.
 pub fn end_request(
   srv: ServerHandle,
 ) -> Unit
-= ServerRt.h_op(id: srv.id, method: "endRequest", a: (), b: (), c: ())
+= ServerRt.h_op(id: unwrap_server(srv).id, method: "endRequest", a: (), b: (), c: ())
 
 -- Registers a synchronous application layer teardown hook (executed LIFO after drain).
 pub fn on_teardown(
   srv: ServerHandle,
   cb: fn() -> Unit,
 ) -> Unit
-= ServerRt.h_op(id: srv.id, method: "onTeardown", a: cb, b: (), c: ())
+= {
+  let _: Int = ServerRt.h_op(id: unwrap_server(srv).id, method: "onTeardown", a: cb, b: (), c: ())
+  ()
+}
 
 -- Registers an async application layer teardown hook bound to `scope`.
+-- Automatically revokes and detaches the hook if `scope` exits before server
+-- shutdown so a dead caller scope is never retained or invoked during shutdown.
 pub fn on_teardown_async(
   srv: ServerHandle,
   scope: Scope(r),
   cb: fn() -> Unit uses { Async },
 ) -> Unit
-= ServerRt.h_op(id: srv.id, method: "onTeardown", a: cb, b: scope, c: ())
+= {
+  let sid = unwrap_server(srv).id
+  let hid: Int = ServerRt.h_op(id: sid, method: "onTeardown", a: cb, b: scope, c: ())
+  Scope.on_exit(
+    scope,
+    fn() => {
+      let _: Unit = ServerRt.h_op(id: sid, method: "revokeHook", a: hid, b: (), c: ())
+      ()
+    },
+  )
+}
 
 -- Registers the outermost telemetry flush hook (executed LAST after all teardowns;
 -- errors and timeouts are swallowed so dead collectors never cause a `Defect`).
@@ -269,15 +300,29 @@ pub fn on_telemetry_flush(
   srv: ServerHandle,
   cb: fn() -> Unit,
 ) -> Unit
-= ServerRt.h_op(id: srv.id, method: "onTelemetryFlush", a: cb, b: (), c: ())
+= {
+  let _: Int = ServerRt.h_op(id: unwrap_server(srv).id, method: "onTelemetryFlush", a: cb, b: (), c: ())
+  ()
+}
 
 -- Registers an async outermost telemetry flush hook bound to `scope`.
+-- Automatically revokes and detaches the hook if `scope` exits before server shutdown.
 pub fn on_telemetry_flush_async(
   srv: ServerHandle,
   scope: Scope(r),
   cb: fn() -> Unit uses { Async },
 ) -> Unit
-= ServerRt.h_op(id: srv.id, method: "onTelemetryFlush", a: cb, b: scope, c: ())
+= {
+  let sid = unwrap_server(srv).id
+  let hid: Int = ServerRt.h_op(id: sid, method: "onTelemetryFlush", a: cb, b: scope, c: ())
+  Scope.on_exit(
+    scope,
+    fn() => {
+      let _: Unit = ServerRt.h_op(id: sid, method: "revokeHook", a: hid, b: (), c: ())
+      ()
+    },
+  )
+}
 
 -- Schedules a background task via Workers/Edge `executionCtx.waitUntil(p)` when
 -- present on `req_ctx`, or tracks it under bounded server drain on Node/Bun.
@@ -286,14 +331,14 @@ pub fn defer(
   req_ctx: c,
   cb: fn() -> Unit,
 ) -> Text
-= ServerRt.h_op(id: srv.id, method: "defer", a: req_ctx, b: cb, c: ())
+= ServerRt.h_op(id: unwrap_server(srv).id, method: "defer", a: req_ctx, b: cb, c: ())
 
 -- Wires OS `SIGTERM`/`SIGINT` handlers on Node/Bun to initiate graceful shutdown.
 pub fn install_signal_handlers(
   srv: ServerHandle,
 ) -> Bool
   uses { Host }
-= ServerRt.h_op(id: srv.id, method: "installSignalHandlers", a: (), b: (), c: ())
+= ServerRt.h_op(id: unwrap_server(srv).id, method: "installSignalHandlers", a: (), b: (), c: ())
 
 -- Executes graceful shutdown: `/readyz -> 503` -> drain `in_flight` & deferred
 -- tasks -> LIFO `on_teardown` -> outermost `on_telemetry_flush` (swallowing
@@ -303,7 +348,7 @@ pub fn shutdown(
 ) -> ShutdownReport
   uses { Async }
 = {
-  let r = ServerRt.h_sd(id: srv.id).await
+  let r = ServerRt.h_sd(id: unwrap_server(srv).id).await
   ShutdownReport { ok: r.ok, exit_code: r.exitCode, drain_timed_out: r.drainTimedOut, remaining_in_flight: r.remainingInFlight, teardown_errors: r.teardownErrors, flush_timed_out: r.flushTimedOut, flush_errors_swallowed: r.flushErrorsSwallowed }
 }
 
@@ -311,7 +356,7 @@ pub fn stats(
   srv: ServerHandle,
 ) -> ServerStats
 = {
-  let r: RawServerStats = ServerRt.h_op(id: srv.id, method: "stats", a: (), b: (), c: ())
+  let r: RawServerStats = ServerRt.h_op(id: unwrap_server(srv).id, method: "stats", a: (), b: (), c: ())
   let st = if r.state == 0 {
     ServerState.Running
   } else if r.state == 1 {
@@ -325,7 +370,7 @@ pub fn stats(
 pub fn destroy(
   srv: ServerHandle,
 ) -> Unit
-= ServerRt.h_op(id: srv.id, method: "destroy", a: (), b: (), c: ())
+= ServerRt.h_op(id: unwrap_server(srv).id, method: "destroy", a: (), b: (), c: ())
 
 -- ---------------------------------------------------------------------------
 -- Strict W3C Trace Context v2 Ingress Parser & Rate-Capped Sampler
@@ -356,7 +401,7 @@ pub fn create_sampler(
     SamplerPolicy.Ratio(p) => (1, p),
     SamplerPolicy.TrustedParent => (2, 0),
   }
-  SamplerHandle { id: ServerRt.h_mk(kind: 1, a: rp, b: sk, c: ratio, d: config.max_per_sec, e: config.burst) }
+  SamplerHandleInner { id: ServerRt.h_mk(kind: 1, a: rp, b: sk, c: ratio, d: config.max_per_sec, e: config.burst) }
 }
 
 pub fn extract_ingress_trace(
@@ -366,7 +411,7 @@ pub fn extract_ingress_trace(
   now_ms: Int,
 ) -> IngressTrace
 = {
-  let r: RawIngressTrace = ServerRt.h_op(id: sampler.id, method: "extract", a: traceparent, b: tracestate, c: now_ms)
+  let r: RawIngressTrace = ServerRt.h_op(id: unwrap_sampler(sampler).id, method: "extract", a: traceparent, b: tracestate, c: now_ms)
   let parent_opt = if r.hasParent {
     Core.Option.Option.Some(r.parentSpanId)
   } else {
@@ -384,11 +429,11 @@ pub fn sampler_stats(
   sampler: SamplerHandle,
 ) -> SamplerStats
 = {
-  let r: RawSamplerStats = ServerRt.h_op(id: sampler.id, method: "stats", a: (), b: (), c: ())
+  let r: RawSamplerStats = ServerRt.h_op(id: unwrap_sampler(sampler).id, method: "stats", a: (), b: (), c: ())
   SamplerStats { total: r.total, sampled: r.sampled, rate_limited_drops: r.rateLimitedDrops, tokens_remaining: r.tokensRemaining }
 }
 
 pub fn destroy_sampler(
   sampler: SamplerHandle,
 ) -> Unit
-= ServerRt.h_op(id: sampler.id, method: "destroy", a: (), b: (), c: ())
+= ServerRt.h_op(id: unwrap_sampler(sampler).id, method: "destroy", a: (), b: (), c: ())

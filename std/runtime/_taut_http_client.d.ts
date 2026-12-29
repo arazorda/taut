@@ -12,12 +12,20 @@ export interface SsrfValidationResult {
   readonly url: string;
   readonly origin: string;
   readonly reason: string;
+  readonly b?: string;
+  readonly al?: boolean;
 }
 
 export interface RetryAfterParseResult {
   readonly ok: boolean;
   readonly delayMs: number;
 }
+
+export type DnsLookupEntry = string | { readonly address: string; readonly family?: number };
+export type DnsLookupFn = (
+  hostname: string,
+  opts: { readonly all: true },
+) => Promise<ReadonlyArray<DnsLookupEntry>> | ReadonlyArray<DnsLookupEntry>;
 
 export interface RawClientRequest {
   readonly method?: string;
@@ -36,6 +44,8 @@ export interface RawClientRequest {
   readonly traceparent?: string;
   readonly signal?: AbortSignal | null;
   readonly fetchImpl?: typeof globalThis.fetch;
+  readonly dnsLookup?: DnsLookupFn;
+  readonly onChunk?: (chunk: Uint8Array) => void;
 }
 
 export type RawClientErrorKind =
@@ -76,11 +86,13 @@ export type SimClientResponse =
       readonly body?: Uint8Array | string | null;
       readonly bodyText?: string;
       readonly chunks?: ReadonlyArray<Uint8Array | string>;
+      readonly delayMs?: number;
     }
   | {
       readonly ok: false;
       readonly kind?: "transport" | "timeout" | "aborted";
       readonly message?: string;
+      readonly delayMs?: number;
     };
 
 export type SimClientHandler = (
@@ -105,15 +117,46 @@ export declare function parseRetryAfter(
   maxWaitMs?: number,
 ): RetryAfterParseResult;
 export declare function monoNow(): number;
+export declare function simClock(deltaMs?: number): number;
 export declare function liveRequest(req: RawClientRequest): Promise<RawClientResponse>;
 export declare function liveRequest(
   signal: AbortSignal | null,
   req: RawClientRequest,
 ): Promise<RawClientResponse>;
+export declare function lR(req: RawClientRequest): Promise<RawClientResponse>;
+export declare function lR(
+  signal: AbortSignal | null,
+  req: RawClientRequest,
+): Promise<RawClientResponse>;
+export declare function lI(req: RawClientRequest): Promise<RawClientResponse>;
+export declare function lI(
+  signal: AbortSignal | null,
+  req: RawClientRequest,
+): Promise<RawClientResponse>;
+export declare function lS(
+  signal: AbortSignal | null,
+  req: RawClientRequest,
+  onChunk: (chunk: Uint8Array) => void,
+): Promise<RawClientResponse>;
 export declare function simRequest(req: RawClientRequest): Promise<RawClientResponse>;
 export declare function simRequest(
   signal: AbortSignal | null,
   req: RawClientRequest,
+): Promise<RawClientResponse>;
+export declare function sR(req: RawClientRequest): Promise<RawClientResponse>;
+export declare function sR(
+  signal: AbortSignal | null,
+  req: RawClientRequest,
+): Promise<RawClientResponse>;
+export declare function sI(req: RawClientRequest): Promise<RawClientResponse>;
+export declare function sI(
+  signal: AbortSignal | null,
+  req: RawClientRequest,
+): Promise<RawClientResponse>;
+export declare function sS(
+  signal: AbortSignal | null,
+  req: RawClientRequest,
+  onChunk: (chunk: Uint8Array) => void,
 ): Promise<RawClientResponse>;
 export declare function setSimClientHandler(fn: SimClientHandler | null): void;
 export declare function resetSimClient(): void;

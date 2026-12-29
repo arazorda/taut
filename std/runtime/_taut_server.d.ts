@@ -90,6 +90,7 @@ export interface ServerLifecycleStats {
 export interface ServerLifecycleOpts {
   readonly drainTimeoutMs?: number;
   readonly flushTimeoutMs?: number;
+  readonly teardownTimeoutMs?: number;
   readonly maxInFlight?: number;
 }
 
@@ -98,8 +99,9 @@ export interface ServerLifecycle {
   readyz(): ProbeResponse;
   beginRequest(): boolean;
   endRequest(): void;
-  onTeardown(fn: (ctx?: unknown) => void | Promise<void>, ctx?: unknown): void;
-  onTelemetryFlush(fn: (ctx?: unknown) => void | Promise<void>, ctx?: unknown): void;
+  onTeardown(fn: (ctx?: unknown) => void | Promise<void>, ctx?: unknown): number;
+  onTelemetryFlush(fn: (ctx?: unknown) => void | Promise<void>, ctx?: unknown): number;
+  revokeHook(hookId: number): void;
   defer(reqCtx: DeferContextLike | null | undefined, fn: () => unknown | Promise<unknown>): "waitUntil" | "drain";
   installSignalHandlers(): boolean;
   uninstallSignalHandlers(): void;

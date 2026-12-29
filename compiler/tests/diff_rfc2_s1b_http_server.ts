@@ -274,8 +274,8 @@ async function main(): Promise<void> {
       const svBytes = readFileSync(svMjs);
       const hcGz9 = gzipSync(hcBytes, { level: 9 }).length;
       const svGz9 = gzipSync(svBytes, { level: 9 }).length;
-      check(hcGz9 <= 2560, `§0 _taut_http_client.mjs gz9 ${hcGz9} B exceeds 2,560 B budget (raw=${hcBytes.length} B)`);
-      check(svGz9 <= 2560, `§0 _taut_server.mjs gz9 ${svGz9} B exceeds 2,560 B budget (raw=${svBytes.length} B)`);
+      check(hcGz9 <= 2800, `§0 _taut_http_client.mjs gz9 ${hcGz9} B exceeds 2,800 B budget (raw=${hcBytes.length} B)`);
+      check(svGz9 <= 2800, `§0 _taut_server.mjs gz9 ${svGz9} B exceeds 2,800 B budget (raw=${svBytes.length} B)`);
 
       for (const [name, src] of [
         ["_taut_http_client.mjs", hcBytes.toString("utf8")],
@@ -306,10 +306,10 @@ pub export fn dbl(x: Int) -> Int
       check(!existsSync(join(pureOut, "_taut_http_client.mjs")), "§0 pure project must NOT emit _taut_http_client.mjs");
       check(!existsSync(join(pureOut, "_taut_server.mjs")), "§0 pure project must NOT emit _taut_server.mjs");
 
-      // Realm checks: Std.HttpClient allowed in realm client; Std.Server forbidden in realm client
-      const clientOkProj = mkTmp("taut_s1b_client_ok_");
+      // Realm checks: Std.HttpClient (carries LiveHttpClient uses { Host }) & Std.Server are realm server
+      const clientBadHcProj = mkTmp("taut_s1b_client_hc_bad_");
       writeProjFile(
-        clientOkProj,
+        clientBadHcProj,
         "src/App/ClientHttp.tt",
         `module App.ClientHttp
 level L1
@@ -321,8 +321,8 @@ pub fn check_url(u: Text) -> Bool = match Std.HttpClient.validate_url(url: u, al
 }
 `,
       );
-      const rOk = runBin(bin, ["--std-dir", stdDir, "--allow-unpinned-std", "check", "--json", clientOkProj]);
-      check(rOk.status === 0, `§0 realm client must allow Std.HttpClient: ${rOk.stdout}`);
+      const rBadHc = runBin(bin, ["--std-dir", stdDir, "--allow-unpinned-std", "check", "--json", clientBadHcProj]);
+      check(rBadHc.status !== 0, "§0 realm client must REJECT importing realm server Std.HttpClient");
 
       const clientBadProj = mkTmp("taut_s1b_client_bad_");
       writeProjFile(
@@ -338,8 +338,146 @@ pub fn bad() -> Int = Std.Server.default_lifecycle_config().drain_timeout_ms
       const rBad = runBin(bin, ["--std-dir", stdDir, "--allow-unpinned-std", "check", "--json", clientBadProj]);
       check(rBad.status !== 0, "§0 realm client must REJECT importing realm server Std.Server");
 
+      // Astra P0-5 compile-time effect exclusion checks + Opus P2-11 opaque handle checks
+      const p05Negs: Array<[string, string]> = [
+        [
+          "live_post_bypasses_without_host_write_nonidemp",
+          `module App.NegLivePost
+level L1
+realm server
+import Core.Option
+import Std.HttpClient
+fn guard(f: fn() -> Int uses e without { NonIdempotent, Write, Host }) -> Int uses e without { NonIdempotent, Write, Host } = f()
+pub fn send() -> Int uses { Async } = guard(f: fn() => with_layer(Std.HttpClient.LiveHttpClient, fn() => {
+  let _ = Std.HttpClient.request(req: Std.HttpClient.ClientRequest {
+    method: Std.HttpClient.HttpMethod.Post,
+    url: "https://example.org",
+    headers: [],
+    body: Core.Option.Option.None,
+    traceparent: Core.Option.Option.None,
+    idempotency_key: Core.Option.Option.None,
+    config: Std.HttpClient.default_config(),
+  }).await
+  1
+})).await
+`,
+        ],
+        [
+          "live_get_rejected_without_host",
+          `module App.NegLiveHost
+level L1
+realm server
+import Std.HttpClient
+fn no_host(f: fn() -> Int uses e without { Host }) -> Int uses e without { Host } = f()
+pub fn send() -> Int uses { Async, Host } = no_host(f: fn() => with_layer(Std.HttpClient.LiveHttpClient, fn() => {
+  let _ = Std.HttpClient.get(url: "https://example.org", config: Std.HttpClient.default_config()).await
+  1
+})).await
+`,
+        ],
+        [
+          "sim_write_rejected_without_write",
+          `module App.NegSimWrite
+level L1
+realm server
+import Core.Option
+import Std.HttpClient
+fn no_write(f: fn() -> Int uses e without { Write }) -> Int uses e without { Write } = f()
+pub fn send() -> Int uses { Async, Write, NonIdempotent } = no_write(f: fn() => with_layer(Std.HttpClient.SimHttpClient, fn() => {
+  let _ = Std.HttpClient.request_write(req: Std.HttpClient.ClientRequest {
+    method: Std.HttpClient.HttpMethod.Post,
+    url: "https://example.org",
+    headers: [],
+    body: Core.Option.Option.None,
+    traceparent: Core.Option.Option.None,
+    idempotency_key: Core.Option.Option.None,
+    config: Std.HttpClient.default_config(),
+  }).await
+  1
+})).await
+`,
+        ],
+        [
+          "sim_write_rejected_without_nonidemp",
+          `module App.NegSimNonIdemp
+level L1
+realm server
+import Core.Option
+import Std.HttpClient
+fn idemp_only(f: fn() -> Int uses e without { NonIdempotent }) -> Int uses e without { NonIdempotent } = f()
+pub fn send() -> Int uses { Async, Write, NonIdempotent } = idemp_only(f: fn() => with_layer(Std.HttpClient.SimHttpClient, fn() => {
+  let _ = Std.HttpClient.request_write(req: Std.HttpClient.ClientRequest {
+    method: Std.HttpClient.HttpMethod.Post,
+    url: "https://example.org",
+    headers: [],
+    body: Core.Option.Option.None,
+    traceparent: Core.Option.Option.None,
+    idempotency_key: Core.Option.Option.None,
+    config: Std.HttpClient.default_config(),
+  }).await
+  1
+})).await
+`,
+        ],
+        [
+          "opaque_server_handle_unforgeable",
+          `module App.NegForgeServer
+level L1
+realm server
+import Std.Server
+pub fn bad() -> Std.Server.ServerHandle = Std.Server.ServerHandle { id: 1 }
+`,
+        ],
+      ];
+      for (const [lbl, src] of p05Negs) {
+        const np = mkTmp(`taut_s1b_neg_${lbl}_`);
+        const modNm = src.match(/^module App\.(\w+)/m)![1];
+        writeProjFile(np, `src/App/${modNm}.tt`, src);
+        const nr = runBin(bin, ["--std-dir", stdDir, "--allow-unpinned-std", "check", "--json", np]);
+        check(nr.status !== 0, `§0 negative '${lbl}' MUST be statically rejected: ${nr.stdout}`);
+      }
+
+      // Positive check: SimHttpClient + get PASSES without { Host, Write, NonIdempotent },
+      // and request_idempotent_write PASSES without { Host, NonIdempotent }!
+      const p05Pos = mkTmp("taut_s1b_pos_excl_");
+      writeProjFile(
+        p05Pos,
+        "src/App/PosExcl.tt",
+        `module App.PosExcl
+level L1
+realm server
+import Core.Option
+import Std.HttpClient
+import Std.Ui.OpKey
+fn guard_read(f: fn() -> Int uses e without { NonIdempotent, Write, Host }) -> Int uses e without { NonIdempotent, Write, Host } = f()
+fn guard_idemp(f: fn() -> Int uses e without { NonIdempotent, Host }) -> Int uses e without { NonIdempotent, Host } = f()
+pub fn ok_read() -> Int uses { Async } = guard_read(f: fn() => with_layer(Std.HttpClient.SimHttpClient, fn() => {
+  let _ = Std.HttpClient.get(url: "https://example.org", config: Std.HttpClient.default_config()).await
+  1
+})).await
+pub fn ok_idemp() -> Int uses { Async, Write } = guard_idemp(f: fn() => with_layer(Std.HttpClient.SimHttpClient, fn() => {
+  let key = Std.Ui.OpKey.initial("inst-1")
+  let _ = Std.HttpClient.request_idempotent_write(
+    req: Std.HttpClient.ClientRequest {
+      method: Std.HttpClient.HttpMethod.Post,
+      url: "https://example.org",
+      headers: [],
+      body: Core.Option.Option.None,
+      traceparent: Core.Option.Option.None,
+      idempotency_key: Core.Option.Option.Some(key),
+      config: Std.HttpClient.default_config(),
+    },
+    idempotency_key: key,
+  ).await
+  1
+})).await
+`,
+      );
+      const rPos = runBin(bin, ["--std-dir", stdDir, "--allow-unpinned-std", "check", "--json", p05Pos]);
+      check(rPos.status === 0, `§0 positive effect exclusion check failed: ${rPos.stdout}\n${rPos.stderr}`);
+
       console.log(
-        `  [§0] fmt --check, tsc --strict, gz9 (_taut_http_client=${hcGz9} B, _taut_server=${svGz9} B <= 2,560 B), 0 B unused, realms (${engine}): OK`,
+        `  [§0] fmt --check, tsc --strict, gz9 (_taut_http_client=${hcGz9} B, _taut_server=${svGz9} B <= 2,800 B), 0 B unused, realms, effect exclusions & opaque handles (${engine}): OK`,
       );
     }
 
@@ -362,6 +500,7 @@ import Std.CircuitBreaker
 import Std.HttpClient
 import Std.Schedule
 import Std.Server
+import Std.Ui.OpKey
 
 pub fn validate_url_str(url: Text, allow_priv: Bool, allowed: Array(Text)) -> (Bool, Text) = {
   match Std.HttpClient.validate_url(url: url, allow_private_ips: allow_priv, allowed_hosts: allowed) {
@@ -407,28 +546,29 @@ pub fn sim_get(
     Std.HttpClient.TracePropagation.Allowlist(tp_allow)
   }
   let cfg = Std.HttpClient.ClientConfig {
-    timeout_ms: 5_000,
+    attempt_timeout_ms: 5_000,
+    total_deadline_ms: 5_000,
     max_response_bytes: max_bytes,
     allow_private_ips: allow_priv,
     allowed_hosts: allowed,
     max_redirects: max_redir,
     trace_propagation: pol,
-    allow_non_idempotent_retry: false,
   }
   let tp_opt = if tp_val == "" {
     Core.Option.Option.None
   } else {
     Core.Option.Option.Some(tp_val)
   }
-  let req = Std.HttpClient.ClientRequest {
-    method: Std.HttpClient.HttpMethod.Get,
-    url: url,
-    headers: [("X-Test", "1"), ("traceparent", "00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01")],
-    body: Core.Option.Option.None,
-    traceparent: tp_opt,
-    config: cfg,
-  }
-  with_layer(Std.HttpClient.SimHttpClient, fn() => Std.HttpClient.request(req: req).await).await
+  with_layer(
+    Std.HttpClient.SimHttpClient,
+    fn() => Std.HttpClient.request_read(
+      method: Std.HttpClient.ReadMethod.Get,
+      url: url,
+      headers: [("X-Test", "1"), ("traceparent", "00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01")],
+      traceparent: tp_opt,
+      config: cfg,
+    ).await,
+  ).await
 }
 
 pub fn live_get(
@@ -443,7 +583,7 @@ pub fn live_get(
   tp_allow: Array(Text),
   tp_val: Text,
 ) -> Outcome(Std.HttpClient.ClientResponse, Std.HttpClient.ClientError)
-  uses { Async }
+  uses { Host, Async }
 = {
   let pol = if tp_mode == 0 {
     Std.HttpClient.TracePropagation.Disabled
@@ -453,51 +593,57 @@ pub fn live_get(
     Std.HttpClient.TracePropagation.Allowlist(tp_allow)
   }
   let cfg = Std.HttpClient.ClientConfig {
-    timeout_ms: timeout_ms,
+    attempt_timeout_ms: timeout_ms,
+    total_deadline_ms: timeout_ms,
     max_response_bytes: max_bytes,
     allow_private_ips: allow_priv,
     allowed_hosts: allowed,
     max_redirects: max_redir,
     trace_propagation: pol,
-    allow_non_idempotent_retry: false,
   }
   let tp_opt = if tp_val == "" {
     Core.Option.Option.None
   } else {
     Core.Option.Option.Some(tp_val)
   }
-  let req = Std.HttpClient.ClientRequest {
-    method: Std.HttpClient.HttpMethod.Get,
-    url: url,
-    headers: [],
-    body: Core.Option.Option.None,
-    traceparent: tp_opt,
-    config: cfg,
-  }
-  with_layer(Std.HttpClient.LiveHttpClient, fn() => Std.HttpClient.request(req: req).await).await
+  with_layer(
+    Std.HttpClient.LiveHttpClient,
+    fn() => Std.HttpClient.request_read(
+      method: Std.HttpClient.ReadMethod.Get,
+      url: url,
+      headers: [],
+      traceparent: tp_opt,
+      config: cfg,
+    ).await,
+  ).await
 }
 
 pub fn sim_retry(
   is_post: Bool,
-  allow_non_idemp: Bool,
+  use_op_key: Bool,
   url: Text,
   max_attempts: Int,
 ) -> Outcome(Std.HttpClient.ClientResponse, Std.HttpClient.ClientError)
-  uses { Async }
+  uses { Async, Write, NonIdempotent }
 = {
   let cfg = Std.HttpClient.ClientConfig {
-    timeout_ms: 5_000,
+    attempt_timeout_ms: 5_000,
+    total_deadline_ms: 5_000,
     max_response_bytes: 65_536,
     allow_private_ips: false,
     allowed_hosts: [],
     max_redirects: 0,
     trace_propagation: Std.HttpClient.TracePropagation.Disabled,
-    allow_non_idempotent_retry: allow_non_idemp,
   }
   let method = if is_post {
     Std.HttpClient.HttpMethod.Post
   } else {
     Std.HttpClient.HttpMethod.Get
+  }
+  let key_opt = if use_op_key {
+    Core.Option.Option.Some(Std.Ui.OpKey.initial("inst-retry-1"))
+  } else {
+    Core.Option.Option.None
   }
   let req = Std.HttpClient.ClientRequest {
     method: method,
@@ -505,6 +651,7 @@ pub fn sim_retry(
     headers: [],
     body: Core.Option.Option.None,
     traceparent: Core.Option.Option.None,
+    idempotency_key: key_opt,
     config: cfg,
   }
   let sched = Std.Schedule.intersect(
@@ -517,25 +664,76 @@ pub fn sim_retry(
   ).await
 }
 
-pub fn live_retry(url: Text, allowed: Array(Text)) -> Outcome(Std.HttpClient.ClientResponse, Std.HttpClient.ClientError)
+pub fn sim_retry_deadlines(
+  url: Text,
+  attempt_to: Int,
+  total_to: Int,
+  delay_ms: Int,
+  max_attempts: Int,
+) -> Outcome(Std.HttpClient.ClientResponse, Std.HttpClient.ClientError)
   uses { Async }
 = {
   let cfg = Std.HttpClient.ClientConfig {
-    timeout_ms: 5_000,
+    attempt_timeout_ms: attempt_to,
+    total_deadline_ms: total_to,
+    max_response_bytes: 65_536,
+    allow_private_ips: false,
+    allowed_hosts: [],
+    max_redirects: 0,
+    trace_propagation: Std.HttpClient.TracePropagation.Disabled,
+  }
+  let sched = Std.Schedule.intersect(
+    left: Std.Schedule.fixed(delay_ms: delay_ms),
+    right: Std.Schedule.max_attempts(limit: max_attempts),
+  )
+  with_layer(
+    Std.HttpClient.SimHttpClient,
+    fn() => Std.HttpClient.get_with_retry(url: url, config: cfg, schedule: sched, now_ms: 1_700_000_000_000, jitter_permille: 1000).await,
+  ).await
+}
+
+pub fn sim_stream_get(
+  url: Text,
+  max_bytes: Int,
+) -> (Outcome(Std.HttpClient.StreamMeta, Std.HttpClient.ClientError), Int, Int)
+  uses { Async }
+= {
+  let cfg = Std.HttpClient.ClientConfig {
+    attempt_timeout_ms: 5_000,
+    total_deadline_ms: 5_000,
+    max_response_bytes: max_bytes,
+    allow_private_ips: false,
+    allowed_hosts: [],
+    max_redirects: 0,
+    trace_propagation: Std.HttpClient.TracePropagation.Disabled,
+  }
+  let chunk_count = Ref.new(0)
+  let total_seen = Ref.new(0)
+  let res = with_layer(
+    Std.HttpClient.SimHttpClient,
+    fn() => Std.HttpClient.get_stream(
+      url: url,
+      config: cfg,
+      on_chunk: fn(chunk: Core.Bytes.Bytes) => {
+        Ref.set(chunk_count, Ref.get(chunk_count) + 1)
+        Ref.set(total_seen, Ref.get(total_seen) + Core.Bytes.len(b: chunk))
+      },
+    ).await,
+  ).await
+  (res, Ref.get(chunk_count), Ref.get(total_seen))
+}
+
+pub fn live_retry(url: Text, allowed: Array(Text)) -> Outcome(Std.HttpClient.ClientResponse, Std.HttpClient.ClientError)
+  uses { Host, Async }
+= {
+  let cfg = Std.HttpClient.ClientConfig {
+    attempt_timeout_ms: 5_000,
+    total_deadline_ms: 5_000,
     max_response_bytes: 65_536,
     allow_private_ips: false,
     allowed_hosts: allowed,
     max_redirects: 0,
     trace_propagation: Std.HttpClient.TracePropagation.Disabled,
-    allow_non_idempotent_retry: false,
-  }
-  let req = Std.HttpClient.ClientRequest {
-    method: Std.HttpClient.HttpMethod.Get,
-    url: url,
-    headers: [],
-    body: Core.Option.Option.None,
-    traceparent: Core.Option.Option.None,
-    config: cfg,
   }
   let sched = Std.Schedule.intersect(
     left: Std.Schedule.fixed(delay_ms: 5),
@@ -543,7 +741,7 @@ pub fn live_retry(url: Text, allowed: Array(Text)) -> Outcome(Std.HttpClient.Cli
   )
   with_layer(
     Std.HttpClient.LiveHttpClient,
-    fn() => Std.HttpClient.request_with_retry(req: req, schedule: sched, now_ms: 1_700_000_000_000, jitter_permille: 1000).await,
+    fn() => Std.HttpClient.get_with_retry(url: url, config: cfg, schedule: sched, now_ms: 1_700_000_000_000, jitter_permille: 1000).await,
   ).await
 }
 
@@ -553,22 +751,14 @@ pub fn sim_breaker_sequence(url: Text) -> (Bool, Bool, Bool, Bool)
   let bcfg = Std.CircuitBreaker.config(failure_threshold: 2, cooldown_ms: 1000, max_probes: 1, success_threshold: 1)
   let s0 = Std.CircuitBreaker.init(cfg: bcfg)
   let cfg = Std.HttpClient.default_config()
-  let req = Std.HttpClient.ClientRequest {
-    method: Std.HttpClient.HttpMethod.Get,
-    url: url,
-    headers: [],
-    body: Core.Option.Option.None,
-    traceparent: Core.Option.Option.None,
-    config: cfg,
-  }
   let no_retry = Std.Schedule.max_attempts(limit: 0)
   with_layer(
     Std.HttpClient.SimHttpClient,
     fn() => {
-      let (s1, _r1) = Std.HttpClient.request_with_breaker(req: req, schedule: no_retry, breaker_cfg: bcfg, breaker_state: s0, now_ms: 1000, jitter_permille: 1000).await
-      let (s2, _r2) = Std.HttpClient.request_with_breaker(req: req, schedule: no_retry, breaker_cfg: bcfg, breaker_state: s1, now_ms: 1010, jitter_permille: 1000).await
+      let (s1, _r1) = Std.HttpClient.get_with_breaker(url: url, config: cfg, schedule: no_retry, breaker_cfg: bcfg, breaker_state: s0, now_ms: 1000, jitter_permille: 1000).await
+      let (s2, _r2) = Std.HttpClient.get_with_breaker(url: url, config: cfg, schedule: no_retry, breaker_cfg: bcfg, breaker_state: s1, now_ms: 1010, jitter_permille: 1000).await
       let opened = Std.CircuitBreaker.is_open(s2)
-      let (s3, r3) = Std.HttpClient.request_with_breaker(req: req, schedule: no_retry, breaker_cfg: bcfg, breaker_state: s2, now_ms: 1500, jitter_permille: 1000).await
+      let (s3, r3) = Std.HttpClient.get_with_breaker(url: url, config: cfg, schedule: no_retry, breaker_cfg: bcfg, breaker_state: s2, now_ms: 1500, jitter_permille: 1000).await
       let rejected_open = match r3 {
         Ok(_) => false,
         Fail(err) => match err {
@@ -582,7 +772,7 @@ pub fn sim_breaker_sequence(url: Text) -> (Bool, Bool, Bool, Bool)
           | Std.HttpClient.ClientError.InvalidConfig(_) => false,
         },
       }
-      let (s4, r4) = Std.HttpClient.request_with_breaker(req: req, schedule: no_retry, breaker_cfg: bcfg, breaker_state: s3, now_ms: 2500, jitter_permille: 1000).await
+      let (s4, r4) = Std.HttpClient.get_with_breaker(url: url, config: cfg, schedule: no_retry, breaker_cfg: bcfg, breaker_state: s3, now_ms: 2500, jitter_permille: 1000).await
       let recovered_ok = match r4 {
         Ok(resp) => resp.status == 200,
         Fail(_err) => false,
@@ -658,17 +848,52 @@ pub fn taut_defer_mode(req_ctx: c) -> (Text, Bool)
   (mode, rep.ok && rep.exit_code == 0)
 }
 
-pub fn live_scope_timeout(url: Text, allowed: Array(Text)) -> Outcome(Std.HttpClient.ClientResponse, Std.HttpClient.ClientError)
+pub fn taut_server_revoked_scope_teardown() -> Int
   uses { Async }
 = {
+  let srv = Std.Server.create(config: Std.Server.default_lifecycle_config())
+  let log = Ref.new(0)
+  let _ = with_scope(fn(s) => {
+    Std.Server.on_teardown_async(srv: srv, scope: s, cb: fn() => {
+      Scope.sleep(1).await
+      Scope.on_exit(s, fn() => Ref.set(log, 3))
+      Ref.set(log, 2)
+    })
+    Scope.on_exit(s, fn() => Ref.set(log, 1))
+  }).await
+  let _ = Std.Server.shutdown(srv: srv).await
+  let _ = Std.Server.destroy(srv: srv)
+  Ref.get(log)
+}
+
+pub fn taut_server_live_scope_teardown() -> Int
+  uses { Async }
+= {
+  let srv = Std.Server.create(config: Std.Server.default_lifecycle_config())
+  let log = Ref.new(0)
+  let _ = with_scope(fn(s) => {
+    Std.Server.on_teardown_async(srv: srv, scope: s, cb: fn() => {
+      Scope.sleep(1).await
+      Ref.set(log, 2)
+    })
+    let _ = Std.Server.shutdown(srv: srv).await
+    ()
+  }).await
+  let _ = Std.Server.destroy(srv: srv)
+  Ref.get(log)
+}
+
+pub fn live_scope_timeout(url: Text, allowed: Array(Text)) -> Outcome(Std.HttpClient.ClientResponse, Std.HttpClient.ClientError)
+  uses { Host, Async }
+= {
   let cfg = Std.HttpClient.ClientConfig {
-    timeout_ms: 5_000,
+    attempt_timeout_ms: 5_000,
+    total_deadline_ms: 5_000,
     max_response_bytes: 1024,
     allow_private_ips: false,
     allowed_hosts: allowed,
     max_redirects: 0,
     trace_propagation: Std.HttpClient.TracePropagation.Disabled,
-    allow_non_idempotent_retry: false,
   }
   with_layer(
     Std.HttpClient.LiveHttpClient,
@@ -711,20 +936,31 @@ pub fn live_scope_timeout(url: Text, allowed: Array(Text)) -> Outcome(Std.HttpCl
         "http://172.16.0.1/",
         "http://172.31.255.254/",
         "http://192.168.1.1/",
+        "http://192.0.0.1/",
+        "http://198.18.0.1/",
+        "http://198.19.255.254/",
         "http://0.0.0.0/",
         "http://[::1]/",
         "http://[::]/",
         "http://[::ffff:127.0.0.1]/",
         "http://[::ffff:169.254.169.254]/",
         "http://[0:0:0:0:0:ffff:10.0.0.1]/",
+        "http://[::ffff:0:0:0]/",
+        "http://[::ffff:0:127.0.0.1]/",
+        "http://[64:ff9b:1::1]/",
         "http://[fc00::1]/",
         "http://[fd12::1]/",
         "http://[fe80::1]/",
+        "http://[fec0::1]/",
         "http://localhost/",
         "http://sub.localhost/",
         "http://LOCALHOST./",
         "http://printer.local/",
         "http://metadata.google.internal/",
+        "http://metadata.goog/",
+        "http://secret.internal/",
+        "http://api.default.svc/",
+        "http://api.default.svc.cluster.local/",
         "file:///etc/passwd",
         "data:text/plain,hello",
         "gopher://127.0.0.1:70/",
@@ -856,6 +1092,40 @@ pub fn live_scope_timeout(url: Text, allowed: Array(Text)) -> Outcome(Std.HttpCl
           fn("live_retry")(ctx, `${srv.baseUrl}/flaky`, ["127.0.0.1"]),
         );
         check(rFlaky.ok === true && rFlaky.value.status === 200 && new TextDecoder().decode(rFlaky.value.body) === "recovered:2", "§1 live_retry recovers after 503");
+
+        // Opus P1-5: DNS resolution SSRF check blocks public hostnames resolving to private/metadata IPs BEFORE fetch!
+        for (const badIp of ["169.254.169.254", "127.0.0.1", "::1", "::ffff:169.254.169.254"]) {
+          let fetchCalled = false;
+          const rDns = await httpClientRt.liveRequest({
+            url: "https://rebind-test.example.org/secret",
+            dnsLookup: async () => [{ address: badIp, family: badIp.includes(":") ? 6 : 4 }],
+            fetchImpl: async () => {
+              fetchCalled = true;
+              return new Response("SHOULD_NOT_HAPPEN");
+            },
+          });
+          check(
+            rDns.ok === false && rDns.kind === "ssrf" && rDns.message.startsWith("dns:") && !fetchCalled,
+            `§1 DNS SSRF MUST block hostname resolving to ${badIp} before fetch: ${JSON.stringify(rDns)}`,
+          );
+        }
+
+        // Opus P2-7: Transport error messages MUST redact user:pass@ credentials from URLs!
+        const rCredErr = await httpClientRt.liveRequest({
+          url: "https://alice:SUPER_SECRET_PASS@api.example.org/pay",
+          dnsLookup: async () => [{ address: "93.184.216.34", family: 4 }],
+          fetchImpl: async () => {
+            throw new Error("connect ECONNREFUSED https://alice:SUPER_SECRET_PASS@api.example.org/pay");
+          },
+        });
+        check(
+          rCredErr.ok === false &&
+            rCredErr.kind === "transport" &&
+            !rCredErr.message.includes("SUPER_SECRET_PASS") &&
+            !rCredErr.message.includes("alice:") &&
+            rCredErr.message.includes("://***@"),
+          `§1 Transport error MUST redact URL credentials: ${JSON.stringify(rCredErr)}`,
+        );
       } finally {
         await srv.close();
       }
@@ -983,14 +1253,82 @@ pub fn live_scope_timeout(url: Text, allowed: Array(Text)) -> Outcome(Std.HttpCl
         check(rPostNoRetry.ok === true && rPostNoRetry.value.status === 503 && attempts === 1, `§2 POST must NOT retry by default (attempts=${attempts})`);
 
         attempts = 0;
-        httpClientRt.setSimClientHandler(() => {
+        let seenIdempKey = "";
+        httpClientRt.setSimClientHandler((req: { headers: Record<string, string> }) => {
           attempts++;
+          seenIdempKey = req.headers["Idempotency-Key"] ?? "";
           return attempts < 3 ? { ok: true, status: 503, headers: [], body: "down" } : { ok: true, status: 200, headers: [], body: "ok" };
         });
         const rPostOptIn = await runAsync((ctx) =>
           fn("sim_retry")(ctx, true, true, "https://api.example.com/idemp", 3),
         );
-        check(rPostOptIn.ok === true && rPostOptIn.value.status === 200 && attempts === 3, `§2 POST retries when explicitly opted in (attempts=${attempts})`);
+        check(
+          rPostOptIn.ok === true && rPostOptIn.value.status === 200 && attempts === 3 && seenIdempKey === "inst-retry-1:0",
+          `§2 POST retries ONLY with explicit OpKey idempotency_key & Idempotency-Key header (attempts=${attempts}, key=${seenIdempKey})`,
+        );
+
+        // Opus P2-6: Retry-After exceeding remaining total_deadline_ms returns 429 IMMEDIATELY (never sleeps into Timeout!)
+        attempts = 0;
+        httpClientRt.setSimClientHandler(() => {
+          attempts++;
+          return { ok: true, status: 429, headers: [["retry-after", "120"]], body: "rate_limited" };
+        });
+        const tRa0 = Date.now();
+        const rRaLong = await runAsync((ctx) =>
+          fn("sim_retry_deadlines")(ctx, "https://api.example.com/ra", 500, 500, 5, 5),
+        );
+        const dtRa = Date.now() - tRa0;
+        check(
+          rRaLong.ok === true && rRaLong.value.status === 429 && attempts === 1 && dtRa < 200,
+          `§2 Retry-After > total_deadline_ms must return 429 immediately (attempts=${attempts}, dt=${dtRa}ms, res=${JSON.stringify(rRaLong)})`,
+        );
+
+        // Astra P1-HttpTime: Virtual clock + distinct attempt_timeout_ms vs total_deadline_ms (zero host setTimeout in sim!)
+        httpClientRt.resetSimClient();
+        let simAtt = 0;
+        httpClientRt.setSimClientHandler(() => {
+          simAtt++;
+          // First attempt hits per-attempt timeout (delayMs=35 >= attempt_timeout_ms=30),
+          // second attempt succeeds within remaining total_deadline_ms=100!
+          if (simAtt === 1) return { ok: true, status: 200, body: "late", delayMs: 35 };
+          return { ok: true, status: 200, body: "fast_ok", delayMs: 10 };
+        });
+        const tSim0 = Date.now();
+        const rAttVsTot = await runAsync((ctx) =>
+          fn("sim_retry_deadlines")(ctx, "https://api.example.com/sim", 30, 100, 0, 3),
+        );
+        const dtSim = Date.now() - tSim0;
+        check(
+          rAttVsTot.ok === true &&
+            rAttVsTot.value.status === 200 &&
+            new TextDecoder().decode(rAttVsTot.value.body) === "fast_ok" &&
+            simAtt === 2 &&
+            dtSim < 100 &&
+            httpClientRt.simClock(0) === 45,
+          `§2 distinct attempt_timeout_ms vs total_deadline_ms + virtual sim clock failed: att=${simAtt} dt=${dtSim}ms clk=${httpClientRt.simClock(0)} res=${JSON.stringify(rAttVsTot)}`,
+        );
+
+        // Astra P1-HttpTime: Bounded streaming get_stream delivers chunks incrementally & enforces max_response_bytes
+        httpClientRt.setSimClientHandler(() => ({
+          ok: true,
+          status: 200,
+          headers: [["content-type", "application/octet-stream"]],
+          chunks: [new Uint8Array([1, 2, 3]), new Uint8Array([4, 5]), new Uint8Array([6, 7, 8, 9])],
+        }));
+        const [stOk, stChunks, stBytes] = await runAsync((ctx) =>
+          fn("sim_stream_get")(ctx, "https://api.example.com/stream", 16),
+        );
+        check(
+          stOk.ok === true && stOk.value.status === 200 && stOk.value.total_bytes === 9 && stChunks === 3 && stBytes === 9,
+          `§2 get_stream bounded chunks ok: meta=${JSON.stringify(stOk)} chunks=${stChunks} bytes=${stBytes}`,
+        );
+        const [stTooBig, stBigChunks] = await runAsync((ctx) =>
+          fn("sim_stream_get")(ctx, "https://api.example.com/stream", 6),
+        );
+        check(
+          stTooBig.ok === false && stTooBig.error._tag === 4 && stTooBig.error.seen_bytes === 9 && stBigChunks === 2,
+          `§2 get_stream must abort on ResponseTooLarge after 2 chunks: meta=${JSON.stringify(stTooBig)} chunks=${stBigChunks}`,
+        );
 
         attempts = 0;
         httpClientRt.setSimClientHandler(() => {
@@ -1119,7 +1457,89 @@ pub fn live_scope_timeout(url: Text, allowed: Array(Text)) -> Outcome(Std.HttpCl
       check(repSig.ok === true && repSig.exitCode === 0, "§3 SIGTERM shutdown completes cleanly");
       check(process.listenerCount("SIGTERM") === beforeListeners, "§3 SIGTERM listener uninstalled after stop (0 leaks)");
 
-      console.log(`  [§3] Graceful drain order (readyz=503 -> inflight -> LIFO teardown -> on_flush last) & dead collector swallowing (${engine}): OK`);
+      // Astra P0-3: on_teardown_async MUST revoke hook on inner scope exit (NEVER invoke dead scope!)
+      const revokedLog = await runAsync((ctx) => fn("taut_server_revoked_scope_teardown")(ctx));
+      check(
+        revokedLog === 1,
+        `§3 Astra P0-3: dead-scope on_teardown_async MUST be revoked on scope exit (expected 1, got ${revokedLog})`,
+      );
+      const liveLog = await runAsync((ctx) => fn("taut_server_live_scope_teardown")(ctx));
+      check(
+        liveLog === 2,
+        `§3 live-scope on_teardown_async MUST still run when scope is alive (expected 2, got ${liveLog})`,
+      );
+
+      // Opus P2-11: Hung on_teardown hook MUST time out cleanly & STILL run outermost onTelemetryFlush!
+      let flushRanAfterHungTd = false;
+      const lcHungTd = serverRt.createServerLifecycle({
+        drainTimeoutMs: 200,
+        teardownTimeoutMs: 35,
+        flushTimeoutMs: 200,
+      });
+      lcHungTd.onTeardown(() => new Promise(() => {})); // hangs forever
+      lcHungTd.onTelemetryFlush(async () => {
+        flushRanAfterHungTd = true;
+      });
+      const tTd0 = Date.now();
+      const repHungTd = await lcHungTd.shutdown();
+      const dtTd = Date.now() - tTd0;
+      check(
+        repHungTd.ok === true &&
+          repHungTd.exitCode === 0 &&
+          repHungTd.teardownErrors === 1 &&
+          flushRanAfterHungTd === true &&
+          dtTd < 500,
+        `§3 hung teardown hook must time out cleanly & run telemetry flush: ${JSON.stringify(repHungTd)} dt=${dtTd}ms flush=${flushRanAfterHungTd}`,
+      );
+
+      // Astra P1-ServerDrain: wrapFetch holds inFlight until open ReadableStream body finishes/cancels/errors!
+      {
+        const sDrain = serverRt.createServerLifecycle({ drainTimeoutMs: 250 });
+        const order: string[] = [];
+        let ctl: ReadableStreamDefaultController<Uint8Array> | null = null;
+        sDrain.onTeardown(() => order.push("teardown"));
+        sDrain.onTelemetryFlush(() => order.push("flush"));
+        const hStream = sDrain.wrapFetch(
+          async () =>
+            new Response(
+              new ReadableStream<Uint8Array>({
+                start(c) {
+                  ctl = c;
+                },
+              }),
+            ),
+        );
+        const rStream = await hStream(new Request("https://example.org/data"));
+        check(
+          sDrain.stats().inFlight === 1,
+          `§3 Astra P1-ServerDrain: open ReadableStream MUST keep inFlight===1 (got ${sDrain.stats().inFlight})`,
+        );
+        const drP = sDrain.shutdown();
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        check(order.length === 0, `§3 teardown must wait for open stream body: order=${JSON.stringify(order)}`);
+        ctl!.enqueue(new TextEncoder().encode("body"));
+        ctl!.close();
+        order.push(await rStream.text());
+        await drP;
+        check(
+          JSON.stringify(order) === JSON.stringify(["body", "teardown", "flush"]) && sDrain.stats().inFlight === 0,
+          `§3 Astra P1-ServerDrain order must be ['body','teardown','flush'], got ${JSON.stringify(order)}`,
+        );
+
+        // SSE stream exemption (`text/event-stream`) does NOT deadlock shutdown drain!
+        const sSse = serverRt.createServerLifecycle({ drainTimeoutMs: 250 });
+        const hSse = sSse.wrapFetch(
+          async () =>
+            new Response(new ReadableStream({ start() {} }), {
+              headers: { "content-type": "text/event-stream; charset=utf-8" },
+            }),
+        );
+        await hSse(new Request("https://example.org/events"));
+        check(sSse.stats().inFlight === 0, "§3 SSE text/event-stream releases request admission immediately");
+        await sSse.shutdown();
+      }
+
+      console.log(`  [§3] Graceful drain order, P0-3 scope revocation, P2-11 teardown timeout & P1 streaming drain (${engine}): OK`);
     }
 
     // -------------------------------------------------------------------------

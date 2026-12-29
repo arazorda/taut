@@ -1,13 +1,15 @@
 -- Taut Standard Library — Std.HttpClient (RFC-0002 Stage 1b, §5.2 & §6 P1)
--- Resilient, SSRF-protected outbound HTTP client usable from `realm shared`,
--- `realm client`, and `realm server`. Enforces private/loopback/metadata IP &
--- non-HTTP(S) scheme blocking by default, redirect hop re-validation, bounded
--- streaming `Core.Bytes` (`Uint8Array`) responses, `Retry-After` parsing, safe
--- same-origin/allowlisted W3C `traceparent` propagation, and clean integration
--- with `Std.Schedule` and `Std.CircuitBreaker`.
+-- Resilient, SSRF-protected server outbound HTTP client (`realm server`).
+-- Enforces private/loopback/metadata IP, DNS rebinding, and non-HTTP(S) scheme
+-- blocking by default, redirect hop re-validation, bounded streaming
+-- `Core.Bytes` (`Uint8Array`) responses, `Retry-After` parsing, distinct
+-- per-attempt vs total deadlines, virtual-clock deterministic simulation,
+-- explicit `Std.Ui.OpKey.OpKey` idempotency evidence for mutating retries,
+-- split read/write/idempotent capability effects (`LiveHttpClient` requires
+-- `Host`), and safe same-origin/allowlisted W3C `traceparent` propagation.
 module Std.HttpClient
 level L1
-realm shared
+realm server
 
 import Core.Array
 import Core.Bytes
@@ -18,6 +20,7 @@ import Core.Text
 import Std.CircuitBreaker
 import Std.Schedule
 import Std.Trace
+import Std.Ui.OpKey
 
 pub type HttpMethod =
   | Get
@@ -27,6 +30,10 @@ pub type HttpMethod =
   | Patch
   | Delete
   | Options
+
+pub type ReadMethod =
+  | Get
+  | Head
 
 -- Safe outbound W3C `traceparent` propagation policy (RFC-0002 §5.2).
 -- Never leaks `traceparent` to arbitrary third-party origins.
@@ -46,13 +53,13 @@ pub type ClientError =
   | InvalidConfig(Text)
 
 pub struct ClientConfig {
-  timeout_ms: Int,
+  attempt_timeout_ms: Int,
+  total_deadline_ms: Int,
   max_response_bytes: Int,
   allow_private_ips: Bool,
   allowed_hosts: Array(Text),
   max_redirects: Int,
   trace_propagation: TracePropagation,
-  allow_non_idempotent_retry: Bool,
 }
 
 pub struct ClientRequest {
@@ -61,6 +68,7 @@ pub struct ClientRequest {
   headers: Array((Text, Text)),
   body: Core.Option.Option(Core.Bytes.Bytes),
   traceparent: Core.Option.Option(Text),
+  idempotency_key: Core.Option.Option(Std.Ui.OpKey.OpKey),
   config: ClientConfig,
 }
 
@@ -69,6 +77,13 @@ pub struct ClientResponse {
   headers: Array((Text, Text)),
   body: Core.Bytes.Bytes,
   final_url: Text,
+}
+
+pub struct StreamMeta {
+  status: Int,
+  headers: Array((Text, Text)),
+  final_url: Text,
+  total_bytes: Int,
 }
 
 pub struct RawClientRequest {
@@ -113,7 +128,44 @@ struct RawRetryAfter {
 
 foreign npm "../_taut_http_client.mjs" as HttpClientRt
 
+foreign fn HttpClientRt.lR(
+  req: RawClientRequest,
+) -> RawClientResponse
+  uses { Host, Async }
+  via Promise
+  cancel AbortSignal
+  access read
+  idempotent true
+
 foreign fn HttpClientRt.liveRequest(
+  req: RawClientRequest,
+) -> RawClientResponse
+  uses { Host, Async, Write, NonIdempotent }
+  via Promise
+  cancel AbortSignal
+  access write
+  idempotent false
+
+foreign fn HttpClientRt.lI(
+  req: RawClientRequest,
+) -> RawClientResponse
+  uses { Host, Async, Write }
+  via Promise
+  cancel AbortSignal
+  access write
+  idempotent true
+
+foreign fn HttpClientRt.lS(
+  req: RawClientRequest,
+  onChunk: fn(Core.Bytes.Bytes) -> Unit,
+) -> RawClientResponse
+  uses { Host, Async }
+  via Promise
+  cancel AbortSignal
+  access read
+  idempotent true
+
+foreign fn HttpClientRt.sR(
   req: RawClientRequest,
 ) -> RawClientResponse
   uses { Async }
@@ -124,6 +176,25 @@ foreign fn HttpClientRt.liveRequest(
 
 foreign fn HttpClientRt.simRequest(
   req: RawClientRequest,
+) -> RawClientResponse
+  uses { Async, Write, NonIdempotent }
+  via Promise
+  cancel AbortSignal
+  access write
+  idempotent false
+
+foreign fn HttpClientRt.sI(
+  req: RawClientRequest,
+) -> RawClientResponse
+  uses { Async, Write }
+  via Promise
+  cancel AbortSignal
+  access write
+  idempotent true
+
+foreign fn HttpClientRt.sS(
+  req: RawClientRequest,
+  onChunk: fn(Core.Bytes.Bytes) -> Unit,
 ) -> RawClientResponse
   uses { Async }
   via Promise
@@ -167,32 +238,96 @@ foreign fn HttpClientRt.isValidTraceparent(
   idempotent true
 
 foreign fn HttpClientRt.monoNow() -> Int
+  uses { Host }
   access read
   idempotent true
 
-pub cap OutboundHttp in realm shared {
-  pub fn send(
+@pure_foreign
+foreign fn HttpClientRt.simClock(
+  deltaMs: Int,
+) -> Int
+  access read
+  idempotent true
+
+pub cap OutboundHttp in realm server {
+  pub fn send_read(
     req: RawClientRequest,
   ) -> RawClientResponse uses { Async }
+  pub fn send_write(
+    req: RawClientRequest,
+  ) -> RawClientResponse uses { Async, Write, NonIdempotent }
+  pub fn send_idempotent_write(
+    req: RawClientRequest,
+  ) -> RawClientResponse uses { Async, Write }
+  pub fn send_stream_read(
+    req: RawClientRequest,
+    on_chunk: fn(Core.Bytes.Bytes) -> Unit,
+  ) -> RawClientResponse uses { Async }
+  pub fn now_ms() -> Int
 }
 
-fn sim_send_op(
+fn sim_send_read_op(
   req: RawClientRequest,
 ) -> RawClientResponse
   uses { Async }
+= HttpClientRt.sR(req: req).await
+
+fn sim_send_write_op(
+  req: RawClientRequest,
+) -> RawClientResponse
+  uses { Async, Write, NonIdempotent }
 = HttpClientRt.simRequest(req: req).await
 
-fn live_send_op(
+fn sim_send_idempotent_write_op(
   req: RawClientRequest,
 ) -> RawClientResponse
+  uses { Async, Write }
+= HttpClientRt.sI(req: req).await
+
+fn sim_send_stream_read_op(
+  req: RawClientRequest,
+  on_chunk: fn(Core.Bytes.Bytes) -> Unit,
+) -> RawClientResponse
   uses { Async }
+= HttpClientRt.sS(req: req, onChunk: on_chunk).await
+
+fn sim_now_ms_op() -> Int
+= HttpClientRt.simClock(deltaMs: 0)
+
+fn live_send_read_op(
+  req: RawClientRequest,
+) -> RawClientResponse
+  uses { Host, Async }
+= HttpClientRt.lR(req: req).await
+
+fn live_send_write_op(
+  req: RawClientRequest,
+) -> RawClientResponse
+  uses { Host, Async, Write, NonIdempotent }
 = HttpClientRt.liveRequest(req: req).await
 
--- Deterministic in-memory mock HTTP client layer (zero network I/O).
-pub layer SimHttpClient provides { OutboundHttp } = provide { OutboundHttp: { send: sim_send_op } }
+fn live_send_idempotent_write_op(
+  req: RawClientRequest,
+) -> RawClientResponse
+  uses { Host, Async, Write }
+= HttpClientRt.lI(req: req).await
 
--- Real Fetch-backed HTTP client layer for Bun, Node, Workers, and Browsers.
-pub layer LiveHttpClient provides { OutboundHttp } = provide { OutboundHttp: { send: live_send_op } }
+fn live_send_stream_read_op(
+  req: RawClientRequest,
+  on_chunk: fn(Core.Bytes.Bytes) -> Unit,
+) -> RawClientResponse
+  uses { Host, Async }
+= HttpClientRt.lS(req: req, onChunk: on_chunk).await
+
+fn live_now_ms_op() -> Int
+  uses { Host }
+= HttpClientRt.monoNow()
+
+-- Deterministic in-memory mock HTTP client layer (zero network I/O, virtual clock).
+pub layer SimHttpClient provides { OutboundHttp } = provide { OutboundHttp: { send_read: sim_send_read_op, send_write: sim_send_write_op, send_idempotent_write: sim_send_idempotent_write_op, send_stream_read: sim_send_stream_read_op, now_ms: sim_now_ms_op } }
+
+-- Real Fetch-backed HTTP client layer for Bun, Node, Workers, and Browsers (`uses { Host }`).
+pub layer LiveHttpClient provides { OutboundHttp } uses { Host } = provide { OutboundHttp: { send_read: live_send_read_op, send_write: live_send_write_op, send_idempotent_write: live_send_idempotent_write_op, send_stream_read: live_send_stream_read_op, now_ms: live_now_ms_op } }
 
 error ClientSpanError =
   | SsrfBlocked
@@ -270,6 +405,51 @@ fn map_client_span_error(
   ClientSpanError.Transport
 }
 
+fn attach_trace_to_raw(
+  req: RawClientRequest,
+  pol_kind: Int,
+  pol_orig: Text,
+  pol_allow: Array(Text),
+) -> RawClientRequest
+  uses { Std.Trace.Trace }
+= {
+  let active_tp = if Text.is_empty(req.traceparent) {
+    match Std.Trace.current_context() {
+      Core.Option.Option.Some(ctx) => Std.Trace.format_traceparent(ctx: ctx),
+      Core.Option.Option.None => "",
+    }
+  } else {
+    req.traceparent
+  }
+  let (eff_policy, eff_orig, eff_allow) = if req.tracePolicy == 0 {
+    (0, "", req.traceAllow)
+  } else {
+    (pol_kind, pol_orig, pol_allow)
+  }
+  RawClientRequest { method: req.method, url: req.url, headers: req.headers, body: req.body, hasBody: req.hasBody, timeoutMs: req.timeoutMs, maxBytes: req.maxBytes, allowPrivate: req.allowPrivate, allowedHosts: req.allowedHosts, maxRedirects: req.maxRedirects, tracePolicy: eff_policy, traceOrigin: eff_orig, traceAllow: eff_allow, traceparent: active_tp }
+}
+
+fn record_raw_resp_on_span(
+  resp: RawClientResponse,
+) -> Unit
+  fails ClientSpanError
+  uses { Std.Trace.Trace }
+= if !resp.ok {
+  fail map_client_span_error(kind: resp.kind)
+} else {
+  Std.Trace.set_attr(attr: Std.Trace.attr_static_int(key: "http.response.status_code", value: resp.status))
+  if resp.status >= 500 {
+    fail ClientSpanError.ServerError
+  } else if resp.status >= 400 {
+    fail ClientSpanError.ClientError
+  } else {
+    ()
+  }
+}
+
+fn empty_raw_resp() -> RawClientResponse
+= RawClientResponse { ok: false, status: 0, headers: [], body: Core.Bytes.empty(), finalUrl: "", kind: "transport", message: "", seenBytes: 0 }
+
 -- Parameterized outbound HTTP client telemetry decorator composable via
 -- `Layer.decorate(SimHttpClient, TracedHttpClient(origin_policy))`.
 -- Emits nested `SpanKind.Client` `"http.client"` spans with method, sanitized
@@ -281,8 +461,8 @@ pub layer TracedHttpClient(origin_policy: TracePropagation) provides { OutboundH
   let (pol_kind, pol_orig, pol_allow) = trace_policy_parts(policy: origin_policy)
   provide {
     OutboundHttp: {
-      send: fn(req: RawClientRequest) => {
-        let out = Ref.new(RawClientResponse { ok: false, status: 0, headers: [], body: Core.Bytes.empty(), finalUrl: "", kind: "transport", message: "", seenBytes: 0 })
+      send_read: fn(req: RawClientRequest) => {
+        let out = Ref.new(empty_raw_resp())
         let _ = try {
           Std.Trace.with_span_opts(
             name: "http.client",
@@ -290,34 +470,10 @@ pub layer TracedHttpClient(origin_policy: TracePropagation) provides { OutboundH
             links: [],
             attrs: [Std.Trace.attr_static(key: "http.request.method", value: req.method), Std.Trace.attr_static(key: "url.path", value: sanitize_url_path(url: req.url))],
             body: fn() => {
-              let active_tp = if Text.is_empty(req.traceparent) {
-                match Std.Trace.current_context() {
-                  Core.Option.Option.Some(ctx) => Std.Trace.format_traceparent(ctx: ctx),
-                  Core.Option.Option.None => "",
-                }
-              } else {
-                req.traceparent
-              }
-              let (eff_policy, eff_orig, eff_allow) = if req.tracePolicy == 0 {
-                (0, "", req.traceAllow)
-              } else {
-                (pol_kind, pol_orig, pol_allow)
-              }
-              let traced_req = RawClientRequest { method: req.method, url: req.url, headers: req.headers, body: req.body, hasBody: req.hasBody, timeoutMs: req.timeoutMs, maxBytes: req.maxBytes, allowPrivate: req.allowPrivate, allowedHosts: req.allowedHosts, maxRedirects: req.maxRedirects, tracePolicy: eff_policy, traceOrigin: eff_orig, traceAllow: eff_allow, traceparent: active_tp }
-              let resp = OutboundHttp.send(req: traced_req).await
+              let traced_req = attach_trace_to_raw(req: req, pol_kind: pol_kind, pol_orig: pol_orig, pol_allow: pol_allow)
+              let resp = OutboundHttp.send_read(req: traced_req).await
               Ref.set(out, resp)
-              if !resp.ok {
-                fail map_client_span_error(kind: resp.kind)
-              } else {
-                Std.Trace.set_attr(attr: Std.Trace.attr_static_int(key: "http.response.status_code", value: resp.status))
-                if resp.status >= 500 {
-                  fail ClientSpanError.ServerError
-                } else if resp.status >= 400 {
-                  fail ClientSpanError.ClientError
-                } else {
-                  ()
-                }
-              }
+              record_raw_resp_on_span(resp: resp)?
             },
           ).await
         } catch {
@@ -325,15 +481,82 @@ pub layer TracedHttpClient(origin_policy: TracePropagation) provides { OutboundH
         }
         Ref.get(out)
       },
+      send_write: fn(req: RawClientRequest) => {
+        let out = Ref.new(empty_raw_resp())
+        let _ = try {
+          Std.Trace.with_span_opts(
+            name: "http.client",
+            kind: Std.Trace.SpanKind.Client,
+            links: [],
+            attrs: [Std.Trace.attr_static(key: "http.request.method", value: req.method), Std.Trace.attr_static(key: "url.path", value: sanitize_url_path(url: req.url))],
+            body: fn() => {
+              let traced_req = attach_trace_to_raw(req: req, pol_kind: pol_kind, pol_orig: pol_orig, pol_allow: pol_allow)
+              let resp = OutboundHttp.send_write(req: traced_req).await
+              Ref.set(out, resp)
+              record_raw_resp_on_span(resp: resp)?
+            },
+          ).await
+        } catch {
+          ClientSpanError.SsrfBlocked | ClientSpanError.Timeout | ClientSpanError.Aborted | ClientSpanError.ResponseTooLarge | ClientSpanError.RedirectBlocked | ClientSpanError.InvalidConfig | ClientSpanError.Transport | ClientSpanError.ClientError | ClientSpanError.ServerError => (),
+        }
+        Ref.get(out)
+      },
+      send_idempotent_write: fn(req: RawClientRequest) => {
+        let out = Ref.new(empty_raw_resp())
+        let _ = try {
+          Std.Trace.with_span_opts(
+            name: "http.client",
+            kind: Std.Trace.SpanKind.Client,
+            links: [],
+            attrs: [Std.Trace.attr_static(key: "http.request.method", value: req.method), Std.Trace.attr_static(key: "url.path", value: sanitize_url_path(url: req.url))],
+            body: fn() => {
+              let traced_req = attach_trace_to_raw(req: req, pol_kind: pol_kind, pol_orig: pol_orig, pol_allow: pol_allow)
+              let resp = OutboundHttp.send_idempotent_write(req: traced_req).await
+              Ref.set(out, resp)
+              record_raw_resp_on_span(resp: resp)?
+            },
+          ).await
+        } catch {
+          ClientSpanError.SsrfBlocked | ClientSpanError.Timeout | ClientSpanError.Aborted | ClientSpanError.ResponseTooLarge | ClientSpanError.RedirectBlocked | ClientSpanError.InvalidConfig | ClientSpanError.Transport | ClientSpanError.ClientError | ClientSpanError.ServerError => (),
+        }
+        Ref.get(out)
+      },
+      send_stream_read: fn(req: RawClientRequest, on_chunk: fn(Core.Bytes.Bytes) -> Unit) => {
+        let out = Ref.new(empty_raw_resp())
+        let _ = try {
+          Std.Trace.with_span_opts(
+            name: "http.client",
+            kind: Std.Trace.SpanKind.Client,
+            links: [],
+            attrs: [Std.Trace.attr_static(key: "http.request.method", value: req.method), Std.Trace.attr_static(key: "url.path", value: sanitize_url_path(url: req.url))],
+            body: fn() => {
+              let traced_req = attach_trace_to_raw(req: req, pol_kind: pol_kind, pol_orig: pol_orig, pol_allow: pol_allow)
+              let resp = OutboundHttp.send_stream_read(req: traced_req, on_chunk: on_chunk).await
+              Ref.set(out, resp)
+              record_raw_resp_on_span(resp: resp)?
+            },
+          ).await
+        } catch {
+          ClientSpanError.SsrfBlocked | ClientSpanError.Timeout | ClientSpanError.Aborted | ClientSpanError.ResponseTooLarge | ClientSpanError.RedirectBlocked | ClientSpanError.InvalidConfig | ClientSpanError.Transport | ClientSpanError.ClientError | ClientSpanError.ServerError => (),
+        }
+        Ref.get(out)
+      },
+      now_ms: fn() => OutboundHttp.now_ms(),
     },
   }
 }
 
 -- Safe defaults: SSRF protection ON (`allow_private_ips: false`), redirects
--- disabled (`max_redirects: 0`), `1 MiB` streaming cap, `30s` deadline,
--- `TracePropagation.SameOrigin("")` (zero third-party traceparent leakage).
+-- disabled (`max_redirects: 0`), `1 MiB` streaming cap, `10s` per-attempt
+-- timeout, `30s` total deadline, `TracePropagation.SameOrigin("")`.
 pub fn default_config() -> ClientConfig
-= ClientConfig { timeout_ms: 30_000, max_response_bytes: 1_048_576, allow_private_ips: false, allowed_hosts: [], max_redirects: 0, trace_propagation: TracePropagation.SameOrigin(""), allow_non_idempotent_retry: false }
+= ClientConfig { attempt_timeout_ms: 10_000, total_deadline_ms: 30_000, max_response_bytes: 1_048_576, allow_private_ips: false, allowed_hosts: [], max_redirects: 0, trace_propagation: TracePropagation.SameOrigin("") }
+
+-- Canonical `Idempotency-Key` header value derived from a durable `OpKey`.
+pub fn idempotency_key_header(
+  key: Std.Ui.OpKey.OpKey,
+) -> Text
+= key.install_id ++ ":" ++ Int.to_text(key.seq)
 
 fn method_str(
   _ method: HttpMethod,
@@ -346,6 +569,22 @@ fn method_str(
   HttpMethod.Patch => "PATCH",
   HttpMethod.Delete => "DELETE",
   HttpMethod.Options => "OPTIONS",
+}
+
+fn read_method_str(
+  _ method: ReadMethod,
+) -> Text
+= match method {
+  ReadMethod.Get => "GET",
+  ReadMethod.Head => "HEAD",
+}
+
+fn is_read_method(
+  _ method: HttpMethod,
+) -> Bool
+= match method {
+  HttpMethod.Get | HttpMethod.Head => true,
+  HttpMethod.Post | HttpMethod.Put | HttpMethod.Patch | HttpMethod.Delete | HttpMethod.Options => false,
 }
 
 -- True iff `method` is RFC 9110 idempotent and safe to retry automatically.
@@ -380,7 +619,8 @@ pub fn parse_retry_after(
 }
 
 -- Validates `url` against SSRF rules (blocks loopback/private/metadata IPs,
--- IPv4-mapped IPv6, `localhost`, `*.local`, and non-`http:`/`https:` schemes).
+-- IPv4-mapped/translated IPv6, `localhost`, `*.local`, `*.internal`, `*.svc`,
+-- `metadata.goog`, and non-`http:`/`https:` schemes).
 pub fn validate_url(
   url: Text,
   allow_private_ips: Bool,
@@ -435,26 +675,75 @@ fn find_header_loop(
   }
 }
 
+fn with_idempotency_header(
+  headers: Array((Text, Text)),
+  key_opt: Core.Option.Option(Std.Ui.OpKey.OpKey),
+) -> Array((Text, Text))
+= match key_opt {
+  Core.Option.Option.None => headers,
+  Core.Option.Option.Some(k) => Array.concat(headers, ys: [("Idempotency-Key", idempotency_key_header(key: k))]),
+}
+
+fn effective_attempt_timeout(
+  cfg: ClientConfig,
+  elapsed_ms: Int,
+) -> Int
+= {
+  let att = cfg.attempt_timeout_ms
+  let tot = cfg.total_deadline_ms
+  if tot > 0 {
+    let rem = tot - elapsed_ms
+    if rem <= 0 {
+      0
+    } else if att > 0 {
+      Int.min(att, rem)
+    } else {
+      rem
+    }
+  } else if att > 0 {
+    att
+  } else {
+    0
+  }
+}
+
 fn build_raw_req(
-  req: ClientRequest,
+  method: Text,
+  url: Text,
+  headers: Array((Text, Text)),
+  body_opt: Core.Option.Option(Core.Bytes.Bytes),
+  traceparent: Core.Option.Option(Text),
+  idempotency_key: Core.Option.Option(Std.Ui.OpKey.OpKey),
+  cfg: ClientConfig,
   attempt_timeout_ms: Int,
 ) -> RawClientRequest
 = {
-  let (has_body, body_bytes) = match req.body {
+  let (has_body, body_bytes) = match body_opt {
     Core.Option.Option.None => (false, Core.Bytes.empty()),
     Core.Option.Option.Some(b) => (true, b),
   }
-  let tp = match req.traceparent {
+  let tp = match traceparent {
     Core.Option.Option.None => "",
     Core.Option.Option.Some(s) => s,
   }
-  let empty_origins: Array(Text) = []
-  let (tp_policy, tp_self, tp_allow) = match req.config.trace_propagation {
-    TracePropagation.Disabled => (0, "", empty_origins),
-    TracePropagation.SameOrigin(orig) => (1, orig, empty_origins),
-    TracePropagation.Allowlist(list) => (2, "", list),
-  }
-  RawClientRequest { method: method_str(req.method), url: req.url, headers: req.headers, body: body_bytes, hasBody: has_body, timeoutMs: attempt_timeout_ms, maxBytes: req.config.max_response_bytes, allowPrivate: req.config.allow_private_ips, allowedHosts: req.config.allowed_hosts, maxRedirects: req.config.max_redirects, tracePolicy: tp_policy, traceOrigin: tp_self, traceAllow: tp_allow, traceparent: tp }
+  let (tp_policy, tp_self, tp_allow) = trace_policy_parts(policy: cfg.trace_propagation)
+  let eff_headers = with_idempotency_header(headers: headers, key_opt: idempotency_key)
+  RawClientRequest { method: method, url: url, headers: eff_headers, body: body_bytes, hasBody: has_body, timeoutMs: attempt_timeout_ms, maxBytes: cfg.max_response_bytes, allowPrivate: cfg.allow_private_ips, allowedHosts: cfg.allowed_hosts, maxRedirects: cfg.max_redirects, tracePolicy: tp_policy, traceOrigin: tp_self, traceAllow: tp_allow, traceparent: tp }
+}
+
+fn validate_config(
+  cfg: ClientConfig,
+) -> Core.Option.Option(ClientError)
+= if cfg.max_response_bytes < 0 {
+  Core.Option.Option.Some(ClientError.InvalidConfig("max_response_bytes must be >= 0"))
+} else if cfg.max_redirects < 0 {
+  Core.Option.Option.Some(ClientError.InvalidConfig("max_redirects must be >= 0"))
+} else if cfg.attempt_timeout_ms < 0 {
+  Core.Option.Option.Some(ClientError.InvalidConfig("attempt_timeout_ms must be >= 0"))
+} else if cfg.total_deadline_ms < 0 {
+  Core.Option.Option.Some(ClientError.InvalidConfig("total_deadline_ms must be >= 0"))
+} else {
+  Core.Option.Option.None
 }
 
 fn map_raw_resp(
@@ -479,28 +768,190 @@ fn map_raw_resp(
   Fail(ClientError.Transport(raw.message))
 }
 
--- Executes a single SSRF-checked, streaming-bounded HTTP request returning zero-copy `Core.Bytes`.
-pub fn request(
-  req: ClientRequest,
-) -> Outcome(ClientResponse, ClientError)
-  uses { OutboundHttp, Async }
-= if req.config.max_response_bytes < 0 {
-  Fail(ClientError.InvalidConfig("max_response_bytes must be >= 0"))
-} else if req.config.max_redirects < 0 {
-  Fail(ClientError.InvalidConfig("max_redirects must be >= 0"))
+fn map_raw_stream_resp(
+  raw: RawClientResponse,
+  max_bytes: Int,
+) -> Outcome(StreamMeta, ClientError)
+= if raw.ok {
+  Ok(StreamMeta { status: raw.status, headers: raw.headers, final_url: raw.finalUrl, total_bytes: raw.seenBytes })
+} else if raw.kind == "ssrf" {
+  Fail(ClientError.SsrfBlocked(raw.message))
+} else if raw.kind == "timeout" {
+  Fail(ClientError.Timeout)
+} else if raw.kind == "aborted" {
+  Fail(ClientError.Aborted(raw.message))
+} else if raw.kind == "too_large" {
+  Fail(ClientError.ResponseTooLarge { max_bytes: max_bytes, seen_bytes: raw.seenBytes })
+} else if raw.kind == "redirect" {
+  Fail(ClientError.RedirectBlocked(raw.message))
+} else if raw.kind == "invalid_config" {
+  Fail(ClientError.InvalidConfig(raw.message))
 } else {
-  let raw_req = build_raw_req(req: req, attempt_timeout_ms: req.config.timeout_ms)
-  let raw = OutboundHttp.send(req: raw_req).await
-  map_raw_resp(raw: raw, max_bytes: req.config.max_response_bytes)
+  Fail(ClientError.Transport(raw.message))
 }
 
--- Convenience `GET` helper using `config`.
+-- Safe read-only HTTP request (`GET` / `HEAD` only; `uses { OutboundHttp, Async }` —
+-- ZERO `Write` or `NonIdempotent` effects).
+pub fn request_read(
+  method: ReadMethod,
+  url: Text,
+  headers: Array((Text, Text)),
+  traceparent: Core.Option.Option(Text),
+  config: ClientConfig,
+) -> Outcome(ClientResponse, ClientError)
+  uses { OutboundHttp, Async }
+= match validate_config(cfg: config) {
+  Core.Option.Option.Some(err) => Fail(err),
+  Core.Option.Option.None => {
+    let raw_req = build_raw_req(method: read_method_str(method), url: url, headers: headers, body_opt: Core.Option.Option.None, traceparent: traceparent, idempotency_key: Core.Option.Option.None, cfg: config, attempt_timeout_ms: effective_attempt_timeout(cfg: config, elapsed_ms: 0))
+    let raw = OutboundHttp.send_read(req: raw_req).await
+    map_raw_resp(raw: raw, max_bytes: config.max_response_bytes)
+  },
+}
+
+-- Convenience read-only `GET` helper (`uses { OutboundHttp, Async }`).
 pub fn get(
   url: Text,
   config: ClientConfig,
 ) -> Outcome(ClientResponse, ClientError)
   uses { OutboundHttp, Async }
-= request(req: ClientRequest { method: HttpMethod.Get, url: url, headers: [], body: Core.Option.Option.None, traceparent: Core.Option.Option.None, config: config }).await
+= request_read(method: ReadMethod.Get, url: url, headers: [], traceparent: Core.Option.Option.None, config: config).await
+
+-- Convenience read-only `HEAD` helper (`uses { OutboundHttp, Async }`).
+pub fn head(
+  url: Text,
+  config: ClientConfig,
+) -> Outcome(ClientResponse, ClientError)
+  uses { OutboundHttp, Async }
+= request_read(method: ReadMethod.Head, url: url, headers: [], traceparent: Core.Option.Option.None, config: config).await
+
+-- Bounded streaming `GET` delivering chunks as `Core.Bytes.Bytes` directly to
+-- `on_chunk` without buffering the full response body in memory.
+pub fn get_stream(
+  url: Text,
+  config: ClientConfig,
+  on_chunk: fn(Core.Bytes.Bytes) -> Unit,
+) -> Outcome(StreamMeta, ClientError)
+  uses { OutboundHttp, Async }
+= match validate_config(cfg: config) {
+  Core.Option.Option.Some(err) => Fail(err),
+  Core.Option.Option.None => {
+    let raw_req = build_raw_req(method: "GET", url: url, headers: [], body_opt: Core.Option.Option.None, traceparent: Core.Option.Option.None, idempotency_key: Core.Option.Option.None, cfg: config, attempt_timeout_ms: effective_attempt_timeout(cfg: config, elapsed_ms: 0))
+    let raw = OutboundHttp.send_stream_read(req: raw_req, on_chunk: on_chunk).await
+    map_raw_stream_resp(raw: raw, max_bytes: config.max_response_bytes)
+  },
+}
+
+-- Audited idempotent write request requiring explicit `Std.Ui.OpKey.OpKey`
+-- evidence (`uses { OutboundHttp, Async, Write }` — NO `NonIdempotent` effect).
+pub fn request_idempotent_write(
+  req: ClientRequest,
+  idempotency_key: Std.Ui.OpKey.OpKey,
+) -> Outcome(ClientResponse, ClientError)
+  uses { OutboundHttp, Async, Write }
+= match validate_config(cfg: req.config) {
+  Core.Option.Option.Some(err) => Fail(err),
+  Core.Option.Option.None => {
+    let raw_req = build_raw_req(method: method_str(req.method), url: req.url, headers: req.headers, body_opt: req.body, traceparent: req.traceparent, idempotency_key: Core.Option.Option.Some(idempotency_key), cfg: req.config, attempt_timeout_ms: effective_attempt_timeout(cfg: req.config, elapsed_ms: 0))
+    let raw = OutboundHttp.send_idempotent_write(req: raw_req).await
+    map_raw_resp(raw: raw, max_bytes: req.config.max_response_bytes)
+  },
+}
+
+-- Mutating outbound HTTP write request (`uses { OutboundHttp, Async, Write, NonIdempotent }`).
+pub fn request_write(
+  req: ClientRequest,
+) -> Outcome(ClientResponse, ClientError)
+  uses { OutboundHttp, Async, Write, NonIdempotent }
+= match validate_config(cfg: req.config) {
+  Core.Option.Option.Some(err) => Fail(err),
+  Core.Option.Option.None => {
+    let raw_req = build_raw_req(method: method_str(req.method), url: req.url, headers: req.headers, body_opt: req.body, traceparent: req.traceparent, idempotency_key: req.idempotency_key, cfg: req.config, attempt_timeout_ms: effective_attempt_timeout(cfg: req.config, elapsed_ms: 0))
+    let raw = OutboundHttp.send_write(req: raw_req).await
+    map_raw_resp(raw: raw, max_bytes: req.config.max_response_bytes)
+  },
+}
+
+-- General HTTP request dispatcher. Because `req.method` is dynamic at runtime,
+-- this entrypoint declares `uses { OutboundHttp, Async, Write, NonIdempotent }`.
+-- Prefer `get` / `head` / `request_read` for read-only calls or
+-- `request_idempotent_write` for audited idempotent writes.
+pub fn request(
+  req: ClientRequest,
+) -> Outcome(ClientResponse, ClientError)
+  uses { OutboundHttp, Async, Write, NonIdempotent }
+= match validate_config(cfg: req.config) {
+  Core.Option.Option.Some(err) => Fail(err),
+  Core.Option.Option.None => {
+    let raw_req = build_raw_req(method: method_str(req.method), url: req.url, headers: req.headers, body_opt: req.body, traceparent: req.traceparent, idempotency_key: req.idempotency_key, cfg: req.config, attempt_timeout_ms: effective_attempt_timeout(cfg: req.config, elapsed_ms: 0))
+    let raw = if is_read_method(req.method) {
+      OutboundHttp.send_read(req: raw_req).await
+    } else {
+      match req.idempotency_key {
+        Core.Option.Option.Some(_) => OutboundHttp.send_idempotent_write(req: raw_req).await,
+        Core.Option.Option.None => OutboundHttp.send_write(req: raw_req).await,
+      }
+    }
+    map_raw_resp(raw: raw, max_bytes: req.config.max_response_bytes)
+  },
+}
+
+fn map_outcome_to_span(
+  res: Outcome(ClientResponse, ClientError),
+) -> Unit
+  fails ClientSpanError
+  uses { Std.Trace.Trace }
+= match res {
+  Ok(resp) => {
+    Std.Trace.set_attr(attr: Std.Trace.attr_static_int(key: "http.response.status_code", value: resp.status))
+    if resp.status >= 500 {
+      fail ClientSpanError.ServerError
+    } else if resp.status >= 400 {
+      fail ClientSpanError.ClientError
+    } else {
+      ()
+    }
+  },
+  Fail(err) => match err {
+    ClientError.SsrfBlocked(_) => fail ClientSpanError.SsrfBlocked,
+    ClientError.Timeout => fail ClientSpanError.Timeout,
+    ClientError.Aborted(_) => fail ClientSpanError.Aborted,
+    ClientError.ResponseTooLarge { .. } => fail ClientSpanError.ResponseTooLarge,
+    ClientError.RedirectBlocked(_) => fail ClientSpanError.RedirectBlocked,
+    ClientError.InvalidConfig(_) => fail ClientSpanError.InvalidConfig,
+    ClientError.CircuitOpen { .. } | ClientError.Transport(_) => fail ClientSpanError.Transport,
+  },
+}
+
+-- Explicit traced read-only `GET` helper (`uses { OutboundHttp, Std.Trace.Trace, Async }`).
+pub fn traced_get(
+  url: Text,
+  config: ClientConfig,
+) -> Outcome(ClientResponse, ClientError)
+  uses { OutboundHttp, Std.Trace.Trace, Async }
+= {
+  let out = Ref.new(Fail(ClientError.Transport("traced_get did not complete")))
+  let _ = try {
+    Std.Trace.with_span_opts(
+      name: "http.client",
+      kind: Std.Trace.SpanKind.Client,
+      links: [],
+      attrs: [Std.Trace.attr_static(key: "http.request.method", value: "GET"), Std.Trace.attr_static(key: "url.path", value: sanitize_url_path(url: url))],
+      body: fn() => {
+        let eff_tp = match Std.Trace.current_context() {
+          Core.Option.Option.Some(ctx) => Core.Option.Option.Some(Std.Trace.format_traceparent(ctx: ctx)),
+          Core.Option.Option.None => Core.Option.Option.None,
+        }
+        let res = request_read(method: ReadMethod.Get, url: url, headers: [], traceparent: eff_tp, config: config).await
+        Ref.set(out, res)
+        map_outcome_to_span(res: res)?
+      },
+    ).await
+  } catch {
+    ClientSpanError.SsrfBlocked | ClientSpanError.Timeout | ClientSpanError.Aborted | ClientSpanError.ResponseTooLarge | ClientSpanError.RedirectBlocked | ClientSpanError.InvalidConfig | ClientSpanError.Transport | ClientSpanError.ClientError | ClientSpanError.ServerError => (),
+  }
+  Ref.get(out)
+}
 
 -- Explicit traced request helper wrapping `request` in a nested `SpanKind.Client`
 -- `"http.client"` span and attaching W3C `traceparent` from `Std.Trace.current_context()`
@@ -508,7 +959,7 @@ pub fn get(
 pub fn traced_request(
   req: ClientRequest,
 ) -> Outcome(ClientResponse, ClientError)
-  uses { OutboundHttp, Std.Trace.Trace, Async }
+  uses { OutboundHttp, Std.Trace.Trace, Async, Write, NonIdempotent }
 = {
   let out = Ref.new(Fail(ClientError.Transport("traced_request did not complete")))
   let _ = try {
@@ -525,30 +976,10 @@ pub fn traced_request(
             Core.Option.Option.None => Core.Option.Option.None,
           },
         }
-        let req2 = ClientRequest { method: req.method, url: req.url, headers: req.headers, body: req.body, traceparent: eff_tp, config: req.config }
+        let req2 = ClientRequest { method: req.method, url: req.url, headers: req.headers, body: req.body, traceparent: eff_tp, idempotency_key: req.idempotency_key, config: req.config }
         let res = request(req: req2).await
         Ref.set(out, res)
-        match res {
-          Ok(resp) => {
-            Std.Trace.set_attr(attr: Std.Trace.attr_static_int(key: "http.response.status_code", value: resp.status))
-            if resp.status >= 500 {
-              fail ClientSpanError.ServerError
-            } else if resp.status >= 400 {
-              fail ClientSpanError.ClientError
-            } else {
-              ()
-            }
-          },
-          Fail(err) => match err {
-            ClientError.SsrfBlocked(_) => fail ClientSpanError.SsrfBlocked,
-            ClientError.Timeout => fail ClientSpanError.Timeout,
-            ClientError.Aborted(_) => fail ClientSpanError.Aborted,
-            ClientError.ResponseTooLarge { .. } => fail ClientSpanError.ResponseTooLarge,
-            ClientError.RedirectBlocked(_) => fail ClientSpanError.RedirectBlocked,
-            ClientError.InvalidConfig(_) => fail ClientSpanError.InvalidConfig,
-            ClientError.CircuitOpen { .. } | ClientError.Transport(_) => fail ClientSpanError.Transport,
-          },
-        }
+        map_outcome_to_span(res: res)?
       },
     ).await
   } catch {
@@ -579,13 +1010,17 @@ fn clamp_jitter(
   jitter_permille
 }
 
+-- Computes retry wait delay, returning `None` immediately whenever `Retry-After`
+-- or schedule delay would meet or exceed the remaining total deadline (so the
+-- caller receives the 429/503 response immediately instead of sleeping into a
+-- guaranteed `Timeout`).
 fn compute_wait_ms(
   sched: Std.Schedule.Schedule,
   attempt: Int,
   elapsed_ms: Int,
   jitter_permille: Int,
   retry_after_opt: Core.Option.Option(Int),
-  total_timeout_ms: Int,
+  total_deadline_ms: Int,
 ) -> Core.Option.Option(Int)
 = {
   let dec = Std.Schedule.retry_decision(sched, attempt: attempt, elapsed_ms: clamp_elapsed(elapsed: elapsed_ms), jitter_permille: clamp_jitter(jitter_permille: jitter_permille), retryable: true)
@@ -596,12 +1031,12 @@ fn compute_wait_ms(
         Core.Option.Option.Some(ra_ms) => Int.max(sched_ms, ra_ms),
         Core.Option.Option.None => sched_ms,
       }
-      if total_timeout_ms > 0 {
-        let rem = total_timeout_ms - elapsed_ms
-        if rem <= 0 {
+      if total_deadline_ms > 0 {
+        let rem = total_deadline_ms - elapsed_ms
+        if rem <= 0 || base_wait >= rem {
           Core.Option.Option.None
         } else {
-          Core.Option.Option.Some(Int.min(base_wait, rem))
+          Core.Option.Option.Some(base_wait)
         }
       } else {
         Core.Option.Option.Some(base_wait)
@@ -610,53 +1045,55 @@ fn compute_wait_ms(
   }
 }
 
-fn retry_loop(
-  req: ClientRequest,
+fn has_idempotency_key(
+  key_opt: Core.Option.Option(Std.Ui.OpKey.OpKey),
+) -> Bool
+= match key_opt {
+  Core.Option.Option.Some(_) => true,
+  Core.Option.Option.None => false,
+}
+
+fn get_retry_loop(
+  url: Text,
+  cfg: ClientConfig,
   schedule: Std.Schedule.Schedule,
   now_ms: Int,
-  start_mono: Int,
+  elapsed_ms: Int,
   attempt: Int,
   jitter_permille: Int,
 ) -> Outcome(ClientResponse, ClientError)
   uses { OutboundHttp, Async }
 = {
-  let elapsed = clamp_elapsed(elapsed: HttpClientRt.monoNow() - start_mono)
-  let total_to = req.config.timeout_ms
-  let rem_to = if total_to > 0 {
-    total_to - elapsed
-  } else {
-    0
-  }
-  if total_to > 0 && rem_to <= 0 {
+  let total_to = cfg.total_deadline_ms
+  if total_to > 0 && elapsed_ms >= total_to {
     Fail(ClientError.Timeout)
   } else {
-    let raw_req = build_raw_req(req: req, attempt_timeout_ms: rem_to)
-    let raw = OutboundHttp.send(req: raw_req).await
-    let res = map_raw_resp(raw: raw, max_bytes: req.config.max_response_bytes)
-    let can_retry_method = is_retryable_method(req.method) || req.config.allow_non_idempotent_retry
-    if !can_retry_method || attempt >= 1_000_000_000 {
+    let att_to = effective_attempt_timeout(cfg: cfg, elapsed_ms: elapsed_ms)
+    let raw_req = build_raw_req(method: "GET", url: url, headers: [], body_opt: Core.Option.Option.None, traceparent: Core.Option.Option.None, idempotency_key: Core.Option.Option.None, cfg: cfg, attempt_timeout_ms: att_to)
+    let t0 = OutboundHttp.now_ms()
+    let raw = OutboundHttp.send_read(req: raw_req).await
+    let req_dt = clamp_elapsed(elapsed: OutboundHttp.now_ms() - t0)
+    let elapsed_after = clamp_elapsed(elapsed: elapsed_ms + req_dt)
+    let res = map_raw_resp(raw: raw, max_bytes: cfg.max_response_bytes)
+    if attempt >= 1_000_000_000 {
       res
     } else {
-      let elapsed_after = clamp_elapsed(elapsed: HttpClientRt.monoNow() - start_mono)
-      let max_wait = if total_to > 0 {
-        Int.max(0, total_to - elapsed_after)
-      } else {
-        -1
-      }
       match res {
         Ok(resp) => if is_retryable_status(resp.status) {
           let ra_opt = match find_header(headers: resp.headers, name: "retry-after") {
-            Core.Option.Option.Some(hv) => parse_retry_after(header_value: hv, now_ms: now_ms + elapsed_after, max_wait_ms: max_wait),
+            Core.Option.Option.Some(hv) => parse_retry_after(header_value: hv, now_ms: now_ms + elapsed_after, max_wait_ms: -1),
             Core.Option.Option.None => Core.Option.Option.None,
           }
-          match compute_wait_ms(sched: schedule, attempt: attempt, elapsed_ms: elapsed_after, jitter_permille: jitter_permille, retry_after_opt: ra_opt, total_timeout_ms: total_to) {
+          match compute_wait_ms(sched: schedule, attempt: attempt, elapsed_ms: elapsed_after, jitter_permille: jitter_permille, retry_after_opt: ra_opt, total_deadline_ms: total_to) {
             Core.Option.Option.Some(wait_ms) => {
+              let s0 = OutboundHttp.now_ms()
               if wait_ms > 0 {
                 Scope.sleep(wait_ms).await
               } else {
                 ()
               }
-              retry_loop(req: req, schedule: schedule, now_ms: now_ms, start_mono: start_mono, attempt: attempt + 1, jitter_permille: jitter_permille).await
+              let sleep_dt = Int.max(wait_ms, clamp_elapsed(elapsed: OutboundHttp.now_ms() - s0))
+              get_retry_loop(url: url, cfg: cfg, schedule: schedule, now_ms: now_ms, elapsed_ms: clamp_elapsed(elapsed: elapsed_after + sleep_dt), attempt: attempt + 1, jitter_permille: jitter_permille).await
             },
             Core.Option.Option.None => Ok(resp),
           }
@@ -664,14 +1101,16 @@ fn retry_loop(
           Ok(resp)
         },
         Fail(err) => match err {
-          ClientError.Transport(_) | ClientError.Timeout => match compute_wait_ms(sched: schedule, attempt: attempt, elapsed_ms: elapsed_after, jitter_permille: jitter_permille, retry_after_opt: Core.Option.Option.None, total_timeout_ms: total_to) {
+          ClientError.Transport(_) | ClientError.Timeout => match compute_wait_ms(sched: schedule, attempt: attempt, elapsed_ms: elapsed_after, jitter_permille: jitter_permille, retry_after_opt: Core.Option.Option.None, total_deadline_ms: total_to) {
             Core.Option.Option.Some(wait_ms) => {
+              let s0 = OutboundHttp.now_ms()
               if wait_ms > 0 {
                 Scope.sleep(wait_ms).await
               } else {
                 ()
               }
-              retry_loop(req: req, schedule: schedule, now_ms: now_ms, start_mono: start_mono, attempt: attempt + 1, jitter_permille: jitter_permille).await
+              let sleep_dt = Int.max(wait_ms, clamp_elapsed(elapsed: OutboundHttp.now_ms() - s0))
+              get_retry_loop(url: url, cfg: cfg, schedule: schedule, now_ms: now_ms, elapsed_ms: clamp_elapsed(elapsed: elapsed_after + sleep_dt), attempt: attempt + 1, jitter_permille: jitter_permille).await
             },
             Core.Option.Option.None => Fail(err),
           },
@@ -682,29 +1121,116 @@ fn retry_loop(
   }
 }
 
+fn retry_loop(
+  req: ClientRequest,
+  schedule: Std.Schedule.Schedule,
+  now_ms: Int,
+  elapsed_ms: Int,
+  attempt: Int,
+  jitter_permille: Int,
+) -> Outcome(ClientResponse, ClientError)
+  uses { OutboundHttp, Async, Write, NonIdempotent }
+= {
+  let total_to = req.config.total_deadline_ms
+  if total_to > 0 && elapsed_ms >= total_to {
+    Fail(ClientError.Timeout)
+  } else {
+    let att_to = effective_attempt_timeout(cfg: req.config, elapsed_ms: elapsed_ms)
+    let raw_req = build_raw_req(method: method_str(req.method), url: req.url, headers: req.headers, body_opt: req.body, traceparent: req.traceparent, idempotency_key: req.idempotency_key, cfg: req.config, attempt_timeout_ms: att_to)
+    let t0 = OutboundHttp.now_ms()
+    let raw = if is_read_method(req.method) {
+      OutboundHttp.send_read(req: raw_req).await
+    } else if has_idempotency_key(key_opt: req.idempotency_key) {
+      OutboundHttp.send_idempotent_write(req: raw_req).await
+    } else {
+      OutboundHttp.send_write(req: raw_req).await
+    }
+    let req_dt = clamp_elapsed(elapsed: OutboundHttp.now_ms() - t0)
+    let elapsed_after = clamp_elapsed(elapsed: elapsed_ms + req_dt)
+    let res = map_raw_resp(raw: raw, max_bytes: req.config.max_response_bytes)
+    let can_retry_method = is_retryable_method(req.method) || has_idempotency_key(key_opt: req.idempotency_key)
+    if !can_retry_method || attempt >= 1_000_000_000 {
+      res
+    } else {
+      match res {
+        Ok(resp) => if is_retryable_status(resp.status) {
+          let ra_opt = match find_header(headers: resp.headers, name: "retry-after") {
+            Core.Option.Option.Some(hv) => parse_retry_after(header_value: hv, now_ms: now_ms + elapsed_after, max_wait_ms: -1),
+            Core.Option.Option.None => Core.Option.Option.None,
+          }
+          match compute_wait_ms(sched: schedule, attempt: attempt, elapsed_ms: elapsed_after, jitter_permille: jitter_permille, retry_after_opt: ra_opt, total_deadline_ms: total_to) {
+            Core.Option.Option.Some(wait_ms) => {
+              let s0 = OutboundHttp.now_ms()
+              if wait_ms > 0 {
+                Scope.sleep(wait_ms).await
+              } else {
+                ()
+              }
+              let sleep_dt = Int.max(wait_ms, clamp_elapsed(elapsed: OutboundHttp.now_ms() - s0))
+              retry_loop(req: req, schedule: schedule, now_ms: now_ms, elapsed_ms: clamp_elapsed(elapsed: elapsed_after + sleep_dt), attempt: attempt + 1, jitter_permille: jitter_permille).await
+            },
+            Core.Option.Option.None => Ok(resp),
+          }
+        } else {
+          Ok(resp)
+        },
+        Fail(err) => match err {
+          ClientError.Transport(_) | ClientError.Timeout => match compute_wait_ms(sched: schedule, attempt: attempt, elapsed_ms: elapsed_after, jitter_permille: jitter_permille, retry_after_opt: Core.Option.Option.None, total_deadline_ms: total_to) {
+            Core.Option.Option.Some(wait_ms) => {
+              let s0 = OutboundHttp.now_ms()
+              if wait_ms > 0 {
+                Scope.sleep(wait_ms).await
+              } else {
+                ()
+              }
+              let sleep_dt = Int.max(wait_ms, clamp_elapsed(elapsed: OutboundHttp.now_ms() - s0))
+              retry_loop(req: req, schedule: schedule, now_ms: now_ms, elapsed_ms: clamp_elapsed(elapsed: elapsed_after + sleep_dt), attempt: attempt + 1, jitter_permille: jitter_permille).await
+            },
+            Core.Option.Option.None => Fail(err),
+          },
+          ClientError.SsrfBlocked(_) | ClientError.Aborted(_) | ClientError.ResponseTooLarge { .. } | ClientError.CircuitOpen { .. } | ClientError.RedirectBlocked(_) | ClientError.InvalidConfig(_) => Fail(err),
+        },
+      }
+    }
+  }
+}
+
+-- Read-only `GET` with `Std.Schedule` retries (`uses { OutboundHttp, Async }` —
+-- ZERO `Write` or `NonIdempotent` effects).
+pub fn get_with_retry(
+  url: Text,
+  config: ClientConfig,
+  schedule: Std.Schedule.Schedule,
+  now_ms: Int,
+  jitter_permille: Int,
+) -> Outcome(ClientResponse, ClientError)
+  uses { OutboundHttp, Async }
+= match validate_config(cfg: config) {
+  Core.Option.Option.Some(err) => Fail(err),
+  Core.Option.Option.None => get_retry_loop(url: url, cfg: config, schedule: schedule, now_ms: now_ms, elapsed_ms: 0, attempt: 0, jitter_permille: jitter_permille).await,
+}
+
 -- Executes `req` with `Std.Schedule` retries, honoring `Retry-After` headers
--- clamped to the remaining deadline and retrying ONLY idempotent/opted-in
--- methods on transient statuses (`429`, `502`, `503`, `504`) or transport/timeout errors.
+-- (returning `429`/`503` immediately if `Retry-After` exceeds the remaining
+-- total deadline) and retrying ONLY RFC 9110 idempotent methods OR mutating
+-- requests carrying explicit `Std.Ui.OpKey.OpKey` idempotency evidence.
 pub fn request_with_retry(
   req: ClientRequest,
   schedule: Std.Schedule.Schedule,
   now_ms: Int,
   jitter_permille: Int,
 ) -> Outcome(ClientResponse, ClientError)
-  uses { OutboundHttp, Async }
-= if req.config.max_response_bytes < 0 {
-  Fail(ClientError.InvalidConfig("max_response_bytes must be >= 0"))
-} else if req.config.max_redirects < 0 {
-  Fail(ClientError.InvalidConfig("max_redirects must be >= 0"))
-} else {
-  let start_mono = HttpClientRt.monoNow()
-  retry_loop(req: req, schedule: schedule, now_ms: now_ms, start_mono: start_mono, attempt: 0, jitter_permille: jitter_permille).await
+  uses { OutboundHttp, Async, Write, NonIdempotent }
+= match validate_config(cfg: req.config) {
+  Core.Option.Option.Some(err) => Fail(err),
+  Core.Option.Option.None => retry_loop(req: req, schedule: schedule, now_ms: now_ms, elapsed_ms: 0, attempt: 0, jitter_permille: jitter_permille).await,
 }
 
--- Executes `req` guarded by an epoch-fenced `Std.CircuitBreaker` and
--- `Std.Schedule` retry policy, returning `(next_breaker_state, outcome)`.
-pub fn request_with_breaker(
-  req: ClientRequest,
+-- Read-only `GET` guarded by an epoch-fenced `Std.CircuitBreaker` and
+-- `Std.Schedule` retry policy (`uses { OutboundHttp, Async }`).
+pub fn get_with_breaker(
+  url: Text,
+  config: ClientConfig,
   schedule: Std.Schedule.Schedule,
   breaker_cfg: Std.CircuitBreaker.Config,
   breaker_state: Std.CircuitBreaker.State,
@@ -721,9 +1247,48 @@ pub fn request_with_breaker(
       (st1, Fail(ClientError.CircuitOpen { retry_after_ms: rem }))
     },
     Std.CircuitBreaker.AllowDecision.Admit(token) => {
-      let start_mono = HttpClientRt.monoNow()
+      let start_mono = OutboundHttp.now_ms()
+      let res = get_with_retry(url: url, config: config, schedule: schedule, now_ms: safe_now, jitter_permille: jitter_permille).await
+      let end_now = clamp_elapsed(elapsed: safe_now + clamp_elapsed(elapsed: OutboundHttp.now_ms() - start_mono))
+      let st2 = match res {
+        Ok(resp) => if resp.status >= 500 || resp.status == 429 {
+          Std.CircuitBreaker.on_failure(st1, cfg: breaker_cfg, token: token, now_ms: end_now)
+        } else {
+          Std.CircuitBreaker.on_success(st1, cfg: breaker_cfg, token: token)
+        },
+        Fail(err) => match err {
+          ClientError.Transport(_) | ClientError.Timeout => Std.CircuitBreaker.on_failure(st1, cfg: breaker_cfg, token: token, now_ms: end_now),
+          ClientError.SsrfBlocked(_) | ClientError.Aborted(_) | ClientError.ResponseTooLarge { .. } | ClientError.CircuitOpen { .. } | ClientError.RedirectBlocked(_) | ClientError.InvalidConfig(_) => Std.CircuitBreaker.on_cancel(st1, token: token),
+        },
+      }
+      (st2, res)
+    },
+  }
+}
+
+-- Executes `req` guarded by an epoch-fenced `Std.CircuitBreaker` and
+-- `Std.Schedule` retry policy, returning `(next_breaker_state, outcome)`.
+pub fn request_with_breaker(
+  req: ClientRequest,
+  schedule: Std.Schedule.Schedule,
+  breaker_cfg: Std.CircuitBreaker.Config,
+  breaker_state: Std.CircuitBreaker.State,
+  now_ms: Int,
+  jitter_permille: Int,
+) -> (Std.CircuitBreaker.State, Outcome(ClientResponse, ClientError))
+  uses { OutboundHttp, Async, Write, NonIdempotent }
+= {
+  let safe_now = clamp_elapsed(elapsed: now_ms)
+  let (st1, dec) = Std.CircuitBreaker.allow(breaker_state, cfg: breaker_cfg, now_ms: safe_now)
+  match dec {
+    Std.CircuitBreaker.AllowDecision.Reject => {
+      let rem = Std.CircuitBreaker.remaining_cooldown_ms(st1, cfg: breaker_cfg, now_ms: safe_now)
+      (st1, Fail(ClientError.CircuitOpen { retry_after_ms: rem }))
+    },
+    Std.CircuitBreaker.AllowDecision.Admit(token) => {
+      let start_mono = OutboundHttp.now_ms()
       let res = request_with_retry(req: req, schedule: schedule, now_ms: safe_now, jitter_permille: jitter_permille).await
-      let end_now = clamp_elapsed(elapsed: safe_now + clamp_elapsed(elapsed: HttpClientRt.monoNow() - start_mono))
+      let end_now = clamp_elapsed(elapsed: safe_now + clamp_elapsed(elapsed: OutboundHttp.now_ms() - start_mono))
       let st2 = match res {
         Ok(resp) => if resp.status >= 500 || resp.status == 429 {
           Std.CircuitBreaker.on_failure(st1, cfg: breaker_cfg, token: token, now_ms: end_now)

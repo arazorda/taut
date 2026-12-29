@@ -7,7 +7,9 @@
 //
 // Works identically on BOTH Node (V8) and Bun (JSC) via `node:http`.
 
+import { existsSync } from "node:fs";
 import { createServer } from "node:http";
+import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
 import { createServerLifecycle } from "../../std/runtime/_taut_server.mjs";
@@ -26,11 +28,28 @@ import {
 const TE = new TextEncoder();
 
 const ALLOWED_OPTIONS = Object.freeze([
-  { id: "taut", label: "Z3 Contracts" },
-  { id: "z3", label: "Effect Rows" },
-  { id: "otel", label: "Zero-Dep OTLP" },
+  { id: "taut", label: "Z3 Contracts", code: 0 },
+  { id: "z3", label: "Effect Rows", code: 1 },
+  { id: "otel", label: "Zero-Dep OTLP", code: 2 },
 ]);
 const ALLOWED_OPTION_IDS = new Set(ALLOWED_OPTIONS.map((o) => o.id));
+const OPTION_CODE_BY_ID = Object.freeze({ taut: 0, z3: 1, otel: 2 });
+
+/**
+ * Loads the compiled Taut `WorkshopOtel.App` module (and its `_taut_services.mjs`
+ * runtime) from a `tautc build --js` output directory.
+ */
+export async function loadCompiledWorkshopApp(outDir) {
+  const dir = resolve(String(outDir || ""));
+  const appPath = join(dir, "WorkshopOtel.App.mjs");
+  if (!existsSync(appPath)) {
+    throw new Error(`Compiled WorkshopOtel.App.mjs not found at ${appPath}`);
+  }
+  const appMod = await import(pathToFileURL(appPath).href);
+  const svcPath = join(dir, "_taut_services.mjs");
+  const svcMod = existsSync(svcPath) ? await import(pathToFileURL(svcPath).href) : null;
+  return { appMod, svcMod, outDir: dir };
+}
 
 const HIST_BOUNDS = DEFAULT_HISTOGRAM_BOUNDS;
 
@@ -127,6 +146,29 @@ export function createWorkshopOtelServer(opts = {}) {
   const flushTimeoutMs = opts.flushTimeoutMs ?? 2_000;
   const collectorTimeoutMs = opts.collectorTimeoutMs ?? 1_500;
   const relayEnabled = opts.relayEnabled !== false;
+  const maxSseSubscribers = opts.maxSseSubscribers ?? 256;
+  const compiledApp = opts.compiledApp || null;
+  const compiledServices = opts.compiledServices || null;
+  const compiledBackend = Boolean(compiledApp && typeof compiledApp.run_decorated_vote_flow === "function");
+
+  function unwrapCompiledOutcome(res) {
+    if (res && typeof res === "object" && "ok" in res) {
+      return res.ok ? { ok: true, value: res.value } : { ok: false, error: res.error };
+    }
+    return { ok: true, value: res };
+  }
+
+  function parseCompiledLabelString(lblStr) {
+    const out = {};
+    if (!lblStr || typeof lblStr !== "string") return out;
+    for (const part of lblStr.split(",")) {
+      const idx = part.indexOf("=");
+      if (idx > 0) {
+        out[part.slice(0, idx)] = part.slice(idx + 1);
+      }
+    }
+    return out;
+  }
 
   // 1. Poll state & public SSE subscribers (strictly isolated from voter trace context!)
   const poll = {
@@ -135,8 +177,17 @@ export function createWorkshopOtelServer(opts = {}) {
     phase: "open",
     votes: { taut: 0, z3: 0, otel: 0 },
     revision: 1,
+    compiledInvocations: 0,
   };
   const sseSubscribers = new Set();
+
+  function removeSseSubscriber(sub) {
+    if (!sub) return;
+    if (sseSubscribers.delete(sub)) {
+      metricsStore.setGauge("workshop_sse_subscribers", sseSubscribers.size);
+      exporter.gaugeSet("workshop_sse_subscribers", sseSubscribers.size);
+    }
+  }
 
   function pollSnapshot() {
     const options = ALLOWED_OPTIONS.map((o) => ({
@@ -166,7 +217,7 @@ export function createWorkshopOtelServer(opts = {}) {
       try {
         sub.push(frame);
       } catch {
-        sseSubscribers.delete(sub);
+        removeSseSubscriber(sub);
       }
     }
   }
@@ -368,6 +419,12 @@ export function createWorkshopOtelServer(opts = {}) {
         );
       }
       const once = urlObj.searchParams.get("once") === "1";
+      if (!once && sseSubscribers.size >= maxSseSubscribers) {
+        return Response.json(
+          { error: "TooManySseSubscribers" },
+          { status: 503, headers: { "cache-control": "no-store" } },
+        );
+      }
       let subscriber = null;
       const stream = new ReadableStream({
         start(controller) {
@@ -379,7 +436,12 @@ export function createWorkshopOtelServer(opts = {}) {
           }
           subscriber = {
             push(chunk) {
-              controller.enqueue(chunk);
+              try {
+                controller.enqueue(chunk);
+              } catch (err) {
+                removeSseSubscriber(subscriber);
+                throw err;
+              }
             },
             close() {
               try {
@@ -394,11 +456,7 @@ export function createWorkshopOtelServer(opts = {}) {
           exporter.gaugeSet("workshop_sse_subscribers", sseSubscribers.size);
         },
         cancel() {
-          if (subscriber) {
-            sseSubscribers.delete(subscriber);
-            metricsStore.setGauge("workshop_sse_subscribers", sseSubscribers.size);
-            exporter.gaugeSet("workshop_sse_subscribers", sseSubscribers.size);
-          }
+          removeSseSubscriber(subscriber);
         },
       });
 
@@ -417,40 +475,52 @@ export function createWorkshopOtelServer(opts = {}) {
     // -----------------------------------------------------------------------
     // D. Public Business Routes (`GET /api/poll`, `POST /api/vote`)
     //    `RemoteParentPolicy.LinkOnly` (from `wrapFetch` ingress sampler).
+    //    Strictly honors `tr.sampled` (records 0 spans when unsampled!).
     // -----------------------------------------------------------------------
     const t0 = performance.now();
     const tr = ctx.trace;
+    const sampled = tr ? tr.sampled === true : true;
     const links = tr?.hasLink ? [{ traceId: tr.linkTraceId, spanId: tr.linkSpanId }] : [];
 
     if (pathname === "/api/poll") {
       if (method !== "GET") {
         return Response.json({ error: "MethodNotAllowed" }, { status: 405, headers: { allow: "GET" } });
       }
-      const reqSpan = exporter.startSpan("workshop.get_poll", {
-        traceId: tr?.traceId,
-        spanId: tr?.spanId,
-        kind: SPAN_KIND.SERVER,
-        links,
-        attributes: {
-          "http.request.method": "GET",
-          "http.route": "/api/poll",
-          "taut.remote_parent_policy": "link_only",
-        },
-      });
-      const dbSpan = exporter.startSpan("db.query", {
-        parent: reqSpan,
-        kind: SPAN_KIND.CLIENT,
-        attributes: { "db.system": "sqlite", "db.operation": "get_poll" },
-      });
+      const reqSpan = sampled
+        ? exporter.startSpan("workshop.get_poll", {
+            traceId: tr?.traceId,
+            spanId: tr?.spanId,
+            kind: SPAN_KIND.SERVER,
+            links,
+            attributes: {
+              "http.request.method": "GET",
+              "http.route": "/api/poll",
+              "taut.remote_parent_policy": "link_only",
+              "taut.compiled_app": compiledBackend,
+            },
+          })
+        : null;
+      const dbSpan = sampled
+        ? exporter.startSpan("db.query", {
+            parent: reqSpan,
+            kind: SPAN_KIND.CLIENT,
+            attributes: { "db.system": "sqlite", "db.operation": "get_poll" },
+          })
+        : null;
+      if (compiledBackend && typeof compiledApp.default_public_ingress_is_link_only === "function") {
+        compiledApp.default_public_ingress_is_link_only();
+        metricsStore.incCounter("workshop_poll_reads_total", 1, { route: "/api/poll" });
+        exporter.counterInc("workshop_poll_reads_total", 1, { route: "/api/poll" });
+      }
       const snap = pollSnapshot();
-      exporter.endSpan(dbSpan, { code: STATUS_CODE.OK });
+      if (dbSpan) exporter.endSpan(dbSpan, { code: STATUS_CODE.OK });
       exporter.recordLog(
         "INFO",
         "workshop_poll_fetched",
         { "http.route": "/api/poll", "poll.revision": snap.revision },
-        { traceId: reqSpan.traceId, spanId: reqSpan.spanId },
+        reqSpan ? { traceId: reqSpan.traceId, spanId: reqSpan.spanId } : undefined,
       );
-      exporter.endSpan(reqSpan, { code: STATUS_CODE.OK });
+      if (reqSpan) exporter.endSpan(reqSpan, { code: STATUS_CODE.OK });
       recordHttpMetrics("GET", "/api/poll", 200, performance.now() - t0);
       return Response.json(snap, { status: 200, headers: { "cache-control": "no-store" } });
     }
@@ -459,69 +529,136 @@ export function createWorkshopOtelServer(opts = {}) {
       if (method !== "POST") {
         return Response.json({ error: "MethodNotAllowed" }, { status: 405, headers: { allow: "POST" } });
       }
-      const reqSpan = exporter.startSpan("workshop.cast_vote", {
-        traceId: tr?.traceId,
-        spanId: tr?.spanId,
-        kind: SPAN_KIND.SERVER,
-        links,
-        attributes: {
-          "http.request.method": "POST",
-          "http.route": "/api/vote",
-          "taut.remote_parent_policy": "link_only",
-        },
-      });
+      const reqSpan = sampled
+        ? exporter.startSpan("workshop.cast_vote", {
+            traceId: tr?.traceId,
+            spanId: tr?.spanId,
+            kind: SPAN_KIND.SERVER,
+            links,
+            attributes: {
+              "http.request.method": "POST",
+              "http.route": "/api/vote",
+              "taut.remote_parent_policy": "link_only",
+              "taut.compiled_app": compiledBackend,
+            },
+          })
+        : null;
       let body = null;
       try {
         body = await req.json();
       } catch {
-        exporter.endSpan(reqSpan, { code: STATUS_CODE.UNSET });
+        if (reqSpan) exporter.endSpan(reqSpan, { code: STATUS_CODE.UNSET });
         recordHttpMetrics("POST", "/api/vote", 400, performance.now() - t0);
         return Response.json({ error: "InvalidJson" }, { status: 400 });
       }
       const optionId = typeof body?.optionId === "string" ? body.optionId : "";
       if (!ALLOWED_OPTION_IDS.has(optionId)) {
-        exporter.endSpan(reqSpan, { code: STATUS_CODE.UNSET });
+        if (reqSpan) exporter.endSpan(reqSpan, { code: STATUS_CODE.UNSET });
         recordHttpMetrics("POST", "/api/vote", 400, performance.now() - t0);
         return Response.json({ error: "InvalidOption" }, { status: 400 });
       }
       if (poll.phase !== "open") {
-        exporter.endSpan(reqSpan, { code: STATUS_CODE.UNSET });
+        if (reqSpan) exporter.endSpan(reqSpan, { code: STATUS_CODE.UNSET });
         recordHttpMetrics("POST", "/api/vote", 409, performance.now() - t0);
         return Response.json({ error: "PollClosed" }, { status: 409 });
       }
 
-      const dbSpan = exporter.startSpan("db.exec", {
-        parent: reqSpan,
-        kind: SPAN_KIND.CLIENT,
-        attributes: { "db.system": "sqlite", "db.operation": "cast_vote" },
-      });
-      poll.votes[optionId] += 1;
-      poll.revision += 1;
-      exporter.endSpan(dbSpan, { code: STATUS_CODE.OK });
+      if (compiledBackend) {
+        const optionCode = OPTION_CODE_BY_ID[optionId] ?? 0;
+        const prevSpanCount = compiledServices?.getSimSpans?.().length ?? 0;
+        const rawFlow = compiledApp.run_decorated_vote_flow(optionCode);
+        const unwrapped = unwrapCompiledOutcome(rawFlow);
+        if (!unwrapped.ok || !unwrapped.value) {
+          if (reqSpan) exporter.endSpan(reqSpan, { code: STATUS_CODE.ERROR });
+          recordHttpMetrics("POST", "/api/vote", 500, performance.now() - t0);
+          return Response.json({ error: "CompiledVoteFailed" }, { status: 500 });
+        }
+        const flow = unwrapped.value;
+        poll.votes[optionId] += 1;
+        poll.revision = typeof flow.revision === "number" ? flow.revision : poll.revision + 1;
+        poll.compiledInvocations += 1;
 
-      // Cardinality-safe static-label counters + finite machine transition counter.
-      metricsStore.incCounter("workshop_votes_total", 1, { option: optionId });
-      exporter.counterInc("workshop_votes_total", 1, { option: optionId });
-      const transLabels = {
-        machine: "workshop_poll",
-        from: poll.phase,
-        msg: "cast_vote",
-        to: poll.phase,
-      };
-      metricsStore.incCounter("machine_transitions_total", 1, transLabels);
-      exporter.counterInc("machine_transitions_total", 1, transLabels);
+        // Forward real compiled `TracedDb` child spans under `reqSpan` when sampled.
+        if (sampled && reqSpan) {
+          const allCompiledSpans = compiledServices?.getSimSpans?.() ?? [];
+          const newDbSpans = allCompiledSpans
+            .slice(prevSpanCount)
+            .filter((s) => s.name === "db.exec" || s.name === "db.query" || s.name === "db.tx");
+          if (newDbSpans.length > 0) {
+            for (const sp of newDbSpans) {
+              const child = exporter.startSpan(sp.name, {
+                parent: reqSpan,
+                kind: SPAN_KIND.CLIENT,
+                attributes: {
+                  "db.system": sp.attrs?.["db.system"] || "sqlite",
+                  "db.operation": sp.attrs?.["db.operation"] || sp.name,
+                  "taut.compiled_traced_db": true,
+                },
+              });
+              exporter.endSpan(child, { code: STATUS_CODE.OK });
+            }
+          } else {
+            const dbSpan = exporter.startSpan("db.exec", {
+              parent: reqSpan,
+              kind: SPAN_KIND.CLIENT,
+              attributes: { "db.system": "sqlite", "db.operation": "cast_vote", "taut.compiled_traced_db": true },
+            });
+            exporter.endSpan(dbSpan, { code: STATUS_CODE.OK });
+          }
+        }
+
+        // Mirror compiled `Std.Metrics` + `Std.Durable` counters cleanly.
+        const snapCounters = Array.isArray(flow.metrics_snapshot?.counters)
+          ? flow.metrics_snapshot.counters
+          : [];
+        const voteCounter = snapCounters.find(
+          (c) => c.name === "workshop_votes_total" && String(c.labels || "").includes(`option=${optionId}`),
+        );
+        const transCounter = snapCounters.find((c) => c.name === "machine_transitions_total");
+        metricsStore.incCounter("workshop_votes_total", 1, { option: optionId });
+        exporter.counterInc("workshop_votes_total", 1, { option: optionId });
+        const transLabels = transCounter
+          ? parseCompiledLabelString(transCounter.labels)
+          : { machine: "workshop_poll", from: poll.phase, msg: "cast_vote", to: poll.phase };
+        metricsStore.incCounter("machine_transitions_total", 1, transLabels);
+        exporter.counterInc("machine_transitions_total", 1, transLabels);
+        void voteCounter;
+      } else {
+        const dbSpan = sampled
+          ? exporter.startSpan("db.exec", {
+              parent: reqSpan,
+              kind: SPAN_KIND.CLIENT,
+              attributes: { "db.system": "sqlite", "db.operation": "cast_vote" },
+            })
+          : null;
+        poll.votes[optionId] += 1;
+        poll.revision += 1;
+        if (dbSpan) exporter.endSpan(dbSpan, { code: STATUS_CODE.OK });
+
+        // Cardinality-safe static-label counters + finite machine transition counter.
+        metricsStore.incCounter("workshop_votes_total", 1, { option: optionId });
+        exporter.counterInc("workshop_votes_total", 1, { option: optionId });
+        const transLabels = {
+          machine: "workshop_poll",
+          from: poll.phase,
+          msg: "cast_vote",
+          to: poll.phase,
+        };
+        metricsStore.incCounter("machine_transitions_total", 1, transLabels);
+        exporter.counterInc("machine_transitions_total", 1, transLabels);
+      }
 
       exporter.recordLog(
         "INFO",
         "workshop_vote_recorded",
         { "workshop.option": optionId, "poll.revision": poll.revision },
-        { traceId: reqSpan.traceId, spanId: reqSpan.spanId },
+        reqSpan ? { traceId: reqSpan.traceId, spanId: reqSpan.spanId } : undefined,
       );
 
       // Broadcast sanitized update to public SSE viewers (ZERO traceparent!).
       broadcastPollUpdate();
 
-      exporter.endSpan(reqSpan, { code: STATUS_CODE.OK });
+      if (reqSpan) exporter.endSpan(reqSpan, { code: STATUS_CODE.OK });
       recordHttpMetrics("POST", "/api/vote", 200, performance.now() - t0);
       return Response.json(
         { ok: true, poll: pollSnapshot() },
@@ -541,6 +678,10 @@ export function createWorkshopOtelServer(opts = {}) {
     metricsStore,
     shutdownOrder,
     pollSnapshot,
+    compiledBackend,
+    get compiledInvocations() {
+      return poll.compiledInvocations;
+    },
     shutdown: () => lifecycle.shutdown(),
   };
 }
@@ -579,29 +720,46 @@ function nodeReqToStream(nodeReq) {
 
 async function bridgeNodeHttp(app, nodeReq, nodeRes, localPort) {
   const method = String(nodeReq.method || "GET").toUpperCase();
-  const host = nodeReq.headers.host || `127.0.0.1:${localPort}`;
-  const rawUrl = `http://${host}${nodeReq.url || "/"}`;
-  const headers = new Headers();
-  for (const [k, v] of Object.entries(nodeReq.headers)) {
-    if (Array.isArray(v)) {
-      for (const item of v) headers.append(k, item);
-    } else if (typeof v === "string") {
-      headers.set(k, v);
-    }
+  if (method === "TRACE" || method === "CONNECT") {
+    nodeRes.writeHead(405, { "content-type": "application/json", allow: "GET, POST, HEAD, OPTIONS" });
+    nodeRes.end(JSON.stringify({ error: "MethodNotAllowed" }));
+    return;
   }
-  const hasBody = method !== "GET" && method !== "HEAD";
-  const fetchReq = new Request(rawUrl, {
-    method,
-    headers,
-    ...(hasBody ? { body: nodeReqToStream(nodeReq), duplex: "half" } : {}),
-  });
+
+  let fetchReq;
+  try {
+    const host = nodeReq.headers.host || `127.0.0.1:${localPort}`;
+    const rawUrl = `http://${host}${nodeReq.url || "/"}`;
+    const headers = new Headers();
+    for (const [k, v] of Object.entries(nodeReq.headers)) {
+      if (Array.isArray(v)) {
+        for (const item of v) headers.append(k, item);
+      } else if (typeof v === "string") {
+        headers.set(k, v);
+      }
+    }
+    const hasBody = method !== "GET" && method !== "HEAD";
+    fetchReq = new Request(rawUrl, {
+      method,
+      headers,
+      ...(hasBody ? { body: nodeReqToStream(nodeReq), duplex: "half" } : {}),
+    });
+  } catch {
+    nodeRes.writeHead(400, { "content-type": "application/json" });
+    nodeRes.end(JSON.stringify({ error: "BadRequest" }));
+    return;
+  }
 
   let fetchRes;
   try {
     fetchRes = await app.fetch(fetchReq, { localPort });
   } catch {
-    nodeRes.writeHead(500, { "content-type": "application/json" });
-    nodeRes.end(JSON.stringify({ error: "InternalServerError" }));
+    if (!nodeRes.headersSent) {
+      nodeRes.writeHead(500, { "content-type": "application/json" });
+    }
+    if (!nodeRes.writableEnded) {
+      nodeRes.end(JSON.stringify({ error: "InternalServerError" }));
+    }
     return;
   }
 
@@ -642,11 +800,35 @@ async function bridgeNodeHttp(app, nodeReq, nodeRes, localPort) {
 export async function startWorkshopOtelServer(opts = {}) {
   const host = opts.host || "127.0.0.1";
   const port = opts.port ?? 0;
-  const app = createWorkshopOtelServer(opts);
+  let serverOpts = opts;
+  if (!opts.compiledApp && opts.compiledOutDir) {
+    const loaded = await loadCompiledWorkshopApp(opts.compiledOutDir);
+    serverOpts = {
+      ...opts,
+      compiledApp: loaded.appMod,
+      compiledServices: loaded.svcMod,
+    };
+  }
+  const app = createWorkshopOtelServer(serverOpts);
   let boundPort = port;
 
   const server = createServer((nodeReq, nodeRes) => {
-    void bridgeNodeHttp(app, nodeReq, nodeRes, boundPort);
+    bridgeNodeHttp(app, nodeReq, nodeRes, boundPort).catch(() => {
+      if (!nodeRes.headersSent) {
+        try {
+          nodeRes.writeHead(500, { "content-type": "application/json" });
+        } catch {
+          // ignore
+        }
+      }
+      if (!nodeRes.writableEnded) {
+        try {
+          nodeRes.end(JSON.stringify({ error: "InternalServerError" }));
+        } catch {
+          // ignore
+        }
+      }
+    });
   });
 
   await new Promise((resolveListen, rejectListen) => {

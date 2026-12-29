@@ -48,13 +48,16 @@ import {
   rmSync,
 } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import type { AddressInfo } from "node:net";
+import { connect, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { gunzipSync } from "node:zlib";
 
-import { startWorkshopOtelServer } from "../../examples/workshop-otel/server.mjs";
+import {
+  createWorkshopOtelServer,
+  startWorkshopOtelServer,
+} from "../../examples/workshop-otel/server.mjs";
 import { createClientExporter } from "../../packages/taut-otel/runtime/otel_client.mjs";
 import {
   parsePrometheusText,
@@ -386,6 +389,8 @@ async function main(): Promise<void> {
     `=== RFC-0002 Stage 2 Workshop OTLP Reference Integration (${ENGINE}, bin=${bin}) ===`,
   );
 
+  let compiledWorkshopOutDir = "";
+
   // ---------------------------------------------------------------------------
   // §0. Taut Project Hygiene: `fmt --check`, `check`, L3 Z3 Proofs & Compiled JS
   // ---------------------------------------------------------------------------
@@ -439,6 +444,7 @@ async function main(): Promise<void> {
     );
 
     if (bldRes.status === 0) {
+      compiledWorkshopOutDir = buildOut;
       for (const rtFile of ["_taut_server.mjs", "_taut_bytes.mjs"]) {
         if (!existsSync(join(buildOut, rtFile))) {
           cpSync(join(STD_DIR, "runtime", rtFile), join(buildOut, rtFile));
@@ -1336,6 +1342,118 @@ async function main(): Promise<void> {
       await collector.close();
     }
     console.log(`  [§6] Fail-closed /metrics (401/403 vs valid Bearer OpenMetrics 1.0) (${ENGINE}): OK`);
+  }
+
+  // ---------------------------------------------------------------------------
+  // §6b. Astra P1-WorkshopSampling + Compiled App Wiring + Opus P1-6 & P2-12
+  // ---------------------------------------------------------------------------
+  {
+    // 1. Astra P1-WorkshopSampling: Off / 0-token sampler MUST record 0 spans!
+    const appOff = createWorkshopOtelServer({
+      fetch: async () => new Response("{}"),
+      samplerKind: "off",
+      samplerBurst: 0,
+      samplerMaxPerSec: 0,
+    });
+    const rOffPoll = await appOff.fetch(new Request("https://example.org/api/poll"));
+    const rOffVote = await appOff.fetch(
+      new Request("https://example.org/api/vote", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ optionId: "taut" }),
+      }),
+    );
+    check(
+      rOffPoll.status === 200 &&
+        rOffVote.status === 200 &&
+        appOff.exporter.stats().queuedSpans === 0,
+      `§6b samplerKind=off MUST queue 0 spans (got ${appOff.exporter.stats().queuedSpans})`,
+    );
+    await appOff.shutdown();
+
+    // 2. Real compiled WorkshopOtel.App wired into startWorkshopOtelServer + collector delivery!
+    if (compiledWorkshopOutDir) {
+      const collector = await startMockCollector();
+      const srvComp = await startWorkshopOtelServer({
+        collectorEndpoint: collector.url,
+        compiledOutDir: compiledWorkshopOutDir,
+        metricsBearerToken: "compiled-token",
+        maxSseSubscribers: 2,
+      });
+      try {
+        check(srvComp.app.compiledBackend === true, "§6b server must report compiledBackend === true");
+        const rPoll0 = await fetch(`${srvComp.baseUrl}/api/poll`);
+        check(rPoll0.status === 200, `§6b compiled GET /api/poll status=${rPoll0.status}`);
+        const rVote = await fetch(`${srvComp.baseUrl}/api/vote`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ optionId: "z3" }),
+        });
+        const voteJson = (await rVote.json()) as { ok?: boolean; poll?: { totalVotes?: number } };
+        check(
+          rVote.status === 200 &&
+            voteJson.ok === true &&
+            srvComp.app.compiledInvocations === 1,
+          `§6b compiled POST /api/vote must invoke WorkshopOtel.App (invocations=${srvComp.app.compiledInvocations})`,
+        );
+
+        // Opus P1-6: TRACE method returns 405 cleanly & malformed Host returns 400 cleanly!
+        const rawTrace = await new Promise<string>((resolveRaw, rejectRaw) => {
+          const sock = connect(srvComp.port, srvComp.host, () => {
+            sock.write("TRACE /api/poll HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+          });
+          let data = "";
+          sock.on("data", (c) => {
+            data += c.toString("utf8");
+          });
+          sock.on("end", () => resolveRaw(data));
+          sock.on("error", rejectRaw);
+        });
+        check(rawTrace.startsWith("HTTP/1.1 405"), `§6b TRACE must return 405 cleanly, got: ${rawTrace.slice(0, 80)}`);
+
+        const rawBadHost = await new Promise<string>((resolveRaw, rejectRaw) => {
+          const sock = connect(srvComp.port, srvComp.host, () => {
+            sock.write("GET /api/poll HTTP/1.1\r\nHost: bad host:invalid\r\nConnection: close\r\n\r\n");
+          });
+          let data = "";
+          sock.on("data", (c) => {
+            data += c.toString("utf8");
+          });
+          sock.on("end", () => resolveRaw(data));
+          sock.on("error", rejectRaw);
+        });
+        check(rawBadHost.startsWith("HTTP/1.1 400"), `§6b malformed Host must return 400 cleanly, got: ${rawBadHost.slice(0, 80)}`);
+
+        // Opus P2-12: SSE subscriber cap (maxSseSubscribers = 2 -> 3rd returns 503; cancel frees slot!)
+        const sse1 = await srvComp.app.fetch(new Request("http://127.0.0.1/api/poll/stream"));
+        const sse2 = await srvComp.app.fetch(new Request("http://127.0.0.1/api/poll/stream"));
+        const sse3 = await srvComp.app.fetch(new Request("http://127.0.0.1/api/poll/stream"));
+        check(
+          sse1.status === 200 && sse2.status === 200 && sse3.status === 503,
+          `§6b SSE cap=2 must reject 3rd subscriber with 503 (got ${sse1.status}, ${sse2.status}, ${sse3.status})`,
+        );
+        await sse1.body?.cancel();
+        const sse4 = await srvComp.app.fetch(new Request("http://127.0.0.1/api/poll/stream"));
+        check(sse4.status === 200, `§6b SSE cancel must release subscriber slot (got ${sse4.status})`);
+        await sse2.body?.cancel();
+        await sse4.body?.cancel();
+
+        await srvComp.shutdown();
+        const compSpans = collectAllSpans(collector.requests);
+        const hasCompiledDbSpan = compSpans.some((s) => {
+          const attrs = attrMap(s.span.attributes as Array<{ key: string; value: Record<string, unknown> }>);
+          return attrs["taut.compiled_traced_db"] === true;
+        });
+        check(
+          hasCompiledDbSpan,
+          `§6b compiled TracedDb spans must reach mock OTLP collector (got ${compSpans.length} spans)`,
+        );
+      } finally {
+        await srvComp.shutdown();
+        await collector.close();
+      }
+    }
+    console.log(`  [§6b] Sampling off=0 spans, compiled WorkshopOtel.App HTTP/collector wiring, TRACE/400 & SSE cap (${ENGINE}): OK`);
   }
 
   // ---------------------------------------------------------------------------

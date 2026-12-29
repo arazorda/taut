@@ -42,12 +42,14 @@ pub struct SpanContext {
 }
 
 -- Structured trace span attributes. Intentionally has ZERO constructors
--- accepting `Secret(a)` so secret tracing is rejected at compile time.
+-- accepting `Secret(a)` so secret tracing is rejected at compile time, and all
+-- attribute keys are strictly `StaticText` (runtime `Text` keys rejected at compile time).
+-- Prefer `attr_static` / `attr_static_int` / `attr_static_float` / `attr_static_bool`.
 pub type TraceAttr =
-  | Str(Text, Text)
-  | Int(Text, Int)
-  | Float(Text, Float64)
-  | Bool(Text, Bool)
+  | Str(StaticText, Text)
+  | Int(StaticText, Int)
+  | Float(StaticText, Float64)
+  | Bool(StaticText, Bool)
 
 pub type Traceparent =
   | NoTraceparent
@@ -137,6 +139,21 @@ foreign fn Services.trace_claim_guard_close(
 @pure_foreign
 foreign fn Services.trace_pop_active_span_ctx(
   guard: Int,
+) -> Unit
+  access read
+  idempotent true
+
+@pure_foreign
+foreign fn Services.trace_bind_scope_span(
+  scope: s,
+  handle: SpanHandle,
+) -> Unit
+  access read
+  idempotent true
+
+@pure_foreign
+foreign fn Services.trace_bind_scope_suppressed(
+  scope: s,
 ) -> Unit
   access read
   idempotent true
@@ -377,6 +394,7 @@ layer ActiveSpanTrace(scope: Scope(r)) provides { Trace } uses { Trace } = {
   let guard = Services.trace_take_active_guard()
   let h = Services.trace_guard_handle(guard: guard)
   let kind_code = Services.trace_guard_kind(guard: guard)
+  let _ = Services.trace_bind_scope_span(scope: scope, handle: h)
   Scope.on_exit_cause(
     scope,
     fn(cause) => {
@@ -413,20 +431,23 @@ layer ActiveSpanTrace(scope: Scope(r)) provides { Trace } uses { Trace } = {
   }
 }
 
--- Internal layer suppressing all nested span creation & export on immutable
--- per-fiber `_ctx.caps` for the dynamic extent of `without_tracing` (zero global
--- state, so concurrent sibling fibers continue tracing completely unaffected).
-layer SuppressedTrace provides { Trace } = provide { Trace: { start_span: fn(name: StaticText, attrs: Array(TraceAttr)) => SpanHandle { tracer_id: 0, trace_id: "", span_id: "" }, end_span: fn(handle: SpanHandle, status: SpanStatus) => (), record_event: fn(handle: SpanHandle, name: StaticText, attrs: Array(TraceAttr)) => (), current_traceparent: fn() => Traceparent.NoTraceparent } }
+-- Internal scoped layer suppressing all nested span creation & export on immutable
+-- per-fiber `_ctx.caps` and `_ctx.tel` for the dynamic extent of `without_tracing`
+-- (zero global state, so concurrent sibling fibers continue tracing completely unaffected).
+layer SuppressedTrace(scope: Scope(r)) provides { Trace } = {
+  let _ = Services.trace_bind_scope_suppressed(scope: scope)
+  provide { Trace: { start_span: fn(name: StaticText, attrs: Array(TraceAttr)) => SpanHandle { tracer_id: 0, trace_id: "", span_id: "" }, end_span: fn(handle: SpanHandle, status: SpanStatus) => (), record_event: fn(handle: SpanHandle, name: StaticText, attrs: Array(TraceAttr)) => (), current_traceparent: fn() => Traceparent.NoTraceparent } }
+}
 
 -- Suppresses tracing for the dynamic extent of `body` on immutable per-fiber
--- `_ctx.caps` (0 spans emitted while suppressed; concurrent sibling fibers are
--- unaffected; restored cleanly on return, Fail, Interrupt, or Defect).
+-- `_ctx.caps` and `_ctx.tel` (0 spans emitted while suppressed; concurrent sibling
+-- fibers are unaffected; restored cleanly on return, Fail, Interrupt, or Defect).
 pub fn without_tracing(
   body: fn() -> a fails x uses e,
 ) -> a
   fails x
   uses { Trace, ..e }
-= with_layer(SuppressedTrace, fn() => body()?)
+= with_scoped_layer(SuppressedTrace, fn() => body()?)
 
 -- Polymorphic span helper with explicit `SpanKind`, `SpanLink`s, and `TraceAttr`s.
 -- Automatically propagates active trace context across `Scope.spawn` and maps

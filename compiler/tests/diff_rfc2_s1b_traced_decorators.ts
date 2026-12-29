@@ -185,7 +185,7 @@ async function main(): Promise<void> {
         );
       }
 
-      // Verify shared-realm decorators (`TracedHttp`, `TracedHttpClient`, `FilteredLog`) compile in `realm client`
+      // Verify shared-realm decorators (`TracedHttp`, `FilteredLog`) compile in `realm client`
       const clientProj = mkTmp("taut_s1b_dec_client_");
       writeProjFile(
         clientProj,
@@ -196,7 +196,6 @@ realm client
 
 import Core.Option
 import Std.Http
-import Std.HttpClient
 import Std.Log
 import Std.Trace
 
@@ -207,13 +206,7 @@ pub export fn client_traced_smoke() -> Bool uses { Async } =
       Layer.decorate(Std.Log.SimLog, Std.Log.FilteredLog(Std.Log.LogLevel.Warn)),
       fn() => with_layer(
         Layer.decorate(Std.Http.SimHttp, Std.Http.TracedHttp),
-        fn() => with_layer(
-          Layer.decorate(
-            Std.HttpClient.SimHttpClient,
-            Std.HttpClient.TracedHttpClient(Std.HttpClient.TracePropagation.SameOrigin("https://app.example.com")),
-          ),
-          fn() => Std.Log.enabled(level: Std.Log.LogLevel.Warn),
-        ),
+        fn() => Std.Log.enabled(level: Std.Log.LogLevel.Warn),
       ),
     ),
   )
@@ -476,7 +469,7 @@ fn biz_http_call(url: Text) -> Outcome(Std.Http.HttpResponse, Std.Http.HttpError
 ).await
 
 fn biz_hc_call(url: Text, cfg: Std.HttpClient.ClientConfig) -> Outcome(Std.HttpClient.ClientResponse, Std.HttpClient.ClientError)
-  uses { Std.HttpClient.OutboundHttp, Async }
+  uses { Std.HttpClient.OutboundHttp, Async, Write, NonIdempotent }
 = Std.HttpClient.request(
   req: Std.HttpClient.ClientRequest {
     method: Std.HttpClient.HttpMethod.Post,
@@ -487,6 +480,7 @@ fn biz_hc_call(url: Text, cfg: Std.HttpClient.ClientConfig) -> Outcome(Std.HttpC
     ],
     body: Core.Option.Option.None,
     traceparent: Core.Option.Option.None,
+    idempotency_key: Core.Option.Option.None,
     config: cfg,
   },
 ).await
@@ -675,7 +669,7 @@ pub export fn test_untraced_http(url: Text) -> Outcome(Std.Http.HttpResponse, St
 -- §4. TracedHttpClient & traced_request Exports (Async + Safe W3C traceparent)
 -- ---------------------------------------------------------------------------
 pub export fn test_traced_hc_same_origin(url: Text) -> Outcome(Std.HttpClient.ClientResponse, Std.HttpClient.ClientError)
-  uses { Async }
+  uses { Async, Write, NonIdempotent }
 = with_layer(
   Std.Trace.SimTrace,
   fn() => with_layer(
@@ -694,7 +688,7 @@ pub export fn test_traced_hc_same_origin(url: Text) -> Outcome(Std.HttpClient.Cl
 )
 
 pub export fn test_traced_hc_allowlist(url: Text) -> Outcome(Std.HttpClient.ClientResponse, Std.HttpClient.ClientError)
-  uses { Async }
+  uses { Async, Write, NonIdempotent }
 = with_layer(
   Std.Trace.SimTrace,
   fn() => with_layer(
@@ -713,17 +707,17 @@ pub export fn test_traced_hc_allowlist(url: Text) -> Outcome(Std.HttpClient.Clie
 )
 
 pub export fn test_traced_hc_explicit_opt_out(url: Text) -> Outcome(Std.HttpClient.ClientResponse, Std.HttpClient.ClientError)
-  uses { Async }
+  uses { Async, Write, NonIdempotent }
 = {
   let base_cfg = Std.HttpClient.default_config()
   let disabled_cfg = Std.HttpClient.ClientConfig {
-    timeout_ms: base_cfg.timeout_ms,
+    attempt_timeout_ms: base_cfg.attempt_timeout_ms,
+    total_deadline_ms: base_cfg.total_deadline_ms,
     max_response_bytes: base_cfg.max_response_bytes,
     allow_private_ips: base_cfg.allow_private_ips,
     allowed_hosts: base_cfg.allowed_hosts,
     max_redirects: base_cfg.max_redirects,
     trace_propagation: Std.HttpClient.TracePropagation.Disabled,
-    allow_non_idempotent_retry: base_cfg.allow_non_idempotent_retry,
   }
   with_layer(
     Std.Trace.SimTrace,
@@ -748,13 +742,13 @@ pub export fn test_traced_hc_helper(url: Text) -> Outcome(Std.HttpClient.ClientR
 = {
   let base_cfg = Std.HttpClient.default_config()
   let cfg = Std.HttpClient.ClientConfig {
-    timeout_ms: base_cfg.timeout_ms,
+    attempt_timeout_ms: base_cfg.attempt_timeout_ms,
+    total_deadline_ms: base_cfg.total_deadline_ms,
     max_response_bytes: base_cfg.max_response_bytes,
     allow_private_ips: base_cfg.allow_private_ips,
     allowed_hosts: base_cfg.allowed_hosts,
     max_redirects: base_cfg.max_redirects,
     trace_propagation: Std.HttpClient.TracePropagation.SameOrigin("https://api.example.com"),
-    allow_non_idempotent_retry: base_cfg.allow_non_idempotent_retry,
   }
   with_layer(
     Std.Trace.SimTrace,
@@ -765,23 +759,14 @@ pub export fn test_traced_hc_helper(url: Text) -> Outcome(Std.HttpClient.ClientR
         kind: Std.Trace.SpanKind.Server,
         links: [],
         attrs: [],
-        body: fn() => Std.HttpClient.traced_request(
-          req: Std.HttpClient.ClientRequest {
-            method: Std.HttpClient.HttpMethod.Get,
-            url: url,
-            headers: [],
-            body: Core.Option.Option.None,
-            traceparent: Core.Option.Option.None,
-            config: cfg,
-          },
-        ).await,
+        body: fn() => Std.HttpClient.traced_get(url: url, config: cfg).await,
       ).await,
     ),
   )
 }
 
 pub export fn test_untraced_hc(url: Text) -> Outcome(Std.HttpClient.ClientResponse, Std.HttpClient.ClientError)
-  uses { Async }
+  uses { Async, Write, NonIdempotent }
 = with_layer(
   Std.Trace.SimTrace,
   fn() => with_layer(
