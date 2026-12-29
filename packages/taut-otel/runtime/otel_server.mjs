@@ -116,7 +116,7 @@ export function createServerExporter(opts = {}) {
   const counters = new Map(), gauges = new Map(), hists = new Map(), scrapers = [];
   const retryUntil = { spans: 0, metrics: 0, logs: 0 };
   const st = { exportedSpans: 0, exportedMetrics: 0, exportedLogs: 0, droppedSpans: 0, droppedMetrics: 0, droppedLogs: 0, cardinalityOverflow: 0, partialRejected: 0, gzippedBatches: 0, failedBatches: 0, retryAfterDelays: 0 };
-  let dirty = false, inFlight = null, tm = null, closed = false;
+  let mGen = 0, mSent = 0, inFlight = null, tm = null, closed = false;
 
   function series(map, name, attrs, init) {
     let m = map.get(name);
@@ -130,7 +130,7 @@ export function createServerExporter(opts = {}) {
       }
       if (!e) m.set(k, (e = init(attrs)));
     }
-    dirty = true;
+    mGen++;
     return e;
   }
 
@@ -226,13 +226,14 @@ export function createServerExporter(opts = {}) {
   }
 
   async function drainMetrics(dl, state) {
-    if ((!dirty && !scrapers.length) || now() < retryUntil.metrics) return true;
+    if ((mGen === mSent && !scrapers.length) || now() < retryUntil.metrics) return true;
     if (dl > 0 && now() >= dl) { state.timedOut = true; return false; }
     const { dpCount, payload } = buildMetrics();
-    if (!dpCount) return (dirty = false, true);
+    const snapGen = mGen;
+    if (!dpCount) return (mSent = snapGen, true);
     const r = await post(urls.metrics, payload, dl);
     if (r.ok) {
-      dirty = false;
+      mSent = snapGen;
       const rej = Math.max(0, Math.min(dpCount, Number(r.body?.partialSuccess?.rejectedDataPoints || 0) || 0));
       st.partialRejected += rej; st.exportedMetrics += dpCount - rej;
       return true;
@@ -246,17 +247,25 @@ export function createServerExporter(opts = {}) {
   const getStats = () => ({ ...st, queuedSpans: rings.spans.size(), queuedLogs: rings.logs.size(), hasIdleTimer: tm !== null });
 
   function flushAsync(deadlineMs = 3000) {
-    const ms = Math.max(10, Number(deadlineMs) || 3000);
-    if (!inFlight) {
-      const dl = now() + ms, state = { timedOut: false };
-      inFlight = (async () => {
-        const ok = (await drainRing("spans", dl, state)) && (await drainMetrics(dl, state)) && (await drainRing("logs", dl, state));
-        return { ok, timedOut: state.timedOut };
-      })().catch(() => ({ ok: false, timedOut: false })).finally(() => { inFlight = null; });
-    }
+    const ms = Math.max(10, Number(deadlineMs) || 3000), dl = now() + ms;
+    const run = () => {
+      if (!inFlight) {
+        const state = { timedOut: false };
+        inFlight = (async () => {
+          const sOk = await drainRing("spans", dl, state);
+          const mOk = await drainMetrics(dl, state);
+          const lOk = await drainRing("logs", dl, state);
+          return { ok: sOk && mOk && lOk, timedOut: state.timedOut };
+        })().catch(() => ({ ok: false, timedOut: false })).finally(() => { inFlight = null; });
+      }
+      return inFlight;
+    };
     let t = null;
     const tp = new Promise((r) => { t = setTimeout(() => r({ ok: false, timedOut: true }), ms); t?.unref?.(); });
-    return Promise.race([inFlight, tp])
+    const work = inFlight
+      ? inFlight.then((r) => ((mGen !== mSent || (r.ok && (rings.spans.size() > 0 || rings.logs.size() > 0))) && now() < dl ? run() : r))
+      : run();
+    return Promise.race([work, tp])
       .catch(() => ({ ok: false, timedOut: false }))
       .then((res) => { if (t) clearTimeout(t); return { ...res, stats: getStats() }; });
   }

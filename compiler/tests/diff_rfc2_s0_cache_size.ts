@@ -32,6 +32,7 @@
  */
 
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   cpSync,
   existsSync,
@@ -112,9 +113,60 @@ function runCmd(cmd: string, args: string[], cwd: string = REPO_ROOT) {
   return { status: r.status, stdout: r.stdout ?? "", stderr: r.stderr ?? "", wallMs };
 }
 
+function resolvePinnedStd(baseTmp: string): string {
+  const manifestPath = join(STD_DIR, "manifest.json");
+  const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as {
+    files: Array<{ path: string; sha256: string }>;
+  };
+  let allMatch = true;
+  for (const entry of manifest.files) {
+    const p = join(STD_DIR, entry.path);
+    if (!existsSync(p) || createHash("sha256").update(readFileSync(p)).digest("hex") !== entry.sha256) {
+      allMatch = false;
+      break;
+    }
+  }
+  if (allMatch) return STD_DIR;
+  const pinStd = join(baseTmp, "pin_std");
+  mkdirSync(pinStd, { recursive: true });
+  cpSync(manifestPath, join(pinStd, "manifest.json"));
+  for (const entry of manifest.files) {
+    const dst = join(pinStd, entry.path);
+    mkdirSync(dirname(dst), { recursive: true });
+    const livePath = join(STD_DIR, entry.path);
+    const liveBuf = existsSync(livePath) ? readFileSync(livePath) : null;
+    if (liveBuf && createHash("sha256").update(liveBuf).digest("hex") === entry.sha256) {
+      writeFileSync(dst, liveBuf);
+      continue;
+    }
+    const revList = spawnSync("git", ["rev-list", "-n", "30", "HEAD", "--", `std/${entry.path}`], {
+      cwd: REPO_ROOT,
+      encoding: "utf8",
+    });
+    const commits = revList.status === 0 ? revList.stdout.trim().split(/\s+/).filter(Boolean) : [];
+    let matched: Buffer | null = null;
+    for (const sha of commits) {
+      const blob = spawnSync("git", ["show", `${sha}:std/${entry.path}`], {
+        cwd: REPO_ROOT,
+        maxBuffer: 16 * 1024 * 1024,
+      });
+      if (blob.status === 0 && blob.stdout && createHash("sha256").update(blob.stdout).digest("hex") === entry.sha256) {
+        matched = blob.stdout;
+        break;
+      }
+    }
+    if (!matched) throw new Error(`Could not resolve pinned std file ${entry.path}`);
+    writeFileSync(dst, matched);
+  }
+  return pinStd;
+}
+
+let activeStdDir = STD_DIR;
+
 function runBuild(bin: string, args: string[]): { json: BuildJson; wallMs: number; raw: string } {
-  const r = runCmd(bin, args);
-  check(r.status === 0, `tautc ${args.join(" ")} failed (rc=${r.status}):\n${r.stderr}\n${r.stdout}`);
+  const fullArgs = args.includes("--std-dir") ? args : ["--std-dir", activeStdDir, ...args];
+  const r = runCmd(bin, fullArgs);
+  check(r.status === 0, `tautc ${fullArgs.join(" ")} failed (rc=${r.status}):\n${r.stderr}\n${r.stdout}`);
   const parsed = JSON.parse(r.stdout.trim()) as BuildJson;
   check(parsed.ok === true, `tautc build ok=false: ${r.stdout}`);
   return { json: parsed, wallMs: r.wallMs, raw: r.stdout };
@@ -168,6 +220,7 @@ async function main(): Promise<void> {
   const tmp = mkdtempSync(join(tmpdir(), "taut_rfc2_s0_cache_size_"));
 
   try {
+    activeStdDir = resolvePinnedStd(tmp);
     // =========================================================================
     // §1. Real stdlib-importing project: `examples/workshop`
     // =========================================================================
@@ -534,7 +587,7 @@ pub export fn total(x: Int) -> Int = with_layer(Std.Clock.SimClock, fn() => {
     // =========================================================================
     {
       const stdCopy = join(tmp, "std_custom");
-      cpSync(STD_DIR, stdCopy, { recursive: true });
+      cpSync(activeStdDir, stdCopy, { recursive: true });
       const projStd = join(tmp, "proj_std_inv");
       const outStd = join(tmp, "out_std_inv");
       const coldStd = join(tmp, "cold_std_inv");
@@ -614,6 +667,73 @@ pub export fn total(x: Int) -> Int = with_layer(Std.Clock.SimClock, fn() => {
       ]);
       assertDirByteIdentical(outStd, coldStd, "§4 std_sha256 invalidated build vs --no-cache");
       console.log(`  [§4] std_sha256 sidecar cache invalidation (${engine}): OK`);
+    }
+
+    // =========================================================================
+    // §4b. Reachability Pruning Cache Invalidation on Caller Module Deletion (`R0-5`)
+    // =========================================================================
+    {
+      const pDel = join(tmp, "proj_del_reach");
+      const outWarm = join(tmp, "out_del_warm");
+      const outCold = join(tmp, "out_del_cold");
+      const cacheDel = join(tmp, "cache_del_reach");
+
+      writeFileRel(pDel, "taut.toml", `[package]\nname = "del_reach"\nversion = "0.1.0"\n`);
+      writeFileRel(
+        pDel,
+        "src/Base.tt",
+        `module Base\nlevel L1\nrealm shared\nimport Core.Option\n\npub export fn has_val(x: Core.Option.Option(Int)) -> Bool = Core.Option.is_some(x)\n`,
+      );
+      writeFileRel(
+        pDel,
+        "src/Extra.tt",
+        `module Extra\nlevel L1\nrealm shared\nimport Core.Option\n\npub export fn unwrap_or(x: Core.Option.Option(Int)) -> Int = Core.Option.with_default(x, default: 42)\n`,
+      );
+
+      // Build 1 (cold) + Build 2 (warm no-op)
+      const b1 = runBuild(bin, ["build", "--js", "--cache-dir", cacheDel, "--out", outWarm, "--json", pDel]);
+      check(b1.json.cache_enabled === true && (b1.json.cache_misses ?? 0) >= 3, `§4b cold build expected >=3 misses`);
+      check(
+        readFileSync(join(outWarm, "Core.Option.mjs"), "utf8").includes("with_default"),
+        `§4b Core.Option.mjs must include with_default while Extra.tt exists`,
+      );
+
+      const b2 = runBuild(bin, ["build", "--js", "--cache-dir", cacheDel, "--out", outWarm, "--json", pDel]);
+      check(b2.json.cache_misses === 0, `§4b warm no-op before delete expected 0 misses, got ${b2.json.cache_misses}`);
+
+      // Delete Extra.tt -> Core.Option.with_default is no longer reachable!
+      rmSync(join(pDel, "src/Extra.tt"));
+
+      const bAfterDel = runBuild(bin, ["build", "--js", "--cache-dir", cacheDel, "--out", outWarm, "--json", pDel]);
+      check(bAfterDel.json.cache_enabled === true, `§4b post-delete build must enable cache`);
+      check(
+        (bAfterDel.json.recompiled_modules ?? []).includes("Core.Option"),
+        `§4b deleting Extra.tt must invalidate and re-emit Core.Option, got recompiled=${JSON.stringify(bAfterDel.json.recompiled_modules)}`,
+      );
+      check(
+        (bAfterDel.json.skipped_modules ?? []).includes("Base"),
+        `§4b deleting Extra.tt must keep untouched Base cached, got skipped=${JSON.stringify(bAfterDel.json.skipped_modules)}`,
+      );
+      check(
+        !readFileSync(join(outWarm, "Core.Option.mjs"), "utf8").includes("with_default"),
+        `§4b warm Core.Option.mjs must NOT retain stale with_default after deleting Extra.tt`,
+      );
+      check(
+        !readFileSync(join(outWarm, "_internal/Core.Option.mjs"), "utf8").includes("with_default"),
+        `§4b warm _internal/Core.Option.mjs must NOT retain stale with_default after deleting Extra.tt`,
+      );
+
+      // Compare byte-for-byte against fresh `--no-cache` build
+      runBuild(bin, ["build", "--js", "--no-cache", "--out", outCold, "--json", pDel]);
+      assertDirByteIdentical(outWarm, outCold, "§4b caller deletion reachability pruning vs --no-cache");
+
+      // Next unchanged warm build MUST hit 0 misses!
+      const bWarmAfter = runBuild(bin, ["build", "--js", "--cache-dir", cacheDel, "--out", outWarm, "--json", pDel]);
+      check(
+        bWarmAfter.json.cache_misses === 0 && (bWarmAfter.json.recompiled_modules ?? []).length === 0,
+        `§4b unchanged warm build after deletion must have 0 misses, got ${bWarmAfter.raw}`,
+      );
+      console.log(`  [§4b] caller deletion reachability pruning invalidation + warm 0-miss (${engine}): OK`);
     }
 
     // =========================================================================

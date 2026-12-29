@@ -189,9 +189,14 @@ function runTautc(bin: string, stdDir: string, args: string[], cwd?: string) {
 }
 
 function countLiveZ3(): number {
-  const r = spawnSync("pgrep", ["-x", "z3"], { encoding: "utf8" });
+  const r = spawnSync("ps", ["-eo", "pid=,ppid=,comm="], { encoding: "utf8" });
   if (r.status !== 0 || !r.stdout.trim()) return 0;
-  return r.stdout.trim().split(/\s+/).filter(Boolean).length;
+  let n = 0;
+  for (const line of r.stdout.trim().split("\n")) {
+    const parts = line.trim().split(/\s+/);
+    if (parts.length >= 3 && parts[1] === "1" && (parts[2] === "z3" || parts[2].endsWith("/z3"))) n++;
+  }
+  return n;
 }
 
 function parseRcStats(stderr: string): { allocs: number; frees: number; reuses: number } | null {
@@ -335,6 +340,35 @@ async function main(): Promise<void> {
         JSON.stringify(["Money.Allocate", "Money.Kernel", "Money.Ledger"]),
       `§1 taut-money modules mismatch: ${JSON.stringify(repMoney.modules.map((m) => m.module))}`,
     );
+
+    // Mutant rejection regression: replacing `allocate_weighted`'s body with `= []`
+    // MUST be refuted by Z3 (proves `allocate_weighted`'s postcondition is non-trivial!).
+    {
+      const mutDir = join(rootTmp, "money_mutant");
+      mkdirSync(join(mutDir, "src/Money"), { recursive: true });
+      const origAlloc = readFileSync(join(PKG_MONEY, "src/Money/Allocate.tt"), "utf8");
+      const marker = "pub export fn allocate_weighted(";
+      const idxStart = origAlloc.indexOf(marker);
+      check(idxStart >= 0, "§1 mutant: could not locate allocate_weighted in Allocate.tt");
+      const eqIdx = origAlloc.indexOf("\n= {", idxStart);
+      const nextFnIdx = origAlloc.indexOf("\n-- Pure L3 bare-`Proved` HalfEven tax", eqIdx);
+      check(eqIdx > idxStart && nextFnIdx > eqIdx, "§1 mutant: could not locate allocate_weighted body");
+      const mutated = `${origAlloc.slice(0, eqIdx)}\n= []\n${origAlloc.slice(nextFnIdx)}`;
+      writeFileSync(join(mutDir, "src/Money/Allocate.tt"), mutated, "utf8");
+      const verMut = runTautc(bin, stdDir, [
+        "verify",
+        "--ci",
+        "--no-cache",
+        "--json",
+        join(mutDir, "src/Money/Allocate.tt"),
+      ]);
+      const repMut = JSON.parse(verMut.stdout.trim()) as VerifyJson;
+      const allocMut = repMut.modules[0]?.functions.find((f) => f.fnName === "allocate_weighted");
+      check(
+        verMut.status !== 0 && repMut.allProved === false && allocMut?.status !== "Proved",
+        `§1 mutant allocate_weighted = [] MUST be rejected by Z3, got status=${verMut.status} fn=${JSON.stringify(allocMut)}`,
+      );
+    }
 
     // Verify L3 `Regex.Limits` in `packages/taut-regex`
     const verRegexLim = runTautc(bin, stdDir, [
@@ -774,10 +808,30 @@ pub export fn extract_and_transfer(
 
     const Regex = await import(pathToFileURL(join(regexJsOut, "Regex.Nfa.mjs")).href + `?t=${Date.now()}`);
 
-    function compilePlain(pat: string): any {
+    function compileDirect(pat: string): any {
       const r = Regex.compile(pat);
       check(r.ok === true, `§5 compile(${JSON.stringify(pat)}) failed: ${JSON.stringify(r)}`);
-      return toPlain(r.value);
+      return r.value;
+    }
+
+    // Direct JS boundary round-trip regression (ZERO structuredClone / JSON round-trip required!)
+    {
+      const reA = Regex.compile("a");
+      check(reA.ok === true, `§5 direct compile("a") failed: ${JSON.stringify(reA)}`);
+      const dm = Regex.is_match(reA.value, "a");
+      check(dm.ok === true && dm.value === true, `§5 direct is_match(compile("a").value, "a") failed: ${JSON.stringify(dm)}`);
+      const df = Regex.find_first(reA.value, "bba");
+      check(
+        df.ok === true && df.value.tag === "Some" && df.value.value.start === 2 && df.value.value.end === 3 && df.value.value.text === "a",
+        `§5 direct find_first(compile("a").value, "bba") failed: ${JSON.stringify(df)}`,
+      );
+      const ds = Regex.state_count(reA.value);
+      check(ds.ok === true && ds.value === 2, `§5 direct state_count failed: ${JSON.stringify(ds)}`);
+      const dp = Regex.pattern_text(reA.value);
+      check(dp.ok === true && dp.value === "a", `§5 direct pattern_text failed: ${JSON.stringify(dp)}`);
+      // Also confirm structuredClone still works
+      const dmClone = Regex.is_match(structuredClone(reA.value), "a");
+      check(dmClone.ok === true && dmClone.value === true, `§5 structuredClone is_match failed: ${JSON.stringify(dmClone)}`);
     }
 
     // 5a. RE2 Feature Matrix (`is_match` + `find_first`)
@@ -824,7 +878,7 @@ pub export fn extract_and_transfer(
     ];
 
     for (const tv of matchVectors) {
-      const re = compilePlain(tv.pat);
+      const re = compileDirect(tv.pat);
       const gotMatch = unwrapOk<boolean>(Regex.is_match(re, tv.input), `§5 is_match(${tv.pat})`);
       check(
         gotMatch === tv.expectedMatch,
@@ -876,7 +930,7 @@ pub export fn extract_and_transfer(
     }
 
     // 5c. Adversarial ReDoS Linear-Time Proof (`< 50 ms` on 100,000 chars on BOTH Bun & Node!)
-    const reRedos1 = compilePlain("(a+)+$");
+    const reRedos1 = compileDirect("(a+)+$");
     check(unwrapOk<number>(Regex.state_count(reRedos1), "§5 state_count") === 5, "§5 (a+)+$ should compile to 5 states");
     const redosInput = "a".repeat(100_000) + "!";
     // Warm up JIT on tiny 32-char input (100% realistic service usage)
@@ -896,13 +950,13 @@ pub export fn extract_and_transfer(
     check(redosFindMs < 50, `§5 ReDoS find_first took ${redosFindMs.toFixed(2)} ms (>= 50 ms budget!)`);
 
     // Second adversarial ReDoS shape: `((a+)+)+b` & `(a|aa)+$`
-    const reRedos2 = compilePlain("((a+)+)+b");
+    const reRedos2 = compileDirect("((a+)+)+b");
     const t2 = performance.now();
     const m2 = unwrapOk<boolean>(Regex.is_match(reRedos2, redosInput), "§5 ReDoS2");
     const ms2 = performance.now() - t2;
     check(m2 === false && ms2 < 50, `§5 ReDoS2 ((a+)+)+b failed or slow: m=${m2}, ms=${ms2.toFixed(2)}`);
 
-    const reRedos3 = compilePlain("(a|aa)+$");
+    const reRedos3 = compileDirect("(a|aa)+$");
     const t3 = performance.now();
     const m3 = unwrapOk<boolean>(Regex.is_match(reRedos3, "a".repeat(50_000) + "!"), "§5 ReDoS3");
     const ms3 = performance.now() - t3;

@@ -20,20 +20,81 @@
 
 import { spawn } from "node:child_process";
 import {
+  closeSync,
+  constants as fsConstants,
+  fstatSync,
   lstatSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
   readlinkSync,
   realpathSync,
   rmSync,
   statSync,
-  writeFileSync,
+  unlinkSync,
+  writeSync,
 } from "node:fs";
 import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 
+const O_NOFOLLOW = fsConstants?.O_NOFOLLOW ?? 0;
+
+const DEFAULT_SAFE_ENV_KEYS = [
+  "PATH",
+  "HOME",
+  "USER",
+  "LOGNAME",
+  "SHELL",
+  "LANG",
+  "LC_ALL",
+  "LC_CTYPE",
+  "TERM",
+  "TMPDIR",
+  "TMP",
+  "TEMP",
+  "TZ",
+  "SYSTEMROOT",
+  "COMSPEC",
+  "WINDIR",
+  "PATHEXT",
+];
+
+function buildSafeChildEnv(explicitEnv) {
+  if (explicitEnv && typeof explicitEnv === "object") {
+    const out = Object.create(null);
+    for (const [k, v] of Object.entries(explicitEnv)) {
+      if (typeof k === "string" && k.length > 0 && !k.includes("\0") && v != null) {
+        const sv = String(v);
+        if (!sv.includes("\0")) out[k] = sv;
+      }
+    }
+    return out;
+  }
+  const src = typeof process !== "undefined" && process.env ? process.env : {};
+  const out = Object.create(null);
+  for (const key of DEFAULT_SAFE_ENV_KEYS) {
+    if (typeof src[key] === "string") out[key] = src[key];
+  }
+  return out;
+}
+
 const TEXT_DECODER_LOSSY = new TextDecoder("utf-8", { fatal: false });
-const EMPTY_BYTES = Object.freeze({ data: [] });
+
+class TautOsBytes extends Uint8Array {
+  get data() {
+    const n = this.length;
+    const out = new Array(n);
+    for (let i = 0; i < n; i++) out[i] = this[i];
+    return out;
+  }
+}
+
+const EMPTY_BYTES = new TautOsBytes(0);
+try {
+  Object.freeze(EMPTY_BYTES);
+} catch {
+  // Engines that disallow freezing 0-length typed arrays still cannot mutate length 0.
+}
 
 // FsError codes matching `TautOs.Fs.FsError`
 export const FS_OK = 0;
@@ -249,9 +310,127 @@ export function resolveJailedPath(rootReal, relPath) {
   };
 }
 
+/**
+ * Validates parent directories of `relPath` strictly inside `rootReal` WITHOUT
+ * resolving the final leaf component. Used by `live_fs_remove` so removing a
+ * symlink unlinks the symlink itself instead of following it into its target!
+ */
+function resolveJailedParentForLeaf(rootReal, relPath) {
+  const lex = validateLexicalRelPath(relPath);
+  if (!lex.ok) {
+    return { ok: false, err_code: FS_ERR_PATH_ESCAPE, message: `PathEscape: ${lex.reason}` };
+  }
+  if (lex.segments.length === 0) {
+    return {
+      ok: false,
+      err_code: FS_ERR_PATH_ESCAPE,
+      message: "PathEscape: cannot remove RootDir root itself",
+    };
+  }
+
+  let canonicalRoot;
+  try {
+    canonicalRoot = realpathSync(rootReal);
+  } catch (e) {
+    return {
+      ok: false,
+      err_code: FS_ERR_INVALID_ROOT,
+      message: `InvalidRoot: ${String(e?.message ?? e)}`,
+    };
+  }
+
+  let currentReal = canonicalRoot;
+  for (let i = 0; i < lex.segments.length - 1; i++) {
+    const seg = lex.segments[i];
+    const nextCandidate = join(currentReal, seg);
+    if (!isWithinRoot(canonicalRoot, nextCandidate)) {
+      return {
+        ok: false,
+        err_code: FS_ERR_PATH_ESCAPE,
+        message: `PathEscape: segment '${seg}' leaves RootDir`,
+      };
+    }
+
+    let lst;
+    try {
+      lst = lstatSync(nextCandidate);
+    } catch (e) {
+      return mapNodeFsError(e);
+    }
+
+    let resolved;
+    try {
+      resolved = realpathSync(nextCandidate);
+    } catch (e) {
+      if (lst.isSymbolicLink()) {
+        return {
+          ok: false,
+          err_code: FS_ERR_PATH_ESCAPE,
+          message: `PathEscape: symlink ancestor in '${relPath}' rejected`,
+        };
+      }
+      return mapNodeFsError(e);
+    }
+    if (!isWithinRoot(canonicalRoot, resolved)) {
+      return {
+        ok: false,
+        err_code: FS_ERR_PATH_ESCAPE,
+        message: `PathEscape: ancestor '${seg}' escapes RootDir`,
+      };
+    }
+    currentReal = resolved;
+  }
+
+  const leaf = lex.segments[lex.segments.length - 1];
+  const leafPath = join(currentReal, leaf);
+  if (!isWithinRoot(canonicalRoot, leafPath) || leafPath === canonicalRoot) {
+    return {
+      ok: false,
+      err_code: FS_ERR_PATH_ESCAPE,
+      message: `PathEscape: '${relPath}' leaves RootDir`,
+    };
+  }
+  return { ok: true, rootReal: canonicalRoot, leafPath };
+}
+
+function readFileNoFollow(absPath, encoding) {
+  const fd = openSync(absPath, fsConstants.O_RDONLY | O_NOFOLLOW);
+  try {
+    const st = fstatSync(fd);
+    if (st.isDirectory()) {
+      const err = new Error(`EISDIR: illegal operation on a directory, read '${absPath}'`);
+      err.code = "EISDIR";
+      throw err;
+    }
+    return encoding ? readFileSync(fd, encoding) : readFileSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function writeFileNoFollow(absPath, data) {
+  const fd = openSync(
+    absPath,
+    fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_TRUNC | O_NOFOLLOW,
+    0o666,
+  );
+  try {
+    const buf = typeof data === "string" ? Buffer.from(data, "utf8") : data;
+    let offset = 0;
+    while (offset < buf.byteLength) {
+      const written = writeSync(fd, buf, offset, buf.byteLength - offset);
+      if (written <= 0) break;
+      offset += written;
+    }
+  } finally {
+    closeSync(fd);
+  }
+}
+
 function mapNodeFsError(e) {
   const code = e && typeof e === "object" ? e.code : "";
   const msg = String(e?.message ?? e);
+  if (code === "ELOOP") return { ok: false, err_code: FS_ERR_PATH_ESCAPE, message: `PathEscape: ${msg}` };
   if (code === "ENOENT") return { ok: false, err_code: FS_ERR_NOT_FOUND, message: msg };
   if (code === "EACCES" || code === "EPERM") {
     return { ok: false, err_code: FS_ERR_PERMISSION_DENIED, message: msg };
@@ -281,9 +460,10 @@ function toUint8Array(bytesObj) {
 }
 
 function fromUint8Array(u8) {
-  const data = new Array(u8.length);
-  for (let i = 0; i < u8.length; i++) data[i] = u8[i];
-  return { data };
+  if (!(u8 instanceof Uint8Array) || u8.byteLength === 0) return EMPTY_BYTES;
+  const out = new TautOsBytes(u8.byteLength);
+  out.set(u8);
+  return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -334,7 +514,7 @@ export function live_fs_read_text(rootId, relPath) {
     return { err_code: FS_ERR_NOT_FOUND, text: "", message: `NotFound: '${relPath}'` };
   }
   try {
-    const text = readFileSync(r.absPath, "utf8");
+    const text = readFileNoFollow(r.absPath, "utf8");
     return { err_code: FS_OK, text, message: "" };
   } catch (e) {
     const mapped = mapNodeFsError(e);
@@ -353,7 +533,7 @@ export function live_fs_write_text(rootId, relPath, content) {
     return { err_code: FS_ERR_IS_A_DIRECTORY, message: "IsADirectory: cannot write to RootDir itself" };
   }
   try {
-    writeFileSync(r.absPath, String(content), "utf8");
+    writeFileNoFollow(r.absPath, String(content));
     return { err_code: FS_OK, message: "" };
   } catch (e) {
     const mapped = mapNodeFsError(e);
@@ -376,7 +556,7 @@ export function live_fs_read_bytes(rootId, relPath) {
     return { err_code: FS_ERR_NOT_FOUND, bytes: EMPTY_BYTES, message: `NotFound: '${relPath}'` };
   }
   try {
-    const buf = readFileSync(r.absPath);
+    const buf = readFileNoFollow(r.absPath);
     return { err_code: FS_OK, bytes: fromUint8Array(buf), message: "" };
   } catch (e) {
     const mapped = mapNodeFsError(e);
@@ -395,7 +575,7 @@ export function live_fs_write_bytes(rootId, relPath, data) {
     return { err_code: FS_ERR_IS_A_DIRECTORY, message: "IsADirectory: cannot write to RootDir itself" };
   }
   try {
-    writeFileSync(r.absPath, toUint8Array(data));
+    writeFileNoFollow(r.absPath, toUint8Array(data));
     return { err_code: FS_OK, message: "" };
   } catch (e) {
     const mapped = mapNodeFsError(e);
@@ -461,16 +641,17 @@ export function live_fs_remove(rootId, relPath) {
   if (!entry) {
     return { err_code: FS_ERR_INVALID_ROOT, message: "InvalidRoot: unknown RootDir handle" };
   }
-  const r = resolveJailedPath(entry.rootReal, relPath);
+  const r = resolveJailedParentForLeaf(entry.rootReal, relPath);
   if (!r.ok) return { err_code: r.err_code, message: r.message };
-  if (r.absPath === r.rootReal) {
-    return { err_code: FS_ERR_PATH_ESCAPE, message: "PathEscape: cannot remove RootDir root itself" };
-  }
-  if (!r.exists) {
-    return { err_code: FS_ERR_NOT_FOUND, message: `NotFound: '${relPath}'` };
-  }
   try {
-    rmSync(r.absPath, { recursive: true, force: false });
+    const lst = lstatSync(r.leafPath);
+    if (lst.isSymbolicLink()) {
+      unlinkSync(r.leafPath);
+    } else if (lst.isDirectory()) {
+      rmSync(r.leafPath, { recursive: true, force: false });
+    } else {
+      unlinkSync(r.leafPath);
+    }
     return { err_code: FS_OK, message: "" };
   } catch (e) {
     const mapped = mapNodeFsError(e);
@@ -537,6 +718,7 @@ export function live_process_run(
   graceMs,
   maxOutputBytes,
   cwdRootId,
+  env,
 ) {
   return live_process_run_with_scope(
     signal,
@@ -547,6 +729,7 @@ export function live_process_run(
     graceMs,
     maxOutputBytes,
     cwdRootId,
+    env,
   );
 }
 
@@ -564,6 +747,7 @@ export function live_process_run_with_scope(
   graceMs,
   maxOutputBytes,
   cwdRootId,
+  env,
 ) {
   const makeErr = (err_code, message, stdout = "", stderr = "", stdout_truncated = false, stderr_truncated = false) => ({
     err_code,
@@ -616,12 +800,16 @@ export function live_process_run_with_scope(
     const outCol = createBoundedCollector(maxOutputBytes);
     const errCol = createBoundedCollector(maxOutputBytes);
 
+    const isPosix = process.platform !== "win32";
+    const childEnv = buildSafeChildEnv(env);
     let child;
     try {
       child = spawn(exe, strArgs, {
         shell: false,
+        detached: isPosix,
         windowsHide: true,
         stdio: ["ignore", "pipe", "pipe"],
+        env: childEnv,
         ...(cwd ? { cwd } : {}),
       });
     } catch (e) {
@@ -635,8 +823,11 @@ export function live_process_run_with_scope(
     let killing = false;
     let timedOut = false;
     let aborted = false;
+    let exitCode = -1;
+    let exitSignal = null;
     let timeoutTimer = null;
     let graceTimer = null;
+    let drainTimer = null;
     let resolveClosed;
     const closedPromise = new Promise((r) => {
       resolveClosed = r;
@@ -651,96 +842,32 @@ export function live_process_run_with_scope(
         clearTimeout(graceTimer);
         graceTimer = null;
       }
+      if (drainTimer !== null) {
+        clearTimeout(drainTimer);
+        drainTimer = null;
+      }
       if (signal && onSignalAbort) {
         signal.removeEventListener("abort", onSignalAbort);
       }
     };
 
-    const killEscalating = () => {
-      if (exited) return closedPromise;
-      if (!killing) {
-        killing = true;
+    const killGroup = (sig) => {
+      if (isPosix && typeof child.pid === "number" && child.pid > 0) {
         try {
-          child.kill("SIGTERM");
+          process.kill(-child.pid, sig);
+          return;
         } catch {
-          // process may already have exited
+          // Process group may already have exited; fall through to direct child.kill.
         }
-        const effectiveGrace = graceMs > 0 ? graceMs : 50;
-        graceTimer = setTimeout(() => {
-          graceTimer = null;
-          if (!exited) {
-            try {
-              child.kill("SIGKILL");
-            } catch {
-              // ignore
-            }
-          }
-        }, effectiveGrace);
-        if (typeof graceTimer.unref === "function") graceTimer.unref();
       }
-      return closedPromise;
+      try {
+        child.kill(sig);
+      } catch {
+        // process may already have exited
+      }
     };
 
-    const onSignalAbort = () => {
-      aborted = true;
-      void killEscalating();
-    };
-
-    if (signal && typeof signal.addEventListener === "function") {
-      signal.addEventListener("abort", onSignalAbort, { once: true });
-    }
-
-    if (scope && typeof scope.onExit === "function") {
-      scope.onExit(async () => {
-        if (!exited) {
-          aborted = true;
-          await killEscalating();
-        }
-      });
-    }
-
-    if (timeoutMs > 0) {
-      timeoutTimer = setTimeout(() => {
-        timeoutTimer = null;
-        if (!exited) {
-          timedOut = true;
-          void killEscalating();
-        }
-      }, timeoutMs);
-      if (typeof timeoutTimer.unref === "function") timeoutTimer.unref();
-    }
-
-    if (child.stdout) {
-      child.stdout.on("data", (chunk) => outCol.push(chunk));
-    }
-    if (child.stderr) {
-      child.stderr.on("data", (chunk) => errCol.push(chunk));
-    }
-
-    const finish = (result) => {
-      if (settled) return;
-      settled = true;
-      exited = true;
-      _activeChildren = Math.max(0, _activeChildren - 1);
-      cleanupTimersAndListeners();
-      resolveClosed();
-      resolvePromise(result);
-    };
-
-    child.once("error", (err) => {
-      finish(
-        makeErr(
-          PROC_ERR_SPAWN_FAILED,
-          String(err?.message ?? err),
-          outCol.text(),
-          errCol.text(),
-          outCol.isTruncated(),
-          errCol.isTruncated(),
-        ),
-      );
-    });
-
-    child.once("close", (code, termSignal) => {
+    const settleFromExit = (code, termSignal) => {
       const stdout = outCol.text();
       const stderr = errCol.text();
       const stdout_truncated = outCol.isTruncated();
@@ -781,6 +908,112 @@ export function live_process_run_with_scope(
         signal: termSignal ? String(termSignal) : "",
         message: "",
       });
+    };
+
+    const scheduleForceDrain = (delayMs) => {
+      if (drainTimer !== null || settled) return;
+      drainTimer = setTimeout(() => {
+        drainTimer = null;
+        if (!settled) {
+          try { child.stdout?.destroy(); } catch {}
+          try { child.stderr?.destroy(); } catch {}
+          settleFromExit(exitCode, exitSignal);
+        }
+      }, delayMs);
+      if (typeof drainTimer.unref === "function") drainTimer.unref();
+    };
+
+    const killEscalating = () => {
+      if (settled) return closedPromise;
+      if (!killing) {
+        killing = true;
+        killGroup("SIGTERM");
+        const effectiveGrace = graceMs > 0 ? graceMs : 50;
+        graceTimer = setTimeout(() => {
+          graceTimer = null;
+          if (!settled) {
+            killGroup("SIGKILL");
+            scheduleForceDrain(150);
+          }
+        }, effectiveGrace);
+        if (typeof graceTimer.unref === "function") graceTimer.unref();
+      }
+      return closedPromise;
+    };
+
+    const onSignalAbort = () => {
+      aborted = true;
+      void killEscalating();
+    };
+
+    if (signal && typeof signal.addEventListener === "function") {
+      signal.addEventListener("abort", onSignalAbort, { once: true });
+    }
+
+    if (scope && typeof scope.onExit === "function") {
+      scope.onExit(async () => {
+        if (!settled) {
+          aborted = true;
+          await killEscalating();
+        }
+      });
+    }
+
+    if (timeoutMs > 0) {
+      timeoutTimer = setTimeout(() => {
+        timeoutTimer = null;
+        if (!settled) {
+          timedOut = true;
+          void killEscalating();
+        }
+      }, timeoutMs);
+      if (typeof timeoutTimer.unref === "function") timeoutTimer.unref();
+    }
+
+    if (child.stdout) {
+      child.stdout.on("data", (chunk) => outCol.push(chunk));
+    }
+    if (child.stderr) {
+      child.stderr.on("data", (chunk) => errCol.push(chunk));
+    }
+
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      exited = true;
+      _activeChildren = Math.max(0, _activeChildren - 1);
+      cleanupTimersAndListeners();
+      resolveClosed();
+      resolvePromise(result);
+    };
+
+    child.once("error", (err) => {
+      finish(
+        makeErr(
+          PROC_ERR_SPAWN_FAILED,
+          String(err?.message ?? err),
+          outCol.text(),
+          errCol.text(),
+          outCol.isTruncated(),
+          errCol.isTruncated(),
+        ),
+      );
+    });
+
+    child.once("exit", (code, termSignal) => {
+      exited = true;
+      exitCode = typeof code === "number" ? code : -1;
+      exitSignal = termSignal;
+      if (timedOut || aborted) {
+        // Re-signal process group in case leader exited before grandchildren, then settle promptly
+        // even if an escaped grandchild holds inherited stdio open.
+        killGroup("SIGKILL");
+        scheduleForceDrain(25);
+      }
+    });
+
+    child.once("close", (code, termSignal) => {
+      settleFromExit(code, termSignal);
     });
   });
 }

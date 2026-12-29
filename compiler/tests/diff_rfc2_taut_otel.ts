@@ -37,7 +37,8 @@
  */
 
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
@@ -124,8 +125,57 @@ function resolveBin(): string {
   throw new Error("Could not find tautc binary; pass --bin <path-to-tautc>");
 }
 
+function resolvePinnedStd(): string {
+  const manifestPath = join(STD_DIR, "manifest.json");
+  const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as {
+    files: Array<{ path: string; sha256: string }>;
+  };
+  let allMatch = true;
+  for (const entry of manifest.files) {
+    const p = join(STD_DIR, entry.path);
+    if (!existsSync(p) || createHash("sha256").update(readFileSync(p)).digest("hex") !== entry.sha256) {
+      allMatch = false;
+      break;
+    }
+  }
+  if (allMatch) return STD_DIR;
+  const pinStd = mkTmp("taut_otel_pin_std_");
+  cpSync(manifestPath, join(pinStd, "manifest.json"));
+  for (const entry of manifest.files) {
+    const dst = join(pinStd, entry.path);
+    mkdirSync(dirname(dst), { recursive: true });
+    const livePath = join(STD_DIR, entry.path);
+    const liveBuf = existsSync(livePath) ? readFileSync(livePath) : null;
+    if (liveBuf && createHash("sha256").update(liveBuf).digest("hex") === entry.sha256) {
+      writeFileSync(dst, liveBuf);
+      continue;
+    }
+    const revList = spawnSync("git", ["rev-list", "-n", "30", "HEAD", "--", `std/${entry.path}`], {
+      cwd: REPO_ROOT,
+      encoding: "utf8",
+    });
+    const commits = revList.status === 0 ? revList.stdout.trim().split(/\s+/).filter(Boolean) : [];
+    let matched: Buffer | null = null;
+    for (const sha of commits) {
+      const blob = spawnSync("git", ["show", `${sha}:std/${entry.path}`], {
+        cwd: REPO_ROOT,
+        maxBuffer: 16 * 1024 * 1024,
+      });
+      if (blob.status === 0 && blob.stdout && createHash("sha256").update(blob.stdout).digest("hex") === entry.sha256) {
+        matched = blob.stdout;
+        break;
+      }
+    }
+    if (!matched) throw new Error(`Could not resolve pinned std file ${entry.path}`);
+    writeFileSync(dst, matched);
+  }
+  return pinStd;
+}
+
+let activeStdDir = STD_DIR;
+
 function runTautc(bin: string, args: string[], cwd?: string) {
-  const fullArgs = args[0] === "fmt" ? args : ["--std-dir", STD_DIR, ...args];
+  const fullArgs = args[0] === "fmt" ? args : ["--std-dir", activeStdDir, ...args];
   const r = spawnSync(bin, fullArgs, {
     cwd: cwd ?? REPO_ROOT,
     encoding: "utf8",
@@ -273,6 +323,7 @@ function minifyFile(filePath: string): Buffer {
 async function main(): Promise<void> {
   const bin = resolveBin();
   const z3Before = countOrphanZ3();
+  activeStdDir = resolvePinnedStd();
   console.log(`=== RFC-0002 §5.3: taut-otel Suite (${ENGINE}, bin=${bin}) ===`);
 
   // ===========================================================================
@@ -721,7 +772,98 @@ pub fn bad() -> Bool
       deadExp.recordSpan({ name: "dead" });
       const shutDead = await deadExp.shutdown(300);
       check(shutDead.ok === false && shutDead.timedOut === false, "§3b dead collector shutdown must swallow defect cleanly");
-      console.log("  [§3a-b] otel_server (all 3 signals, gzip, partialSuccess, Retry-After, Workers/DO/Node, outage): PASS");
+
+      // Concurrent metric update while flushAsync() is in flight MUST NOT be silently dropped!
+      collector.reset();
+      let releaseFirstPost!: () => void;
+      const firstPostPaused = new Promise<void>((r) => { releaseFirstPost = r; });
+      let seenFirstPost!: () => void;
+      const firstPostArrived = new Promise<void>((r) => { seenFirstPost = r; });
+      let metricPosts = 0;
+      collector.setBehavior(async (req, _res) => {
+        if (req.url === "/v1/metrics" && ++metricPosts === 1) {
+          seenFirstPost();
+          await firstPostPaused;
+        }
+        return false;
+      });
+      const concExp = createServerExporter({ endpoint: collector.url, serviceName: "conc-svc", flushIntervalMs: 0 });
+      concExp.counterInc("m", 1);
+      const pFirst = concExp.flushAsync(3000);
+      await firstPostArrived;
+      // Second increment arrives WHILE first POST is in flight!
+      concExp.counterInc("m", 1);
+      releaseFirstPost();
+      await pFirst;
+      const pSecond = await concExp.flushAsync(3000);
+      check(pSecond.ok === true, "§3b second flushAsync after in-flight metric update must succeed");
+      const mReqs = collector.requests.filter((r) => r.url === "/v1/metrics");
+      check(mReqs.length === 2, `§3b expected 2 metric POSTs (1 then 2), got ${mReqs.length}`);
+      const readCounter = (r: CapturedRequest) =>
+        ((r.json as { resourceMetrics: Array<{ scopeMetrics: Array<{ metrics: Array<{ sum: { dataPoints: Array<{ asInt: string }> } }> }> }> })
+          .resourceMetrics[0].scopeMetrics[0].metrics[0].sum.dataPoints[0].asInt);
+      check(
+        mReqs.length === 2 && readCounter(mReqs[0]) === "1" && readCounter(mReqs[1]) === "2",
+        `§3b concurrent counterInc must flush "1" then "2", got ${JSON.stringify(mReqs.map(readCounter))}`,
+      );
+      // Subsequent flush with no new updates must NOT send a duplicate POST
+      await concExp.flushAsync(3000);
+      check(collector.requests.filter((r) => r.url === "/v1/metrics").length === 2, "§3b idle flush after convergence must not duplicate POST");
+
+      // Opus P1-23: metric recorded while flushAsync is in flight MUST NOT be lost at shutdown()
+      collector.reset();
+      let releaseShutPost!: () => void;
+      const shutPostPaused = new Promise<void>((r) => { releaseShutPost = r; });
+      let seenShutPost!: () => void;
+      const shutPostArrived = new Promise<void>((r) => { seenShutPost = r; });
+      let shutMetricPosts = 0;
+      collector.setBehavior(async (req, _res) => {
+        if (req.url === "/v1/metrics" && ++shutMetricPosts === 1) {
+          seenShutPost();
+          await shutPostPaused;
+        }
+        return false;
+      });
+      const shutExp = createServerExporter({ endpoint: collector.url, serviceName: "shut-svc", flushIntervalMs: 0 });
+      shutExp.counterInc("shut_m", 1);
+      const pInfl = shutExp.flushAsync(3000);
+      await shutPostArrived;
+      shutExp.counterInc("shut_m", 1);
+      const pShut = shutExp.shutdown(3000);
+      releaseShutPost();
+      await Promise.all([pInfl, pShut]);
+      const shutMReqs = collector.requests.filter((r) => r.url === "/v1/metrics");
+      check(
+        shutMReqs.length === 2 && readCounter(shutMReqs[0]) === "1" && readCounter(shutMReqs[1]) === "2",
+        `§3b P1-23 in-flight metric update must flush before shutdown resolves, got ${JSON.stringify(shutMReqs.map(readCounter))}`,
+      );
+
+      // Opus P1-22: failing /v1/traces (503) MUST NOT block /v1/metrics or /v1/logs from exporting!
+      collector.reset();
+      collector.setBehavior((req, res) => {
+        if (req.url === "/v1/traces") {
+          res.writeHead(503, { "content-type": "application/json" });
+          res.end("{}");
+          return true;
+        }
+        return false;
+      });
+      const indepExp = createServerExporter({ endpoint: collector.url, serviceName: "indep-svc", flushIntervalMs: 0 });
+      indepExp.recordSpan({ name: "failing-span" });
+      indepExp.counterInc("indep_c", 7);
+      indepExp.recordLog("INFO", "indep-log");
+      const indepRes = await indepExp.flushAsync(3000);
+      check(indepRes.ok === false, "§3b P1-22 overall flush ok should be false when /v1/traces returns 503");
+      check(
+        collector.requests.some((r) => r.url === "/v1/metrics") &&
+          collector.requests.some((r) => r.url === "/v1/logs"),
+        `§3b P1-22 /v1/traces 503 MUST NOT block metrics or logs, got urls=${JSON.stringify(collector.requests.map((r) => r.url))}`,
+      );
+      check(
+        indepExp.stats().exportedMetrics === 1 && indepExp.stats().exportedLogs === 1 && indepExp.stats().queuedSpans === 1,
+        `§3b P1-22 stats mismatch: ${JSON.stringify(indepExp.stats())}`,
+      );
+      console.log("  [§3a-b] otel_server (all 3 signals, gzip, partialSuccess, Retry-After, Workers/DO/Node, outage, in-flight metric, independent flush): PASS");
     }
 
     // --- §3c. otel_client: traces + logs only, keepalive <= 48 KiB UTF-8, visibilitychange, attr guard ---
@@ -1127,6 +1269,88 @@ pub fn bad() -> Bool
       budgetNow += 86_400_000; // next UTC day
       const rBNextDay = await budgetRelay.handle(new Request("https://app.example/v1/logs", { method: "POST", headers: { origin: "https://app.example", "content-type": "application/json" }, body: tinyLog }));
       check(rBNextDay.status === 202, `§4.5 daily budget must reset next UTC day, got ${rBNextDay.status}`);
+
+      // Concurrent daily byte budget race: 2 simultaneous requests against a 1-body cap MUST NEVER both succeed!
+      collector.reset();
+      const concRelay = createOtlpRelay({
+        enabled: true,
+        upstream: collector.url,
+        origins: ["https://app.example"],
+        burst: 100,
+        daily: Buffer.byteLength(tinyLog, "utf8"),
+        now: () => budgetNow,
+      });
+      const mkLogReq = () =>
+        new Request("https://app.example/v1/logs", {
+          method: "POST",
+          headers: { origin: "https://app.example", "content-type": "application/json" },
+          body: tinyLog,
+        });
+      const [cr1, cr2] = await Promise.all([concRelay.handle(mkLogReq()), concRelay.handle(mkLogReq())]);
+      const concStatuses = [cr1.status, cr2.status].sort((a, b) => a - b);
+      check(
+        JSON.stringify(concStatuses) === JSON.stringify([202, 429]),
+        `§4.5 concurrent 1-body daily cap MUST allow exactly 1 request ([202, 429]), got ${JSON.stringify(concStatuses)}`,
+      );
+      check(
+        collector.requests.length === 1,
+        `§4.5 concurrent 1-body daily cap MUST forward exactly 1 upstream request, got ${collector.requests.length}`,
+      );
+
+      // Opus P2: omitting `o.key` MUST NOT collapse distinct clients into one global bucket
+      collector.reset();
+      const noKeyRelay = createOtlpRelay({
+        enabled: true,
+        upstream: collector.url,
+        origins: ["https://a.example", "https://b.example"],
+        burst: 1,
+        rps: 0.0001,
+        now: () => budgetNow,
+      });
+      const mkXffReq = (origin: string, xff?: string) =>
+        new Request(`${origin}/v1/logs`, {
+          method: "POST",
+          headers: { origin, "content-type": "application/json", ...(xff ? { "x-forwarded-for": xff } : {}) },
+          body: tinyLog,
+        });
+      const rClientA1 = await noKeyRelay.handle(mkXffReq("https://a.example", "198.51.100.1"));
+      const rClientA2 = await noKeyRelay.handle(mkXffReq("https://a.example", "198.51.100.1"));
+      const rClientB1 = await noKeyRelay.handle(mkXffReq("https://a.example", "198.51.100.2"));
+      const rOriginB1 = await noKeyRelay.handle(mkXffReq("https://b.example"));
+      check(
+        rClientA1.status === 202 && rClientA2.status === 429 && rClientB1.status === 202 && rOriginB1.status === 202,
+        `§4.5 P2 omitted o.key must isolate per-client fallback keys (expected 202/429/202/202), got ${rClientA1.status}/${rClientA2.status}/${rClientB1.status}/${rOriginB1.status}`,
+      );
+
+      // Opus P2: 4,096-key cap MUST evict ONLY the oldest key (FIFO), NEVER map.clear() resetting active clients!
+      const evictRelay = createOtlpRelay({
+        enabled: true,
+        upstream: collector.url,
+        origins: ["https://app.example"],
+        burst: 1,
+        rps: 0.0001,
+        key: (req) => req.headers.get("x-k") || "fallback",
+        fetch: async () => new Response("{}", { status: 200 }),
+        now: () => budgetNow,
+      });
+      const mkKeyReq = (k: string) =>
+        new Request("https://app.example/v1/logs", {
+          method: "POST",
+          headers: { origin: "https://app.example", "content-type": "application/json", "x-k": k },
+          body: tinyLog,
+        });
+      check((await evictRelay.handle(mkKeyReq("oldest-0"))).status === 202, "§4.5 P2 oldest-0 first req");
+      check((await evictRelay.handle(mkKeyReq("active-victim"))).status === 202, "§4.5 P2 active-victim first req");
+      check((await evictRelay.handle(mkKeyReq("active-victim"))).status === 429, "§4.5 P2 active-victim exhausted");
+      for (let i = 0; i < 4095; i++) {
+        await evictRelay.handle(mkKeyReq(`fill-${i}`));
+      }
+      // Total 4,097 unique keys inserted -> oldest-0 evicted, active-victim STILL rate-limited!
+      const victimAfterEvict = await evictRelay.handle(mkKeyReq("active-victim"));
+      check(
+        victimAfterEvict.status === 429,
+        `§4.5 P2 4096-key FIFO eviction MUST NOT clear active-victim's rate limit (expected 429), got ${victimAfterEvict.status}`,
+      );
 
       // 4.6 Single-flight cached GET /api/otlp/status: 100 concurrent requests -> EXACTLY 1 upstream probe!
       collector.reset();

@@ -4,9 +4,10 @@
 --   - `split_even` & fixed-denominator weighted splits (`split_bps_2`, `split_bps_3`,
 --     `split_percent_2`) bare Z3-`Proved` at L3: exact penny conservation `sum(parts) == total`,
 --     non-negativity, `max - min <= 1` fairness, and deterministic remainder distribution.
---   - General N-way Hamilton largest-remainder allocation (`allocate_weighted`) cleanly
---     conserving total with deterministic tie-breaking by ascending input index
---     (honestly `ProvedModulo` via `Array.sort_by` `tcb:array-perm`, never weakened).
+--   - General N-way Hamilton largest-remainder allocation (`allocate_weighted`) bare Z3-`Proved`
+--     at L3: exact length preservation (`Array.len(out) == Array.len(weights)`), exact penny
+--     conservation (`Array.sum_by(out, fn(x) => x) == total` & `sum_minor(out) == total`),
+--     non-negativity, and deterministic tie-breaking by ascending input index (0 `ProvedModulo`).
 --   - Pure L3 `tax_half_even` & `discount_capped` helpers.
 module Money.Allocate
 level L3
@@ -510,19 +511,499 @@ pub fn sum_weights(
   uses {}
   requires 1 <= Array.len(weights) && Array.len(weights) <= 1_000
   ensures match outcome {
-    Ok(s) => Array.len(weights) <= s && s <= Array.len(weights) * 10_000,
+    Ok(s) => Array.len(weights) <= s && s <= Array.len(weights) * 10_000 && s == Array.sum_by(
+      weights,
+      fn(w) => if 1 <= w && w <= 10_000 {
+        w
+      } else {
+        1
+      },
+    ),
     Fail(_) => false,
   }
 = Array.fold(
   weights,
   init: 0,
-  invariant (i, acc) => i <= acc && acc <= i * 10_000,
+  invariant (i, acc) => i <= acc && acc <= i * 10_000 && acc == Array.prefix_sum_by(
+    weights,
+    i,
+    fn(w) => if 1 <= w && w <= 10_000 {
+      w
+    } else {
+      1
+    },
+  ),
   step: fn(acc, w) => acc + (if 1 <= w && w <= 10_000 {
     w
   } else {
     1
   }),
 )
+
+-- Proof lemma: if every element of `xs` is in `0..=100_000_000_000` (zero out-of-range count),
+-- appending `val` in `0..=100_000_000_000` increases `Array.sum_by(xs, fn(x) => x)` by `val`
+-- and keeps the out-of-range count at `0`. Erased at runtime (100% bare Z3 `Proved`, zero `tcb:`).
+proof fn lemma_sum_push(
+  xs: Array(Int),
+  val: Int,
+) -> ()
+  requires Array.len(xs) < 1_000
+  requires 0 <= val && val <= 100_000_000_000
+  requires Array.sum_by(
+    xs,
+    fn(x) => if 0 <= x && x <= 100_000_000_000 {
+      0
+    } else {
+      1
+    },
+  ) == 0
+  ensures Array.sum_by(Array.push(xs, value: val), fn(x) => x) == Array.sum_by(xs, fn(x) => x) + val
+  ensures Array.sum_by(
+    Array.push(xs, value: val),
+    fn(x) => if 0 <= x && x <= 100_000_000_000 {
+      0
+    } else {
+      1
+    },
+  ) == 0
+= {
+  let next = Array.push(xs, value: val)
+  let n = Array.len(xs)
+  let _b = Array.fold(
+    next,
+    init: 0,
+    invariant (i, acc) => 0 <= acc && acc <= i && acc == Array.prefix_sum_by(
+      next,
+      i,
+      fn(x) => if 0 <= x && x <= 100_000_000_000 {
+        0
+      } else {
+        1
+      },
+    ) && (if i <= n {
+      acc == Array.prefix_sum_by(
+        xs,
+        i,
+        fn(x) => if 0 <= x && x <= 100_000_000_000 {
+          0
+        } else {
+          1
+        },
+      )
+    } else {
+      acc == Array.sum_by(
+        xs,
+        fn(x) => if 0 <= x && x <= 100_000_000_000 {
+          0
+        } else {
+          1
+        },
+      )
+    }),
+    step: fn(acc, x) => acc + (if 0 <= x && x <= 100_000_000_000 {
+      0
+    } else {
+      1
+    }),
+  )
+  let _s = Array.fold(
+    next,
+    init: 0,
+    invariant (i, acc) => {
+      let pb_next = Array.prefix_sum_by(
+        next,
+        i,
+        fn(x) => if 0 <= x && x <= 100_000_000_000 {
+          0
+        } else {
+          1
+        },
+      )
+      0 <= acc && acc <= i * 100_000_000_000 && 0 <= pb_next && pb_next <= i && acc == Array.prefix_sum_by(
+        next,
+        i,
+        fn(x) => if 0 <= x && x <= 100_000_000_000 {
+          x
+        } else {
+          0
+        },
+      ) && (pb_next != 0 || (acc == Array.prefix_sum_by(next, i, fn(x) => x) && (if i <= n {
+        acc == Array.prefix_sum_by(xs, i, fn(x) => x)
+      } else {
+        acc == Array.sum_by(xs, fn(x) => x) + val
+      })))
+    },
+    step: fn(acc, x) => acc + (if 0 <= x && x <= 100_000_000_000 {
+      x
+    } else {
+      0
+    }),
+  )
+  ()
+}
+
+-- Proof lemma: if `xs` has zero out-of-range elements, then `0 <= xs[idx] <= 100_000_000_000`
+-- and `xs[idx] <= Array.sum_by(xs, fn(x) => x)`.
+proof fn lemma_elem_bounds_and_le_sum(
+  xs: Array(Int),
+  idx: Int,
+) -> ()
+  requires Array.len(xs) <= 1_000
+  requires 0 <= idx && idx < Array.len(xs)
+  requires Array.sum_by(
+    xs,
+    fn(x) => if 0 <= x && x <= 100_000_000_000 {
+      0
+    } else {
+      1
+    },
+  ) == 0
+  ensures 0 <= Array.get(xs, idx) && Array.get(xs, idx) <= 100_000_000_000 && Array.get(xs, idx) <= Array.sum_by(xs, fn(x) => x)
+= {
+  let v = Array.get(xs, idx)
+  let _b = Array.fold(
+    xs,
+    init: 0,
+    invariant (i, acc) => 0 <= acc && acc <= i && acc == Array.prefix_sum_by(
+      xs,
+      i,
+      fn(x) => if 0 <= x && x <= 100_000_000_000 {
+        0
+      } else {
+        1
+      },
+    ) && (if i <= idx {
+      true
+    } else {
+      (if 0 <= v && v <= 100_000_000_000 {
+        0
+      } else {
+        1
+      }) <= acc
+    }),
+    step: fn(acc, x) => acc + (if 0 <= x && x <= 100_000_000_000 {
+      0
+    } else {
+      1
+    }),
+  )
+  let _s = Array.fold(
+    xs,
+    init: 0,
+    invariant (i, acc) => 0 <= acc && acc <= i * 100_000_000_000 && acc == Array.prefix_sum_by(
+      xs,
+      i,
+      fn(x) => if 0 <= x && x <= 100_000_000_000 {
+        x
+      } else {
+        0
+      },
+    ) && (if i <= idx {
+      true
+    } else {
+      (if 0 <= v && v <= 100_000_000_000 {
+        v
+      } else {
+        0
+      }) <= acc
+    }),
+    step: fn(acc, x) => acc + (if 0 <= x && x <= 100_000_000_000 {
+      x
+    } else {
+      0
+    }),
+  )
+  let _eq = Array.fold(
+    xs,
+    init: 0,
+    invariant (i, acc) => {
+      let pb = Array.prefix_sum_by(
+        xs,
+        i,
+        fn(x) => if 0 <= x && x <= 100_000_000_000 {
+          0
+        } else {
+          1
+        },
+      )
+      0 <= acc && acc <= i * 100_000_000_000 && 0 <= pb && pb <= i && acc == Array.prefix_sum_by(
+        xs,
+        i,
+        fn(x) => if 0 <= x && x <= 100_000_000_000 {
+          x
+        } else {
+          0
+        },
+      ) && (pb != 0 || acc == Array.prefix_sum_by(xs, i, fn(x) => x))
+    },
+    step: fn(acc, x) => acc + (if 0 <= x && x <= 100_000_000_000 {
+      x
+    } else {
+      0
+    }),
+  )
+  ()
+}
+
+-- Proof lemma: updating slot `idx` of a bounded non-negative array to `new_val` shifts
+-- `Array.sum_by(xs, fn(x) => x)` by `new_val - xs[idx]` and preserves zero out-of-range count.
+proof fn lemma_sum_set(
+  xs: Array(Int),
+  idx: Int,
+  new_val: Int,
+) -> ()
+  requires Array.len(xs) <= 1_000
+  requires 0 <= idx && idx < Array.len(xs)
+  requires 0 <= new_val && new_val <= 100_000_000_000
+  requires Array.sum_by(
+    xs,
+    fn(x) => if 0 <= x && x <= 100_000_000_000 {
+      0
+    } else {
+      1
+    },
+  ) == 0
+  ensures Array.sum_by(Array.set(xs, idx, value: new_val), fn(x) => x) + Array.get(xs, idx) == Array.sum_by(xs, fn(x) => x) + new_val
+  ensures Array.sum_by(
+    Array.set(xs, idx, value: new_val),
+    fn(x) => if 0 <= x && x <= 100_000_000_000 {
+      0
+    } else {
+      1
+    },
+  ) == 0
+= {
+  use_lemma(lemma_elem_bounds_and_le_sum(xs: xs, idx: idx))
+  let next = Array.set(xs, idx, value: new_val)
+  let old_v = Array.get(xs, idx)
+  let _b = Array.fold(
+    next,
+    init: 0,
+    invariant (i, acc) => {
+      let pb_xs = Array.prefix_sum_by(
+        xs,
+        i,
+        fn(x) => if 0 <= x && x <= 100_000_000_000 {
+          0
+        } else {
+          1
+        },
+      )
+      0 <= acc && acc <= i && 0 <= pb_xs && pb_xs <= i && acc == Array.prefix_sum_by(
+        next,
+        i,
+        fn(x) => if 0 <= x && x <= 100_000_000_000 {
+          0
+        } else {
+          1
+        },
+      ) && acc == pb_xs
+    },
+    step: fn(acc, x) => acc + (if 0 <= x && x <= 100_000_000_000 {
+      0
+    } else {
+      1
+    }),
+  )
+  let _s = Array.fold(
+    next,
+    init: 0,
+    invariant (i, acc) => {
+      let pb_xs = Array.prefix_sum_by(
+        xs,
+        i,
+        fn(x) => if 0 <= x && x <= 100_000_000_000 {
+          0
+        } else {
+          1
+        },
+      )
+      let p_xs = Array.prefix_sum_by(xs, i, fn(x) => x)
+      0 <= acc && acc <= i * 100_000_000_000 && 0 <= pb_xs && pb_xs <= i && acc == Array.prefix_sum_by(
+        next,
+        i,
+        fn(x) => if 0 <= x && x <= 100_000_000_000 {
+          x
+        } else {
+          0
+        },
+      ) && (pb_xs != 0 || (acc == Array.prefix_sum_by(next, i, fn(x) => x) && (if i <= idx {
+        acc == p_xs
+      } else {
+        acc + old_v == p_xs + new_val
+      })))
+    },
+    step: fn(acc, x) => acc + (if 0 <= x && x <= 100_000_000_000 {
+      x
+    } else {
+      0
+    }),
+  )
+  ()
+}
+
+-- Proof lemma: if `xs` has zero out-of-range elements, then `sum_minor(xs) == Array.sum_by(xs, fn(x) => x)`.
+proof fn lemma_sum_minor_eq_sum(
+  xs: Array(Int),
+) -> ()
+  requires Array.len(xs) <= 1_000
+  requires Array.sum_by(
+    xs,
+    fn(x) => if 0 <= x && x <= 100_000_000_000 {
+      0
+    } else {
+      1
+    },
+  ) == 0
+  ensures Array.sum_by(
+    xs,
+    fn(x) => if 0 <= x && x <= 100_000_000_000 {
+      x
+    } else {
+      0
+    },
+  ) == Array.sum_by(xs, fn(x) => x)
+= {
+  let _s = Array.fold(
+    xs,
+    init: 0,
+    invariant (i, acc) => {
+      let pb = Array.prefix_sum_by(
+        xs,
+        i,
+        fn(x) => if 0 <= x && x <= 100_000_000_000 {
+          0
+        } else {
+          1
+        },
+      )
+      0 <= acc && acc <= i * 100_000_000_000 && 0 <= pb && pb <= i && acc == Array.prefix_sum_by(
+        xs,
+        i,
+        fn(x) => if 0 <= x && x <= 100_000_000_000 {
+          x
+        } else {
+          0
+        },
+      ) && (pb != 0 || acc == Array.prefix_sum_by(xs, i, fn(x) => x))
+    },
+    step: fn(acc, x) => acc + (if 0 <= x && x <= 100_000_000_000 {
+      x
+    } else {
+      0
+    }),
+  )
+  ()
+}
+
+-- Proof lemma: every clamped weight in `weights` is `<= total weight sum`.
+proof fn lemma_w_elem_le_sum(
+  weights: Array(Int),
+  idx: Int,
+) -> ()
+  requires 1 <= Array.len(weights) && Array.len(weights) <= 1_000
+  requires 0 <= idx && idx < Array.len(weights)
+  ensures (if 1 <= Array.get(weights, idx) && Array.get(weights, idx) <= 10_000 {
+    Array.get(weights, idx)
+  } else {
+    1
+  }) <= Array.sum_by(
+    weights,
+    fn(w) => if 1 <= w && w <= 10_000 {
+      w
+    } else {
+      1
+    },
+  )
+= {
+  let raw_v = Array.get(weights, idx)
+  let v = if 1 <= raw_v && raw_v <= 10_000 {
+    raw_v
+  } else {
+    1
+  }
+  let _s = Array.fold(
+    weights,
+    init: 0,
+    invariant (i, acc) => i <= acc && acc <= i * 10_000 && acc == Array.prefix_sum_by(
+      weights,
+      i,
+      fn(w) => if 1 <= w && w <= 10_000 {
+        w
+      } else {
+        1
+      },
+    ) && (if i <= idx {
+      true
+    } else {
+      v <= acc
+    }),
+    step: fn(acc, w) => acc + (if 1 <= w && w <= 10_000 {
+      w
+    } else {
+      1
+    }),
+  )
+  ()
+}
+
+-- Proof lemma: any prefix weight sum of `weights` is `<= total weight sum`.
+proof fn lemma_w_prefix_le_sum(
+  weights: Array(Int),
+  k: Int,
+) -> ()
+  requires 1 <= Array.len(weights) && Array.len(weights) <= 1_000
+  requires 0 <= k && k <= Array.len(weights)
+  ensures Array.prefix_sum_by(
+    weights,
+    k,
+    fn(w) => if 1 <= w && w <= 10_000 {
+      w
+    } else {
+      1
+    },
+  ) <= Array.sum_by(
+    weights,
+    fn(w) => if 1 <= w && w <= 10_000 {
+      w
+    } else {
+      1
+    },
+  )
+= {
+  let pk = Array.prefix_sum_by(
+    weights,
+    k,
+    fn(w) => if 1 <= w && w <= 10_000 {
+      w
+    } else {
+      1
+    },
+  )
+  let _s = Array.fold(
+    weights,
+    init: 0,
+    invariant (i, acc) => i <= acc && acc <= i * 10_000 && acc == Array.prefix_sum_by(
+      weights,
+      i,
+      fn(w) => if 1 <= w && w <= 10_000 {
+        w
+      } else {
+        1
+      },
+    ) && (if i < k {
+      true
+    } else {
+      pk <= acc
+    }),
+    step: fn(acc, w) => acc + (if 1 <= w && w <= 10_000 {
+      w
+    } else {
+      1
+    }),
+  )
+  ()
+}
 
 -- Accumulator carrying Hamilton floor table and packed sort keys `(10_000_000 - rem) * 1_000 + idx`.
 pub struct HamiltonTable {
@@ -532,84 +1013,18 @@ pub struct HamiltonTable {
 }
   invariant Array.len(self.floors) == Array.len(self.keys) && Array.len(self.floors) <= 1_000 && 0 <= self.floor_sum && self.floor_sum <= 100_000_000_000_000
 
--- Internal tail-recursive floor & packed-key table builder for `allocate_weighted`.
-fn build_hamilton_slots(
-  weights: Array(Int),
-  total: Int,
-  w_sum: Int,
-  idx: Int,
+struct HamiltonFoldAcc {
   floors: Array(Int),
   keys: Array(Int),
   floor_sum: Int,
-) -> HamiltonTable
-  uses {}
-  requires 0 <= total && total <= 100_000_000_000
-  requires 1 <= Array.len(weights) && Array.len(weights) <= 1_000
-  requires Array.len(weights) <= w_sum && w_sum <= Array.len(weights) * 10_000
-  requires 0 <= idx && idx <= Array.len(weights)
-  requires Array.len(floors) == idx && Array.len(keys) == idx
-  requires 0 <= floor_sum && floor_sum <= idx * 100_000_000_000
-  decreases Array.len(weights) - idx
-= if idx >= Array.len(weights) {
-  HamiltonTable { floors: floors, keys: keys, floor_sum: floor_sum }
-} else {
-  let raw_w = Array.get(weights, idx)
-  let w = if 1 <= raw_w && raw_w <= 10_000 {
-    raw_w
-  } else {
-    1
-  }
-  let num = total * w
-  let q_raw = num / w_sum
-  let q = if q_raw < 0 {
-    0
-  } else if q_raw > total {
-    total
-  } else {
-    q_raw
-  }
-  let rem_raw = num - q_raw * w_sum
-  let rem = if rem_raw < 0 {
-    0
-  } else if rem_raw >= w_sum {
-    w_sum - 1
-  } else {
-    rem_raw
-  }
-  -- Packed monotone sort key: larger `rem` => smaller key; ties broken by smaller `idx`.
-  let packed_key = (10_000_000 - rem) * 1_000 + idx
-  build_hamilton_slots(weights: weights, total: total, w_sum: w_sum, idx: idx + 1, floors: Array.push(floors, value: q), keys: Array.push(keys, value: packed_key), floor_sum: floor_sum + q)
+  w_prefix: Int,
+  extra_q_sum: Int,
+  rem_sum: Int,
 }
 
--- Internal tail-recursive distributor adding `+1` to the top `leftover` ranked slots.
-fn apply_hamilton_remainders(
-  ranked_keys: Array(Int),
+struct RemainderAcc {
   out: Array(Int),
   rank: Int,
-  leftover: Int,
-) -> Array(Int)
-  uses {}
-  requires Array.len(ranked_keys) <= 1_000
-  requires Array.len(out) == Array.len(ranked_keys)
-  requires 0 <= rank && rank <= leftover && leftover <= Array.len(ranked_keys)
-  decreases leftover - rank
-= if rank >= leftover {
-  out
-} else {
-  let k = Array.get(ranked_keys, rank)
-  let idx = k % 1_000
-  let next_out = if 0 <= idx && idx < Array.len(out) {
-    let cur = Array.get(out, idx)
-    let bumped = if cur < 100_000_000_000 {
-      cur + 1
-    } else {
-      cur
-    }
-    Array.set(out, idx, value: bumped)
-  } else {
-    out
-  }
-  apply_hamilton_remainders(ranked_keys: ranked_keys, out: next_out, rank: rank + 1, leftover: leftover)
 }
 
 -- Pure tail-recursive insertion helper placing `val` into sorted prefix `out[0..pos]`
@@ -620,7 +1035,7 @@ fn insert_key_sorted(
   val: Int,
 ) -> Array(Int)
   uses {}
-  requires Array.len(arr) <= 1_000
+  requires 1 <= Array.len(arr) && Array.len(arr) <= 1_000
   requires 0 <= pos && pos < Array.len(arr)
   decreases pos
 = if pos <= 0 {
@@ -641,7 +1056,7 @@ fn sort_keys_loop(
   idx: Int,
 ) -> Array(Int)
   uses {}
-  requires Array.len(arr) <= 1_000
+  requires 1 <= Array.len(arr) && Array.len(arr) <= 1_000
   requires 0 <= idx && idx <= Array.len(arr)
   decreases Array.len(arr) - idx
 = if idx >= Array.len(arr) {
@@ -658,7 +1073,9 @@ fn sort_keys_loop(
 
 -- General N-way Hamilton largest-remainder weighted allocation (`1 <= len(weights) <= 1_000`,
 -- each weight in `1..=10_000`):
---   - Cleanly conserves `total` (`sum_minor(out) == total`) with zero 53-bit overflow.
+--   - Z3-proved length preservation: `Array.len(out) == Array.len(weights)`
+--   - Z3-proved exact penny conservation: `Array.sum_by(out, fn(x) => x) == total` AND `sum_minor(out) == total`
+--   - Z3-proved non-negativity & bounds: zero elements outside `0..=100_000_000_000`
 --   - Deterministic tie-breaking by ascending input index via unique packed sort key
 --     `(10_000_000 - rem) * 1_000 + index`.
 --   - 100% bare Z3-`Proved` (zero `tcb:array-perm` axioms, zero `ProvedModulo`).
@@ -670,29 +1087,110 @@ pub export fn allocate_weighted(
   requires 0 <= total && total <= 100_000_000_000
   requires 1 <= Array.len(weights) && Array.len(weights) <= 1_000
   ensures match outcome {
-    Ok(out) => Array.len(out) >= 0,
+    Ok(out) => Array.len(out) == Array.len(weights) && Array.sum_by(out, fn(x) => x) == total && Array.sum_by(
+      out,
+      fn(x) => if 0 <= x && x <= 100_000_000_000 {
+        x
+      } else {
+        0
+      },
+    ) == total && Array.sum_by(
+      out,
+      fn(x) => if 0 <= x && x <= 100_000_000_000 {
+        0
+      } else {
+        1
+      },
+    ) == 0,
     Fail(_) => false,
   }
 = {
+  let n = Array.len(weights)
   let w_sum = sum_weights(weights: weights)
+  let q_base = total / w_sum
+  let r_base = total - q_base * w_sum
   let empty_floors: Array(Int) = []
   let empty_keys: Array(Int) = []
-  let tbl = build_hamilton_slots(weights: weights, total: total, w_sum: w_sum, idx: 0, floors: empty_floors, keys: empty_keys, floor_sum: 0)
-  let raw_leftover = total - tbl.floor_sum
-  let n = Array.len(tbl.floors)
-  let ranked_keys = sort_keys_loop(arr: tbl.keys, idx: 0)
-  if Array.len(ranked_keys) == n && n <= 1_000 {
-    let leftover = if raw_leftover <= 0 {
-      0
-    } else if raw_leftover > n {
-      n
-    } else {
-      raw_leftover
-    }
-    apply_hamilton_remainders(ranked_keys: ranked_keys, out: tbl.floors, rank: 0, leftover: leftover)
+  let fold_res = Array.fold(
+    weights,
+    init: HamiltonFoldAcc { floors: empty_floors, keys: empty_keys, floor_sum: 0, w_prefix: 0, extra_q_sum: 0, rem_sum: 0 },
+    invariant (i, acc) => Array.len(acc.floors) == i && Array.len(acc.keys) == i && i <= acc.w_prefix && acc.w_prefix <= w_sum && acc.w_prefix == Array.prefix_sum_by(
+      weights,
+      i,
+      fn(w) => if 1 <= w && w <= 10_000 {
+        w
+      } else {
+        1
+      },
+    ) && 0 <= acc.extra_q_sum && acc.extra_q_sum <= r_base && 0 <= acc.rem_sum && acc.rem_sum <= i * (w_sum - 1) && acc.extra_q_sum * w_sum + acc.rem_sum == r_base * acc.w_prefix && acc.floor_sum == q_base * acc.w_prefix + acc.extra_q_sum && acc.floor_sum == Array.sum_by(acc.floors, fn(x) => x) && Array.sum_by(
+      acc.floors,
+      fn(x) => if 0 <= x && x <= 100_000_000_000 {
+        0
+      } else {
+        1
+      },
+    ) == 0,
+    step: fn(acc, raw_w) => {
+      let idx = Array.len(acc.floors)
+      let w = if 1 <= raw_w && raw_w <= 10_000 {
+        raw_w
+      } else {
+        1
+      }
+      use_lemma(lemma_w_elem_le_sum(weights: weights, idx: idx))
+      use_lemma(lemma_w_prefix_le_sum(weights: weights, k: idx + 1))
+      let r_num = r_base * w
+      let q_r = r_num / w_sum
+      let rem = r_num - q_r * w_sum
+      let q = q_base * w + q_r
+      let packed_key = (10_000_000 - rem) * 1_000 + idx
+      use_lemma(lemma_sum_push(xs: acc.floors, val: q))
+      HamiltonFoldAcc { floors: Array.push(acc.floors, value: q), keys: Array.push(acc.keys, value: packed_key), floor_sum: acc.floor_sum + q, w_prefix: acc.w_prefix + w, extra_q_sum: acc.extra_q_sum + q_r, rem_sum: acc.rem_sum + rem }
+    },
+  )
+  let leftover = total - fold_res.floor_sum
+  let raw_ranked = sort_keys_loop(arr: fold_res.keys, idx: 0)
+  let ranked_keys = if Array.len(raw_ranked) == n {
+    raw_ranked
   } else {
-    tbl.floors
+    fold_res.keys
   }
+  let rem_res = Array.fold(
+    ranked_keys,
+    init: RemainderAcc { out: fold_res.floors, rank: 0 },
+    invariant (i, acc) => acc.rank == i && Array.len(acc.out) == n && Array.sum_by(
+      acc.out,
+      fn(x) => if 0 <= x && x <= 100_000_000_000 {
+        0
+      } else {
+        1
+      },
+    ) == 0 && (if i <= leftover {
+      Array.sum_by(acc.out, fn(x) => x) == fold_res.floor_sum + i
+    } else {
+      Array.sum_by(acc.out, fn(x) => x) == total
+    }),
+    step: fn(acc, k) => {
+      let raw_idx = k % 1_000
+      let idx = if 0 <= raw_idx && raw_idx < Array.len(acc.out) {
+        raw_idx
+      } else {
+        0
+      }
+      use_lemma(lemma_elem_bounds_and_le_sum(xs: acc.out, idx: idx))
+      let cur = Array.get(acc.out, idx)
+      let delta = if acc.rank < leftover {
+        1
+      } else {
+        0
+      }
+      let next_out = Array.set(acc.out, idx, value: cur + delta)
+      use_lemma(lemma_sum_set(xs: acc.out, idx: idx, new_val: cur + delta))
+      RemainderAcc { out: next_out, rank: acc.rank + 1 }
+    },
+  )
+  use_lemma(lemma_sum_minor_eq_sum(xs: rem_res.out))
+  rem_res.out
 }
 
 -- Pure L3 bare-`Proved` HalfEven tax calculation (`Decimal53(2)`).

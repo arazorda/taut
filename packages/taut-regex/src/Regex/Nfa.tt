@@ -35,20 +35,22 @@ pub struct NfaState {
   out2: Int,
 }
 
-pub struct CompiledRegex {
-  pattern: Text,
-  states: Array(NfaState),
-  start: Int,
-  match_state: Int,
-  anchored_start: Bool,
-  fast50: Bool,
-  match_bit: Int,
-  start_eps_init: Int,
-  start_eps_mid: Int,
-  start_eps_end: Int,
-  eps_mid: Array(Int),
-  eps_end: Array(Int),
-}
+-- Flat tuple-backed opaque handle (zero JS class-prototype mismatch across export boundary;
+-- works directly in JS `r.is_match(r.compile("a").value, "a")` and `r.find_first(...)`,
+-- Taut, and C99):
+--   .0 = pattern: Text
+--   .1 = meta: [n_states, start, match_state, anchored_int, fast50_int, match_bit,
+--               start_eps_init, start_eps_mid, start_eps_end, empty_match_int]
+--   .2 = states_flat: 7 ints per state [kind_tag, code, negated_int, range_off, range_len, out1, out2]
+--   .3 = ranges_flat: 2 ints per CharRange [lo, hi]
+--   .4 = eps_mid: Array(Int)
+--   .5 = eps_end: Array(Int)
+pub opaque type CompiledRegex = (Text, Array(Int), Array(Int), Array(Int), Array(Int), Array(Int))
+
+fn unwrap_regex(
+  _ re: CompiledRegex,
+) -> (Text, Array(Int), Array(Int), Array(Int), Array(Int), Array(Int))
+= re
 
 pub struct MatchSpan {
   start: Int,
@@ -249,40 +251,93 @@ fn bs_set(
   }
 }
 
-fn ranges_match_loop(
-  ranges: Array(CharRange),
-  idx: Int,
-  n: Int,
+fn ranges_flat_match_loop(
+  rf: Array(Int),
+  off: Int,
+  end_off: Int,
   ch: Int,
 ) -> Bool
-= if idx >= n {
+= if off >= end_off {
   false
 } else {
-  let r = Array.get(ranges, idx)
-  if ch >= r.lo && ch <= r.hi {
+  let lo = Array.get(rf, off)
+  let hi = Array.get(rf, off + 1)
+  if ch >= lo && ch <= hi {
     true
   } else {
-    ranges_match_loop(ranges: ranges, idx: idx + 1, n: n, ch: ch)
+    ranges_flat_match_loop(rf: rf, off: off + 2, end_off: end_off, ch: ch)
   }
 }
 
-fn state_matches_char(
-  st: NfaState,
+fn flat_state_matches_char(
+  sf: Array(Int),
+  rf: Array(Int),
+  s_idx: Int,
   ch: Int,
 ) -> Bool
-= if st.kind_tag == 0 {
-  ch == st.code
-} else if st.kind_tag == 1 {
-  ch != 10
-} else if st.kind_tag == 2 {
-  let hit = ranges_match_loop(ranges: st.ranges, idx: 0, n: Array.len(st.ranges), ch: ch)
-  if st.negated {
-    !hit
+= {
+  let b = s_idx * 7
+  let tag = Array.get(sf, b)
+  if tag == 0 {
+    ch == Array.get(sf, b + 1)
+  } else if tag == 1 {
+    ch != 10
+  } else if tag == 2 {
+    let roff = Array.get(sf, b + 3)
+    let rlen = Array.get(sf, b + 4)
+    let hit = ranges_flat_match_loop(rf: rf, off: roff, end_off: roff + rlen * 2, ch: ch)
+    if Array.get(sf, b + 2) != 0 {
+      !hit
+    } else {
+      hit
+    }
   } else {
-    hit
+    false
   }
+}
+
+fn append_ranges_flat(
+  rf: Array(Int),
+  ranges: Array(CharRange),
+  idx: Int,
+  n: Int,
+) -> Array(Int)
+= if idx >= n {
+  rf
 } else {
-  false
+  let r = Array.get(ranges, idx)
+  let rf1 = Array.push(rf, value: r.lo)
+  let rf2 = Array.push(rf1, value: r.hi)
+  append_ranges_flat(rf: rf2, ranges: ranges, idx: idx + 1, n: n)
+}
+
+fn flatten_states_loop(
+  states: Array(NfaState),
+  idx: Int,
+  n: Int,
+  sf: Array(Int),
+  rf: Array(Int),
+) -> (Array(Int), Array(Int))
+= if idx >= n {
+  (sf, rf)
+} else {
+  let st = Array.get(states, idx)
+  let roff = Array.len(rf)
+  let rlen = Array.len(st.ranges)
+  let rf_next = append_ranges_flat(rf: rf, ranges: st.ranges, idx: 0, n: rlen)
+  let neg_i = if st.negated {
+    1
+  } else {
+    0
+  }
+  let sf1 = Array.push(sf, value: st.kind_tag)
+  let sf2 = Array.push(sf1, value: st.code)
+  let sf3 = Array.push(sf2, value: neg_i)
+  let sf4 = Array.push(sf3, value: roff)
+  let sf5 = Array.push(sf4, value: rlen)
+  let sf6 = Array.push(sf5, value: st.out1)
+  let sf7 = Array.push(sf6, value: st.out2)
+  flatten_states_loop(states: states, idx: idx + 1, n: n, sf: sf7, rf: rf_next)
 }
 
 fn mk_state(
@@ -898,20 +953,34 @@ pub export fn compile(
   let (start_id, st_final) = compile_node(nodes: ps_end.nodes, nid: root_id, cont: match_id, states: st0)?
   let anchored = is_start_anchored_ast(nodes: ps_end.nodes, nid: root_id)
   let n_states = Array.len(st_final)
+  let empty_i: Array(Int) = []
+  let (sf, rf) = flatten_states_loop(states: st_final, idx: 0, n: n_states, sf: empty_i, rf: empty_i)
+  let anc_i = if anchored {
+    1
+  } else {
+    0
+  }
   if n_states <= 50 {
     let pow2 = make_pow2()
-    let empty_eps: Array(Int) = []
-    let eps_mid = build_eps_table50(states: st_final, pow2: pow2, s_idx: 0, n_states: n_states, at_end: false, acc: empty_eps)
-    let eps_end = build_eps_table50(states: st_final, pow2: pow2, s_idx: 0, n_states: n_states, at_end: true, acc: empty_eps)
+    let eps_mid = build_eps_table50(states: st_final, pow2: pow2, s_idx: 0, n_states: n_states, at_end: false, acc: empty_i)
+    let eps_end = build_eps_table50(states: st_final, pow2: pow2, s_idx: 0, n_states: n_states, at_end: true, acc: empty_i)
     let start_seed = Array.get(pow2, start_id)
+    let match_bit = Array.get(pow2, match_id)
     let init_full = eps_close50_fixpoint(states: st_final, pow2: pow2, n_states: n_states, at_start: true, at_end: false, visited: start_seed)
     let start_eps_init = filter_active_bits50(states: st_final, pow2: pow2, s_idx: 0, n_states: n_states, full_mask: init_full, out_mask: 0)
+    let empty_closed = eps_close50_fixpoint(states: st_final, pow2: pow2, n_states: n_states, at_start: true, at_end: true, visited: start_seed)
+    let empty_match_i = if (empty_closed / match_bit) % 2 != 0 {
+      1
+    } else {
+      0
+    }
     let start_eps_mid = Array.get(eps_mid, start_id)
     let start_eps_end = Array.get(eps_end, start_id)
-    CompiledRegex { pattern: pattern, states: st_final, start: start_id, match_state: match_id, anchored_start: anchored, fast50: true, match_bit: Array.get(pow2, match_id), start_eps_init: start_eps_init, start_eps_mid: start_eps_mid, start_eps_end: start_eps_end, eps_mid: eps_mid, eps_end: eps_end }
+    let meta = [n_states, start_id, match_id, anc_i, 1, match_bit, start_eps_init, start_eps_mid, start_eps_end, empty_match_i]
+    (pattern, meta, sf, rf, eps_mid, eps_end)
   } else {
-    let empty_eps: Array(Int) = []
-    CompiledRegex { pattern: pattern, states: st_final, start: start_id, match_state: match_id, anchored_start: anchored, fast50: false, match_bit: 0, start_eps_init: 0, start_eps_mid: 0, start_eps_end: 0, eps_mid: empty_eps, eps_end: empty_eps }
+    let meta = [n_states, start_id, match_id, anc_i, 0, 0, 0, 0, 0, 0]
+    (pattern, meta, sf, rf, empty_i, empty_i)
   }
 }
 
@@ -919,19 +988,20 @@ pub export fn state_count(
   _ re: CompiledRegex,
 ) -> Int
   uses {}
-= Array.len(re.states)
+= Array.get(unwrap_regex(re).1, 0)
 
 pub export fn pattern_text(
   _ re: CompiledRegex,
 ) -> Text
   uses {}
-= re.pattern
+= unwrap_regex(re).0
 
 -- ============================================================================
 -- Section D — Zero-Alloc Precomputed 50-Bit Fast Path (`num_states <= 50`)
 -- ============================================================================
 fn step50_precomp(
-  states: Array(NfaState),
+  sf: Array(Int),
+  rf: Array(Int),
   eps_tbl: Array(Int),
   rem: Int,
   bit_idx: Int,
@@ -941,16 +1011,19 @@ fn step50_precomp(
 = if rem == 0 {
   next_mask
 } else if rem % 2 == 0 {
-  step50_precomp(states: states, eps_tbl: eps_tbl, rem: rem / 2, bit_idx: bit_idx + 1, ch: ch, next_mask: next_mask)
+  step50_precomp(sf: sf, rf: rf, eps_tbl: eps_tbl, rem: rem / 2, bit_idx: bit_idx + 1, ch: ch, next_mask: next_mask)
 } else {
-  let st = Array.get(states, bit_idx)
-  let matched = if st.kind_tag == 0 {
-    ch == st.code
-  } else if st.kind_tag == 1 {
+  let b = bit_idx * 7
+  let tag = Array.get(sf, b)
+  let matched = if tag == 0 {
+    ch == Array.get(sf, b + 1)
+  } else if tag == 1 {
     ch != 10
-  } else if st.kind_tag == 2 {
-    let hit = ranges_match_loop(ranges: st.ranges, idx: 0, n: Array.len(st.ranges), ch: ch)
-    if st.negated {
+  } else if tag == 2 {
+    let roff = Array.get(sf, b + 3)
+    let rlen = Array.get(sf, b + 4)
+    let hit = ranges_flat_match_loop(rf: rf, off: roff, end_off: roff + rlen * 2, ch: ch)
+    if Array.get(sf, b + 2) != 0 {
       !hit
     } else {
       hit
@@ -958,8 +1031,9 @@ fn step50_precomp(
   } else {
     false
   }
-  let nm = if matched && st.out1 >= 0 {
-    let add = Array.get(eps_tbl, st.out1)
+  let out1 = Array.get(sf, b + 5)
+  let nm = if matched && out1 >= 0 {
+    let add = Array.get(eps_tbl, out1)
     if next_mask == 0 {
       add
     } else if add == 0 || next_mask == add {
@@ -970,11 +1044,12 @@ fn step50_precomp(
   } else {
     next_mask
   }
-  step50_precomp(states: states, eps_tbl: eps_tbl, rem: rem / 2, bit_idx: bit_idx + 1, ch: ch, next_mask: nm)
+  step50_precomp(sf: sf, rf: rf, eps_tbl: eps_tbl, rem: rem / 2, bit_idx: bit_idx + 1, ch: ch, next_mask: nm)
 }
 
 fn is_match50_fast(
-  states: Array(NfaState),
+  sf: Array(Int),
+  rf: Array(Int),
   eps_mid: Array(Int),
   eps_end: Array(Int),
   scalars: Array(Int),
@@ -999,7 +1074,7 @@ fn is_match50_fast(
   let stepped = if cur_mask == 0 {
     0
   } else {
-    step50_precomp(states: states, eps_tbl: eps_tbl, rem: cur_mask, bit_idx: 0, ch: ch, next_mask: 0)
+    step50_precomp(sf: sf, rf: rf, eps_tbl: eps_tbl, rem: cur_mask, bit_idx: 0, ch: ch, next_mask: 0)
   }
   let next_closed = if anchored_start {
     stepped
@@ -1022,7 +1097,7 @@ fn is_match50_fast(
   } else if next_closed == 0 && anchored_start {
     false
   } else {
-    is_match50_fast(states: states, eps_mid: eps_mid, eps_end: eps_end, scalars: scalars, n: n, idx: idx + 1, cur_mask: next_closed, start_eps_mid: start_eps_mid, start_eps_end: start_eps_end, match_bit: match_bit, anchored_start: anchored_start)
+    is_match50_fast(sf: sf, rf: rf, eps_mid: eps_mid, eps_end: eps_end, scalars: scalars, n: n, idx: idx + 1, cur_mask: next_closed, start_eps_mid: start_eps_mid, start_eps_end: start_eps_end, match_bit: match_bit, anchored_start: anchored_start)
   }
 }
 
@@ -1030,7 +1105,7 @@ fn is_match50_fast(
 -- Section E — General 512-Bit Thompson Two-List Engine (`51..=512` States)
 -- ============================================================================
 fn eps_expand_bs_word(
-  states: Array(NfaState),
+  sf: Array(Int),
   pow2: Array(Int),
   rem: Int,
   base: Int,
@@ -1043,33 +1118,36 @@ fn eps_expand_bs_word(
 = if rem == 0 {
   (visited, added)
 } else if rem % 2 == 0 {
-  eps_expand_bs_word(states: states, pow2: pow2, rem: rem / 2, base: base, bit_off: bit_off + 1, at_start: at_start, at_end: at_end, visited: visited, added: added)
+  eps_expand_bs_word(sf: sf, pow2: pow2, rem: rem / 2, base: base, bit_off: bit_off + 1, at_start: at_start, at_end: at_end, visited: visited, added: added)
 } else {
   let s_idx = base + bit_off
-  let st = Array.get(states, s_idx)
-  let (v1, a1) = if st.kind_tag == 3 {
-    let (va, aa) = if st.out1 >= 0 && !bs_has(pow2: pow2, bs: visited, idx: st.out1) {
-      (bs_set(pow2: pow2, bs: visited, idx: st.out1), bs_set(pow2: pow2, bs: added, idx: st.out1))
+  let b = s_idx * 7
+  let tag = Array.get(sf, b)
+  let out1 = Array.get(sf, b + 5)
+  let out2 = Array.get(sf, b + 6)
+  let (v1, a1) = if tag == 3 {
+    let (va, aa) = if out1 >= 0 && !bs_has(pow2: pow2, bs: visited, idx: out1) {
+      (bs_set(pow2: pow2, bs: visited, idx: out1), bs_set(pow2: pow2, bs: added, idx: out1))
     } else {
       (visited, added)
     }
-    if st.out2 >= 0 && !bs_has(pow2: pow2, bs: va, idx: st.out2) {
-      (bs_set(pow2: pow2, bs: va, idx: st.out2), bs_set(pow2: pow2, bs: aa, idx: st.out2))
+    if out2 >= 0 && !bs_has(pow2: pow2, bs: va, idx: out2) {
+      (bs_set(pow2: pow2, bs: va, idx: out2), bs_set(pow2: pow2, bs: aa, idx: out2))
     } else {
       (va, aa)
     }
-  } else if st.kind_tag == 4 && at_start && st.out1 >= 0 && !bs_has(pow2: pow2, bs: visited, idx: st.out1) {
-    (bs_set(pow2: pow2, bs: visited, idx: st.out1), bs_set(pow2: pow2, bs: added, idx: st.out1))
-  } else if st.kind_tag == 5 && at_end && st.out1 >= 0 && !bs_has(pow2: pow2, bs: visited, idx: st.out1) {
-    (bs_set(pow2: pow2, bs: visited, idx: st.out1), bs_set(pow2: pow2, bs: added, idx: st.out1))
+  } else if tag == 4 && at_start && out1 >= 0 && !bs_has(pow2: pow2, bs: visited, idx: out1) {
+    (bs_set(pow2: pow2, bs: visited, idx: out1), bs_set(pow2: pow2, bs: added, idx: out1))
+  } else if tag == 5 && at_end && out1 >= 0 && !bs_has(pow2: pow2, bs: visited, idx: out1) {
+    (bs_set(pow2: pow2, bs: visited, idx: out1), bs_set(pow2: pow2, bs: added, idx: out1))
   } else {
     (visited, added)
   }
-  eps_expand_bs_word(states: states, pow2: pow2, rem: rem / 2, base: base, bit_off: bit_off + 1, at_start: at_start, at_end: at_end, visited: v1, added: a1)
+  eps_expand_bs_word(sf: sf, pow2: pow2, rem: rem / 2, base: base, bit_off: bit_off + 1, at_start: at_start, at_end: at_end, visited: v1, added: a1)
 }
 
 fn eps_expand_bs_words(
-  states: Array(NfaState),
+  sf: Array(Int),
   pow2: Array(Int),
   work: BitSet512,
   wi: Int,
@@ -1085,13 +1163,13 @@ fn eps_expand_bs_words(
   let (v1, a1) = if w == 0 {
     (visited, added)
   } else {
-    eps_expand_bs_word(states: states, pow2: pow2, rem: w, base: wi * 50, bit_off: 0, at_start: at_start, at_end: at_end, visited: visited, added: added)
+    eps_expand_bs_word(sf: sf, pow2: pow2, rem: w, base: wi * 50, bit_off: 0, at_start: at_start, at_end: at_end, visited: visited, added: added)
   }
-  eps_expand_bs_words(states: states, pow2: pow2, work: work, wi: wi + 1, at_start: at_start, at_end: at_end, visited: v1, added: a1)
+  eps_expand_bs_words(sf: sf, pow2: pow2, work: work, wi: wi + 1, at_start: at_start, at_end: at_end, visited: v1, added: a1)
 }
 
 fn eps_close512_loop(
-  states: Array(NfaState),
+  sf: Array(Int),
   pow2: Array(Int),
   work: BitSet512,
   visited: BitSet512,
@@ -1101,12 +1179,13 @@ fn eps_close512_loop(
 = if bs_is_empty(bs: work) {
   visited
 } else {
-  let (next_vis, next_work) = eps_expand_bs_words(states: states, pow2: pow2, work: work, wi: 0, at_start: at_start, at_end: at_end, visited: visited, added: bs_empty())
-  eps_close512_loop(states: states, pow2: pow2, work: next_work, visited: next_vis, at_start: at_start, at_end: at_end)
+  let (next_vis, next_work) = eps_expand_bs_words(sf: sf, pow2: pow2, work: work, wi: 0, at_start: at_start, at_end: at_end, visited: visited, added: bs_empty())
+  eps_close512_loop(sf: sf, pow2: pow2, work: next_work, visited: next_vis, at_start: at_start, at_end: at_end)
 }
 
 fn step512_word(
-  states: Array(NfaState),
+  sf: Array(Int),
+  rf: Array(Int),
   pow2: Array(Int),
   rem: Int,
   base: Int,
@@ -1117,19 +1196,21 @@ fn step512_word(
 = if rem == 0 {
   next_bs
 } else if rem % 2 == 0 {
-  step512_word(states: states, pow2: pow2, rem: rem / 2, base: base, bit_off: bit_off + 1, ch: ch, next_bs: next_bs)
+  step512_word(sf: sf, rf: rf, pow2: pow2, rem: rem / 2, base: base, bit_off: bit_off + 1, ch: ch, next_bs: next_bs)
 } else {
-  let st = Array.get(states, base + bit_off)
-  let nb = if st.out1 >= 0 && state_matches_char(st: st, ch: ch) {
-    bs_set(pow2: pow2, bs: next_bs, idx: st.out1)
+  let s_idx = base + bit_off
+  let out1 = Array.get(sf, s_idx * 7 + 5)
+  let nb = if out1 >= 0 && flat_state_matches_char(sf: sf, rf: rf, s_idx: s_idx, ch: ch) {
+    bs_set(pow2: pow2, bs: next_bs, idx: out1)
   } else {
     next_bs
   }
-  step512_word(states: states, pow2: pow2, rem: rem / 2, base: base, bit_off: bit_off + 1, ch: ch, next_bs: nb)
+  step512_word(sf: sf, rf: rf, pow2: pow2, rem: rem / 2, base: base, bit_off: bit_off + 1, ch: ch, next_bs: nb)
 }
 
 fn step512_words(
-  states: Array(NfaState),
+  sf: Array(Int),
+  rf: Array(Int),
   pow2: Array(Int),
   cur: BitSet512,
   wi: Int,
@@ -1143,13 +1224,14 @@ fn step512_words(
   let nb = if w == 0 {
     next_bs
   } else {
-    step512_word(states: states, pow2: pow2, rem: w, base: wi * 50, bit_off: 0, ch: ch, next_bs: next_bs)
+    step512_word(sf: sf, rf: rf, pow2: pow2, rem: w, base: wi * 50, bit_off: 0, ch: ch, next_bs: next_bs)
   }
-  step512_words(states: states, pow2: pow2, cur: cur, wi: wi + 1, ch: ch, next_bs: nb)
+  step512_words(sf: sf, rf: rf, pow2: pow2, cur: cur, wi: wi + 1, ch: ch, next_bs: nb)
 }
 
 fn is_match512_loop(
-  states: Array(NfaState),
+  sf: Array(Int),
+  rf: Array(Int),
   pow2: Array(Int),
   scalars: Array(Int),
   n: Int,
@@ -1163,19 +1245,19 @@ fn is_match512_loop(
   false
 } else {
   let ch = Array.get(scalars, idx)
-  let stepped = step512_words(states: states, pow2: pow2, cur: cur, wi: 0, ch: ch, next_bs: bs_empty())
+  let stepped = step512_words(sf: sf, rf: rf, pow2: pow2, cur: cur, wi: 0, ch: ch, next_bs: bs_empty())
   let seeded = if anchored_start {
     stepped
   } else {
     bs_set(pow2: pow2, bs: stepped, idx: start_state)
   }
-  let next_closed = eps_close512_loop(states: states, pow2: pow2, work: seeded, visited: seeded, at_start: false, at_end: idx + 1 == n)
+  let next_closed = eps_close512_loop(sf: sf, pow2: pow2, work: seeded, visited: seeded, at_start: false, at_end: idx + 1 == n)
   if bs_has(pow2: pow2, bs: next_closed, idx: match_state) {
     true
   } else if anchored_start && bs_is_empty(bs: next_closed) {
     false
   } else {
-    is_match512_loop(states: states, pow2: pow2, scalars: scalars, n: n, idx: idx + 1, cur: next_closed, start_state: start_state, match_state: match_state, anchored_start: anchored_start)
+    is_match512_loop(sf: sf, rf: rf, pow2: pow2, scalars: scalars, n: n, idx: idx + 1, cur: next_closed, start_state: start_state, match_state: match_state, anchored_start: anchored_start)
   }
 }
 
@@ -1186,27 +1268,35 @@ pub export fn is_match(
 ) -> Bool
   uses {}
 = {
+  let (_, meta, sf, rf, eps_mid, eps_end) = unwrap_regex(re)
+  let start = Array.get(meta, 1)
+  let match_state = Array.get(meta, 2)
+  let anchored_start = Array.get(meta, 3) != 0
+  let fast50 = Array.get(meta, 4) != 0
   let scalars = Text.scalars(input)
   let n = Array.len(scalars)
-  if re.fast50 {
+  if fast50 {
     if n == 0 {
-      let pow2 = make_pow2()
-      let seed = Array.get(pow2, re.start)
-      let empty_closed = eps_close50_fixpoint(states: re.states, pow2: pow2, n_states: Array.len(re.states), at_start: true, at_end: true, visited: seed)
-      (empty_closed / re.match_bit) % 2 != 0
-    } else if (re.start_eps_init / re.match_bit) % 2 != 0 {
-      true
+      Array.get(meta, 9) != 0
     } else {
-      is_match50_fast(states: re.states, eps_mid: re.eps_mid, eps_end: re.eps_end, scalars: scalars, n: n, idx: 0, cur_mask: re.start_eps_init, start_eps_mid: re.start_eps_mid, start_eps_end: re.start_eps_end, match_bit: re.match_bit, anchored_start: re.anchored_start)
+      let match_bit = Array.get(meta, 5)
+      let start_eps_init = Array.get(meta, 6)
+      if (start_eps_init / match_bit) % 2 != 0 {
+        true
+      } else {
+        let start_eps_mid = Array.get(meta, 7)
+        let start_eps_end = Array.get(meta, 8)
+        is_match50_fast(sf: sf, rf: rf, eps_mid: eps_mid, eps_end: eps_end, scalars: scalars, n: n, idx: 0, cur_mask: start_eps_init, start_eps_mid: start_eps_mid, start_eps_end: start_eps_end, match_bit: match_bit, anchored_start: anchored_start)
+      }
     }
   } else {
     let pow2 = make_pow2()
-    let init_bs = bs_set(pow2: pow2, bs: bs_empty(), idx: re.start)
-    let init_closed = eps_close512_loop(states: re.states, pow2: pow2, work: init_bs, visited: init_bs, at_start: true, at_end: n == 0)
-    if bs_has(pow2: pow2, bs: init_closed, idx: re.match_state) {
+    let init_bs = bs_set(pow2: pow2, bs: bs_empty(), idx: start)
+    let init_closed = eps_close512_loop(sf: sf, pow2: pow2, work: init_bs, visited: init_bs, at_start: true, at_end: n == 0)
+    if bs_has(pow2: pow2, bs: init_closed, idx: match_state) {
       true
     } else {
-      is_match512_loop(states: re.states, pow2: pow2, scalars: scalars, n: n, idx: 0, cur: init_closed, start_state: re.start, match_state: re.match_state, anchored_start: re.anchored_start)
+      is_match512_loop(sf: sf, rf: rf, pow2: pow2, scalars: scalars, n: n, idx: 0, cur: init_closed, start_state: start, match_state: match_state, anchored_start: anchored_start)
     }
   }
 }
@@ -1215,7 +1305,7 @@ pub export fn is_match(
 -- Section F — Leftmost-Longest `find_first` Over Ordered Thread Two-List NFA
 -- ============================================================================
 fn add_thread_eps(
-  states: Array(NfaState),
+  sf: Array(Int),
   pow2: Array(Int),
   stack: Array(Int),
   start_pos: Int,
@@ -1232,46 +1322,49 @@ fn add_thread_eps(
     let s_idx = Array.get(stack, slen - 1)
     let rest = Array.slice(stack, start: 0, end: slen - 1)
     if s_idx < 0 || bs_has(pow2: pow2, bs: visited, idx: s_idx) {
-      add_thread_eps(states: states, pow2: pow2, stack: rest, start_pos: start_pos, at_start: at_start, at_end: at_end, visited: visited, out: out)
+      add_thread_eps(sf: sf, pow2: pow2, stack: rest, start_pos: start_pos, at_start: at_start, at_end: at_end, visited: visited, out: out)
     } else {
       let vis1 = bs_set(pow2: pow2, bs: visited, idx: s_idx)
-      let st = Array.get(states, s_idx)
-      if st.kind_tag == 3 {
-        let st_a = if st.out2 >= 0 {
-          Array.push(rest, value: st.out2)
+      let b = s_idx * 7
+      let tag = Array.get(sf, b)
+      let out1 = Array.get(sf, b + 5)
+      let out2 = Array.get(sf, b + 6)
+      if tag == 3 {
+        let st_a = if out2 >= 0 {
+          Array.push(rest, value: out2)
         } else {
           rest
         }
-        let st_b = if st.out1 >= 0 {
-          Array.push(st_a, value: st.out1)
+        let st_b = if out1 >= 0 {
+          Array.push(st_a, value: out1)
         } else {
           st_a
         }
-        add_thread_eps(states: states, pow2: pow2, stack: st_b, start_pos: start_pos, at_start: at_start, at_end: at_end, visited: vis1, out: out)
-      } else if st.kind_tag == 4 {
-        let st_next = if at_start && st.out1 >= 0 {
-          Array.push(rest, value: st.out1)
+        add_thread_eps(sf: sf, pow2: pow2, stack: st_b, start_pos: start_pos, at_start: at_start, at_end: at_end, visited: vis1, out: out)
+      } else if tag == 4 {
+        let st_next = if at_start && out1 >= 0 {
+          Array.push(rest, value: out1)
         } else {
           rest
         }
-        add_thread_eps(states: states, pow2: pow2, stack: st_next, start_pos: start_pos, at_start: at_start, at_end: at_end, visited: vis1, out: out)
-      } else if st.kind_tag == 5 {
-        let st_next = if at_end && st.out1 >= 0 {
-          Array.push(rest, value: st.out1)
+        add_thread_eps(sf: sf, pow2: pow2, stack: st_next, start_pos: start_pos, at_start: at_start, at_end: at_end, visited: vis1, out: out)
+      } else if tag == 5 {
+        let st_next = if at_end && out1 >= 0 {
+          Array.push(rest, value: out1)
         } else {
           rest
         }
-        add_thread_eps(states: states, pow2: pow2, stack: st_next, start_pos: start_pos, at_start: at_start, at_end: at_end, visited: vis1, out: out)
+        add_thread_eps(sf: sf, pow2: pow2, stack: st_next, start_pos: start_pos, at_start: at_start, at_end: at_end, visited: vis1, out: out)
       } else {
-        let out1 = Array.push(out, value: Thread { state: s_idx, start_pos: start_pos })
-        add_thread_eps(states: states, pow2: pow2, stack: rest, start_pos: start_pos, at_start: at_start, at_end: at_end, visited: vis1, out: out1)
+        let out_n = Array.push(out, value: Thread { state: s_idx, start_pos: start_pos })
+        add_thread_eps(sf: sf, pow2: pow2, stack: rest, start_pos: start_pos, at_start: at_start, at_end: at_end, visited: vis1, out: out_n)
       }
     }
   }
 }
 
 fn close_threads_loop(
-  states: Array(NfaState),
+  sf: Array(Int),
   pow2: Array(Int),
   src: Array(Thread),
   idx: Int,
@@ -1285,8 +1378,8 @@ fn close_threads_loop(
   (visited, out)
 } else {
   let th = Array.get(src, idx)
-  let (v1, o1) = add_thread_eps(states: states, pow2: pow2, stack: [th.state], start_pos: th.start_pos, at_start: at_start, at_end: at_end, visited: visited, out: out)
-  close_threads_loop(states: states, pow2: pow2, src: src, idx: idx + 1, n: n, at_start: at_start, at_end: at_end, visited: v1, out: o1)
+  let (v1, o1) = add_thread_eps(sf: sf, pow2: pow2, stack: [th.state], start_pos: th.start_pos, at_start: at_start, at_end: at_end, visited: visited, out: out)
+  close_threads_loop(sf: sf, pow2: pow2, src: src, idx: idx + 1, n: n, at_start: at_start, at_end: at_end, visited: v1, out: o1)
 }
 
 fn scan_best_match(
@@ -1315,7 +1408,8 @@ fn scan_best_match(
 }
 
 fn step_threads_loop(
-  states: Array(NfaState),
+  sf: Array(Int),
+  rf: Array(Int),
   pow2: Array(Int),
   threads: Array(Thread),
   idx: Int,
@@ -1332,19 +1426,23 @@ fn step_threads_loop(
   if best_start >= 0 && th.start_pos > best_start {
     out
   } else {
-    let st = Array.get(states, th.state)
-    if st.out1 >= 0 && state_matches_char(st: st, ch: ch) && !bs_has(pow2: pow2, bs: seen, idx: st.out1) {
-      let seen1 = bs_set(pow2: pow2, bs: seen, idx: st.out1)
-      let out1 = Array.push(out, value: Thread { state: st.out1, start_pos: th.start_pos })
-      step_threads_loop(states: states, pow2: pow2, threads: threads, idx: idx + 1, n: n, ch: ch, best_start: best_start, seen: seen1, out: out1)
+    let out1 = Array.get(sf, th.state * 7 + 5)
+    if out1 >= 0 && flat_state_matches_char(sf: sf, rf: rf, s_idx: th.state, ch: ch) && !bs_has(pow2: pow2, bs: seen, idx: out1) {
+      let seen1 = bs_set(pow2: pow2, bs: seen, idx: out1)
+      let out_n = Array.push(out, value: Thread { state: out1, start_pos: th.start_pos })
+      step_threads_loop(sf: sf, rf: rf, pow2: pow2, threads: threads, idx: idx + 1, n: n, ch: ch, best_start: best_start, seen: seen1, out: out_n)
     } else {
-      step_threads_loop(states: states, pow2: pow2, threads: threads, idx: idx + 1, n: n, ch: ch, best_start: best_start, seen: seen, out: out)
+      step_threads_loop(sf: sf, rf: rf, pow2: pow2, threads: threads, idx: idx + 1, n: n, ch: ch, best_start: best_start, seen: seen, out: out)
     }
   }
 }
 
 fn find_first_loop(
-  re: CompiledRegex,
+  sf: Array(Int),
+  rf: Array(Int),
+  start_state: Int,
+  match_state: Int,
+  anchored_start: Bool,
   pow2: Array(Int),
   scalars: Array(Int),
   n: Int,
@@ -1354,30 +1452,30 @@ fn find_first_loop(
   best_end: Int,
 ) -> (Int, Int)
 = {
-  let seeded = if best_start == -1 && (pos == 0 || !re.anchored_start) {
-    Array.push(cur, value: Thread { state: re.start, start_pos: pos })
+  let seeded = if best_start == -1 && (pos == 0 || !anchored_start) {
+    Array.push(cur, value: Thread { state: start_state, start_pos: pos })
   } else {
     cur
   }
   let empty_t: Array(Thread) = []
-  let (vis_out, closed) = close_threads_loop(states: re.states, pow2: pow2, src: seeded, idx: 0, n: Array.len(seeded), at_start: pos == 0, at_end: pos == n, visited: bs_empty(), out: empty_t)
+  let (vis_out, closed) = close_threads_loop(sf: sf, pow2: pow2, src: seeded, idx: 0, n: Array.len(seeded), at_start: pos == 0, at_end: pos == n, visited: bs_empty(), out: empty_t)
   let (bs1, be1) = if bs_is_empty(bs: vis_out) {
     (best_start, best_end)
   } else {
-    scan_best_match(threads: closed, idx: 0, n: Array.len(closed), match_state: re.match_state, pos: pos, best_start: best_start, best_end: best_end)
+    scan_best_match(threads: closed, idx: 0, n: Array.len(closed), match_state: match_state, pos: pos, best_start: best_start, best_end: best_end)
   }
   if pos >= n {
     (bs1, be1)
   } else {
     let ch = Array.get(scalars, pos)
     let empty_next: Array(Thread) = []
-    let next = step_threads_loop(states: re.states, pow2: pow2, threads: closed, idx: 0, n: Array.len(closed), ch: ch, best_start: bs1, seen: bs_empty(), out: empty_next)
+    let next = step_threads_loop(sf: sf, rf: rf, pow2: pow2, threads: closed, idx: 0, n: Array.len(closed), ch: ch, best_start: bs1, seen: bs_empty(), out: empty_next)
     if bs1 >= 0 && Array.len(next) == 0 {
       (bs1, be1)
-    } else if re.anchored_start && Array.len(next) == 0 {
+    } else if anchored_start && Array.len(next) == 0 {
       (bs1, be1)
     } else {
-      find_first_loop(re: re, pow2: pow2, scalars: scalars, n: n, pos: pos + 1, cur: next, best_start: bs1, best_end: be1)
+      find_first_loop(sf: sf, rf: rf, start_state: start_state, match_state: match_state, anchored_start: anchored_start, pow2: pow2, scalars: scalars, n: n, pos: pos + 1, cur: next, best_start: bs1, best_end: be1)
     }
   }
 }
@@ -1392,11 +1490,15 @@ pub export fn find_first(
 = if !is_match(re, input: input) {
   Core.Option.Option.None
 } else {
+  let (_, meta, sf, rf, _, _) = unwrap_regex(re)
+  let start_state = Array.get(meta, 1)
+  let match_state = Array.get(meta, 2)
+  let anchored_start = Array.get(meta, 3) != 0
   let pow2 = make_pow2()
   let scalars = Text.scalars(input)
   let n = Array.len(scalars)
   let empty_t: Array(Thread) = []
-  let (bs, be) = find_first_loop(re: re, pow2: pow2, scalars: scalars, n: n, pos: 0, cur: empty_t, best_start: -1, best_end: -1)
+  let (bs, be) = find_first_loop(sf: sf, rf: rf, start_state: start_state, match_state: match_state, anchored_start: anchored_start, pow2: pow2, scalars: scalars, n: n, pos: 0, cur: empty_t, best_start: -1, best_end: -1)
   if bs < 0 {
     Core.Option.Option.None
   } else {

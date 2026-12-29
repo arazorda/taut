@@ -39,6 +39,7 @@ import { createHash } from "node:crypto";
 import {
   cpSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -187,9 +188,14 @@ function runTautc(bin: string, stdDir: string, args: string[], cwd?: string) {
 }
 
 function countLiveZ3(): number {
-  const r = spawnSync("pgrep", ["-x", "z3"], { encoding: "utf8" });
+  const r = spawnSync("ps", ["-eo", "pid=,ppid=,comm="], { encoding: "utf8" });
   if (r.status !== 0 || !r.stdout.trim()) return 0;
-  return r.stdout.trim().split(/\s+/).filter(Boolean).length;
+  let n = 0;
+  for (const line of r.stdout.trim().split("\n")) {
+    const parts = line.trim().split(/\s+/);
+    if (parts.length >= 3 && parts[1] === "1" && (parts[2] === "z3" || parts[2].endsWith("/z3"))) n++;
+  }
+  return n;
 }
 
 function isPidAlive(pid: number): boolean {
@@ -851,6 +857,27 @@ pub export fn cli_runtime_exit_code() -> Int = TautCli.Spec.runtime_error_exit_c
     >;
     const osRt = (await import(pathToFileURL(join(distDir, "taut_os.mjs")).href)) as {
       getActiveProcessCount: () => number;
+      live_fs_open_root: (p: string) => { err_code: number; root_id: number };
+      live_fs_close_root: (id: number) => void;
+      live_fs_write_bytes: (id: number, rel: string, data: Uint8Array) => { err_code: number };
+      live_fs_read_bytes: (id: number, rel: string) => { err_code: number; bytes: unknown };
+      live_process_run: (
+        signal: AbortSignal | null,
+        exe: string,
+        args: string[],
+        timeoutMs: number,
+        graceMs: number,
+        maxOutputBytes: number,
+        cwdRootId: number,
+        env?: Record<string, string>,
+      ) => Promise<{
+        err_code: number;
+        exit_code: number;
+        stdout: string;
+        stderr: string;
+        signal: string;
+        message: string;
+      }>;
     };
 
     const unwrapOk = (res: unknown, label: string): unknown => {
@@ -998,7 +1025,66 @@ pub export fn cli_runtime_exit_code() -> Int = TautCli.Spec.runtime_error_exit_c
       const rSafeSym = unwrapOk(harness.live_fs_try_read(rootDir, "safe_link.txt"), "§3 safe internal symlink") as string;
       check(rSafeSym === "OK:safe-inside-root", `§3 safe internal symlink expected OK:safe-inside-root, got '${rSafeSym}'`);
 
-      console.log(`  [§3] TautOs.Fs LiveFs RootDir CRUD + lexical & real symlink-escape rejection (${ENGINE}): OK`);
+      // Opus P1-13: remove("link") MUST unlink ONLY the symlink itself, NEVER recursively deleting target dir!
+      {
+        const keepDir = join(rootDir, "keep_dir");
+        mkdirSync(keepDir, { recursive: true });
+        writeFileSync(join(keepDir, "precious.txt"), "DO-NOT-DELETE", "utf8");
+        symlinkSync(keepDir, join(rootDir, "internal_dir_link"));
+        const rmInternalLink = unwrapOk(harness.live_fs_try_remove(rootDir, "internal_dir_link"), "§3 P1-13 remove internal dir symlink") as string;
+        check(rmInternalLink === "OK", `§3 P1-13 remove(internal_dir_link) expected OK, got '${rmInternalLink}'`);
+        let internalLinkGone = false;
+        try { lstatSync(join(rootDir, "internal_dir_link")); } catch { internalLinkGone = true; }
+        check(internalLinkGone, "§3 P1-13 internal_dir_link itself must be unlinked");
+        check(
+          existsSync(join(keepDir, "precious.txt")) && readFileSync(join(keepDir, "precious.txt"), "utf8") === "DO-NOT-DELETE",
+          "§3 P1-13 remove(internal_dir_link) MUST NOT delete symlink target directory!",
+        );
+
+        writeFileSync(join(outsideDir, "outside_keep.txt"), "OUTSIDE-INTACT", "utf8");
+        symlinkSync(outsideDir, join(rootDir, "outside_dir_link"));
+        const rmOutsideLink = unwrapOk(harness.live_fs_try_remove(rootDir, "outside_dir_link"), "§3 P1-13 remove outside dir symlink") as string;
+        check(rmOutsideLink === "OK", `§3 P1-13 remove(outside_dir_link) expected OK, got '${rmOutsideLink}'`);
+        let outsideLinkGone = false;
+        try { lstatSync(join(rootDir, "outside_dir_link")); } catch { outsideLinkGone = true; }
+        check(outsideLinkGone, "§3 P1-13 outside_dir_link itself must be unlinked");
+        check(
+          existsSync(join(outsideDir, "outside_keep.txt")) && readFileSync(join(outsideDir, "outside_keep.txt"), "utf8") === "OUTSIDE-INTACT",
+          "§3 P1-13 remove(outside_dir_link) MUST NOT delete outside target directory!",
+        );
+
+        // Removing a file THROUGH a symlinked ancestor pointing outside root MUST still fail PathEscape!
+        const rmThroughEscape = unwrapOk(harness.live_fs_try_remove(rootDir, "leak_dir/secret.txt"), "§3 P1-13 remove through escape ancestor") as string;
+        check(rmThroughEscape.startsWith("PathEscape:"), `§3 P1-13 remove(leak_dir/secret.txt) expected PathEscape, got '${rmThroughEscape}'`);
+        check(existsSync(join(outsideDir, "secret.txt")), "§3 P1-13 outside secret.txt must remain intact");
+      }
+
+      // Uint8Array interop regression: live_fs_read_bytes returns a `Uint8Array` (not legacy `{ data: [...] }`)
+      {
+        const opened = osRt.live_fs_open_root(rootDir);
+        check(opened.err_code === 0 && opened.root_id > 0, `§3 uint8 open_root failed: ${JSON.stringify(opened)}`);
+        const wRes = osRt.live_fs_write_bytes(opened.root_id, "u8_interop.bin", new Uint8Array([0, 42, 127, 255]));
+        check(wRes.err_code === 0, `§3 uint8 write_bytes failed: ${JSON.stringify(wRes)}`);
+        const rRes = osRt.live_fs_read_bytes(opened.root_id, "u8_interop.bin");
+        check(rRes.err_code === 0, `§3 uint8 read_bytes failed: ${JSON.stringify(rRes)}`);
+        check(
+          rRes.bytes instanceof Uint8Array,
+          `§3 live_fs_read_bytes MUST return Uint8Array, got ${Object.prototype.toString.call(rRes.bytes)}`,
+        );
+        check(
+          rRes.bytes instanceof Uint8Array &&
+            JSON.stringify(Array.from(rRes.bytes)) === JSON.stringify([0, 42, 127, 255]),
+          `§3 live_fs_read_bytes payload mismatch`,
+        );
+        const rMiss = osRt.live_fs_read_bytes(opened.root_id, "does_not_exist.bin");
+        check(
+          rMiss.err_code !== 0 && rMiss.bytes instanceof Uint8Array && rMiss.bytes.length === 0,
+          `§3 missing live_fs_read_bytes MUST return empty Uint8Array`,
+        );
+        osRt.live_fs_close_root(opened.root_id);
+      }
+
+      console.log(`  [§3] TautOs.Fs LiveFs RootDir CRUD + lexical & real symlink-escape rejection + Uint8Array interop (${ENGINE}): OK`);
     }
 
     // =========================================================================
@@ -1108,13 +1194,69 @@ setTimeout(() => {}, 30000);
         `§5d active child process count must be 0, got ${osRt.getActiveProcessCount()}`,
       );
 
-      // 5e. Deterministic `SimProcess` (`uses {}`, Zero `Host`)
-      const simProc = unwrapOk(await harness.sim_proc_roundtrip(), "§5e SimProcess") as string;
+      // 5e. Opus P1-12: Process group kill (`detached: true` + `-child.pid`) settles quickly & kills backgrounded grandchildren!
+      if (process.platform !== "win32") {
+        const pgT0 = Date.now();
+        const pgRes = await osRt.live_process_run(
+          null,
+          "/bin/sh",
+          ["-c", "sleep 6 & p1=$!; sleep 6 & p2=$!; echo $p1,$p2; wait"],
+          200,
+          50,
+          4096,
+          0,
+        );
+        const pgElapsed = Date.now() - pgT0;
+        check(pgRes.err_code === 2, `§5e P1-12 expected TimedOut (err_code=2), got ${JSON.stringify(pgRes)}`);
+        check(pgElapsed < 2000, `§5e P1-12 sh -c 'sleep 6 & sleep 6' must settle promptly (<2s), took ${pgElapsed}ms`);
+        const pidMatch = pgRes.stdout.trim().match(/^(\d+),(\d+)$/);
+        check(Boolean(pidMatch), `§5e P1-12 expected grandchild PIDs in stdout, got ${JSON.stringify(pgRes.stdout)}`);
+        if (pidMatch) {
+          const gp1 = Number.parseInt(pidMatch[1], 10);
+          const gp2 = Number.parseInt(pidMatch[2], 10);
+          check(!isPidAlive(gp1) && !isPidAlive(gp2), `§5e P1-12 grandchildren (${gp1}, ${gp2}) MUST be dead after process-group kill`);
+        }
+        check(osRt.getActiveProcessCount() === 0, `§5e P1-12 active children must be 0, got ${osRt.getActiveProcessCount()}`);
+      }
+
+      // 5f. Opus P2: Default child env uses minimal allowlist (NEVER leaks ambient process.env secrets!)
+      {
+        const prevCanary = process.env.TAUT_OS_SECRET_CANARY;
+        process.env.TAUT_OS_SECRET_CANARY = "SUPER-SECRET-CANARY-VALUE";
+        try {
+          const envScript =
+            "process.stdout.write(JSON.stringify({ canary: process.env.TAUT_OS_SECRET_CANARY ?? null, hasPath: typeof process.env.PATH === 'string', custom: process.env.EXPLICIT_OK ?? null }))";
+          const defEnvRes = await osRt.live_process_run(null, "node", ["-e", envScript], 5000, 100, 4096, 0);
+          check(defEnvRes.err_code === 0 && defEnvRes.exit_code === 0, `§5f P2 default env child failed: ${JSON.stringify(defEnvRes)}`);
+          const defParsed = JSON.parse(defEnvRes.stdout) as { canary: string | null; hasPath: boolean; custom: string | null };
+          check(
+            defParsed.canary === null && defParsed.hasPath === true && defParsed.custom === null,
+            `§5f P2 default child env MUST NOT leak ambient secret canary, got ${JSON.stringify(defParsed)}`,
+          );
+
+          const expEnvRes = await osRt.live_process_run(null, "node", ["-e", envScript], 5000, 100, 4096, 0, {
+            PATH: process.env.PATH ?? "",
+            EXPLICIT_OK: "yes",
+          });
+          check(expEnvRes.err_code === 0 && expEnvRes.exit_code === 0, `§5f P2 explicit env child failed: ${JSON.stringify(expEnvRes)}`);
+          const expParsed = JSON.parse(expEnvRes.stdout) as { canary: string | null; hasPath: boolean; custom: string | null };
+          check(
+            expParsed.canary === null && expParsed.custom === "yes",
+            `§5f P2 explicit child env mismatch: ${JSON.stringify(expParsed)}`,
+          );
+        } finally {
+          if (prevCanary === undefined) delete process.env.TAUT_OS_SECRET_CANARY;
+          else process.env.TAUT_OS_SECRET_CANARY = prevCanary;
+        }
+      }
+
+      // 5g. Deterministic `SimProcess` (`uses {}`, Zero `Host`)
+      const simProc = unwrapOk(await harness.sim_proc_roundtrip(), "§5g SimProcess") as string;
       check(
         simProc === "OK:0:F:git-clean|||SpawnFailed:SimProcess: no stubbed response for 'unknown-bin'||invs=2",
-        `§5e SimProcess mismatch: got ${JSON.stringify(simProc)}`,
+        `§5g SimProcess mismatch: got ${JSON.stringify(simProc)}`,
       );
-      console.log(`  [§5] TautOs.Process LiveProcess (no-shell, cap, SIGKILL timeout, Scope abort) & SimProcess (${ENGINE}): OK`);
+      console.log(`  [§5] TautOs.Process LiveProcess (no-shell, cap, SIGKILL timeout, pgrp kill, safe env, Scope abort) & SimProcess (${ENGINE}): OK`);
     }
 
     // =========================================================================
