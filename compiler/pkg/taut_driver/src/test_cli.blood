@@ -136,8 +136,41 @@ pub fn write_emitted_js_bundle_ex(
     std_snap_opt: view Option<taut_core.StdSnapshot>,
     link_runtime: bool,
 ) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let empty_plan = taut_cache.FfiShimPlan {
+        ok: true,
+        copies: Vec.new(),
+        extra_std_rt_mask: 0u64,
+        diagnostics: Vec.new(),
+    }
+    write_emitted_js_bundle_with_shims(
+        res,
+        out_dir,
+        runtime_check_specs,
+        emit_sourcemap,
+        emit_pkg_json,
+        manifest_pkg_name,
+        std_snap_opt,
+        link_runtime,
+        empty_plan,
+    )?
+}
+
+/// Bundle writer that also syncs Tier-2 dependency & relative `foreign npm` FFI shims
+/// plus any std runtime sidecars referenced by those shims (`GAP-021`).
+@inline(never)
+fn write_emitted_js_bundle_with_shims(
+    res: view taut_js.JsBuildResult,
+    out_dir: view str,
+    runtime_check_specs: bool,
+    emit_sourcemap: bool,
+    emit_pkg_json: bool,
+    manifest_pkg_name: view str,
+    std_snap_opt: view Option<taut_core.StdSnapshot>,
+    link_runtime: bool,
+    shim_plan: view taut_cache.FfiShimPlan,
+) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all("${out_dir}/_internal")?
-    let rt_mask: u64 = taut_cache.files_rt_mask(res.files)
+    let rt_mask: u64 = taut_cache.files_rt_mask(res.files) | shim_plan.extra_std_rt_mask
     let tmp_stamp: std.Map<str, str> = std.Map.new()
     let linked_fname: str = if link_runtime {
         let (lf, _, _) = taut_cache.sync_linked_runtime_from_mask(out_dir, rt_mask, runtime_check_specs, std_snap_opt, mut tmp_stamp)?
@@ -147,6 +180,7 @@ pub fn write_emitted_js_bundle_ex(
         ensure_fallback_core_sidecars(res, out_dir, std_snap_opt)?
         ""
     }
+    let _ = taut_cache.sync_ffi_shims(out_dir, shim_plan, link_runtime, linked_fname, mut tmp_stamp)?
     let fi: u64 = 0u64
     while fi < res.files.len() {
         let f: view taut_js.EmittedJsFile = res.files[fi]
@@ -543,6 +577,86 @@ for (const t of _targets) {
 }
 "#
 
+@inline(never)
+fn collect_test_shim_pkg_roots(
+    root: view str,
+    user_paths: view Vec<str>,
+    user_srcs: view Vec<str>,
+) -> Vec<taut_cache.ShimPackageRoot> needs { std.sys.Host } fails { std.sys.IoError } {
+    let roots: Vec<taut_cache.ShimPackageRoot> = Vec.new()
+    let eff_root: str = if root.ends_with(".tt") { parent_dir_of(root) } else { root.to_owned() }
+    let man_res = load_manifest_if_present(eff_root)?
+    let man: TautManifest = if man_res.ok { man_res.manifest } else { TautManifest.defaults() }
+    let src_dir: str = manifest_src_dir_or_default(man)
+    if man.dependencies.len() > 0u64 {
+        let dep_res = resolve_manifest_dependencies(eff_root, man)?
+        if dep_res.ok {
+            let di: u64 = 0u64
+            while di < dep_res.deps.len() {
+                let dr: view ResolvedDepRoot = dep_res.deps[di]
+                let loaded_d = load_tt_inputs_with_src_dir(dr.root_dir, dr.src_dir)?
+                if loaded_d.ok {
+                    roots.push(taut_cache.ShimPackageRoot {
+                        pkg_name: dr.name.clone(),
+                        root_dir: dr.root_dir.clone(),
+                        src_dir: dr.src_dir.clone(),
+                        is_dep: true,
+                        mod_rel_paths: loaded_d.rel_paths,
+                        mod_contents: loaded_d.contents,
+                    })
+                }
+                di = di + 1u64
+            }
+        }
+        let loaded_p = load_tt_inputs_with_src_dir(eff_root, src_dir)?
+        if loaded_p.ok {
+            roots.push(taut_cache.ShimPackageRoot {
+                pkg_name: man.name.clone(),
+                root_dir: eff_root,
+                src_dir,
+                is_dep: false,
+                mod_rel_paths: loaded_p.rel_paths,
+                mod_contents: loaded_p.contents,
+            })
+        } else {
+            let rp: Vec<str> = Vec.with_capacity(user_paths.len())
+            let rs: Vec<str> = Vec.with_capacity(user_srcs.len())
+            let i: u64 = 0u64
+            while i < user_paths.len() && i < user_srcs.len() {
+                rp.push(user_paths[i].clone())
+                rs.push(user_srcs[i].clone())
+                i = i + 1u64
+            }
+            roots.push(taut_cache.ShimPackageRoot {
+                pkg_name: man.name.clone(),
+                root_dir: eff_root,
+                src_dir,
+                is_dep: false,
+                mod_rel_paths: rp,
+                mod_contents: rs,
+            })
+        }
+    } else {
+        let rp: Vec<str> = Vec.with_capacity(user_paths.len())
+        let rs: Vec<str> = Vec.with_capacity(user_srcs.len())
+        let i: u64 = 0u64
+        while i < user_paths.len() && i < user_srcs.len() {
+            rp.push(user_paths[i].clone())
+            rs.push(user_srcs[i].clone())
+            i = i + 1u64
+        }
+        roots.push(taut_cache.ShimPackageRoot {
+            pkg_name: man.name.clone(),
+            root_dir: eff_root,
+            src_dir,
+            is_dep: false,
+            mod_rel_paths: rp,
+            mod_contents: rs,
+        })
+    }
+    roots
+}
+
 /// Unified cached runner for `test_*` functions and `test` / `simulate` declarations across
 /// plain, `std/`-importing, and `[dependencies]`-importing projects.
 @inline(never)
@@ -807,6 +921,26 @@ pub fn run_project_tests_with_std(
                 diagnostics: js_res.diagnostics,
             }
         }
+        let emitted_mod_names: Vec<str> = Vec.with_capacity(js_res.files.len())
+        let emi: u64 = 0u64
+        while emi < js_res.files.len() {
+            emitted_mod_names.push(js_res.files[emi].module_name.clone())
+            emi = emi + 1u64
+        }
+        let shim_pkg_roots: Vec<taut_cache.ShimPackageRoot> = collect_test_shim_pkg_roots(root, user_paths, user_srcs)?
+        let shim_plan: taut_cache.FfiShimPlan = taut_cache.collect_ffi_shim_plan(shim_pkg_roots, emitted_mod_names)
+        if !shim_plan.ok {
+            return taut_audit.TestSuiteResult {
+                ok: false,
+                total: passed + failed,
+                passed,
+                failed,
+                cache_hits,
+                cache_misses,
+                results,
+                diagnostics: shim_plan.diagnostics,
+            }
+        }
         let nonce_buf = std.bytes.Bytes.new()
         nonce_buf.push_str(root)
         nonce_buf.push_byte(0u8)
@@ -816,7 +950,7 @@ pub fn run_project_tests_with_std(
         let nonce_hex: str = try { taut_base.hex32(taut_base.blake3_bytes(nonce_buf.view_of()))? } catch { std.Malformed { .. } => "0" }
         let nonce_short: view str = if nonce_hex.len() >= 12u64 { nonce_hex[0u64..12u64] } else { nonce_hex }
         let tmp_dir: str = "/tmp/taut_stdtest_${nonce_short}"
-        write_emitted_js_bundle(js_res, tmp_dir, true, false, false, "", std_snap_opt)?
+        write_emitted_js_bundle_with_shims(js_res, tmp_dir, true, false, false, "", std_snap_opt, false, shim_plan)?
         write_optional_sidecar_rt(tmp_dir, "_taut_sim.mjs", std_snap_opt)?
 
         let runner_b = std.bytes.Bytes.new()
@@ -937,7 +1071,6 @@ pub fn run_project_tests_with_std(
         test_save_cache(cache_dir, cache_path, cache_out)?
     }
 
-    let _ = user_srcs
     taut_audit.TestSuiteResult {
         ok: failed == 0u32,
         total: passed + failed,
