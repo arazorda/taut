@@ -640,6 +640,45 @@ pub export fn trace_without_tracing_scenario() -> (Bool, Bool, Bool) =
     })
   })
 
+-- Concurrent async Scope.spawn isolation: Fiber A sleeps inside without_tracing
+-- while sibling Fiber B records sibling.visible concurrently (zero global clobber!)
+pub export fn trace_without_tracing_concurrent_fibers() -> (Int, Int, Bool, Bool) uses { Async } =
+  with_layer(Std.Trace.SimTrace, fn() => {
+    with_scope(fn(s) => {
+      let fiber_a = Scope.spawn(s, fn() => {
+        Std.Trace.without_tracing(body: fn() => {
+          Scope.sleep(20).await
+          Std.Trace.with_span(name: "exporter.hidden", attrs: [], body: fn() => {
+            let has_ctx = match Std.Trace.current_context() {
+              None => false,
+              Some(_) => true,
+            }
+            (1, has_ctx)
+          })
+        }).await
+      })
+      let fiber_b = Scope.spawn(s, fn() => {
+        Scope.sleep(5).await
+        Std.Trace.with_span_opts(
+          name: "sibling.visible",
+          kind: Std.Trace.SpanKind.Server,
+          links: [],
+          attrs: [Std.Trace.attr_static(key: "fiber", value: "sibling")],
+          body: fn() => {
+            let has_ctx = match Std.Trace.current_context() {
+              None => false,
+              Some(_) => true,
+            }
+            (2, has_ctx)
+          },
+        )
+      })
+      let ra = Task.join(fiber_a).await
+      let rb = Task.join(fiber_b).await
+      (ra.0, rb.0, ra.1, rb.1)
+    }).await
+  })
+
 pub export fn trace_parse_tp_valid(raw: Text) -> Bool =
   match Std.Trace.parse_traceparent(raw: raw) {
     None => false,
@@ -1208,21 +1247,51 @@ pub fn sim_biz_telemetry_off(x: Int) -> Int uses { Async } =
           wtSpans.length === 2,
         `§5c without_tracing must emit 0 suppressed spans and keep outer/after spans: ${JSON.stringify(wtNames)}`,
       );
-      const wtLogs = svc.getSimLogs();
+      // 5c-async. Concurrent Scope.spawn isolation: sleeping `without_tracing` fiber MUST NOT drop sibling fiber's span!
+      svc.resetSimTraces(110);
+      const concRes = await mod.trace_without_tracing_concurrent_fibers();
       check(
-        wtLogs.length === 1 && wtLogs[0].message === "suppressed_log" && wtLogs[0].trace_id === undefined,
-        `§5c log inside without_tracing must not attach suppressed span id: ${JSON.stringify(wtLogs)}`,
+        concRes.ok && JSON.stringify(concRes.value) === "[1,2,false,true]",
+        `§5c-async concurrent without_tracing expected [1,2,false,true], got ${JSON.stringify(concRes)}`,
+      );
+      const concSpans = svc.getSimSpans();
+      const concNames = concSpans.map((s: any) => s.name);
+      check(
+        concSpans.length === 1 &&
+          concNames[0] === "sibling.visible" &&
+          concSpans[0].kind === 2 &&
+          concSpans[0].status === "Ok" &&
+          !concNames.includes("exporter.hidden"),
+        `§5c-async sibling.visible MUST be recorded while exporter.hidden is suppressed: ${JSON.stringify(concSpans)}`,
       );
 
-      // 5d. Direct JS `_ctx.tel.suppressed` check
-      svc.resetSimTraces(109);
+      // 5d. Direct JS `_ctx.tel.suppressed` check (per-context isolation: sibling ctx unaffected!)
+      svc.resetAllSimServices({ seed: 109 });
       const simTracer = svc.trace_create_sim_tracer_state();
-      svc.withSuppressedTracing({ sim: svc.getSimEnv() }, (supCtx: any) => {
+      const activeParentCtx = svc.createTelSpanContext(
+        { sim: svc.getSimEnv() },
+        { trace_id: "11111111111111111111111111111111", span_id: "2222222222222222", trace_flags: 1 },
+      );
+      svc.withSuppressedTracing(activeParentCtx, (supCtx: any) => {
         check(svc.isTracingSuppressed(supCtx) === true, "§5d isTracingSuppressed true on cloned frame");
-        const h = svc.trace_start_span_owned(simTracer, "js.suppressed", [], supCtx);
-        svc.trace_end_span_owned(simTracer, h, true, "");
+        check(svc.isTracingSuppressed(activeParentCtx) === false, "§5d sibling/parent ctx remains unsuppressed");
+        const hSup = svc.trace_start_span_owned(simTracer, "js.suppressed", [], supCtx);
+        svc.trace_end_span_owned(simTracer, hSup, true, "");
+        svc.sim_log_emit("info", "js_suppressed_log", [], supCtx);
+        // Concurrent sibling ctx still records spans normally!
+        const hSib = svc.trace_start_span_owned(simTracer, "js.sibling", [], activeParentCtx);
+        svc.trace_end_span_owned(simTracer, hSib, true, "");
       });
-      check(svc.getSimSpans().length === 0, "§5d _ctx.tel.suppressed emits 0 spans");
+      const jsSpans = svc.getSimSpans();
+      const jsLogs = svc.getSimLogs();
+      check(
+        jsSpans.length === 1 && jsSpans[0].name === "js.sibling",
+        `§5d _ctx.tel.suppressed emits 0 spans on supCtx without blocking sibling ctx: ${JSON.stringify(jsSpans)}`,
+      );
+      check(
+        jsLogs.length === 1 && jsLogs[0].message === "js_suppressed_log" && jsLogs[0].trace_id === undefined,
+        `§5d log on supCtx must not attach suppressed span id: ${JSON.stringify(jsLogs)}`,
+      );
 
       console.log(`  [§5] Std.Trace SpanKind/SpanLink, 4-way ExitCause mapping, without_tracing & current_context (${engine}): OK`);
     }

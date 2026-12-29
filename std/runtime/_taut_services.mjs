@@ -940,8 +940,7 @@ export function withSuppressedTracing(ctx, fn) {
 }
 
 export function isTracingSuppressed(ctx) {
-  if (ctx && typeof ctx === "object" && ctx.tel && ctx.tel.suppressed === true) return true;
-  return _traceSuppressDepth > 0;
+  return Boolean(ctx && typeof ctx === "object" && ctx.tel && ctx.tel.suppressed === true);
 }
 
 export function createTelSpanContext(ctx, spanCtx) {
@@ -1505,11 +1504,6 @@ let _stagedSpanGuardId = 0;
 // Active span stack for automatic Log <-> Trace correlation (removed by exact guard ID on exit)
 const _activeTelSpanStack = [];
 
-// Suppression depth for `Trace.without_tracing`
-let _traceSuppressDepth = 0;
-let _nextSuppressToken = 1;
-const _activeSuppressTokens = new Set();
-
 // Staged span opts (`kind`, `links`) consumed synchronously in `trace_start_span_owned`
 let _activeSpanOpts = null;
 let _nextSpanOptsToken = 1;
@@ -1587,19 +1581,6 @@ export function trace_push_span_opts(kind, links) {
 export function trace_pop_span_opts(token) {
   if (token > 0 && _activeSpanOpts !== null && _activeSpanOpts.token === token) {
     _activeSpanOpts = null;
-  }
-}
-
-export function trace_push_suppressed() {
-  const token = _nextSuppressToken++;
-  _activeSuppressTokens.add(token);
-  _traceSuppressDepth = _activeSuppressTokens.size;
-  return token;
-}
-
-export function trace_pop_suppressed(token) {
-  if (_activeSuppressTokens.delete(token)) {
-    _traceSuppressDepth = _activeSuppressTokens.size;
   }
 }
 
@@ -1705,8 +1686,6 @@ export function resetLiveTracing(opts) {
   _legacyLivePendingHandle = null;
   _openSpansByKey.clear();
   _activeTelSpanStack.length = 0;
-  _activeSuppressTokens.clear();
-  _traceSuppressDepth = 0;
   _activeSpanOpts = null;
   _stagedExitCause = null;
   configureTracing(opts);
@@ -1800,8 +1779,6 @@ export function resetSimTraces(seed = 0, ctxOrEnv) {
     _stagedSpanGuardId = 0;
     _activeParentHint = null;
     _activeTelSpanStack.length = 0;
-    _activeSuppressTokens.clear();
-    _traceSuppressDepth = 0;
     _activeSpanOpts = null;
     _stagedExitCause = null;
   }
@@ -2078,8 +2055,7 @@ export function trace_begin_active_span_opts(handle, kind) {
   if (
     handle &&
     isValidLowerHexNonZero(handle.trace_id, 32) &&
-    isValidLowerHexNonZero(handle.span_id, 16) &&
-    _traceSuppressDepth === 0
+    isValidLowerHexNonZero(handle.span_id, 16)
   ) {
     const key = `${handle.trace_id}:${handle.span_id}`;
     const openSpan = _openSpansByKey.get(key);
