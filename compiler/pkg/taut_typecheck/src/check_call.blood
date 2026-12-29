@@ -271,6 +271,218 @@ fn is_async_cb_reason(reason: view str) -> bool {
     reason == "with_scope" || reason == "map_seq_async" || reason == "map_par_async"
 }
 
+/// Builds a callback hint `Fn` type with synthetic row variables (`_cb_e`, and optionally `_cb_x`)
+/// so inline lambdas infer their exact minimal used capabilities and failures while permitting
+/// all capabilities/failures currently in scope.
+fn mk_row_inferred_cb_hint(
+    mut ctx: CheckCtx,
+    params: [TypeId],
+    ret_hint: TypeId,
+    allow_fails: bool,
+) -> TypeId {
+    let row_u: [u32; 1] = [ctx.env.interner.intern(encode_uses_row_sym_str("_cb_e", false)).raw]
+    if allow_fails {
+        let row_f: [TypeId; 1] = [ctx.env.pool.mk_fails_row_var("_cb_x")]
+        ctx.env.pool.mk_fn(params, ret_hint, row_f, row_u, RegionSetId { raw: 0u32 })
+    } else {
+        let empty_f: [TypeId; 0] = []
+        ctx.env.pool.mk_fn(params, ret_hint, empty_f, row_u, RegionSetId { raw: 0u32 })
+    }
+}
+
+/// Returns true iff a `TypeKind.Fn` directly contains `"Async"` in its `uses` set.
+fn fn_ty_uses_async_cap(ctx: CheckCtx, fn_ty: TypeId) -> bool {
+    match ctx.env.pool.kind(fn_ty) {
+        TypeKind.Fn { uses, .. } => {
+            let ui: u32 = 0u32
+            while ui < uses.len {
+                let u_str: view str = ctx.env.interner.resolve(taut_base.Sym { raw: ctx.env.pool.u32_at(uses, ui) })
+                if u_str == "Async" {
+                    return true
+                }
+                ui = ui + 1u32
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+/// Validates a builtin callback `cb_ty` against the enclosing scope's allowed `uses`/`fails`
+/// (including any forwarded enclosing row variables when `cb_ty` carries a row var).
+fn check_builtin_cb_assign(
+    mut ctx: CheckCtx,
+    cb_ty: TypeId,
+    params: [TypeId],
+    ret_ty: TypeId,
+    allow_fails: bool,
+    allow_any_fails_in_try: bool,
+    sp: taut_syntax.NodeSpan,
+    reason: view str,
+) {
+    let r_uses: Vec<u32> = Vec.with_capacity(ctx.current_uses.len() + 1u64)
+    let ui: u64 = 0u64
+    while ui < ctx.current_uses.len() {
+        r_uses.push(ctx.env.interner.intern(ctx.current_uses[ui]).raw)
+        ui = ui + 1u64
+    }
+    let cb_has_u_row: bool = false
+    match ctx.env.pool.kind(cb_ty) {
+        TypeKind.Fn { uses: au, .. } => {
+            let aui: u32 = 0u32
+            while aui < au.len {
+                let u_str: view str = ctx.env.interner.resolve(taut_base.Sym { raw: ctx.env.pool.u32_at(au, aui) })
+                let (is_r, is_s, rnm) = parse_uses_row_sym_str(u_str)
+                if is_r {
+                    cb_has_u_row = true
+                    if ctx.current_uses_row != rnm || (!is_s && ctx.current_uses_row_sync) {
+                        ctx.diag("TypeMismatch", sp, "Callback forwards effect row '${rnm}' not permitted by enclosing 'uses'")
+                    }
+                }
+                aui = aui + 1u32
+            }
+            if cb_has_u_row {
+                let aui2: u32 = 0u32
+                while aui2 < au.len {
+                    let u_str2: view str = ctx.env.interner.resolve(taut_base.Sym { raw: ctx.env.pool.u32_at(au, aui2) })
+                    let (is_r2, _, _) = parse_uses_row_sym_str(u_str2)
+                    if !is_r2 && !ctx.has_capability_from(u_str2, ctx.mod_idx) {
+                        ctx.diag("TypeMismatch", sp, "Function uses capability '${u_str2}' not permitted by enclosing '${reason}' scope")
+                    }
+                    aui2 = aui2 + 1u32
+                }
+                if ctx.current_uses_row.len() > 0u64 {
+                    r_uses.push(ctx.env.interner.intern(encode_uses_row_sym_str(ctx.current_uses_row, ctx.current_uses_row_sync)).raw)
+                }
+            }
+        },
+        _ => {},
+    }
+    if !allow_fails {
+        let empty_f: [TypeId; 0] = []
+        let cb_chk: TypeId = ctx.env.pool.mk_fn(params, ret_ty, empty_f, r_uses.view_of(), RegionSetId { raw: 0u32 })
+        let _ = ctx.check_assign(cb_chk, cb_ty, sp, reason)
+        return
+    }
+    let r_fails: Vec<TypeId> = Vec.with_capacity(ctx.current_fails_defs.len() + 1u64)
+    if (allow_any_fails_in_try && ctx.in_try_catch) || (ctx.infer_lam_fails_row && ctx.lam_caller_in_try_catch) {
+        r_fails.push(ctx.env.pool.mk_fails_row_var("_cb_x"))
+    } else {
+        let fi: u64 = 0u64
+        while fi < ctx.current_fails_defs.len() {
+            r_fails.push(ctx.env.pool.mk_error(ctx.current_fails_defs[fi]))
+            fi = fi + 1u64
+        }
+        let cb_has_f_row: bool = false
+        match ctx.env.pool.kind(cb_ty) {
+            TypeKind.Fn { fails: af, .. } => {
+                let afi: u32 = 0u32
+                while afi < af.len {
+                    let ft: TypeId = ctx.env.pool.id_at(af, afi)
+                    let (is_fr, fnm) = is_fails_row_ty(ctx.env.pool, ft)
+                    if is_fr {
+                        cb_has_f_row = true
+                        if ctx.current_fails_row != fnm {
+                            ctx.diag("TypeMismatch", sp, "Callback forwards failure row '${fnm}' not permitted by enclosing 'fails'")
+                        }
+                    }
+                    afi = afi + 1u32
+                }
+                if cb_has_f_row {
+                    let afi2: u32 = 0u32
+                    while afi2 < af.len {
+                        let ft2: TypeId = ctx.env.pool.id_at(af, afi2)
+                        match ctx.env.pool.kind(ft2) {
+                            TypeKind.Error { def: ed } => {
+                                if !ctx.is_error_def_in_current_fails(ed) {
+                                    let enm: view str = ctx.env.pool.def_name(ed)
+                                    ctx.diag("TypeMismatch", sp, "Callback fails with undeclared error '${enm}'")
+                                }
+                            },
+                            _ => {},
+                        }
+                        afi2 = afi2 + 1u32
+                    }
+                    if ctx.current_fails_row.len() > 0u64 {
+                        r_fails.push(ctx.env.pool.mk_fails_row_var(ctx.current_fails_row))
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    let cb_chk: TypeId = ctx.env.pool.mk_fn(params, ret_ty, r_fails.view_of(), r_uses.view_of(), RegionSetId { raw: 0u32 })
+    let _ = ctx.check_assign(cb_chk, cb_ty, sp, reason)
+}
+
+/// Propagates every capability, failure, and forwarded row variable from a callback `TypeKind.Fn`
+/// into the enclosing lambda's row inference state (excluding any capabilities discharged by an
+/// enclosing `with_layer`).
+fn record_cb_fn_effects_into_enclosing(
+    mut ctx: CheckCtx,
+    cb_ty: TypeId,
+    exclude_qnames: [str],
+    record_fails: bool,
+) {
+    if ctx.in_contract {
+        return
+    }
+    match ctx.env.pool.kind(cb_ty) {
+        TypeKind.Fn { uses, fails, .. } => {
+            let ui: u32 = 0u32
+            while ui < uses.len {
+                let u_str: view str = ctx.env.interner.resolve(taut_base.Sym { raw: ctx.env.pool.u32_at(uses, ui) })
+                let (is_row_u, _, _) = parse_uses_row_sym_str(u_str)
+                if is_row_u {
+                    if ctx.infer_lam_uses_row {
+                        ctx.lam_inferred_fwd_uses_row = true
+                    }
+                } else {
+                    let u_q: str = ctx.resolve_cap_qname(u_str, ctx.mod_idx)
+                    let excluded: bool = false
+                    let ei: u64 = 0u64
+                    while ei < exclude_qnames.len() {
+                        if exclude_qnames[ei] == u_q || exclude_qnames[ei] == u_str {
+                            excluded = true
+                            break
+                        }
+                        ei = ei + 1u64
+                    }
+                    if !excluded {
+                        if u_str == "NonIdempotent" {
+                            ctx.retry_saw_non_idempotent = true
+                        }
+                        if u_str == "Async" {
+                            ctx.retry_saw_async = true
+                        }
+                        ctx.record_cap_region_use(u_str, ctx.mod_idx)
+                    }
+                }
+                ui = ui + 1u32
+            }
+            if record_fails {
+                let fi: u32 = 0u32
+                while fi < fails.len {
+                    let ft: TypeId = ctx.env.pool.id_at(fails, fi)
+                    let (is_row_f, _) = is_fails_row_ty(ctx.env.pool, ft)
+                    if is_row_f {
+                        if ctx.infer_lam_fails_row && !ctx.in_try_catch {
+                            ctx.lam_inferred_fwd_fails_row = true
+                        }
+                    } else {
+                        match ctx.env.pool.kind(ft) {
+                            TypeKind.Error { def: edef } => ctx.record_inferred_fail(edef),
+                            _ => {},
+                        }
+                    }
+                    fi = fi + 1u32
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
 fn check_callback_uses_and_fails(
     mut ctx: CheckCtx,
     fails: TyRange,
@@ -289,16 +501,48 @@ fn check_callback_uses_and_fails(
         let ui: u32 = 0u32
         while ui < uses.len {
             let req_cap: view str = ctx.env.interner.resolve(taut_base.Sym { raw: ctx.env.pool.u32_at(uses, ui) })
-            if req_cap == "NonIdempotent" {
-                ctx.retry_saw_non_idempotent = true
-            }
-            if req_cap == "Async" && !is_async_cb_reason(reason) {
-                ctx.diag("TypeMismatch", sp, "Synchronous '${reason}' callback cannot use 'Async' (use 'Array.map_seq_async' or 'Array.map_par_async')")
-            }
-            if !ctx.has_capability(req_cap) {
-                ctx.diag("MissingCapability", sp, "${reason} callback requires capability '${req_cap}' in 'uses'")
+            let (is_row_u, is_sync_u, row_nm_u) = parse_uses_row_sym_str(req_cap)
+            if is_row_u {
+                if !is_sync_u && !is_async_cb_reason(reason) {
+                    ctx.diag("TypeMismatch", sp, "Synchronous '${reason}' callback cannot use unrestricted effect row '${row_nm_u}'")
+                }
+                if ctx.current_uses_row != row_nm_u || (!is_sync_u && ctx.current_uses_row_sync) {
+                    ctx.diag("MissingCapability", sp, "${reason} callback requires effect row '${row_nm_u}' in 'uses'")
+                }
+                if ctx.infer_lam_uses_row {
+                    ctx.lam_inferred_fwd_uses_row = true
+                }
+            } else {
+                if req_cap == "NonIdempotent" {
+                    ctx.retry_saw_non_idempotent = true
+                }
+                if req_cap == "Async" && !is_async_cb_reason(reason) {
+                    ctx.diag("TypeMismatch", sp, "Synchronous '${reason}' callback cannot use 'Async' (use 'Array.map_seq_async' or 'Array.map_par_async')")
+                }
+                if !ctx.has_capability_from(req_cap, ctx.mod_idx) {
+                    ctx.diag("MissingCapability", sp, "${reason} callback requires capability '${req_cap}' in 'uses'")
+                }
+                ctx.record_cap_region_use(req_cap, ctx.mod_idx)
             }
             ui = ui + 1u32
+        }
+        if allow_fails && reason != "Outcome.attempt" {
+            let fi: u32 = 0u32
+            while fi < fails.len {
+                let ft: TypeId = ctx.env.pool.id_at(fails, fi)
+                let (is_row_f, _) = is_fails_row_ty(ctx.env.pool, ft)
+                if is_row_f {
+                    if ctx.infer_lam_fails_row && !ctx.in_try_catch {
+                        ctx.lam_inferred_fwd_fails_row = true
+                    }
+                } else {
+                    match ctx.env.pool.kind(ft) {
+                        TypeKind.Error { def: edef } => ctx.record_inferred_fail(edef),
+                        _ => {},
+                    }
+                }
+                fi = fi + 1u32
+            }
         }
     }
 }
@@ -1105,6 +1349,11 @@ fn check_try_map_err_defs(
             if !seen_u { uniq_errs.push(ed_u) }
             ui_e = ui_e + 1u64
         }
+        let fi_inf_tm: u64 = 0u64
+        while fi_inf_tm < uniq_errs.len() {
+            ctx.record_inferred_fail(uniq_errs[fi_inf_tm])
+            fi_inf_tm = fi_inf_tm + 1u64
+        }
         if !direct_try_map && !prev_tc {
             ctx.diag("UnhandledFailure", sp, "Array.try_map can fail; handle with '?' or 'try ... catch'")
         } else if direct_try_map && !prev_tc && !lam_had_diags {
@@ -1231,6 +1480,14 @@ fn check_try_map_fails(
         return
     }
     if fails.len > 0u32 && !ctx.in_contract {
+        let fi_inf_tf: u32 = 0u32
+        while fi_inf_tf < fails.len {
+            match ctx.env.pool.kind(ctx.env.pool.id_at(fails, fi_inf_tf)) {
+                TypeKind.Error { def: ed_tf } => ctx.record_inferred_fail(ed_tf),
+                _ => {},
+            }
+            fi_inf_tf = fi_inf_tf + 1u32
+        }
         if !direct_try_map && !prev_tc {
             ctx.diag("UnhandledFailure", sp, "Array.try_map can fail; handle with '?' or 'try ... catch'")
         } else if direct_try_map && !prev_tc {
@@ -1277,6 +1534,11 @@ fn check_try_map_fn_fails(
         return
     }
     if (finfo.fails_defs.len() > 0u64 || finfo.fails_names.len() > 0u64) && !ctx.in_contract {
+        let fi_inf_tff: u64 = 0u64
+        while fi_inf_tff < finfo.fails_defs.len() {
+            ctx.record_inferred_fail(finfo.fails_defs[fi_inf_tff])
+            fi_inf_tff = fi_inf_tff + 1u64
+        }
         if !direct_try_map && !prev_tc {
             ctx.diag("UnhandledFailure", sp, "Array.try_map can fail; handle with '?' or 'try ... catch'")
         } else if direct_try_map && !prev_tc {
@@ -1934,44 +2196,40 @@ fn check_builtin_call(
         let prev_ra: bool = ctx.retry_saw_async
         ctx.retry_saw_non_idempotent = false
         ctx.retry_saw_async = false
-        let r_uses: Vec<u32> = Vec.with_capacity(ctx.current_uses.len())
-        let rui: u64 = 0u64
-        while rui < ctx.current_uses.len() {
-            r_uses.push(ctx.env.interner.intern(ctx.current_uses[rui]).raw)
-            rui = rui + 1u64
-        }
-        let r_fails: Vec<TypeId> = Vec.with_capacity(ctx.current_fails_defs.len())
-        let rfi: u64 = 0u64
-        while rfi < ctx.current_fails_defs.len() {
-            r_fails.push(ctx.env.pool.mk_error(ctx.current_fails_defs[rfi]))
-            rfi = rfi + 1u64
-        }
         let empty_p: [TypeId; 0] = []
         let r_ret_hint: TypeId = if expected.raw != NO_TYPE { expected } else { ctx.env.pool.mk_type_var("_retry", true) }
-        let thunk_hint: TypeId = ctx.env.pool.mk_fn(empty_p, r_ret_hint, r_fails.view_of(), r_uses.view_of(), RegionSetId { raw: 0u32 })
+        let thunk_hint: TypeId = mk_row_inferred_cb_hint(mut ctx, empty_p, r_ret_hint, true)
         let t0: TypeId = check_expr(mut ctx, a0.value, thunk_hint)
         let saw_ni: bool = ctx.retry_saw_non_idempotent
-        let saw_async_rt: bool = ctx.retry_saw_async || (is_lam_rt && ctx.last_lam_saw_async)
+        let saw_async_rt: bool = ctx.retry_saw_async || (is_lam_rt && ctx.last_lam_saw_async) || fn_ty_uses_async_cap(ctx, t0)
         ctx.last_lam_saw_async = false
         ctx.retry_saw_non_idempotent = prev_ni || saw_ni
         ctx.retry_saw_async = prev_ra || saw_async_rt
+        let empty_excl_rt: [str; 0] = []
+        record_cb_fn_effects_into_enclosing(mut ctx, t0, empty_excl_rt, true)
         match ctx.env.pool.kind(t0) {
             TypeKind.Fn { params, ret, fails, uses, regions: _ } => {
                 if params.len != 0u32 {
                     ctx.diag("ArityMismatch", a0.span, "Schedule.retry expects a zero-argument function, got ${params.len} parameter(s)")
                 }
                 let cb_is_async: bool = lam_has_await || saw_async_rt
+                let ui_all: u32 = 0u32
+                while ui_all < uses.len {
+                    let req_cap_a: view str = ctx.env.interner.resolve(taut_base.Sym { raw: ctx.env.pool.u32_at(uses, ui_all) })
+                    if req_cap_a == "NonIdempotent" {
+                        saw_ni = true
+                    }
+                    if req_cap_a == "Async" {
+                        cb_is_async = true
+                    }
+                    ui_all = ui_all + 1u32
+                }
                 if !is_lam_rt {
                     let ui: u32 = 0u32
                     while ui < uses.len {
                         let req_cap: view str = ctx.env.interner.resolve(taut_base.Sym { raw: ctx.env.pool.u32_at(uses, ui) })
-                        if req_cap == "NonIdempotent" {
-                            saw_ni = true
-                        }
-                        if req_cap == "Async" {
-                            cb_is_async = true
-                        }
-                        if !ctx.in_contract && !ctx.has_capability(req_cap) {
+                        let (is_row_r, _, _) = parse_uses_row_sym_str(req_cap)
+                        if !is_row_r && !ctx.in_contract && !ctx.has_capability_from(req_cap, ctx.mod_idx) {
                             ctx.diag("MissingCapability", sp, "Schedule.retry callback requires capability '${req_cap}' in 'uses'")
                         }
                         ui = ui + 1u32
@@ -1984,7 +2242,7 @@ fn check_builtin_call(
                             while fi_r < fails.len {
                                 match ctx.env.pool.kind(ctx.env.pool.id_at(fails, fi_r)) {
                                     TypeKind.Error { def: edef } => {
-                                        if !ctx.is_error_def_in_current_fails(edef) {
+                                        if !ctx.is_error_def_in_current_fails(edef) && !(ctx.infer_lam_fails_row && ctx.lam_caller_in_try_catch) {
                                             let enm: view str = ctx.env.pool.def_name(edef)
                                             ctx.diag("UnhandledFailure", sp, "Schedule.retry callback fails with undeclared error '${enm}'")
                                         }
@@ -2001,6 +2259,10 @@ fn check_builtin_call(
                     ctx.diag("RetryNonIdempotent", sp, "Schedule.retry cannot retry a NonIdempotent operation (idempotent false)")
                 }
                 if cb_is_async {
+                    ctx.record_inferred_cap("Async", ctx.mod_idx)
+                    if ctx.in_sync_cb {
+                        ctx.diag("TypeMismatch", sp, "Cannot call async 'Schedule.retry' inside a synchronous callback (use 'Array.map_seq_async' or 'Array.map_par_async')")
+                    }
                     if !ctx.in_contract && !ctx.has_capability("Async") {
                         ctx.diag("MissingCapability", sp, "Calling async 'Schedule.retry' requires capability 'Async' in 'uses'")
                     }
@@ -3908,8 +4170,11 @@ fn check_callback_2(
                         if req_cap == "Async" && !is_async_cb_reason(reason) {
                             ctx.diag("TypeMismatch", sp, "Synchronous '${reason}' callback cannot use 'Async' (use 'Array.map_seq_async' or 'Array.map_par_async')")
                         }
-                        if !ctx.in_contract && !ctx.has_capability(req_cap) {
-                            ctx.diag("MissingCapability", sp, "Callback requires capability '${req_cap}'")
+                        if !ctx.in_contract {
+                            if !ctx.has_capability_from(req_cap, ctx.mod_idx) {
+                                ctx.diag("MissingCapability", sp, "Callback requires capability '${req_cap}'")
+                            }
+                            ctx.record_cap_region_use(req_cap, ctx.mod_idx)
                         }
                         ui = ui + 1u32
                     }
@@ -4290,9 +4555,10 @@ fn check_callback_1(
                                     if req_cap == "Async" && !is_async_cb_reason(reason) {
                                         ctx.diag("TypeMismatch", sp, "Synchronous '${reason}' callback cannot use 'Async' (use 'Array.map_seq_async' or 'Array.map_par_async')")
                                     }
-                                    if !ctx.has_capability(req_cap) {
+                                    if !ctx.has_capability_from(req_cap, finfo.mod_idx) {
                                         ctx.diag("MissingCapability", sp, "${reason} callback '${finfo.name}' requires capability '${req_cap}' in 'uses'")
                                     }
+                                    ctx.record_cap_region_use(req_cap, finfo.mod_idx)
                                     ui = ui + 1u64
                                 }
                             }
@@ -4480,9 +4746,10 @@ fn check_array_map(
                             if finfo.uses_names[ui] == "NonIdempotent" {
                                 ctx.retry_saw_non_idempotent = true
                             }
-                            if !ctx.has_capability(finfo.uses_names[ui]) {
+                            if !ctx.has_capability_from(finfo.uses_names[ui], finfo.mod_idx) {
                                 ctx.diag("MissingCapability", sp, "Array.map callback '${finfo.name}' requires capability '${finfo.uses_names[ui]}'")
                             }
+                            ctx.record_cap_region_use(finfo.uses_names[ui], finfo.mod_idx)
                             ui = ui + 1u64
                         }
                     }
@@ -4676,6 +4943,10 @@ fn check_with_scope(
     expected: TypeId,
     direct_await: bool,
 ) -> TypeId {
+    ctx.record_inferred_cap("Async", ctx.mod_idx)
+    if ctx.in_sync_cb {
+        ctx.diag("TypeMismatch", sp, "Cannot call 'with_scope' inside a synchronous callback (use 'Array.map_seq_async' or 'Array.map_par_async')")
+    }
     if !ctx.has_capability("Async") {
         if ctx.in_top_level_let {
             ctx.diag("MissingCapability", sp, "Top-level initializer cannot call 'with_scope' (requires 'Async')")
@@ -4719,6 +4990,10 @@ fn check_scope_spawn(
     sp: taut_syntax.NodeSpan,
     expected: TypeId,
 ) -> TypeId {
+    ctx.record_inferred_cap("Async", ctx.mod_idx)
+    if ctx.in_sync_cb {
+        ctx.diag("TypeMismatch", sp, "Cannot call 'Scope.spawn' inside a synchronous callback (use 'Array.map_seq_async' or 'Array.map_par_async')")
+    }
     if !ctx.has_capability("Async") {
         ctx.diag("MissingCapability", sp, "Calling 'Scope.spawn' requires capability 'Async' in 'uses'")
     }
@@ -4745,25 +5020,14 @@ fn check_scope_spawn(
     } else {
         ctx.env.pool.mk_type_var("_task_elem", true)
     }
-    let r_uses: Vec<u32> = Vec.with_capacity(ctx.current_uses.len())
-    let ui: u64 = 0u64
-    while ui < ctx.current_uses.len() {
-        r_uses.push(ctx.env.interner.intern(ctx.current_uses[ui]).raw)
-        ui = ui + 1u64
-    }
-    let r_fails: Vec<TypeId> = Vec.with_capacity(ctx.current_fails_defs.len())
-    let fi: u64 = 0u64
-    while fi < ctx.current_fails_defs.len() {
-        r_fails.push(ctx.env.pool.mk_error(ctx.current_fails_defs[fi]))
-        fi = fi + 1u64
-    }
     let empty_p: [TypeId; 0] = []
-    let cb_hint: TypeId = ctx.env.pool.mk_fn(empty_p, task_ret_hint, r_fails.view_of(), r_uses.view_of(), RegionSetId { raw: 0u32 })
+    let cb_hint: TypeId = mk_row_inferred_cb_hint(mut ctx, empty_p, task_ret_hint, true)
     let cb_ty: TypeId = check_expr(mut ctx, a1.value, cb_hint)
+    let empty_excl_sp: [str; 0] = []
+    record_cb_fn_effects_into_enclosing(mut ctx, cb_ty, empty_excl_sp, true)
     let elem_ty: TypeId = match ctx.env.pool.kind(cb_ty) {
         TypeKind.Fn { params: _, ret, fails: _, uses: _, regions } => {
-            let cb_chk: TypeId = ctx.env.pool.mk_fn(empty_p, ret, r_fails.view_of(), r_uses.view_of(), RegionSetId { raw: 0u32 })
-            let _ = ctx.check_assign(cb_chk, cb_ty, a1.span, "spawn")
+            check_builtin_cb_assign(mut ctx, cb_ty, empty_p, ret, true, false, a1.span, "spawn")
             let scope_rs: RegionSetId = region_set_from_single(mut ctx.env.pool, s_reg)
             let ret_rs: RegionSetId = ctx.env.pool.union_regions(collect_ty_regions(mut ctx.env.pool, ret), collect_nominal_captured_regions(mut ctx.env.pool, ret))
             let fn_cap_rs: RegionSetId = ctx.collect_fn_uses_cap_regions(cb_ty)
@@ -4809,19 +5073,17 @@ fn check_scope_finalizer(
             IMPLICIT_PARAM_REGION
         },
     }
-    let r_uses: Vec<u32> = Vec.with_capacity(ctx.current_uses.len())
-    let ui: u64 = 0u64
-    while ui < ctx.current_uses.len() {
-        r_uses.push(ctx.env.interner.intern(ctx.current_uses[ui]).raw)
-        ui = ui + 1u64
-    }
     let empty_p: [TypeId; 0] = []
-    let empty_f: [TypeId; 0] = []
-    let cb_hint: TypeId = ctx.env.pool.mk_fn(empty_p, TY_UNIT, empty_f, r_uses.view_of(), RegionSetId { raw: 0u32 })
+    let cb_hint: TypeId = mk_row_inferred_cb_hint(mut ctx, empty_p, TY_UNIT, false)
     let cb_ty: TypeId = check_expr(mut ctx, a1.value, cb_hint)
+    if ctx.in_sync_cb && fn_ty_uses_async_cap(ctx, cb_ty) {
+        ctx.diag("TypeMismatch", sp, "Cannot use 'Async' in 'Scope.${fn_name}' inside a synchronous callback (use 'Array.map_seq_async' or 'Array.map_par_async')")
+    }
+    let empty_excl_fin: [str; 0] = []
+    record_cb_fn_effects_into_enclosing(mut ctx, cb_ty, empty_excl_fin, false)
     match ctx.env.pool.kind(cb_ty) {
         TypeKind.Fn { params: _, ret: cb_ret, fails: _, uses: _, regions } => {
-            let _ = ctx.check_assign(cb_hint, cb_ty, a1.span, fn_name)
+            check_builtin_cb_assign(mut ctx, cb_ty, empty_p, TY_UNIT, false, false, a1.span, fn_name)
             let scope_rs: RegionSetId = region_set_from_single(mut ctx.env.pool, s_reg)
             let ret_rs: RegionSetId = ctx.env.pool.union_regions(
                 collect_ty_regions(mut ctx.env.pool, cb_ret),
@@ -4853,6 +5115,9 @@ fn check_scope_sleep(
     sp: taut_syntax.NodeSpan,
 ) -> TypeId {
     ctx.record_inferred_cap("Async", ctx.mod_idx)
+    if ctx.in_sync_cb {
+        ctx.diag("TypeMismatch", sp, "Cannot call 'Scope.sleep' inside a synchronous callback (use 'Array.map_seq_async' or 'Array.map_par_async')")
+    }
     if !ctx.has_capability("Async") {
         ctx.diag("MissingCapability", sp, "Calling 'Scope.sleep' requires capability 'Async' in 'uses'")
     }
@@ -4875,6 +5140,9 @@ fn check_scope_timeout(
     expected: TypeId,
 ) -> TypeId {
     ctx.record_inferred_cap("Async", ctx.mod_idx)
+    if ctx.in_sync_cb {
+        ctx.diag("TypeMismatch", sp, "Cannot call 'Scope.timeout' inside a synchronous callback (use 'Array.map_seq_async' or 'Array.map_par_async')")
+    }
     if !ctx.has_capability("Async") {
         ctx.diag("MissingCapability", sp, "Calling 'Scope.timeout' requires capability 'Async' in 'uses'")
     }
@@ -4887,27 +5155,16 @@ fn check_scope_timeout(
     let a1: view taut_syntax.CallArg = ctx.ast.call_args[(args_sr.start + 1u32).to_u64()]
     let mty: TypeId = check_expr(mut ctx, a0.value, TY_INT)
     let _ = ctx.check_assign(TY_INT, mty, a0.span, "timeout")
-    let r_uses: Vec<u32> = Vec.with_capacity(ctx.current_uses.len())
-    let ui: u64 = 0u64
-    while ui < ctx.current_uses.len() {
-        r_uses.push(ctx.env.interner.intern(ctx.current_uses[ui]).raw)
-        ui = ui + 1u64
-    }
-    let r_fails: Vec<TypeId> = Vec.with_capacity(ctx.current_fails_defs.len())
-    let fi: u64 = 0u64
-    while fi < ctx.current_fails_defs.len() {
-        r_fails.push(ctx.env.pool.mk_error(ctx.current_fails_defs[fi]))
-        fi = fi + 1u64
-    }
     let empty_p: [TypeId; 0] = []
     let ret_hint: TypeId = if expected.raw != NO_TYPE { expected } else { ctx.env.pool.mk_type_var("_timeout_ret", true) }
-    let cb_hint: TypeId = ctx.env.pool.mk_fn(empty_p, ret_hint, r_fails.view_of(), r_uses.view_of(), RegionSetId { raw: 0u32 })
+    let cb_hint: TypeId = mk_row_inferred_cb_hint(mut ctx, empty_p, ret_hint, true)
     let cb_ty: TypeId = check_expr(mut ctx, a1.value, cb_hint)
+    let empty_excl_to: [str; 0] = []
+    record_cb_fn_effects_into_enclosing(mut ctx, cb_ty, empty_excl_to, true)
     ctx.last_expr_async = true
     match ctx.env.pool.kind(cb_ty) {
         TypeKind.Fn { params: _, ret, fails: _, uses: _, regions: _ } => {
-            let cb_chk: TypeId = ctx.env.pool.mk_fn(empty_p, ret, r_fails.view_of(), r_uses.view_of(), RegionSetId { raw: 0u32 })
-            let _ = ctx.check_assign(cb_chk, cb_ty, a1.span, "timeout")
+            check_builtin_cb_assign(mut ctx, cb_ty, empty_p, ret, true, true, a1.span, "timeout")
             ret
         },
         _ => {
@@ -4926,6 +5183,9 @@ fn check_scope_step(
     expected: TypeId,
 ) -> TypeId {
     ctx.record_inferred_cap("Async", ctx.mod_idx)
+    if ctx.in_sync_cb {
+        ctx.diag("TypeMismatch", sp, "Cannot call 'Scope.${fn_name}' inside a synchronous callback (use 'Array.map_seq_async' or 'Array.map_par_async')")
+    }
     if !ctx.has_capability("Async") {
         ctx.diag("MissingCapability", sp, "Calling 'Scope.${fn_name}' requires capability 'Async' in 'uses'")
     }
@@ -4938,27 +5198,16 @@ fn check_scope_step(
     let a1: view taut_syntax.CallArg = ctx.ast.call_args[(args_sr.start + 1u32).to_u64()]
     let kty: TypeId = check_expr(mut ctx, a0.value, TY_TEXT)
     let _ = ctx.check_assign(TY_TEXT, kty, a0.span, fn_name)
-    let r_uses: Vec<u32> = Vec.with_capacity(ctx.current_uses.len())
-    let ui: u64 = 0u64
-    while ui < ctx.current_uses.len() {
-        r_uses.push(ctx.env.interner.intern(ctx.current_uses[ui]).raw)
-        ui = ui + 1u64
-    }
-    let r_fails: Vec<TypeId> = Vec.with_capacity(ctx.current_fails_defs.len())
-    let fi: u64 = 0u64
-    while fi < ctx.current_fails_defs.len() {
-        r_fails.push(ctx.env.pool.mk_error(ctx.current_fails_defs[fi]))
-        fi = fi + 1u64
-    }
     let empty_p: [TypeId; 0] = []
     let ret_hint: TypeId = if expected.raw != NO_TYPE { expected } else { ctx.env.pool.mk_type_var("_step_ret", true) }
-    let cb_hint: TypeId = ctx.env.pool.mk_fn(empty_p, ret_hint, r_fails.view_of(), r_uses.view_of(), RegionSetId { raw: 0u32 })
+    let cb_hint: TypeId = mk_row_inferred_cb_hint(mut ctx, empty_p, ret_hint, true)
     let cb_ty: TypeId = check_expr(mut ctx, a1.value, cb_hint)
+    let empty_excl_st: [str; 0] = []
+    record_cb_fn_effects_into_enclosing(mut ctx, cb_ty, empty_excl_st, true)
     ctx.last_expr_async = true
     match ctx.env.pool.kind(cb_ty) {
         TypeKind.Fn { params: _, ret, fails: _, uses: _, regions: _ } => {
-            let cb_chk: TypeId = ctx.env.pool.mk_fn(empty_p, ret, r_fails.view_of(), r_uses.view_of(), RegionSetId { raw: 0u32 })
-            let _ = ctx.check_assign(cb_chk, cb_ty, a1.span, fn_name)
+            check_builtin_cb_assign(mut ctx, cb_ty, empty_p, ret, true, true, a1.span, fn_name)
             ret
         },
         _ => {
@@ -4977,6 +5226,9 @@ fn check_task_join(
 ) -> TypeId {
     let _ = expected
     ctx.record_inferred_cap("Async", ctx.mod_idx)
+    if ctx.in_sync_cb {
+        ctx.diag("TypeMismatch", sp, "Cannot call 'Task.join' inside a synchronous callback (use 'Array.map_seq_async' or 'Array.map_par_async')")
+    }
     if !ctx.has_capability("Async") {
         ctx.diag("MissingCapability", sp, "Calling 'Task.join' requires capability 'Async' in 'uses'")
     }
@@ -4999,9 +5251,14 @@ fn check_task_join(
 }
 
 fn check_ref_allowed(mut ctx: CheckCtx, fn_name: view str, sp: taut_syntax.NodeSpan) -> bool {
+    // RFC-0002 R0-4: ban mutable module globals at ALL assurance levels (L0/L1/L2/L3).
+    if ctx.in_top_level_let {
+        ctx.diag("MissingCapability", sp, "'Ref.${fn_name}' is forbidden in module-level top-level initializers (mutable module globals are disallowed)")
+        return false
+    }
     let mlevel: taut_syntax.AssuranceLevel = ctx.env.modules[ctx.mod_idx.to_u64()].level
     if mlevel == taut_syntax.AssuranceLevel.L3 && ctx.fn_declared_uses.len() == 0u64 {
-        if ctx.in_top_level_let || ctx.current_fn_name.len() > 0u64 {
+        if ctx.current_fn_name.len() > 0u64 {
             ctx.diag("MissingCapability", sp, "'Ref.${fn_name}' is forbidden in pure L3 functions (uses {})")
             return false
         }
@@ -5440,9 +5697,8 @@ fn check_with_layer_impl(
             } else {
                 ctx.diag("MissingCapability", sp, "Layer requires capability '${req_u}' in caller 'uses'")
             }
-        } else {
-            ctx.record_cap_region_use(req_u, ctx.mod_idx)
         }
+        ctx.record_cap_region_use(req_u, ctx.mod_idx)
         rqi = rqi + 1u64
     }
 
@@ -5550,8 +5806,15 @@ fn check_with_layer_impl(
         // Inline zero-arg lambda body executes directly in the caller's dynamic scope
         // (matching `with_scope` via `check_callback_1`), preserving `in_try_catch`,
         // `collect_try_errors`, and `current_fails_defs` while scoping `in_try_prop`.
+        // Filter out capabilities discharged by `lmeta.provides_qnames` from enclosing
+        // lambda row inference while propagating all undischarged effects (`Async`, `Write`, etc.).
         let prev_tp_wl: bool = ctx.in_try_prop
         let prev_tll_wl: bool = ctx.in_top_level_let
+        let prev_inf_u_wl: Vec<str> = if ctx.infer_lam_uses_row {
+            std.mem.replace(mut ctx.lam_inferred_uses, Vec.new())
+        } else {
+            Vec.new()
+        }
         ctx.in_try_prop = false
         ctx.in_top_level_let = false
         let eff_ret_hint_wl: TypeId = if inline_lam_ret_id != taut_syntax.NO_ID {
@@ -5564,6 +5827,27 @@ fn check_with_layer_impl(
         let bty_wl: TypeId = check_expr(mut ctx, inline_lam_body_id, eff_ret_hint_wl)
         ctx.in_try_prop = prev_tp_wl
         ctx.in_top_level_let = prev_tll_wl
+        if ctx.infer_lam_uses_row {
+            let body_inf_u_wl: Vec<str> = std.mem.replace(mut ctx.lam_inferred_uses, prev_inf_u_wl)
+            let biu: u64 = 0u64
+            while biu < body_inf_u_wl.len() {
+                let bu: view str = body_inf_u_wl[biu]
+                let bu_q: str = ctx.resolve_cap_qname(bu, ctx.mod_idx)
+                let discharged: bool = false
+                let dpi: u64 = 0u64
+                while dpi < lmeta.provides_qnames.len() {
+                    if lmeta.provides_qnames[dpi] == bu_q || lmeta.provides_qnames[dpi] == bu {
+                        discharged = true
+                        break
+                    }
+                    dpi = dpi + 1u64
+                }
+                if !discharged {
+                    ctx.record_inferred_cap(bu, ctx.mod_idx)
+                }
+                biu = biu + 1u64
+            }
+        }
         inline_ret_ty = if inline_lam_ret_id != taut_syntax.NO_ID {
             if ctx.check_assign(eff_ret_hint_wl, bty_wl, ctx.ast.exprs[inline_lam_body_id.to_u64()].span, "return") {
                 merge_regions_into_expected(mut ctx.env.pool, eff_ret_hint_wl, bty_wl)
@@ -5657,6 +5941,7 @@ fn check_with_layer_impl(
         TypeKind.Fn { params: _, ret, fails: cb_fails, uses: cb_uses, regions: _ } => {
             let cb_chk: TypeId = ctx.env.pool.mk_fn(empty_p, ret, r_fails.view_of(), r_uses.view_of(), RegionSetId { raw: 0u32 })
             let _ = ctx.check_assign(cb_chk, cb_ty, cb_sp, "with_layer")
+            record_cb_fn_effects_into_enclosing(mut ctx, cb_ty, lmeta.provides_qnames.view_of(), true)
             let ret_tainted: TypeId = if cb_ret_fn_cap_rs.raw != 0u32 {
                 propagate_regions_into_ty_env(mut ctx.env.pool, ctx.env.payloads, ret, cb_ret_fn_cap_rs)
             } else {
@@ -5928,6 +6213,10 @@ fn check_array_map_async(
     expected: TypeId,
 ) -> TypeId {
     let label: view str = if is_par { "Array.map_par_async" } else { "Array.map_seq_async" }
+    ctx.record_inferred_cap("Async", ctx.mod_idx)
+    if ctx.in_sync_cb {
+        ctx.diag("TypeMismatch", sp, "Cannot call '${label}' inside a synchronous callback")
+    }
     if !ctx.has_capability("Async") {
         ctx.diag("MissingCapability", sp, "Calling '${label}' requires capability 'Async' in 'uses'")
     }
@@ -5959,26 +6248,15 @@ fn check_array_map_async(
     } else {
         ctx.env.pool.mk_type_var("_map_async_out", true)
     }
-    let r_uses: Vec<u32> = Vec.with_capacity(ctx.current_uses.len())
-    let ui: u64 = 0u64
-    while ui < ctx.current_uses.len() {
-        r_uses.push(ctx.env.interner.intern(ctx.current_uses[ui]).raw)
-        ui = ui + 1u64
-    }
-    let r_fails: Vec<TypeId> = Vec.with_capacity(ctx.current_fails_defs.len())
-    let fi: u64 = 0u64
-    while fi < ctx.current_fails_defs.len() {
-        r_fails.push(ctx.env.pool.mk_error(ctx.current_fails_defs[fi]))
-        fi = fi + 1u64
-    }
     let ps: [TypeId; 1] = [elem_ty]
-    let cb_hint: TypeId = ctx.env.pool.mk_fn(ps, out_hint, r_fails.view_of(), r_uses.view_of(), RegionSetId { raw: 0u32 })
+    let cb_hint: TypeId = mk_row_inferred_cb_hint(mut ctx, ps, out_hint, true)
     let cb_ty: TypeId = check_expr(mut ctx, a_cb.value, cb_hint)
+    let empty_excl_ma: [str; 0] = []
+    record_cb_fn_effects_into_enclosing(mut ctx, cb_ty, empty_excl_ma, true)
     ctx.last_expr_async = true
     match ctx.env.pool.kind(cb_ty) {
         TypeKind.Fn { params: _, ret, fails: _, uses: _, regions: _ } => {
-            let cb_chk: TypeId = ctx.env.pool.mk_fn(ps, ret, r_fails.view_of(), r_uses.view_of(), RegionSetId { raw: 0u32 })
-            let _ = ctx.check_assign(cb_chk, cb_ty, a_cb.span, label)
+            check_builtin_cb_assign(mut ctx, cb_ty, ps, ret, true, true, a_cb.span, label)
             let ms_rs: RegionSetId = ctx.env.pool.union_regions(
                 collect_ty_regions(mut ctx.env.pool, elem_ty),
                 collect_nominal_captured_regions(mut ctx.env.pool, elem_ty),
@@ -9421,6 +9699,32 @@ fn check_user_fn_call_pipe_ex(
                 ctx.lam_inferred_fwd_uses_row = true
             }
         }
+        // RFC-0002 R0-4: layer-discharge Host guard — a non-std layer body or cap op impl
+        // calling a non-std, non-@pure_foreign `foreign fn` MUST declare `Host` in layer `uses`
+        // so `with_layer` can never discharge live FFI to `uses {}`.
+        if (ctx.in_layer_body || ctx.in_cap_op_impl)
+            && !ctx.env.modules[ctx.mod_idx.to_u64()].is_std
+            && finfo.is_foreign
+            && !finfo.is_pure_foreign
+            && !ctx.env.modules[finfo.mod_idx.to_u64()].is_std
+        {
+            let layer_has_host: bool = false
+            let lhi: u64 = 0u64
+            while lhi < ctx.cur_layer_uses.len() {
+                if ctx.cur_layer_uses[lhi] == "Host" {
+                    layer_has_host = true
+                    break
+                }
+                lhi = lhi + 1u64
+            }
+            if !layer_has_host {
+                ctx.diag(
+                    "UnhandledEffect",
+                    sp,
+                    "Layer calling foreign fn '${finfo.name}' must declare non-dischargeable 'Host' in layer 'uses' (or mark the foreign fn '@pure_foreign')",
+                )
+            }
+        }
         let ui: u64 = 0u64
         while ui < eff_uses.len() {
             let req_cap: view str = eff_uses[ui]
@@ -10662,9 +10966,20 @@ fn check_pipe_fn_value_call(
                 let ui_l: u32 = 0u32
                 while ui_l < uses.len {
                     let req_cap_l: view str = ctx.env.interner.resolve(taut_base.Sym { raw: ctx.env.pool.u32_at(uses, ui_l) })
-                    if req_cap_l == "NonIdempotent" { ctx.retry_saw_non_idempotent = true }
-                    if !ctx.has_capability(req_cap_l) {
-                        ctx.diag("MissingCapability", sp, "Piped call requires capability '${req_cap_l}' in 'uses'")
+                    let (is_row_pl, is_sync_pl, rnm_pl) = parse_uses_row_sym_str(req_cap_l)
+                    if is_row_pl {
+                        if ctx.current_uses_row != rnm_pl || (!is_sync_pl && ctx.current_uses_row_sync) {
+                            ctx.diag("MissingCapability", sp, "Piped call requires effect row '${rnm_pl}' in 'uses'")
+                        }
+                        if ctx.infer_lam_uses_row {
+                            ctx.lam_inferred_fwd_uses_row = true
+                        }
+                    } else {
+                        if req_cap_l == "NonIdempotent" { ctx.retry_saw_non_idempotent = true }
+                        if !ctx.has_capability_from(req_cap_l, ctx.mod_idx) {
+                            ctx.diag("MissingCapability", sp, "Piped call requires capability '${req_cap_l}' in 'uses'")
+                        }
+                        ctx.record_cap_region_use(req_cap_l, ctx.mod_idx)
                     }
                     ui_l = ui_l + 1u32
                 }
@@ -10673,6 +10988,22 @@ fn check_pipe_fn_value_call(
                 ctx.diag("TypeMismatch", sp, "Postfix '?' applied to an infallible pipe target")
             }
             if fails.len > 0u32 && !ctx.in_contract {
+                let fi_inf_pl: u32 = 0u32
+                while fi_inf_pl < fails.len {
+                    let ft_pl: TypeId = ctx.env.pool.id_at(fails, fi_inf_pl)
+                    let (is_fr_pl, _) = is_fails_row_ty(ctx.env.pool, ft_pl)
+                    if is_fr_pl {
+                        if ctx.infer_lam_fails_row && !ctx.in_try_catch {
+                            ctx.lam_inferred_fwd_fails_row = true
+                        }
+                    } else {
+                        match ctx.env.pool.kind(ft_pl) {
+                            TypeKind.Error { def: ed_pl } => ctx.record_inferred_fail(ed_pl),
+                            _ => {},
+                        }
+                    }
+                    fi_inf_pl = fi_inf_pl + 1u32
+                }
                 if !direct_try_prop && !ctx.in_try_catch {
                     ctx.diag("UnhandledFailure", sp, "Piped call can fail; handle with '?' or 'try ... catch'")
                 } else if direct_try_prop && !ctx.in_try_catch {
@@ -11217,9 +11548,10 @@ pub fn check_pipe_call_rhs_ex(
                                                         if req_cap == "NonIdempotent" {
                                                             ctx.retry_saw_non_idempotent = true
                                                         }
-                                                        if !ctx.has_capability(req_cap) {
+                                                        if !ctx.has_capability_from(req_cap, finfo.mod_idx) {
                                                             ctx.diag("MissingCapability", sp, "Array.map callback '${finfo.name}' requires capability '${req_cap}'")
                                                         }
+                                                        ctx.record_cap_region_use(req_cap, finfo.mod_idx)
                                                         ui = ui + 1u64
                                                     }
                                                 }
@@ -11315,8 +11647,11 @@ pub fn check_pipe_call_rhs_ex(
                                                     if req_cap == "Async" {
                                                         ctx.diag("TypeMismatch", sp, "Synchronous 'Array.map' callback cannot use 'Async' (use 'Array.map_seq_async' or 'Array.map_par_async')")
                                                     }
-                                                    if !ctx.in_contract && !ctx.has_capability(req_cap) {
-                                                        ctx.diag("MissingCapability", sp, "Array.map callback requires capability '${req_cap}'")
+                                                    if !ctx.in_contract {
+                                                        if !ctx.has_capability_from(req_cap, ctx.mod_idx) {
+                                                            ctx.diag("MissingCapability", sp, "Array.map callback requires capability '${req_cap}'")
+                                                        }
+                                                        ctx.record_cap_region_use(req_cap, ctx.mod_idx)
                                                     }
                                                     ui = ui + 1u32
                                                 }
@@ -12063,8 +12398,10 @@ pub fn check_pipe_call_rhs_ex(
                                             if params.len != 0u32 {
                                                 ctx.diag("ArityMismatch", sp, "Schedule.retry expects a zero-argument function, got ${params.len} parameter(s)")
                                             }
-                                            let cb_is_async_p: bool = lam_has_aw_pr || (is_lam_pr && ctx.last_lam_saw_async)
+                                            let cb_is_async_p: bool = lam_has_aw_pr || (is_lam_pr && ctx.last_lam_saw_async) || fn_ty_uses_async_cap(ctx, lty)
                                             ctx.last_lam_saw_async = false
+                                            let empty_excl_pr: [str; 0] = []
+                                            record_cb_fn_effects_into_enclosing(mut ctx, lty, empty_excl_pr, true)
                                             if !is_lam_pr {
                                                 let ui: u32 = 0u32
                                                 while ui < uses.len {
@@ -12075,7 +12412,8 @@ pub fn check_pipe_call_rhs_ex(
                                                     if req_cap == "Async" {
                                                         cb_is_async_p = true
                                                     }
-                                                    if !ctx.in_contract && !ctx.has_capability(req_cap) {
+                                                    let (is_row_pr, _, _) = parse_uses_row_sym_str(req_cap)
+                                                    if !is_row_pr && !ctx.in_contract && !ctx.has_capability_from(req_cap, ctx.mod_idx) {
                                                         ctx.diag("MissingCapability", sp, "Schedule.retry callback requires capability '${req_cap}' in 'uses'")
                                                     }
                                                     ui = ui + 1u32
@@ -12088,7 +12426,7 @@ pub fn check_pipe_call_rhs_ex(
                                                         while fi_pr < fails.len {
                                                             match ctx.env.pool.kind(ctx.env.pool.id_at(fails, fi_pr)) {
                                                                 TypeKind.Error { def: edef } => {
-                                                                    if !ctx.is_error_def_in_current_fails(edef) {
+                                                                    if !ctx.is_error_def_in_current_fails(edef) && !(ctx.infer_lam_fails_row && ctx.lam_caller_in_try_catch) {
                                                                         let enm: view str = ctx.env.pool.def_name(edef)
                                                                         ctx.diag("UnhandledFailure", sp, "Schedule.retry callback fails with undeclared error '${enm}'")
                                                                     }
@@ -12105,6 +12443,10 @@ pub fn check_pipe_call_rhs_ex(
                                                 ctx.diag("RetryNonIdempotent", sp, "Schedule.retry cannot retry a NonIdempotent operation (idempotent false)")
                                             }
                                             if cb_is_async_p {
+                                                ctx.record_inferred_cap("Async", ctx.mod_idx)
+                                                if ctx.in_sync_cb {
+                                                    ctx.diag("TypeMismatch", sp, "Cannot call async 'Schedule.retry' inside a synchronous callback (use 'Array.map_seq_async' or 'Array.map_par_async')")
+                                                }
                                                 if !ctx.in_contract && !ctx.has_capability("Async") {
                                                     ctx.diag("MissingCapability", sp, "Calling async 'Schedule.retry' requires capability 'Async' in 'uses'")
                                                 }
@@ -12342,11 +12684,22 @@ pub fn check_pipe_call_rhs_ex(
                         let ui: u32 = 0u32
                         while ui < uses.len {
                             let req_cap: view str = ctx.env.interner.resolve(taut_base.Sym { raw: ctx.env.pool.u32_at(uses, ui) })
-                            if req_cap == "NonIdempotent" {
-                                ctx.retry_saw_non_idempotent = true
-                            }
-                            if !ctx.has_capability(req_cap) {
-                                ctx.diag("MissingCapability", sp, "Piped call requires capability '${req_cap}' in 'uses'")
+                            let (is_row_pe, is_sync_pe, rnm_pe) = parse_uses_row_sym_str(req_cap)
+                            if is_row_pe {
+                                if ctx.current_uses_row != rnm_pe || (!is_sync_pe && ctx.current_uses_row_sync) {
+                                    ctx.diag("MissingCapability", sp, "Piped call requires effect row '${rnm_pe}' in 'uses'")
+                                }
+                                if ctx.infer_lam_uses_row {
+                                    ctx.lam_inferred_fwd_uses_row = true
+                                }
+                            } else {
+                                if req_cap == "NonIdempotent" {
+                                    ctx.retry_saw_non_idempotent = true
+                                }
+                                if !ctx.has_capability_from(req_cap, ctx.mod_idx) {
+                                    ctx.diag("MissingCapability", sp, "Piped call requires capability '${req_cap}' in 'uses'")
+                                }
+                                ctx.record_cap_region_use(req_cap, ctx.mod_idx)
                             }
                             ui = ui + 1u32
                         }
@@ -12355,6 +12708,22 @@ pub fn check_pipe_call_rhs_ex(
                         ctx.diag("TypeMismatch", sp, "Postfix '?' applied to an infallible pipe target")
                     }
                     if fails.len > 0u32 && !ctx.in_contract {
+                        let fi_inf_pe: u32 = 0u32
+                        while fi_inf_pe < fails.len {
+                            let ft_pe: TypeId = ctx.env.pool.id_at(fails, fi_inf_pe)
+                            let (is_fr_pe, _) = is_fails_row_ty(ctx.env.pool, ft_pe)
+                            if is_fr_pe {
+                                if ctx.infer_lam_fails_row && !ctx.in_try_catch {
+                                    ctx.lam_inferred_fwd_fails_row = true
+                                }
+                            } else {
+                                match ctx.env.pool.kind(ft_pe) {
+                                    TypeKind.Error { def: ed_pe } => ctx.record_inferred_fail(ed_pe),
+                                    _ => {},
+                                }
+                            }
+                            fi_inf_pe = fi_inf_pe + 1u32
+                        }
                         if !direct_try_prop && !ctx.in_try_catch {
                             ctx.diag("UnhandledFailure", sp, "Piped call can fail; handle with '?' or 'try ... catch'")
                         } else if direct_try_prop && !ctx.in_try_catch {

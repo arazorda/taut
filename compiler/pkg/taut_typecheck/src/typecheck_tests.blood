@@ -1961,7 +1961,7 @@ test "phase 3A C121: domain dur bounds, piped retry/HOF, Ref payload regions, mu
     assert r_ref_int_ret.env.diagnostics.len() == 0u64
 
     // 4. Multi-param foreign encode <Type>.schema
-    let r_enc_ok = tc_check_one("module C121.EncOk\nlevel L1\nrealm server\npub struct Req {\n  id: Int,\n}\nforeign npm \"mock\" as Mock\nforeign fn Mock.two(a: Int, r: Req) -> Int idempotent true encode Req.schema\n")
+    let r_enc_ok = tc_check_one("module C121.EncOk\nlevel L1\nrealm server\npub struct Req {\n  id: Int,\n}\nforeign npm \"mock\" as Mock\n@pure_foreign\nforeign fn Mock.two(a: Int, r: Req) -> Int idempotent true encode Req.schema\n")
     assert r_enc_ok.env.diagnostics.len() == 0u64
 
     let r_enc_bad = tc_check_one("module C121.EncBad\nlevel L1\nrealm server\npub struct Req {\n  id: Int,\n}\nforeign npm \"mock\" as Mock\nforeign fn Mock.two(a: Int, b: Int) -> Int idempotent true encode Req.schema\n")
@@ -3070,4 +3070,109 @@ test "gate2 phase 6e: auth Policy, remote fn HTTP/SSE rules, route uniqueness, a
     let srv_m: str = "module G2.MvSrv\nlevel L1\nrealm server\nimport G2.MvApi\npub fn serve(routes: { me: fn(MvApi.UserPrincipal) -> Int fails MvApi.Unauth }, auth: {}) -> Int = 0\npub remote fn me(u: MvApi.UserPrincipal) -> Int fails MvApi.Unauth = 1\npub fn boot() -> Int = serve(routes: { me: me }, auth: {})\n"
     let n_mv = check_files(["src/G2/MvApi.tt", "src/G2/MvSrv.tt"], [api_m, srv_m])
     assert tc_has_diag(n_mv, "MissingAuthVerifier")
+}
+
+test "RFC-0002 Stage 0 R0-13: effect-row lambda inference records Scope.spawn and all builtins" {
+    // 1. Scope.spawn inside unrestricted row-poly HOF specializes to Async (unawaited fails, awaited succeeds)
+    let span_hdr: str = "module R013.Span\nlevel L1\nrealm server\npub cap Trace in realm server {\n  pub fn mark() -> Unit\n}\npub fn with_span(_ body: fn() -> a uses e fails x) -> a uses { Trace, ..e } fails x = {\n  Trace.mark()\n  body()?\n}\n"
+    let r_spawn_ok = tc_check_one("${span_hdr}pub fn ok() -> Int uses { Async, Trace } = with_scope(fn(outer) => {\n  with_span(fn() => {\n    let _ = Scope.spawn(outer, fn() => {\n      Scope.sleep(1).await\n      42\n    })\n    42\n  }).await\n}).await\n")
+    assert r_spawn_ok.env.diagnostics.len() == 0u64
+
+    let r_spawn_no_await = tc_check_one("${span_hdr}pub fn bad() -> Int uses { Async, Trace } = with_scope(fn(outer) => {\n  with_span(fn() => {\n    let _ = Scope.spawn(outer, fn() => {\n      Scope.sleep(1).await\n      42\n    })\n    42\n  })\n}).await\n")
+    assert tc_has_diag(r_spawn_no_await, "UnhandledAsync")
+
+    // 2. Scope.spawn inside `uses sync e` HOF is rejected with AsyncCallbackForbiddenInSyncRow
+    let sync_hdr: str = "module R013.Sync\nlevel L1\nrealm server\nimport Core.Array\npub fn run_sync(_ f: fn() -> a uses sync e fails x) -> a uses sync e fails x = f()?\n"
+    let r_sync_spawn = tc_check_one("${sync_hdr}pub fn bad() -> Int uses { Async } = with_scope(fn(outer) => {\n  let _ = run_sync(fn() => Scope.spawn(outer, fn() => Scope.sleep(1).await))\n  0\n}).await\n")
+    assert tc_has_diag(r_sync_spawn, "AsyncCallbackForbiddenInSyncRow")
+
+    // 3. Scope.spawn inside builtin Array.map is rejected
+    let r_arr_spawn = tc_check_one("module R013.ArrSpawn\nlevel L1\nrealm server\nimport Core.Array\npub fn bad(xs: Array(Int)) -> Array(Int) uses { Async } = with_scope(fn(outer) => {\n  Array.map(xs, fn(x) => {\n    let _ = Scope.spawn(outer, fn() => Scope.sleep(1).await)\n    x\n  })\n}).await\n")
+    assert tc_has_diag(r_arr_spawn, "TypeMismatch")
+
+    // 4. Scope.on_exit / Scope.on_abort propagate Async & Write into inferred lambda rows
+    let r_fin_async = tc_check_one("${sync_hdr}pub fn bad() -> Int uses { Async } = with_scope(fn(s) => {\n  run_sync(fn() => {\n    Scope.on_exit(s, fn() => Scope.sleep(1).await)\n    1\n  })\n}).await\n")
+    assert tc_has_diag(r_fin_async, "AsyncCallbackForbiddenInSyncRow")
+
+    let r_fin_write = tc_check_one("${sync_hdr}fn do_write() -> Unit uses { Write } = ()\npub fn bad() -> Int uses { Async } = with_scope(fn(s) => {\n  run_sync(fn() => {\n    Scope.on_exit(s, fn() => do_write())\n    1\n  })\n}).await\n")
+    assert tc_has_diag(r_fin_write, "MissingCapability")
+
+    // 5. with_scope / Array.map_seq_async / Array.map_par_async / async Schedule.retry rejected in `uses sync e`
+    let r_ws_sync = tc_check_one("${sync_hdr}pub fn bad() -> Int uses { Async } = run_sync(fn() => with_scope(fn(s) => 1).await)\n")
+    assert tc_has_diag(r_ws_sync, "AsyncCallbackForbiddenInSyncRow")
+
+    let r_ms_sync = tc_check_one("${sync_hdr}pub fn bad(xs: Array(Int)) -> Array(Int) uses { Async } = run_sync(fn() => Array.map_seq_async(xs, fn(x) => x).await)\n")
+    assert tc_has_diag(r_ms_sync, "AsyncCallbackForbiddenInSyncRow")
+
+    let r_mp_sync = tc_check_one("${sync_hdr}pub fn bad(xs: Array(Int)) -> Array(Int) uses { Async } = run_sync(fn() => Array.map_par_async(xs, 2, fn(x) => x).await)\n")
+    assert tc_has_diag(r_mp_sync, "AsyncCallbackForbiddenInSyncRow")
+
+    // 6. Capabilities used inside Scope.spawn body propagate (e.g., Write)
+    let r_sp_write = tc_check_one("${span_hdr}fn mutate() -> Int uses { Write } = 1\npub fn bad() -> Int uses { Async, Trace } = with_scope(fn(outer) => {\n  with_span(fn() => {\n    let _ = Scope.spawn(outer, fn() => mutate())\n    1\n  }).await\n}).await\n")
+    assert tc_has_diag(r_sp_write, "MissingCapability")
+
+    // 7. with_layer inside row-inferred lambda discharges its provided cap (no false leak)
+    let r_wl_disch = tc_check_one("${span_hdr}pub cap Clock in realm server {\n  pub fn now() -> Int\n}\npub layer FixedClock provides { Clock } = provide {\n  Clock: { now: fn() => 1 },\n}\npub fn ok() -> Int uses { Trace } = with_span(fn() => with_layer(FixedClock, fn() => Clock.now()))\n")
+    assert r_wl_disch.env.diagnostics.len() == 0u64
+}
+
+test "RFC-0002 Stage 0 R0-4: L1 purity closure (top-level Ref ban, foreign fn Host & @pure_foreign)" {
+    // 1. Module-level Ref.new / indirect Ref banned at L1 (and L0/L2/L3)
+    let r_tl_l1 = tc_check_one("module R04.TlRef1\nlevel L1\nrealm server\nlet g = Ref.new(0)\n")
+    assert tc_has_diag(r_tl_l1, "MissingCapability")
+
+    let r_tl_l0 = tc_check_one("module R04.TlRef0\nlevel L0\nrealm server\nlet g = Ref.new(0)\n")
+    assert tc_has_diag(r_tl_l0, "MissingCapability")
+
+    let r_tl_ind = tc_check_one("module R04.TlRefInd\nlevel L1\nrealm server\nfn mk() -> Ref(Int) = Ref.new(0)\nlet g = mk()\n")
+    assert tc_has_diag(r_tl_ind, "MissingCapability")
+
+    let r_tl_rec = tc_check_one("module R04.TlRefRec\nlevel L1\nrealm server\nfn mk() -> Ref(Int) = Ref.new(0)\nlet g = { cell: mk() }\n")
+    assert tc_has_diag(r_tl_rec, "MissingCapability")
+
+    // 2. Local Ref.new in L1 fn remains legal
+    let r_loc_ok = tc_check_one("module R04.LocRef\nlevel L1\nrealm server\npub fn ok() -> Int = {\n  let c = Ref.new(0)\n  Ref.set(c, 7)\n  Ref.get(c)\n}\n")
+    assert r_loc_ok.env.diagnostics.len() == 0u64
+
+    // 3. Unannotated non-std foreign fn with empty uses auto-injects Host
+    let r_ff_host_bad = tc_check_one("module R04.FfiHostBad\nlevel L1\nrealm server\nforeign npm \"ext\" as Ext\nforeign fn Ext.read(x: Int) -> Int\n  access read\n  idempotent true\npub fn pure_caller() -> Int = Ext.read(x: 1)\n")
+    assert tc_has_diag(r_ff_host_bad, "MissingCapability")
+
+    let r_ff_host_ok = tc_check_one("module R04.FfiHostOk\nlevel L1\nrealm server\nforeign npm \"ext\" as Ext\nforeign fn Ext.read(x: Int) -> Int\n  access read\n  idempotent true\npub fn host_caller() -> Int uses { Host } = Ext.read(x: 1)\n")
+    assert r_ff_host_ok.env.diagnostics.len() == 0u64
+
+    let r_ff_shared_bad = tc_check_one("module R04.FfiSharedBad\nlevel L1\nrealm shared\nforeign npm \"ext\" as Ext\nforeign fn Ext.read(x: Int) -> Int\n  access read\n  idempotent true\n")
+    assert tc_has_diag(r_ff_shared_bad, "CapabilityRealmViolation")
+
+    // 4. @pure_foreign allows pure callers & rejects impure clauses
+    let r_pf_ok = tc_check_one("module R04.PfOk\nlevel L1\nrealm shared\nforeign npm \"ext\" as Ext\n@pure_foreign\nforeign fn Ext.hash(s: Text) -> Text\n  access read\n  idempotent true\npub fn pure_caller(s: Text) -> Text = Ext.hash(s: s)\n")
+    assert r_pf_ok.env.diagnostics.len() == 0u64
+
+    let r_pf_write = tc_check_one("module R04.PfW\nlevel L1\nrealm server\nforeign npm \"ext\" as Ext\n@pure_foreign\nforeign fn Ext.w(x: Int) -> Int\n  access write\n")
+    assert tc_has_diag(r_pf_write, "InvalidForeignClause")
+
+    let r_pf_ni = tc_check_one("module R04.PfNI\nlevel L1\nrealm server\nforeign npm \"ext\" as Ext\n@pure_foreign\nforeign fn Ext.ni(x: Int) -> Int\n  idempotent false\n")
+    assert tc_has_diag(r_pf_ni, "InvalidForeignClause")
+
+    let r_pf_prom = tc_check_one("module R04.PfProm\nlevel L1\nrealm server\nforeign npm \"ext\" as Ext\n@pure_foreign\nforeign fn Ext.p(x: Int) -> Int\n  via Promise\n")
+    assert tc_has_diag(r_pf_prom, "InvalidForeignClause")
+
+    let r_pf_uses = tc_check_one("module R04.PfUses\nlevel L1\nrealm server\nforeign npm \"ext\" as Ext\n@pure_foreign\nforeign fn Ext.u(x: Int) -> Int\n  uses { Host }\n")
+    assert tc_has_diag(r_pf_uses, "InvalidForeignClause")
+
+    let r_pf_nonffi = tc_check_one("module R04.PfNonFfi\nlevel L1\nrealm server\n@pure_foreign\npub fn f() -> Int = 1\n")
+    assert tc_has_diag(r_pf_nonffi, "InvalidAttribute")
+
+    // 5. Layer-discharge Host guard: non-std layer calling/referencing impure foreign fn must declare Host
+    let r_lay_ffi_bad = tc_check_one("module R04.LayFfiBad\nlevel L1\nrealm server\npub cap C in realm server {\n  pub fn go() -> Int\n}\npub cap Raw in realm server\nforeign npm \"ext\" as Ext\nforeign fn Ext.go() -> Int\n  access read\n  idempotent true\n  uses { Raw }\npub layer Bad provides { C } uses { Raw } = provide {\n  C: { go: fn() => Ext.go() },\n}\n")
+    assert tc_has_diag(r_lay_ffi_bad, "UnhandledEffect")
+
+    let r_lay_ffi_ref_bad = tc_check_one("module R04.LayFfiRefBad\nlevel L1\nrealm server\npub cap C in realm server {\n  pub fn go() -> Int\n}\npub cap Raw in realm server\nforeign npm \"ext\" as Ext\nforeign fn Ext.go() -> Int\n  access read\n  idempotent true\n  uses { Raw }\npub layer Bad provides { C } uses { Raw } = provide {\n  C: { go: Ext.go },\n}\n")
+    assert tc_has_diag(r_lay_ffi_ref_bad, "UnhandledEffect")
+
+    let r_lay_ffi_ok = tc_check_one("module R04.LayFfiOk\nlevel L1\nrealm server\npub cap C in realm server {\n  pub fn go() -> Int\n}\npub cap Raw in realm server\nforeign npm \"ext\" as Ext\nforeign fn Ext.go() -> Int\n  access read\n  idempotent true\n  uses { Raw }\npub layer Good provides { C } uses { Raw, Host } = provide {\n  C: { go: fn() => Ext.go() },\n}\n")
+    assert r_lay_ffi_ok.env.diagnostics.len() == 0u64
+
+    let r_lay_pf_ok = tc_check_one("module R04.LayPfOk\nlevel L1\nrealm server\npub cap C in realm server {\n  pub fn go() -> Int\n}\nforeign npm \"ext\" as Ext\n@pure_foreign\nforeign fn Ext.go() -> Int\n  access read\n  idempotent true\npub layer PureL provides { C } = provide {\n  C: { go: fn() => Ext.go() },\n}\n")
+    assert r_lay_pf_ok.env.diagnostics.len() == 0u64
 }

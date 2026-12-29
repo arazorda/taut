@@ -297,6 +297,7 @@ foreign fn Mock.bad_decode() -> Req
   access read
   idempotent true
   decode Req.schema
+@pure_foreign
 foreign fn Mock.basename(p: Text) -> Text
   access read
   idempotent true

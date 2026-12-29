@@ -374,6 +374,7 @@ pub fn check_foreign_fn_clauses(
     file: view str,
     full_nm: view str,
     ff: taut_syntax.ForeignFnDecl,
+    is_pure_foreign: bool,
     mut uses: Vec<str>,
 ) -> FfiBindingInfo {
     let via_s: str = ""
@@ -405,11 +406,17 @@ pub fn check_foreign_fn_clauses(
             if cval != "Promise" && cval != "Sync" && cval != "Callback" && cval != "Value" {
                 env.push_diag("InvalidForeignClause", file, fc.span.line, fc.span.col, "Invalid 'via' clause '${cval}' (expected Promise, Sync, Callback, or Value)")
             }
+            if is_pure_foreign && cval == "Promise" {
+                env.push_diag("InvalidForeignClause", file, fc.span.line, fc.span.col, "'@pure_foreign' function '${full_nm}' cannot declare 'via Promise'")
+            }
             via_s = cval
         } else if cname == "access" {
             if cval != "read" && cval != "write" {
                 env.push_diag("InvalidForeignClause", file, fc.span.line, fc.span.col, "Invalid 'access' clause '${cval}' (expected 'read' or 'write')")
             } else if cval == "write" {
+                if is_pure_foreign {
+                    env.push_diag("InvalidForeignClause", file, fc.span.line, fc.span.col, "'@pure_foreign' function '${full_nm}' cannot declare 'access write'")
+                }
                 // RFC 9110: `access write` adds `Write` ONLY (never `NonIdempotent`!).
                 push_unique_cap(mut uses, "Write")
             }
@@ -421,6 +428,9 @@ pub fn check_foreign_fn_clauses(
             } else if cval == "false" {
                 has_idem = true
                 idem_val = false
+                if is_pure_foreign {
+                    env.push_diag("InvalidForeignClause", file, fc.span.line, fc.span.col, "'@pure_foreign' function '${full_nm}' cannot declare 'idempotent false'")
+                }
                 // RFC 9110: `idempotent false` adds `NonIdempotent` ONLY (never `Write`!).
                 push_unique_cap(mut uses, "NonIdempotent")
             } else {
@@ -466,9 +476,40 @@ pub fn check_foreign_fn_clauses(
         ci = ci + 1u32
     }
 
-    // Fail closed: omitted `idempotent` on `foreign fn` implies `NonIdempotent`.
-    if !has_idem {
-        push_unique_cap(mut uses, "NonIdempotent")
+    if is_pure_foreign {
+        if uses.len() > 0u64 {
+            env.push_diag(
+                "InvalidForeignClause",
+                file,
+                ff.span.line,
+                ff.span.col,
+                "'@pure_foreign' function '${full_nm}' must be pure (uses {}) and cannot declare capabilities",
+            )
+        }
+        if !has_idem {
+            has_idem = true
+            idem_val = true
+        }
+    } else {
+        // Fail closed: omitted `idempotent` on `foreign fn` implies `NonIdempotent`.
+        if !has_idem {
+            push_unique_cap(mut uses, "NonIdempotent")
+        }
+        // RFC-0002 R0-4: non-`std`, non-`@pure_foreign` `foreign fn` with empty `uses {}`
+        // auto-injects non-dischargeable `Host` so `uses {}` callers cannot bypass purity.
+        let is_std_mod: bool = env.modules[mod_idx.to_u64()].is_std
+        if !is_std_mod && uses.len() == 0u64 {
+            if !builtin_cap_allowed_in_realm("Host", env.modules[mod_idx.to_u64()].realm) {
+                env.push_diag(
+                    "CapabilityRealmViolation",
+                    file,
+                    ff.span.line,
+                    ff.span.col,
+                    "Impure foreign fn '${full_nm}' requires 'Host' (forbidden in 'realm shared'; add '@pure_foreign' if pure or move to client/server realm)",
+                )
+            }
+            push_unique_cap(mut uses, "Host")
+        }
     }
 
     let uses_copy: Vec<str> = Vec.with_capacity(uses.len())
@@ -491,6 +532,7 @@ pub fn check_foreign_fn_clauses(
         timeout: timeout_s,
         uses: uses_copy,
         has_status_clause: has_status,
+        is_pure_foreign,
     }
     info
 }

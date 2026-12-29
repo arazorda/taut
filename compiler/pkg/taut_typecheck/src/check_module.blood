@@ -2374,6 +2374,7 @@ pub fn check_files_reuse_asts(
                     timeout: fb.timeout.clone(),
                     uses: fbu,
                     has_status_clause: fb.has_status_clause,
+                    is_pure_foreign: fb.is_pure_foreign,
                 })
             }
             fbi = fbi + 1u64
@@ -2527,12 +2528,20 @@ fn check_module_bodies(mut ctx: CheckCtx) {
                     Option.None => {},
                 }
                 let prev_tll: bool = ctx.in_top_level_let
+                let diags_before_let: u64 = ctx.env.diagnostics.len()
                 ctx.in_top_level_let = true
                 ctx.current_uses = Vec.new()
                 ctx.current_fails = Vec.new()
                 ctx.current_fails_defs = Vec.new()
                 let vty: TypeId = check_expr(mut ctx, l.value, hint)
                 ctx.in_top_level_let = prev_tll
+                if ctx.env.diagnostics.len() == diags_before_let {
+                    if ty_contains_ref(ctx.env.pool, ctx.env.payloads, vty)
+                        || (hint.raw != NO_TYPE && ty_contains_ref(ctx.env.pool, ctx.env.payloads, hint))
+                    {
+                        ctx.diag("MissingCapability", l.span, "Module-level top-level 'let ${lname}' cannot store a mutable 'Ref' value (mutable module globals are disallowed)")
+                    }
+                }
                 if hint.raw != NO_TYPE {
                     let _ = ctx.check_assign(hint, vty, ctx.ast.exprs[l.value.to_u64()].span, "let")
                     match ctx.env.modules[ctx.mod_idx.to_u64()].name_to_idx.get_view(lname) {
@@ -5513,5 +5522,111 @@ pub fn check_all_remote_contracts_v34(
             }
         }
         mi_v = mi_v + 1u64
+    }
+}
+
+/// Returns true iff `ty` is or structurally contains a mutable `Ref(T)` value
+/// (used by RFC-0002 R0-4 to ban module-level mutable globals in top-level `let`s).
+pub fn ty_contains_ref(
+    pool: TypePool,
+    payloads: NominalPayloadTable,
+    ty: TypeId,
+) -> bool {
+    if ty.raw == NO_TYPE {
+        return false
+    }
+    let seen_defs: std.Set<u64> = std.Set.new()
+    let seen_tys: std.Set<u32> = std.Set.new()
+    ty_contains_ref_rec(pool, payloads, ty, mut seen_defs, mut seen_tys)
+}
+
+fn ty_contains_ref_rec(
+    pool: TypePool,
+    payloads: NominalPayloadTable,
+    ty: TypeId,
+    mut seen_defs: std.Set<u64>,
+    mut seen_tys: std.Set<u32>,
+) -> bool {
+    if ty.raw == NO_TYPE || seen_tys.contains(ty.raw) {
+        return false
+    }
+    let _ = seen_tys.insert(ty.raw)
+    match pool.kind(ty) {
+        TypeKind.Ref { .. } => true,
+        TypeKind.Array { elem } => ty_contains_ref_rec(pool, payloads, elem, mut seen_defs, mut seen_tys),
+        TypeKind.Secret { inner } => ty_contains_ref_rec(pool, payloads, inner, mut seen_defs, mut seen_tys),
+        TypeKind.Tuple { elems } => {
+            let i: u32 = 0u32
+            while i < elems.len {
+                if ty_contains_ref_rec(pool, payloads, pool.id_at(elems, i), mut seen_defs, mut seen_tys) { return true }
+                i = i + 1u32
+            }
+            false
+        },
+        TypeKind.Record { fields } => {
+            let i: u32 = 0u32
+            while i < fields.len {
+                if ty_contains_ref_rec(pool, payloads, pool.field_at(fields, i).ty, mut seen_defs, mut seen_tys) { return true }
+                i = i + 1u32
+            }
+            false
+        },
+        TypeKind.Struct { def, args } => {
+            let i: u32 = 0u32
+            while i < args.len {
+                if ty_contains_ref_rec(pool, payloads, pool.id_at(args, i), mut seen_defs, mut seen_tys) { return true }
+                i = i + 1u32
+            }
+            let dk: u64 = (1u64 << 32u64) | def.raw.to_u64()
+            if seen_defs.contains(dk) { return false }
+            let _ = seen_defs.insert(dk)
+            match payloads.struct_fields.get_view(def.raw) {
+                .Some(fs) => {
+                    let j: u64 = 0u64
+                    while j < fs.len() {
+                        if ty_contains_ref_rec(pool, payloads, fs[j], mut seen_defs, mut seen_tys) { return true }
+                        j = j + 1u64
+                    }
+                },
+                .None => {},
+            }
+            false
+        },
+        TypeKind.Adt { def, args, .. } => {
+            let i: u32 = 0u32
+            while i < args.len {
+                if ty_contains_ref_rec(pool, payloads, pool.id_at(args, i), mut seen_defs, mut seen_tys) { return true }
+                i = i + 1u32
+            }
+            let dk: u64 = (2u64 << 32u64) | def.raw.to_u64()
+            if seen_defs.contains(dk) { return false }
+            let _ = seen_defs.insert(dk)
+            match payloads.adt_payloads.get_view(def.raw) {
+                .Some(ps) => {
+                    let j: u64 = 0u64
+                    while j < ps.len() {
+                        if ty_contains_ref_rec(pool, payloads, ps[j], mut seen_defs, mut seen_tys) { return true }
+                        j = j + 1u64
+                    }
+                },
+                .None => {},
+            }
+            false
+        },
+        TypeKind.Opaque { def, args } => {
+            let i: u32 = 0u32
+            while i < args.len {
+                if ty_contains_ref_rec(pool, payloads, pool.id_at(args, i), mut seen_defs, mut seen_tys) { return true }
+                i = i + 1u32
+            }
+            let dk: u64 = (4u64 << 32u64) | def.raw.to_u64()
+            if seen_defs.contains(dk) { return false }
+            let _ = seen_defs.insert(dk)
+            match payloads.opaque_bases.get_view(def.raw) {
+                .Some(base) => ty_contains_ref_rec(pool, payloads, base.to_owned(), mut seen_defs, mut seen_tys),
+                .None => false,
+            }
+        },
+        _ => false,
     }
 }

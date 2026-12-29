@@ -657,6 +657,7 @@ pub export fn add1(x: Int) -> Int
 level L1
 realm server
 foreign npm "../_taut_sql.mjs" as SqlRt
+@pure_foreign
 foreign fn SqlRt.sha256Hex(s: Text) -> Text
   access read
   idempotent true
