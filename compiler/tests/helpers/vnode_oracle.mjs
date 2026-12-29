@@ -38,7 +38,7 @@ export function createDomFromVNode(vnode, dispatch, inSvg = false) {
       }
       const k = normAttr(rawKey);
       if (k === "styleVars" && typeof val === "object") {
-        for (const [sk, sv] of Object.entries(val)) if (sv != null) el.style.setProperty(sk, String(sv));
+        for (const [sk, sv] of Object.entries(val)) if (sv != null) el.style.setProperty(/^--/.test(sk) ? sk : "--" + sk.replace(/_/g, "-"), String(sv));
       } else if (k === "class") {
         const cls = (val._c ? val.value : Array.isArray(val) ? val.filter(Boolean).join(" ") : String(val)).trim().replace(/\s+/g, " ");
         if (cls) el.setAttribute("class", cls);
