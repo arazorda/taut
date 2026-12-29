@@ -611,7 +611,7 @@ async function main(): Promise<void> {
       collectorEndpoint: collector.url,
       allowedOrigins: [ALLOWED_ORIGIN],
       collectorAuthHeader: SERVER_AUTH,
-      relayBurst: 4,
+      relayBurst: 6,
       relayRps: 0.001,
       relayDailyByteBudget: 2400,
     });
