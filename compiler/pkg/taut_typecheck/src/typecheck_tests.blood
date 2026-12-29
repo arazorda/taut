@@ -4185,3 +4185,148 @@ pub fn bad(x: WrapInt32) -> WrapInt32 = WrapInt32.from_int(x)
     )
     assert tc_has_diag(r_bad_from, "TypeMismatch")
 }
+
+test "gap017: server remote fn may use Host without leaking Host to shared stub while preserving Write/GET checks" {
+    // 1. Positive: `realm server` `pub remote fn` with `uses { Host, Async }` (and `uses { Host }`)
+    //    against `realm shared` stubs (`uses { Async }`, `uses {}`, and `uses { Async, Write }`).
+    let r_ok = check_files(
+        ["src/App/Api.tt", "src/App/Server.tt"],
+        [
+            r#"module App.Api
+level L1
+realm shared
+
+pub remote fn get_now() -> Int
+  uses { Async }
+  http GET "/api/now"
+  auth public
+
+pub remote fn ping() -> Int
+  http GET "/api/ping"
+  auth public
+
+pub remote fn create_item(label: Text) -> Int
+  uses { Async, Write }
+  http POST "/api/items"
+  auth public
+"#,
+            r#"module App.Server
+level L1
+realm server
+
+import App.Api
+
+pub cap ServerClock in realm server {
+  pub fn now_ms() -> Int
+}
+
+foreign npm "./host_clock.mjs" as HostClock
+
+foreign fn HostClock.now_ms() -> Int
+  uses { Host }
+  access read
+  idempotent true
+
+pub layer LiveServerClock provides { ServerClock } uses { Host } =
+  provide { ServerClock: { now_ms: fn() => HostClock.now_ms() } }
+
+pub remote fn get_now() -> Int
+  uses { Host, Async }
+= with_layer(LiveServerClock, fn() => ServerClock.now_ms())
+
+pub remote fn ping() -> Int
+  uses { Host }
+= with_layer(LiveServerClock, fn() => ServerClock.now_ms())
+
+pub remote fn create_item(label: Text) -> Int
+  uses { Host, Async, Write }
+= with_layer(LiveServerClock, fn() => ServerClock.now_ms())
+"#,
+        ],
+    )
+    assert r_ok.env.diagnostics.len() == 0u64
+
+    // 2. Negative: `GET` with `uses { Host, Async, Write }` MUST STILL fail with `HttpReadMethodEffectForbidden`!
+    let r_get_write = check_files(
+        ["src/App/Api.tt", "src/App/Server.tt"],
+        [
+            r#"module App.Api
+level L1
+realm shared
+
+pub remote fn bad_get() -> Int
+  uses { Async, Write }
+  http GET "/api/bad-get"
+  auth public
+"#,
+            r#"module App.Server
+level L1
+realm server
+
+import App.Api
+
+pub remote fn bad_get() -> Int
+  uses { Host, Async, Write }
+= 1
+"#,
+        ],
+    )
+    assert tc_has_diag(r_get_write, "HttpReadMethodEffectForbidden")
+
+    // 3. Negative: `realm server` `uses { Host, Async, Write }` against `realm shared` stub missing `Write`
+    //    MUST STILL fail with `RemoteContractMismatch`!
+    let r_missing_write = check_files(
+        ["src/App/Api.tt", "src/App/Server.tt"],
+        [
+            r#"module App.Api
+level L1
+realm shared
+
+pub remote fn create_item(label: Text) -> Int
+  uses { Async }
+  http POST "/api/items"
+  auth public
+"#,
+            r#"module App.Server
+level L1
+realm server
+
+import App.Api
+
+pub remote fn create_item(label: Text) -> Int
+  uses { Host, Async, Write }
+= 1
+"#,
+        ],
+    )
+    assert tc_has_diag(r_missing_write, "RemoteContractMismatch")
+
+    // 4. Negative: `realm server` `uses { Host, Async, Write }` on `GET` when shared stub only has `uses { Async }`
+    //    MUST fail with BOTH `RemoteContractMismatch` and `HttpReadMethodEffectForbidden`!
+    let r_get_sneaky_write = check_files(
+        ["src/App/Api.tt", "src/App/Server.tt"],
+        [
+            r#"module App.Api
+level L1
+realm shared
+
+pub remote fn sneaky_get() -> Int
+  uses { Async }
+  http GET "/api/sneaky"
+  auth public
+"#,
+            r#"module App.Server
+level L1
+realm server
+
+import App.Api
+
+pub remote fn sneaky_get() -> Int
+  uses { Host, Async, Write }
+= 1
+"#,
+        ],
+    )
+    assert tc_has_diag(r_get_sneaky_write, "RemoteContractMismatch")
+    assert tc_has_diag(r_get_sneaky_write, "HttpReadMethodEffectForbidden")
+}

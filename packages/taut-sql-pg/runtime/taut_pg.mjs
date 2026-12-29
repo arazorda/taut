@@ -1123,6 +1123,204 @@ export function unregisterPgAdapter(name) {
   _liveAdapters.delete(String(name));
 }
 
+function unwrapSecretText(v) {
+  if (v !== null && typeof v === "object") {
+    if (Object.hasOwn(v, "_secret")) return String(v._secret ?? "");
+    if (Object.hasOwn(v, "_v")) return String(v._v ?? "");
+    if (Object.hasOwn(v, "_tautSecret") && Object.hasOwn(v, "value")) return String(v.value ?? "");
+  }
+  return typeof v === "string" ? v : "";
+}
+
+/**
+ * Redacts credentials (`://user:pass@` -> `://***@`) and raw/decoded password
+ * substrings from any error or URL string so PostgreSQL secrets never leak.
+ */
+export function redactPgUrl(input, rawUrl = "") {
+  let out = String(input ?? "");
+  if (rawUrl && typeof rawUrl === "string") {
+    const redactedFull = rawUrl.replace(/([a-zA-Z][a-zA-Z0-9+.-]*):\/\/[^@\s/?#]+@/g, "$1://***@");
+    if (out.includes(rawUrl)) {
+      out = out.split(rawUrl).join(redactedFull);
+    }
+    try {
+      const parsed = new URL(rawUrl);
+      const rawPass = parsed.password || "";
+      let decPass = "";
+      if (rawPass) {
+        try {
+          decPass = decodeURIComponent(rawPass);
+        } catch {
+          decPass = rawPass;
+        }
+      }
+      for (const secretPart of [rawPass, decPass]) {
+        if (secretPart && secretPart.length >= 3 && out.includes(secretPart)) {
+          out = out.split(secretPart).join("***");
+        }
+      }
+    } catch {
+      // Malformed URL — regex redaction below still scrubs any `://userinfo@`
+    }
+  }
+  out = out.replace(/:\/\/[^@\s/?#]+@/g, "://***@");
+  return out;
+}
+
+const _managedPools = new Map();
+
+/**
+ * Pure-`.tt` FFI entrypoint backing `TautPg.Driver.register_pool_from_url`.
+ * Unwraps `Secret(Text)` safely, auto-detects `Bun.SQL` on Bun or dynamically
+ * imports `pg` (`Pool`) on Node, validates connectivity, registers via
+ * `registerPgAdapter(key, adapter)`, and redacts credentials in all errors.
+ *
+ * Returns `{ err_code, message }`:
+ *   0 = Ok
+ *   1 = InvalidConfig
+ *   2 = DriverUnavailable
+ *   3 = ConnectionFailed
+ */
+export async function pg_register_pool_from_url(key, urlSecret, maxConns) {
+  const poolKey = typeof key === "string" ? key.trim() : "";
+  if (!poolKey) {
+    return { err_code: 1, message: "PostgreSQL pool key must be non-empty" };
+  }
+  const nConns = Number(maxConns);
+  if (!Number.isSafeInteger(nConns) || nConns < 1 || nConns > 10000) {
+    return { err_code: 1, message: "PostgreSQL pool max_conns must be an integer between 1 and 10000" };
+  }
+  const rawUrl = unwrapSecretText(urlSecret).trim();
+  if (!rawUrl) {
+    return { err_code: 1, message: "PostgreSQL connection URL must be non-empty" };
+  }
+  const lowerUrl = rawUrl.toLowerCase();
+  if (!lowerUrl.startsWith("postgres://") && !lowerUrl.startsWith("postgresql://")) {
+    return {
+      err_code: 1,
+      message: `Invalid PostgreSQL URL scheme (expected postgres:// or postgresql://): ${redactPgUrl(rawUrl, rawUrl)}`,
+    };
+  }
+  try {
+    const parsed = new URL(rawUrl);
+    if (!parsed.hostname) {
+      return {
+        err_code: 1,
+        message: `Invalid PostgreSQL URL (missing host): ${redactPgUrl(rawUrl, rawUrl)}`,
+      };
+    }
+  } catch (e) {
+    return {
+      err_code: 1,
+      message: `Invalid PostgreSQL URL: ${redactPgUrl(e?.message ?? rawUrl, rawUrl)}`,
+    };
+  }
+
+  let adapter = null;
+  if (typeof globalThis.Bun?.SQL === "function") {
+    try {
+      const bunSql = new globalThis.Bun.SQL({
+        url: rawUrl,
+        max: nConns,
+        connectionTimeout: 3,
+      });
+      adapter = wrapBunSql(bunSql);
+    } catch (e) {
+      return {
+        err_code: 3,
+        message: `Failed to initialize Bun.SQL pool for ${redactPgUrl(rawUrl, rawUrl)}: ${redactPgUrl(e?.message ?? e, rawUrl)}`,
+      };
+    }
+  } else {
+    let pgMod = null;
+    try {
+      pgMod = await import("pg");
+    } catch {
+      return {
+        err_code: 2,
+        message: `Node PostgreSQL driver 'pg' is not installed (cannot open pool '${poolKey}' for ${redactPgUrl(rawUrl, rawUrl)})`,
+      };
+    }
+    const PoolCtor = pgMod?.Pool ?? pgMod?.default?.Pool;
+    if (typeof PoolCtor !== "function") {
+      return {
+        err_code: 2,
+        message: `Loaded 'pg' module does not export Pool constructor (pool '${poolKey}')`,
+      };
+    }
+    try {
+      const pgPool = new PoolCtor({
+        connectionString: rawUrl,
+        max: nConns,
+        connectionTimeoutMillis: 3000,
+      });
+      if (typeof pgPool.on === "function") {
+        pgPool.on("error", () => {
+          // Prevent unhandled pool error events from crashing the process
+        });
+      }
+      adapter = wrapNodePgPool(pgPool);
+    } catch (e) {
+      return {
+        err_code: 3,
+        message: `Failed to create pg.Pool for ${redactPgUrl(rawUrl, rawUrl)}: ${redactPgUrl(e?.message ?? e, rawUrl)}`,
+      };
+    }
+  }
+
+  // Probe connectivity fail-closed before registering under `poolKey`.
+  let probeClient = null;
+  try {
+    probeClient = await adapter.connect();
+    await probeClient.query("SELECT 1", []);
+  } catch (e) {
+    try {
+      if (probeClient) await probeClient.release(true);
+    } catch {}
+    try {
+      await adapter.end?.();
+    } catch {}
+    return {
+      err_code: 3,
+      message: `PostgreSQL connection failed for ${redactPgUrl(rawUrl, rawUrl)}: ${redactPgUrl(e?.message ?? e, rawUrl)}`,
+    };
+  }
+  try {
+    if (probeClient) await probeClient.release(false);
+  } catch {}
+
+  const prev = _managedPools.get(poolKey);
+  if (prev && prev !== adapter) {
+    try {
+      await prev.end?.();
+    } catch {}
+  }
+  _managedPools.set(poolKey, adapter);
+  registerPgAdapter(poolKey, adapter);
+  return { err_code: 0, message: "" };
+}
+
+/**
+ * Pure-`.tt` FFI entrypoint backing `TautPg.Driver.close_registered_pool`.
+ * Unregisters `key` and cleanly closes the underlying pool/adapter if present.
+ */
+export async function pg_close_registered_pool(key) {
+  const poolKey = typeof key === "string" ? key.trim() : "";
+  if (!poolKey) return;
+  const managed = _managedPools.get(poolKey);
+  _managedPools.delete(poolKey);
+  const existing = _liveAdapters.get(poolKey);
+  unregisterPgAdapter(poolKey);
+  const target = managed ?? existing;
+  if (target && typeof target.end === "function") {
+    try {
+      await target.end();
+    } catch {
+      // ignore teardown errors
+    }
+  }
+}
+
 /** Zero-dep wrapper for `node-postgres` (`pg.Pool`). */
 export function wrapNodePgPool(pgPool) {
   return {

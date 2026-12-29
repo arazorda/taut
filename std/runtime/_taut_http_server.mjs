@@ -23,6 +23,7 @@ const DEFAULT_KEEP_ALIVE_MS = 25000;
 const TE = new TextEncoder();
 const TD = new TextDecoder("utf-8", { fatal: false });
 const TD_FATAL = new TextDecoder("utf-8", { fatal: true });
+const _RAW_REQ_TARGET = new WeakMap();
 
 function genUuid() {
   if (typeof globalThis.crypto?.randomUUID === "function") {
@@ -1415,13 +1416,15 @@ export async function serveHttp(handler, {
   port = 0,
   hostname = "127.0.0.1",
   signal = null,
+  preferNodeHttp = false,
 } = {}) {
   if (typeof handler !== "function") {
     throw new TypeError("serveHttp expects a Fetch handler function");
   }
 
-  // Bun native path
-  if (typeof globalThis.Bun?.serve === "function") {
+  // Bun native path (skipped when `preferNodeHttp` is requested to preserve raw
+  // unnormalized request targets for static path-traversal containment)
+  if (!preferNodeHttp && typeof globalThis.Bun?.serve === "function") {
     const server = globalThis.Bun.serve({
       port,
       hostname,
@@ -1531,6 +1534,9 @@ export async function serveHttp(handler, {
       let webRes;
       try {
         const webReq = new Request(fullUrl, init);
+        if (typeof nodeReq.url === "string") {
+          _RAW_REQ_TARGET.set(webReq, nodeReq.url);
+        }
         webRes = await handler(webReq);
       } catch {
         if (!nodeRes.headersSent) {
@@ -1657,4 +1663,880 @@ export async function serveHttp(handler, {
     url: `http://${hostname}:${actualPort}`,
     close,
   };
+}
+
+// ---------------------------------------------------------------------------
+// Pure-`.tt` Full-Stack Server Entrypoint (`createTautHttpServer` / `serveModules`)
+// Zero top-level `node:*` imports (Cloudflare Workers compatible).
+// ---------------------------------------------------------------------------
+
+const STATIC_MIME_TYPES = Object.freeze({
+  ".html": "text/html; charset=utf-8",
+  ".htm": "text/html; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".mjs": "application/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".ico": "image/x-icon",
+  ".wasm": "application/wasm",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".woff2": "font/woff2",
+  ".txt": "text/plain; charset=utf-8",
+});
+
+function mimeTypeForPath(filePath) {
+  const dot = filePath.lastIndexOf(".");
+  if (dot < 0) return "application/octet-stream";
+  const ext = filePath.slice(dot).toLowerCase();
+  return STATIC_MIME_TYPES[ext] || "application/octet-stream";
+}
+
+function unwrapTautOption(v) {
+  if (v === null || v === undefined) return null;
+  if (typeof v === "object") {
+    if (v._tag === 0 || v.tag === "None") return null;
+    if (v._tag === 1 || v.tag === "Some") return v._0 ?? null;
+  }
+  return v;
+}
+
+function unwrapSecretText(v) {
+  if (v === null || v === undefined) return "";
+  if (typeof v === "object") {
+    if (Object.hasOwn(v, "_secret")) return String(v._secret ?? "");
+    if (Object.hasOwn(v, "_v")) return String(v._v ?? "");
+    if (Object.hasOwn(v, "_tautSecret") && Object.hasOwn(v, "value")) return String(v.value ?? "");
+  }
+  return typeof v === "string" ? v : "";
+}
+
+function timingSafeEqualStr(a, b) {
+  if (typeof a !== "string" || typeof b !== "string") return false;
+  const ab = TE.encode(a);
+  const bb = TE.encode(b);
+  const maxLen = Math.max(ab.length, bb.length);
+  let diff = ab.length ^ bb.length;
+  for (let i = 0; i < maxLen; i++) {
+    diff |= (i < ab.length ? ab[i] : 0) ^ (i < bb.length ? bb[i] : 0);
+  }
+  return diff === 0;
+}
+
+function hasRawPathTraversal(rawTarget) {
+  if (typeof rawTarget !== "string" || !rawTarget) return false;
+  const qIdx = rawTarget.indexOf("?");
+  let pathPart = qIdx >= 0 ? rawTarget.slice(0, qIdx) : rawTarget;
+  const hIdx = pathPart.indexOf("#");
+  if (hIdx >= 0) pathPart = pathPart.slice(0, hIdx);
+  // Strip origin if `req.url` is an absolute URL
+  const schemeIdx = pathPart.indexOf("://");
+  if (schemeIdx >= 0) {
+    const slashIdx = pathPart.indexOf("/", schemeIdx + 3);
+    pathPart = slashIdx >= 0 ? pathPart.slice(slashIdx) : "/";
+  }
+  const low = pathPart.toLowerCase();
+  if (
+    pathPart.includes("\0") ||
+    pathPart.includes("\\") ||
+    low.includes("%00") ||
+    low.includes("%5c") ||
+    low.includes("%2e%2e") ||
+    low.includes(".%2e") ||
+    low.includes("%2e.") ||
+    /(?:^|\/)\.\.(?:\/|$)/.test(pathPart)
+  ) {
+    return true;
+  }
+  try {
+    const decoded = decodeURIComponent(pathPart);
+    if (
+      decoded.includes("\0") ||
+      decoded.includes("\\") ||
+      /(?:^|\/)\.\.(?:\/|$)/.test(decoded)
+    ) {
+      return true;
+    }
+  } catch {
+    return true;
+  }
+  return false;
+}
+
+let _cachedAsyncMod = undefined;
+async function loadOptionalAsyncMod() {
+  if (_cachedAsyncMod !== undefined) return _cachedAsyncMod;
+  try {
+    _cachedAsyncMod = await import("./_taut_async.mjs");
+  } catch {
+    _cachedAsyncMod = null;
+  }
+  return _cachedAsyncMod;
+}
+
+let _cachedServicesMod = undefined;
+async function loadOptionalServicesMod() {
+  if (_cachedServicesMod !== undefined) return _cachedServicesMod;
+  try {
+    _cachedServicesMod = await import("./_taut_services.mjs");
+  } catch {
+    _cachedServicesMod = null;
+  }
+  return _cachedServicesMod;
+}
+
+function sanitizePromName(raw, suffix = "") {
+  const s = String(raw ?? "").trim();
+  if (!s) return suffix ? `taut_unnamed${suffix}` : "taut_unnamed";
+  let out = s.replace(/[^a-zA-Z0-9_:]/g, "_");
+  if (!/^[a-zA-Z_:]/.test(out)) out = "_" + out;
+  if (suffix && !out.endsWith(suffix)) out += suffix;
+  return out;
+}
+
+function sanitizePromLabelKey(raw) {
+  const s = String(raw ?? "").trim();
+  if (!s) return "label";
+  if (s === "__overflow") return "taut_cardinality_overflow";
+  let out = s.replace(/[^a-zA-Z0-9_]/g, "_");
+  if (!/^[a-zA-Z_]/.test(out)) out = "_" + out;
+  while (out.startsWith("__")) out = "taut_" + out.slice(2);
+  return out || "label";
+}
+
+function escapePromLabelVal(raw) {
+  return String(raw ?? "")
+    .replace(/\\/g, "\\\\")
+    .replace(/"/g, "\\\"")
+    .replace(/\n/g, "\\n")
+    .replace(/\r/g, "");
+}
+
+function decodeMetricsLabelStr(encoded) {
+  if (!encoded || typeof encoded !== "string") return [];
+  const pairs = [];
+  for (const part of encoded.split(",")) {
+    if (!part) continue;
+    const eq = part.indexOf("=");
+    if (eq <= 0) continue;
+    const unesc = (x) =>
+      x
+        .replace(/%5F/gi, "_")
+        .replace(/%7C/gi, "|")
+        .replace(/%3D/gi, "=")
+        .replace(/%2C/gi, ",")
+        .replace(/%25/g, "%");
+    pairs.push([sanitizePromLabelKey(unesc(part.slice(0, eq))), escapePromLabelVal(unesc(part.slice(eq + 1)))]);
+  }
+  return pairs;
+}
+
+function formatPromLabels(pairs, extra = null) {
+  const list = extra ? [...pairs.filter(([k]) => k !== extra[0]), extra] : pairs;
+  if (list.length === 0) return "";
+  return "{" + list.map(([k, v]) => `${k}="${v}"`).join(",") + "}";
+}
+
+function formatPromNum(v) {
+  const n = Number(v);
+  if (Number.isNaN(n)) return "NaN";
+  if (n === Infinity) return "+Inf";
+  if (n === -Infinity) return "-Inf";
+  if (Object.is(n, -0) || n === 0) return "0";
+  return String(n);
+}
+
+function renderOpenMetricsSnapshot(snap, format = "openmetrics") {
+  const isOm = format !== "prometheus";
+  const lines = [];
+  const emittedTypes = new Set();
+
+  const counters = Array.isArray(snap?.counters) ? snap.counters : [];
+  for (const c of counters) {
+    const base = sanitizePromName(c.name);
+    const series = isOm && !base.endsWith("_total") ? `${base}_total` : base;
+    const typeKey = isOm ? base.replace(/_total$/, "") : series;
+    if (!emittedTypes.has(`c:${typeKey}`)) {
+      emittedTypes.add(`c:${typeKey}`);
+      lines.push(`# TYPE ${typeKey} counter`);
+    }
+    const lbls = formatPromLabels(decodeMetricsLabelStr(c.labels));
+    lines.push(`${series}${lbls} ${formatPromNum(c.value)}`);
+  }
+
+  const gauges = Array.isArray(snap?.gauges) ? snap.gauges : [];
+  for (const g of gauges) {
+    const name = sanitizePromName(g.name);
+    if (!emittedTypes.has(`g:${name}`)) {
+      emittedTypes.add(`g:${name}`);
+      lines.push(`# TYPE ${name} gauge`);
+    }
+    const lbls = formatPromLabels(decodeMetricsLabelStr(g.labels));
+    lines.push(`${name}${lbls} ${formatPromNum(g.value)}`);
+  }
+
+  const histograms = Array.isArray(snap?.histograms) ? snap.histograms : [];
+  for (const h of histograms) {
+    const name = sanitizePromName(h.name);
+    if (!emittedTypes.has(`h:${name}`)) {
+      emittedTypes.add(`h:${name}`);
+      lines.push(`# TYPE ${name} histogram`);
+    }
+    const basePairs = decodeMetricsLabelStr(h.labels);
+    const bounds = Array.isArray(h.bounds) ? h.bounds : [];
+    const counts = Array.isArray(h.counts) ? h.counts : [];
+    let running = 0;
+    for (let i = 0; i < bounds.length; i++) {
+      const cnt = Number(counts[i] ?? 0);
+      const val = h.cumulative ? cnt : (running += cnt);
+      lines.push(`${name}_bucket${formatPromLabels(basePairs, ["le", formatPromNum(bounds[i])])} ${formatPromNum(val)}`);
+    }
+    const totalCount = Number(h.count ?? (h.cumulative ? (counts[counts.length - 1] ?? 0) : running));
+    lines.push(`${name}_bucket${formatPromLabels(basePairs, ["le", "+Inf"])} ${formatPromNum(totalCount)}`);
+    lines.push(`${name}_sum${formatPromLabels(basePairs)} ${formatPromNum(h.sum ?? 0)}`);
+    lines.push(`${name}_count${formatPromLabels(basePairs)} ${formatPromNum(totalCount)}`);
+  }
+
+  const st = snap?.stats ?? { exported_count: 0, dropped_count: 0, cardinality_overflow_count: 0 };
+  lines.push("# TYPE taut_metrics_exported counter");
+  lines.push(`taut_metrics_exported_total ${formatPromNum(st.exported_count ?? 0)}`);
+  lines.push("# TYPE taut_metrics_dropped counter");
+  lines.push(`taut_metrics_dropped_total ${formatPromNum(st.dropped_count ?? 0)}`);
+  lines.push("# TYPE taut_metrics_cardinality_overflow counter");
+  lines.push(`taut_metrics_cardinality_overflow_total ${formatPromNum(st.cardinality_overflow_count ?? 0)}`);
+
+  if (isOm) lines.push("# EOF");
+  return lines.join("\n") + "\n";
+}
+
+function isCompilerRouteDescriptor(route) {
+  return (
+    route !== null &&
+    typeof route === "object" &&
+    typeof route.bodyMode === "string" &&
+    typeof route.okStatus === "number" &&
+    typeof route.handler === "function"
+  );
+}
+
+function adaptCompilerRouteDescriptor(route, keepAliveMs) {
+  const needsBody = route.bodyMode !== "none";
+  const adapted = {
+    method: route.method,
+    path: route.path,
+    auth: route.auth ?? undefined,
+    authPolicy: route.authPolicy ?? "public",
+    cookieAuth: route.cookieAuth,
+    idempotent: route.idempotent,
+    statusMap: { ok: route.okStatus, ...(route.statusMap || {}) },
+    sse: Boolean(route.isStream || route.sse),
+    isStream: Boolean(route.isStream || route.sse),
+    maxBodyBytes: route.maxBodyBytes,
+    keepAliveMs: route.keepAliveMs ?? keepAliveMs,
+    // Keep body parsing enabled for routes expecting JSON payloads without
+    // double-running `route.decodeBody` (which `route.handler` executes).
+    decodeBody: needsBody ? (raw) => ({ ok: true, value: raw }) : undefined,
+    async handler(ctx) {
+      const asyncMod = await loadOptionalAsyncMod();
+      const invoke = (fiberCtx) =>
+        route.handler({
+          params: ctx.params,
+          query: ctx.query,
+          body: ctx.body,
+          principal: ctx.principal,
+          ctx: fiberCtx,
+          scope: ctx.scope,
+          signal: ctx.signal,
+        });
+      const res =
+        asyncMod && typeof asyncMod.runAsync === "function"
+          ? await asyncMod.runAsync(invoke, { signal: ctx.signal })
+          : await invoke(null);
+
+      if (res instanceof Response) return res;
+      if (res && typeof res === "object" && "ok" in res) {
+        if (res.ok === false) {
+          const st = Number(res.status ?? 400);
+          if (st === 422) {
+            const errObj = res.error ?? { kind: "DecodeError", message: "Validation failed", path: [] };
+            const issues = Array.isArray(errObj) ? errObj : [errObj];
+            return jsonResponse(422, { error: "DecodeError", issues, errors: issues });
+          }
+          return jsonResponse(st, { error: res.error });
+        }
+        if (res.isStream) {
+          return createSseResponse(res.stream, {
+            scope: ctx.scope,
+            keepAliveMs: route.keepAliveMs ?? keepAliveMs,
+            encodeEvent: res.encodeEvent ?? route.encodeResponse ?? null,
+            encodeError: route.encodeError ?? null,
+            req: ctx.req,
+            route,
+          });
+        }
+        const okSt = Number(res.status ?? route.okStatus ?? 200);
+        if (okSt === 204) return new Response(null, { status: 204 });
+        return jsonResponse(okSt, res.value);
+      }
+      return res;
+    },
+  };
+  return adapted;
+}
+
+function wrapCompilerAuthVerifier(fn) {
+  if (typeof fn !== "function") return fn;
+  // Already wrapped Fetch verifier (2 params `(req, scope)` or marked)
+  if (fn._tautFetchVerifier) return fn;
+  const isAsync = fn.constructor && fn.constructor.name === "AsyncFunction";
+  const wrapped = async (req, scope) => {
+    const authHdr = req.headers.get("authorization") || "";
+    let token = "";
+    if (/^bearer\s+/i.test(authHdr)) {
+      token = authHdr.replace(/^bearer\s+/i, "").trim();
+    } else if (authHdr) {
+      token = authHdr.trim();
+    }
+    if (isAsync) {
+      const asyncMod = await loadOptionalAsyncMod();
+      if (asyncMod && typeof asyncMod.runAsync === "function") {
+        return await asyncMod.runAsync((fiberCtx) => fn(fiberCtx, token), { signal: scope?.signal });
+      }
+      return await fn(null, token);
+    }
+    return fn(token);
+  };
+  wrapped._tautFetchVerifier = true;
+  return wrapped;
+}
+
+/**
+ * Creates a full-stack Taut Fetch HTTP/SSE handler mounting compiled
+ * `__tautHttpRoutes` / `__tautSseRoutes` alongside path-contained static file
+ * serving, SPA fallback, `/healthz`, fail-closed bearer-authenticated `/metrics`,
+ * in-flight tracking for graceful drain, and optional non-blocking OTLP flush.
+ */
+export function createTautHttpServer({
+  routes = [],
+  authVerifiers = {},
+  allowedOrigin = null,
+  maxBodyBytes = DEFAULT_MAX_BODY_BYTES,
+  keepAliveMs = DEFAULT_KEEP_ALIVE_MS,
+  onDefect = null,
+  staticDir = null,
+  baseDir = null,
+  spaFallback = null,
+  healthPath = "/healthz",
+  metricsPath = null,
+  metricsBearerToken = null,
+  otlpEndpoint = null,
+  otlpServiceName = null,
+  gracefulShutdownMs = 5000,
+} = {}) {
+  const adaptedRoutes = routes.map((r) =>
+    isCompilerRouteDescriptor(r) ? adaptCompilerRouteDescriptor(r, keepAliveMs) : r,
+  );
+  const apiHandler = createHttpHandler({
+    routes: adaptedRoutes,
+    authVerifiers,
+    allowedOrigin,
+    maxBodyBytes,
+    keepAliveMs,
+    onDefect,
+  });
+
+  const normHealthPath = typeof healthPath === "string" && healthPath.trim() ? healthPath.trim() : null;
+  const normMetricsPath = typeof metricsPath === "string" && metricsPath.trim() ? metricsPath.trim() : null;
+  const expectedMetricsToken = unwrapSecretText(metricsBearerToken).trim();
+  const normStaticDir = typeof staticDir === "string" && staticDir.trim() ? staticDir.trim() : null;
+  const normSpaFallback = typeof spaFallback === "string" && spaFallback.trim() ? spaFallback.trim() : null;
+  const normOtlpEndpoint = typeof otlpEndpoint === "string" && otlpEndpoint.trim() ? otlpEndpoint.trim() : null;
+  const normOtlpService =
+    typeof otlpServiceName === "string" && otlpServiceName.trim() ? otlpServiceName.trim() : "taut-server";
+
+  let staticRootPromise = null;
+  let fsModsPromise = null;
+
+  function loadFsMods() {
+    if (!fsModsPromise) {
+      fsModsPromise = Promise.all([import("node:fs/promises"), import("node:path")]).then(
+        ([fsMod, pathMod]) => ({ fs: fsMod, path: pathMod }),
+      );
+    }
+    return fsModsPromise;
+  }
+
+  function resolveStaticRoot() {
+    if (!normStaticDir) return Promise.resolve(null);
+    if (!staticRootPromise) {
+      staticRootPromise = loadFsMods().then(async ({ fs, path }) => {
+        const target = baseDir && !path.isAbsolute(normStaticDir)
+          ? path.resolve(baseDir, normStaticDir)
+          : path.resolve(normStaticDir);
+        return await fs.realpath(target);
+      });
+    }
+    return staticRootPromise;
+  }
+
+  async function tryServeContainedFile(staticRoot, relPath, headOnly) {
+    const { fs, path } = await loadFsMods();
+    const cleaned = String(relPath || "").replace(/^\/+/, "");
+    const cand = path.resolve(staticRoot, cleaned || "index.html");
+    if (cand !== staticRoot && !cand.startsWith(staticRoot + path.sep)) {
+      return { status: "forbidden" };
+    }
+    let realPath;
+    try {
+      realPath = await fs.realpath(cand);
+    } catch {
+      return { status: "not_found" };
+    }
+    if (realPath !== staticRoot && !realPath.startsWith(staticRoot + path.sep)) {
+      return { status: "forbidden" };
+    }
+    let st;
+    try {
+      st = await fs.stat(realPath);
+    } catch {
+      return { status: "not_found" };
+    }
+    if (st.isDirectory()) {
+      const idxPath = path.join(realPath, "index.html");
+      let realIdx;
+      try {
+        realIdx = await fs.realpath(idxPath);
+      } catch {
+        return { status: "not_found" };
+      }
+      if (realIdx !== staticRoot && !realIdx.startsWith(staticRoot + path.sep)) {
+        return { status: "forbidden" };
+      }
+      try {
+        st = await fs.stat(realIdx);
+      } catch {
+        return { status: "not_found" };
+      }
+      if (!st.isFile()) return { status: "not_found" };
+      realPath = realIdx;
+    } else if (!st.isFile()) {
+      return { status: "not_found" };
+    }
+    const bytes = await fs.readFile(realPath);
+    const headers = new Headers({
+      "content-type": mimeTypeForPath(realPath),
+      "content-length": String(bytes.byteLength),
+      "x-content-type-options": "nosniff",
+    });
+    return {
+      status: "ok",
+      response: new Response(headOnly ? null : bytes, { status: 200, headers }),
+    };
+  }
+
+  let draining = false;
+  let inFlight = 0;
+  const drainWaiters = [];
+
+  function notifyDrained() {
+    if (inFlight === 0) {
+      while (drainWaiters.length > 0) {
+        drainWaiters.pop()();
+      }
+    }
+  }
+
+  async function tautServerFetch(req) {
+    const method = String(req.method || "GET").toUpperCase();
+    const rawTarget = _RAW_REQ_TARGET.get(req) ?? req.url;
+
+    let url;
+    try {
+      url = new URL(req.url, "http://localhost");
+    } catch {
+      return jsonResponse(400, { error: "BadRequest", message: "Invalid URL" });
+    }
+
+    // 1. Health endpoint (works even while draining, reporting 503 when draining)
+    if (normHealthPath && url.pathname === normHealthPath && (method === "GET" || method === "HEAD")) {
+      if (draining) {
+        return jsonResponse(503, { ok: false, status: "draining" }, { "cache-control": "no-store" }, method === "HEAD");
+      }
+      return jsonResponse(200, { ok: true }, { "cache-control": "no-store" }, method === "HEAD");
+    }
+
+    // 2. Fail-closed bearer-authenticated OpenMetrics/Prometheus `/metrics` endpoint
+    if (normMetricsPath && url.pathname === normMetricsPath && (method === "GET" || method === "HEAD")) {
+      if (!expectedMetricsToken) {
+        return jsonResponse(
+          401,
+          { error: "Unauthorized", message: "Metrics endpoint requires a configured bearer token" },
+          { "www-authenticate": "Bearer", "cache-control": "no-store" },
+          method === "HEAD",
+        );
+      }
+      const authHdr = req.headers.get("authorization") || "";
+      const match = /^Bearer\s+(.+)$/i.exec(authHdr.trim());
+      const provided = match ? match[1].trim() : "";
+      if (!provided || !timingSafeEqualStr(provided, expectedMetricsToken)) {
+        return jsonResponse(
+          401,
+          { error: "Unauthorized", message: "Invalid or missing bearer token" },
+          { "www-authenticate": "Bearer", "cache-control": "no-store" },
+          method === "HEAD",
+        );
+      }
+      let snap = null;
+      const services = await loadOptionalServicesMod();
+      if (services && typeof services.live_metrics_get_stats === "function" && typeof services.metrics_take_last_snapshot === "function") {
+        const st = services.live_metrics_get_stats();
+        snap = services.metrics_take_last_snapshot(st);
+      }
+      const accept = String(req.headers.get("accept") || "").toLowerCase();
+      const format = accept.includes("text/plain") && !accept.includes("application/openmetrics-text")
+        ? "prometheus"
+        : "openmetrics";
+      const bodyText = renderOpenMetricsSnapshot(snap, format);
+      const ct = format === "prometheus"
+        ? "text/plain; version=0.0.4; charset=utf-8"
+        : "application/openmetrics-text; version=1.0.0; charset=utf-8";
+      return new Response(method === "HEAD" ? null : bodyText, {
+        status: 200,
+        headers: {
+          "content-type": ct,
+          "cache-control": "no-store",
+          "x-content-type-options": "nosniff",
+        },
+      });
+    }
+
+    if (draining) {
+      return jsonResponse(503, { error: "ServiceUnavailable", message: "Server is shutting down" });
+    }
+
+    // Reject path traversal sequences early before static or SPA fallback
+    if (hasRawPathTraversal(rawTarget) || hasRawPathTraversal(req.url)) {
+      return jsonResponse(403, { error: "Forbidden", message: "Path traversal blocked" });
+    }
+
+    inFlight += 1;
+    try {
+      // 3. Try mounted API/SSE routes first
+      const apiRes = await apiHandler(req);
+      if (apiRes.status !== 404 || !normStaticDir || (method !== "GET" && method !== "HEAD")) {
+        return apiRes;
+      }
+
+      // 4. Path-contained static file serving
+      let staticRoot;
+      try {
+        staticRoot = await resolveStaticRoot();
+      } catch {
+        return apiRes;
+      }
+      if (!staticRoot) return apiRes;
+
+      let decodedPathname;
+      try {
+        decodedPathname = decodeURIComponent(url.pathname);
+      } catch {
+        return jsonResponse(400, { error: "BadRequest", message: "Malformed percent-encoding" });
+      }
+      if (decodedPathname.includes("\0") || decodedPathname.includes("\\")) {
+        return jsonResponse(403, { error: "Forbidden", message: "Path traversal blocked" });
+      }
+      const segs = decodedPathname.split("/");
+      for (const seg of segs) {
+        if (seg === "..") {
+          return jsonResponse(403, { error: "Forbidden", message: "Path traversal blocked" });
+        }
+      }
+
+      const fileRes = await tryServeContainedFile(staticRoot, decodedPathname, method === "HEAD");
+      if (fileRes.status === "ok") return fileRes.response;
+      if (fileRes.status === "forbidden") {
+        return jsonResponse(403, { error: "Forbidden", message: "Path traversal blocked" });
+      }
+
+      // 5. Optional SPA fallback for non-`/api/` GET/HEAD requests
+      const isApiPath = url.pathname === "/api" || url.pathname.startsWith("/api/");
+      if (normSpaFallback && !isApiPath) {
+        const fbRes = await tryServeContainedFile(staticRoot, normSpaFallback, method === "HEAD");
+        if (fbRes.status === "ok") return fbRes.response;
+        if (fbRes.status === "forbidden") {
+          return jsonResponse(403, { error: "Forbidden", message: "Path traversal blocked" });
+        }
+      }
+
+      return apiRes;
+    } finally {
+      inFlight = Math.max(0, inFlight - 1);
+      notifyDrained();
+    }
+  }
+
+  tautServerFetch.drain = async (timeoutMs = gracefulShutdownMs) => {
+    draining = true;
+    if (inFlight > 0) {
+      const limit = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 0;
+      await new Promise((resolve) => {
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          if (timer) clearTimeout(timer);
+          resolve();
+        };
+        drainWaiters.push(finish);
+        let timer = null;
+        if (limit > 0) {
+          timer = setTimeout(finish, limit);
+          if (typeof timer === "object" && typeof timer.unref === "function") timer.unref();
+        } else {
+          finish();
+        }
+      });
+    }
+  };
+
+  tautServerFetch.flushOtlp = async (timeoutMs = 2000) => {
+    const budget = Math.min(Math.max(100, Number(timeoutMs) || 2000), 5000);
+    try {
+      const services = await loadOptionalServicesMod();
+      if (services && typeof services.flushTelemetryAsync === "function") {
+        await services.flushTelemetryAsync(budget);
+      }
+    } catch {
+      // swallow telemetry flush errors on shutdown
+    }
+    if (!normOtlpEndpoint || typeof globalThis.fetch !== "function") return;
+    const base = normOtlpEndpoint.replace(/\/+$/, "");
+    const targetUrl = base.endsWith("/v1/logs") || base.endsWith("/v1/traces") ? base : `${base}/v1/logs`;
+    const nowNs = (BigInt(Date.now()) * 1000000n).toString();
+    const payload = {
+      resourceLogs: [
+        {
+          resource: {
+            attributes: [{ key: "service.name", value: { stringValue: normOtlpService } }],
+          },
+          scopeLogs: [
+            {
+              scope: { name: "taut.http_server", version: "1.0.0" },
+              logRecords: [
+                {
+                  timeUnixNano: nowNs,
+                  severityNumber: 9,
+                  severityText: "INFO",
+                  body: { stringValue: "taut_http_server_shutdown_flush" },
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+    const ac = new AbortController();
+    const t = setTimeout(() => ac.abort(), budget);
+    if (typeof t === "object" && typeof t.unref === "function") t.unref();
+    try {
+      await globalThis.fetch(targetUrl, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(payload),
+        signal: ac.signal,
+      });
+    } catch {
+      // Non-blocking best-effort flush: swallow network/timeout errors
+    } finally {
+      clearTimeout(t);
+    }
+  };
+
+  return tautServerFetch;
+}
+
+/**
+ * Dynamically imports compiled Taut route modules relative to `baseDir` (with
+ * strict `realpath` path containment), mounts `__tautHttpRoutes`, optional
+ * `__tautSseRoutes`, and `__tautAuthVerifiers` onto `createTautHttpServer`,
+ * and starts listening on Bun (`Bun.serve`) or Node (`node:http`).
+ */
+export async function serveModules(baseDir, routeModules = [], opts = {}) {
+  if (typeof baseDir !== "string" || !baseDir.trim()) {
+    throw new Error("serveModules requires a non-empty base_dir");
+  }
+  const [fsMod, pathMod, urlMod] = await Promise.all([
+    import("node:fs/promises"),
+    import("node:path"),
+    import("node:url"),
+  ]);
+
+  const baseReal = await fsMod.realpath(pathMod.resolve(baseDir));
+  const collectedRoutes = [];
+  const collectedVerifiers = {};
+
+  for (const rawSpec of Array.isArray(routeModules) ? routeModules : []) {
+    const spec = typeof rawSpec === "string" ? rawSpec.trim() : "";
+    if (!spec || spec.includes("\0")) {
+      throw new Error(`Invalid route module specifier: '${String(rawSpec)}'`);
+    }
+    let cand = pathMod.resolve(baseReal, spec);
+    if (cand !== baseReal && !cand.startsWith(baseReal + pathMod.sep)) {
+      throw new Error(`Route module '${spec}' escapes base_dir`);
+    }
+    let realMod;
+    try {
+      realMod = await fsMod.realpath(cand);
+    } catch {
+      if (!spec.endsWith(".mjs") && !spec.endsWith(".js")) {
+        const alt = pathMod.resolve(baseReal, `${spec}.mjs`);
+        if (alt !== baseReal && !alt.startsWith(baseReal + pathMod.sep)) {
+          throw new Error(`Route module '${spec}' escapes base_dir`);
+        }
+        realMod = await fsMod.realpath(alt);
+      } else {
+        throw new Error(`Route module not found: '${spec}'`);
+      }
+    }
+    if (realMod !== baseReal && !realMod.startsWith(baseReal + pathMod.sep)) {
+      throw new Error(`Route module '${spec}' resolves outside base_dir`);
+    }
+
+    const mod = await import(urlMod.pathToFileURL(realMod).href);
+    if (Array.isArray(mod.__tautHttpRoutes)) {
+      for (const r of mod.__tautHttpRoutes) collectedRoutes.push(r);
+    }
+    if (Array.isArray(mod.__tautSseRoutes)) {
+      for (const r of mod.__tautSseRoutes) {
+        collectedRoutes.push({ ...r, sse: true, isStream: true });
+      }
+    }
+    if (mod.__tautAuthVerifiers && typeof mod.__tautAuthVerifiers === "object") {
+      for (const [k, fn] of Object.entries(mod.__tautAuthVerifiers)) {
+        if (typeof fn === "function") {
+          collectedVerifiers[k] = wrapCompilerAuthVerifier(fn);
+        }
+      }
+    }
+  }
+
+  const hostname = opts.hostname ?? "127.0.0.1";
+  const port = Number(opts.port ?? 0);
+  const allowedOrigin = opts.allowed_origin ?? opts.allowedOrigin ?? null;
+  const maxBodyBytes = Number(opts.max_body_bytes ?? opts.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES);
+  const keepAliveMs = Number(opts.keep_alive_ms ?? opts.keepAliveMs ?? DEFAULT_KEEP_ALIVE_MS);
+  const staticDir = unwrapTautOption(opts.static_dir ?? opts.staticDir);
+  const spaFallback = unwrapTautOption(opts.spa_fallback ?? opts.spaFallback);
+  const healthPath = unwrapTautOption(opts.health_path ?? opts.healthPath);
+  const metricsPath = unwrapTautOption(opts.metrics_path ?? opts.metricsPath);
+  const metricsBearerToken = unwrapTautOption(opts.metrics_bearer_token ?? opts.metricsBearerToken);
+  const otlpEndpoint = unwrapTautOption(opts.otlp_endpoint ?? opts.otlpEndpoint);
+  const otlpServiceName = unwrapTautOption(opts.otlp_service_name ?? opts.otlpServiceName);
+  const gracefulShutdownMs = Number(opts.graceful_shutdown_ms ?? opts.gracefulShutdownMs ?? 5000);
+  const installSignals = Boolean(opts.install_signal_handlers ?? opts.installSignalHandlers ?? false);
+
+  const handler = createTautHttpServer({
+    routes: collectedRoutes,
+    authVerifiers: collectedVerifiers,
+    allowedOrigin,
+    maxBodyBytes,
+    keepAliveMs,
+    staticDir,
+    baseDir: baseReal,
+    spaFallback,
+    healthPath,
+    metricsPath,
+    metricsBearerToken,
+    otlpEndpoint,
+    otlpServiceName,
+    gracefulShutdownMs,
+  });
+
+  const running = await serveHttp(handler, {
+    port,
+    hostname,
+    preferNodeHttp: Boolean(staticDir),
+  });
+  let closed = false;
+  let uninstallSignals = null;
+
+  const close = async () => {
+    if (closed) return;
+    closed = true;
+    if (uninstallSignals) {
+      uninstallSignals();
+      uninstallSignals = null;
+    }
+    try {
+      await handler.drain(gracefulShutdownMs);
+    } catch {
+      // ignore drain error
+    }
+    try {
+      await running.close();
+    } finally {
+      await handler.flushOtlp(Math.min(gracefulShutdownMs || 2000, 3000));
+    }
+  };
+
+  if (installSignals && typeof globalThis.process?.on === "function") {
+    const onSig = () => {
+      void close();
+    };
+    globalThis.process.on("SIGINT", onSig);
+    globalThis.process.on("SIGTERM", onSig);
+    uninstallSignals = () => {
+      globalThis.process.off?.("SIGINT", onSig);
+      globalThis.process.off?.("SIGTERM", onSig);
+    };
+  }
+
+  return {
+    port: running.port,
+    hostname: running.hostname,
+    url: running.url,
+    close,
+  };
+}
+
+let _nextRunningServerId = 1;
+const _runningServers = new Map();
+
+/**
+ * Pure-`.tt` FFI entrypoint backing `Std.HttpServer.serve_modules`.
+ */
+export async function serve_modules_raw(baseDir, routeModules, opts) {
+  try {
+    const srv = await serveModules(baseDir, routeModules, opts || {});
+    const id = _nextRunningServerId++;
+    _runningServers.set(id, srv);
+    return {
+      ok: true,
+      handle_id: id,
+      port: srv.port,
+      url: srv.url,
+      err_msg: "",
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      handle_id: 0,
+      port: 0,
+      url: "",
+      err_msg: String(err?.message ?? err ?? "serve_modules failed"),
+    };
+  }
+}
+
+/**
+ * Pure-`.tt` FFI entrypoint backing `Std.HttpServer.close` / `close_server`.
+ */
+export async function close_running_server_raw(handleId) {
+  const srv = _runningServers.get(handleId);
+  if (!srv) return;
+  _runningServers.delete(handleId);
+  await srv.close();
 }

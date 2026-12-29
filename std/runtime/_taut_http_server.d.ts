@@ -157,6 +157,7 @@ export interface ServeHttpOptions {
   readonly port?: number;
   readonly hostname?: string;
   readonly signal?: AbortSignal | null;
+  readonly preferNodeHttp?: boolean;
 }
 
 export interface RunningHttpServer {
@@ -242,8 +243,84 @@ export declare function parseMultipartStream(
   req: Request,
   limits?: MultipartLimits,
 ): AsyncGenerator<MultipartPart, void, void>;
+export type TautOption<T> =
+  | { readonly tag: "Some" | "None"; readonly _0?: T }
+  | { readonly _tag: 0 | 1; readonly _0?: T };
+
+export type SecretTextLike =
+  | string
+  | { readonly _secret: string }
+  | { readonly _v: string }
+  | { readonly _tautSecret: true; readonly value: string };
+
+export interface CreateTautHttpServerOptions extends CreateHttpHandlerOptions {
+  readonly staticDir?: string | null;
+  readonly baseDir?: string | null;
+  readonly spaFallback?: string | null;
+  readonly healthPath?: string | null;
+  readonly metricsPath?: string | null;
+  readonly metricsBearerToken?: SecretTextLike | null;
+  readonly otlpEndpoint?: string | null;
+  readonly otlpServiceName?: string | null;
+  readonly gracefulShutdownMs?: number;
+}
+
+export interface TautHttpServerHandler extends FetchHttpHandler {
+  drain(timeoutMs?: number): Promise<void>;
+  flushOtlp(timeoutMs?: number): Promise<void>;
+}
+
+export interface ServeModulesOptions {
+  readonly hostname?: string;
+  readonly port?: number;
+  readonly allowed_origin?: string;
+  readonly allowedOrigin?: string | readonly string[] | null;
+  readonly max_body_bytes?: number;
+  readonly maxBodyBytes?: number;
+  readonly keep_alive_ms?: number;
+  readonly keepAliveMs?: number;
+  readonly static_dir?: string | TautOption<string> | null;
+  readonly staticDir?: string | null;
+  readonly spa_fallback?: string | TautOption<string> | null;
+  readonly spaFallback?: string | null;
+  readonly health_path?: string | TautOption<string> | null;
+  readonly healthPath?: string | null;
+  readonly metrics_path?: string | TautOption<string> | null;
+  readonly metricsPath?: string | null;
+  readonly metrics_bearer_token?: SecretTextLike | TautOption<SecretTextLike> | null;
+  readonly metricsBearerToken?: SecretTextLike | null;
+  readonly otlp_endpoint?: string | TautOption<string> | null;
+  readonly otlpEndpoint?: string | null;
+  readonly otlp_service_name?: string | TautOption<string> | null;
+  readonly otlpServiceName?: string | null;
+  readonly graceful_shutdown_ms?: number;
+  readonly gracefulShutdownMs?: number;
+  readonly install_signal_handlers?: boolean;
+  readonly installSignalHandlers?: boolean;
+}
+
+export interface RawServeModulesResult {
+  readonly ok: boolean;
+  readonly handle_id: number;
+  readonly port: number;
+  readonly url: string;
+  readonly err_msg: string;
+}
+
 export declare function createHttpHandler(opts: CreateHttpHandlerOptions): FetchHttpHandler;
+export declare function createTautHttpServer(opts?: CreateTautHttpServerOptions): TautHttpServerHandler;
 export declare function serveHttp(
   handler: FetchHttpHandler,
   opts?: ServeHttpOptions,
 ): Promise<RunningHttpServer>;
+export declare function serveModules(
+  baseDir: string,
+  routeModules?: readonly string[],
+  opts?: ServeModulesOptions,
+): Promise<RunningHttpServer>;
+export declare function serve_modules_raw(
+  baseDir: string,
+  routeModules: readonly string[],
+  opts: ServeModulesOptions,
+): Promise<RawServeModulesResult>;
+export declare function close_running_server_raw(handleId: number): Promise<void>;

@@ -7,6 +7,7 @@ level L1
 realm server
 
 import Core.Option
+import Core.Outcome
 import Core.Text
 
 pub domain StatusCode = Int in 100..=599
@@ -129,4 +130,119 @@ pub fn format_sse_frame(
   SseFrame.KeepAlive => ": keep-alive\n\n",
   SseFrame.StreamError(payload) => "event: taut_error\ndata: " ++ payload ++ "\n\n",
   SseFrame.StreamDefect { trace_id } => "event: taut_defect\ndata: {\"traceId\":\"" ++ trace_id ++ "\"}\n\n",
+}
+
+-- ---------------------------------------------------------------------------
+-- Pure-`.tt` Full-Stack HTTP/SSE Server Entrypoint (`serve_modules`, GAP-018)
+-- ---------------------------------------------------------------------------
+-- Handle to a running HTTP/SSE server instance returned by `serve_modules`.
+pub struct RunningServer {
+  handle_id: Int,
+  port: Int,
+  url: Text,
+}
+
+struct RawServeResult {
+  ok: Bool,
+  handle_id: Int,
+  port: Int,
+  url: Text,
+  err_msg: Text,
+}
+
+-- Full-stack server entrypoint options: mounts compiled route modules alongside
+-- path-contained static files, optional SPA fallback, `/healthz`, fail-closed
+-- bearer-authenticated `/metrics`, optional OTLP shutdown flush, and graceful drain.
+pub struct ServeOptions {
+  hostname: Text,
+  port: Int,
+  allowed_origin: Text,
+  max_body_bytes: Int,
+  keep_alive_ms: Int,
+  static_dir: Core.Option.Option(Text),
+  spa_fallback: Core.Option.Option(Text),
+  health_path: Core.Option.Option(Text),
+  metrics_path: Core.Option.Option(Text),
+  metrics_bearer_token: Core.Option.Option(Secret(Text)),
+  otlp_endpoint: Core.Option.Option(Text),
+  otlp_service_name: Core.Option.Option(Text),
+  graceful_shutdown_ms: Int,
+  install_signal_handlers: Bool,
+}
+  invariant self.port >= 0 && self.port <= 65535 && self.max_body_bytes >= 1 && self.keep_alive_ms >= 0 && self.graceful_shutdown_ms >= 0
+
+foreign npm "../_taut_http_server.mjs" as HttpServerRt
+
+foreign fn HttpServerRt.serve_modules_raw(
+  base_dir: Text,
+  route_modules: Array(Text),
+  opts: ServeOptions,
+) -> RawServeResult
+  uses { Host, Async }
+  via Promise
+  cancel none
+  access read
+  idempotent true
+
+foreign fn HttpServerRt.close_running_server_raw(
+  handle_id: Int,
+) -> Unit
+  uses { Host, Async }
+  via Promise
+  cancel none
+  access read
+  idempotent true
+
+-- Default full-stack server options (`127.0.0.1`, ephemeral port `0`, `1 MiB`
+-- body cap, `25s` SSE keep-alive, `/healthz` enabled, `/metrics` disabled,
+-- `5s` graceful shutdown drain, signal handlers opt-in).
+pub fn default_serve_options(
+  allowed_origin: Text,
+) -> ServeOptions
+= ServeOptions { hostname: "127.0.0.1", port: 0, allowed_origin: allowed_origin, max_body_bytes: 1_048_576, keep_alive_ms: 25_000, static_dir: Core.Option.Option.None, spa_fallback: Core.Option.Option.None, health_path: Core.Option.Option.Some("/healthz"), metrics_path: Core.Option.Option.None, metrics_bearer_token: Core.Option.Option.None, otlp_endpoint: Core.Option.Option.None, otlp_service_name: Core.Option.Option.None, graceful_shutdown_ms: 5_000, install_signal_handlers: false }
+
+-- Returns the bound TCP port of a running server.
+pub fn port(
+  srv: RunningServer,
+) -> Int
+= srv.port
+
+-- Returns the base HTTP URL (e.g. `"http://127.0.0.1:43210"`) of a running server.
+pub fn url(
+  srv: RunningServer,
+) -> Text
+= srv.url
+
+-- Gracefully drains in-flight requests, flushes optional OTLP telemetry, and
+-- closes the listening socket.
+pub fn close(
+  srv: RunningServer,
+) -> Unit
+  uses { Host, Async }
+= HttpServerRt.close_running_server_raw(handle_id: srv.handle_id).await
+
+-- Alias for `close` providing an explicit server-shutdown entrypoint.
+pub fn close_server(
+  srv: RunningServer,
+) -> Unit
+  uses { Host, Async }
+= close(srv: srv).await
+
+-- Dynamically imports compiled Taut route modules relative to `base_dir` (with
+-- strict path containment), mounts their `__tautHttpRoutes`, optional
+-- `__tautSseRoutes`, and `__tautAuthVerifiers` alongside static/SPA serving,
+-- health, fail-closed metrics, and graceful drain, and starts listening.
+pub fn serve_modules(
+  base_dir: Text,
+  route_modules: Array(Text),
+  opts: ServeOptions,
+) -> Outcome(RunningServer, Text)
+  uses { Host, Async }
+= {
+  let res = HttpServerRt.serve_modules_raw(base_dir: base_dir, route_modules: route_modules, opts: opts).await
+  if res.ok {
+    Ok(RunningServer { handle_id: res.handle_id, port: res.port, url: res.url })
+  } else {
+    Fail(res.err_msg)
+  }
 }
