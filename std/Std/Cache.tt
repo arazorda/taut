@@ -1,0 +1,281 @@
+-- Taut Standard Library — Std.Cache (RFC-0002 Stage 4 / Phase 7B)
+-- Hardened singleflight cache bound to `Scope(r)` with:
+-- - Fixed monomorphic loader bound at construction (effects charged cleanly at
+--   `make`/`make_async`/`make_sync` with zero caller-scope escape or cross-tenant
+--   capability poisoning),
+-- - Singleflight deduplication with generation-tagged ref-counted cancellation
+--   (retires entry before aborting when last waiter cancels; stale generations
+--   never overwrite newer generations; 0 leaked inflight entries or child scopes),
+-- - Bounded capacity with O(1) amortized CLOCK (second-chance) eviction,
+-- - Deterministic TTL & optional negative-caching TTL via virtual/live clock,
+-- - Non-blocking sync `peek`, `set`, `invalidate`, `invalidate_all`, and
+--   pull-based `stats` (`0` ambient telemetry hooks).
+module Std.Cache
+level L1
+realm shared
+
+import Core.Option
+
+pub error CacheError =
+  | InvalidConfig
+  | Closed
+  | InflightLimitExceeded
+
+pub struct CacheConfig {
+  max_entries: Int,
+  ttl_ms: Int,
+  negative_ttl_ms: Int,
+  max_inflight: Int,
+}
+
+pub struct CacheStats {
+  hits: Int,
+  misses: Int,
+  inflight: Int,
+  entries: Int,
+  evictions: Int,
+  loads: Int,
+  load_failures: Int,
+  cancelled_loads: Int,
+}
+
+-- Region-bound singleflight cache handle carrying `scope: Scope` so `tautc check`
+-- statically prevents escaping its enclosing `with_scope` (`ScopeEscapeForbidden`).
+pub struct Cache(k, v, e) {
+  id: Int,
+  dpor_prefix: Text,
+  scope: Scope,
+}
+
+foreign npm "../_taut_cache.mjs" as CacheRt
+
+foreign fn CacheRt.c_mk(
+  sc: Scope,
+  max_entries: Int,
+  ttl_ms: Int,
+  negative_ttl_ms: Int,
+  max_inflight: Int,
+  sync: Bool,
+  key_of: kf,
+  loader: ld,
+) -> (Int, Text)
+  access read
+  idempotent true
+
+foreign fn CacheRt.c_caps(
+  id: Int,
+  cap_ctx: Scope,
+) -> Unit
+  access read
+  idempotent true
+
+foreign fn CacheRt.c_get(
+  ctx: Scope,
+  id: Int,
+  key: k,
+) -> r
+  uses { Async }
+  via Promise
+  cancel none(grace: 60000)
+  access read
+  idempotent true
+
+foreign fn CacheRt.c_peek(
+  id: Int,
+  key: k,
+) -> (Bool, v)
+  access read
+  idempotent true
+
+foreign fn CacheRt.c_set(
+  id: Int,
+  key: k,
+  val: v,
+) -> Unit
+  access read
+  idempotent true
+
+foreign fn CacheRt.c_inv(
+  id: Int,
+  key: k,
+) -> Bool
+  access read
+  idempotent true
+
+foreign fn CacheRt.c_inv_all(
+  id: Int,
+) -> Unit
+  access read
+  idempotent true
+
+foreign fn CacheRt.c_stats(
+  id: Int,
+) -> (Int, Int, Int, Int, Int, Int, Int, Int)
+  access read
+  idempotent true
+
+fn config_valid(
+  config: CacheConfig,
+) -> Bool
+= config.max_entries >= 1 && config.ttl_ms >= 0 && config.negative_ttl_ms >= 0 && config.max_inflight >= 0
+
+-- Convenience config constructor with `negative_ttl_ms: 0` (failures not cached)
+-- and `max_inflight: 0` (unbounded distinct inflight keys).
+pub fn default_config(
+  max_entries: Int,
+  ttl_ms: Int,
+) -> CacheConfig
+= CacheConfig { max_entries: max_entries, ttl_ms: ttl_ms, negative_ttl_ms: 0, max_inflight: 0 }
+
+-- Creates a singleflight `Cache(k, v, e)` bound to `scope` with a fixed loader
+-- `fn(k) -> Outcome(v, e) uses { Async, ..u }`. Accepts async loaders, capability-
+-- using loaders, and pure sync loaders alike; construction charges `u` and freezes
+-- construction-time capabilities so caller scopes never leak into the loader.
+pub fn make(
+  scope: Scope(r),
+  config: CacheConfig,
+  loader: fn(k) -> Outcome(v, e) uses { Async, ..u },
+) -> Cache(k, v, e)
+  fails CacheError
+  uses { Async, ..u }
+= if !config_valid(config: config) {
+  fail CacheError.InvalidConfig
+} else {
+  let raw: (Int, Text) = CacheRt.c_mk(sc: scope, max_entries: config.max_entries, ttl_ms: config.ttl_ms, negative_ttl_ms: config.negative_ttl_ms, max_inflight: config.max_inflight, sync: false, key_of: (), loader: loader)
+  with_scope(fn(cap_ctx) => CacheRt.c_caps(id: raw.0, cap_ctx: cap_ctx)).await
+  Cache { id: raw.0, dpor_prefix: raw.1, scope: scope }
+}
+
+-- Explicit async-loader constructor alias for `make`.
+pub fn make_async(
+  scope: Scope(r),
+  config: CacheConfig,
+  loader: fn(k) -> Outcome(v, e) uses { Async, ..u },
+) -> Cache(k, v, e)
+  fails CacheError
+  uses { Async, ..u }
+= make(scope: scope, config: config, loader: loader).await?
+
+-- Creates a singleflight `Cache(k, v, e)` with an explicit canonical key function
+-- `key_of: fn(k) -> Text`.
+pub fn make_with_key(
+  scope: Scope(r),
+  config: CacheConfig,
+  key_of: fn(k) -> Text,
+  loader: fn(k) -> Outcome(v, e) uses { Async, ..u },
+) -> Cache(k, v, e)
+  fails CacheError
+  uses { Async, ..u }
+= if !config_valid(config: config) {
+  fail CacheError.InvalidConfig
+} else {
+  let raw: (Int, Text) = CacheRt.c_mk(sc: scope, max_entries: config.max_entries, ttl_ms: config.ttl_ms, negative_ttl_ms: config.negative_ttl_ms, max_inflight: config.max_inflight, sync: false, key_of: key_of, loader: loader)
+  with_scope(fn(cap_ctx) => CacheRt.c_caps(id: raw.0, cap_ctx: cap_ctx)).await
+  Cache { id: raw.0, dpor_prefix: raw.1, scope: scope }
+}
+
+-- Creates a singleflight `Cache(k, v, e)` bound to `scope` with a pure synchronous
+-- loader `fn(k) -> Outcome(v, e)`. Requires zero capabilities at construction.
+pub fn make_sync(
+  scope: Scope(r),
+  config: CacheConfig,
+  loader: fn(k) -> Outcome(v, e),
+) -> Cache(k, v, e)
+  fails CacheError
+= if !config_valid(config: config) {
+  fail CacheError.InvalidConfig
+} else {
+  let raw: (Int, Text) = CacheRt.c_mk(sc: scope, max_entries: config.max_entries, ttl_ms: config.ttl_ms, negative_ttl_ms: config.negative_ttl_ms, max_inflight: config.max_inflight, sync: true, key_of: (), loader: loader)
+  Cache { id: raw.0, dpor_prefix: raw.1, scope: scope }
+}
+
+-- Creates a pure-sync-loader `Cache(k, v, e)` with an explicit canonical key
+-- function `key_of: fn(k) -> Text`.
+pub fn make_sync_with_key(
+  scope: Scope(r),
+  config: CacheConfig,
+  key_of: fn(k) -> Text,
+  loader: fn(k) -> Outcome(v, e),
+) -> Cache(k, v, e)
+  fails CacheError
+= if !config_valid(config: config) {
+  fail CacheError.InvalidConfig
+} else {
+  let raw: (Int, Text) = CacheRt.c_mk(sc: scope, max_entries: config.max_entries, ttl_ms: config.ttl_ms, negative_ttl_ms: config.negative_ttl_ms, max_inflight: config.max_inflight, sync: true, key_of: key_of, loader: loader)
+  Cache { id: raw.0, dpor_prefix: raw.1, scope: scope }
+}
+
+-- Fetches `key` from `cache`, returning a cached non-expired value immediately or
+-- coalescing concurrent misses into a single loader invocation under `cache.scope`.
+-- Cancelling this waiter decrements the inflight refcount; the loader's child scope
+-- is aborted only when the last waiter cancels (`waiters == 0`).
+pub fn get(
+  cache: Cache(k, v, e),
+  key: k,
+) -> Outcome(v, e)
+  fails CacheError
+  uses { Async }
+= with_scope(
+  fn(caller_ctx) => {
+    let raw: (Int, v, Outcome(v, e)) = CacheRt.c_get(ctx: caller_ctx, id: cache.id, key: key).await
+    if raw.0 == 0 {
+      Ok(raw.1)
+    } else if raw.0 == 3 {
+      raw.2
+    } else if raw.0 == 2 {
+      fail CacheError.InflightLimitExceeded
+    } else {
+      fail CacheError.Closed
+    }
+  },
+).await
+
+-- Non-blocking synchronous lookup honoring TTL without spawning a load, mutating
+-- hit/miss counters, or perturbing CLOCK second-chance reference bits.
+pub fn peek(
+  cache: Cache(k, v, e),
+  key: k,
+) -> Core.Option.Option(v)
+= {
+  let raw: (Bool, v) = CacheRt.c_peek(id: cache.id, key: key)
+  if raw.0 {
+    Core.Option.Option.Some(raw.1)
+  } else {
+    Core.Option.Option.None
+  }
+}
+
+-- Synchronously inserts or updates `key -> value` in `cache` (honoring `ttl_ms`
+-- and CLOCK capacity eviction) and marks any currently inflight load for `key`
+-- stale so it cannot overwrite the newer value.
+pub fn set(
+  cache: Cache(k, v, e),
+  key: k,
+  value: v,
+) -> Unit
+= CacheRt.c_set(id: cache.id, key: key, val: value)
+
+-- Removes `key` from positive and negative cache tables and detaches any inflight
+-- load for `key` so stale results are never cached. Returns `true` if a live
+-- positive entry was removed.
+pub fn invalidate(
+  cache: Cache(k, v, e),
+  key: k,
+) -> Bool
+= CacheRt.c_inv(id: cache.id, key: key)
+
+-- Clears all positive and negative entries and advances the cache invalidation
+-- epoch so any currently inflight loads cannot repopulate stale data.
+pub fn invalidate_all(
+  cache: Cache(k, v, e),
+) -> Unit
+= CacheRt.c_inv_all(id: cache.id)
+
+-- Pull-based snapshot of cache counters and live gauges (`0` ambient telemetry hooks).
+pub fn stats(
+  cache: Cache(k, v, e),
+) -> CacheStats
+= {
+  let s: (Int, Int, Int, Int, Int, Int, Int, Int) = CacheRt.c_stats(id: cache.id)
+  CacheStats { hits: s.0, misses: s.1, inflight: s.2, entries: s.3, evictions: s.4, loads: s.5, load_failures: s.6, cancelled_loads: s.7 }
+}
