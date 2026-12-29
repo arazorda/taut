@@ -1,4 +1,5 @@
 // node|bun compiler/tests/diff_browser_bundle.ts --bin /path/to/tautc
+import { CdpBrowser, startTestServer } from "./helpers/browser_cdp.ts";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
@@ -12,7 +13,7 @@ const fixture = join(import.meta.dirname, "fixtures/browser");
 const tmp = mkdtempSync(join(tmpdir(), "taut-spa-"));
 try {
   for (const [app, gzip, br, requests] of [
-    ["counter", 3100, 2800, 4], ["http", 10400, 9400, 7],
+    ["counter", 2220, 2000, 1], ["http", 5100, 4600, 1],
   ] as const) {
     const dir = join(tmp, app);
     const report = JSON.parse(execFileSync(bin, ["--std-dir", resolve(import.meta.dirname, "../../std"),
@@ -31,6 +32,39 @@ try {
       assert.equal(n, report["js_" + key]);
       assert.ok(n <= limit, app + " " + key + " " + n + " exceeds " + limit);
     }
+    assert.equal(files.length, 1);
+    assert.deepEqual(Object.keys(await import(join(dir, "app.mjs"))).sort(), ["appSpec", "mountSpa"]);
+    const server = await startTestServer({"/dist/": dir}, async (req, res) => {
+      if (req.url !== "/") return false;
+      res.writeHead(200, {"content-type":"text/html","content-security-policy":"default-src 'none'; script-src 'self'"});
+      res.end('<div id="a"></div><div id="b"></div><script type="module" src="/dist/app.mjs"></script>');
+      return true;
+    });
+    const browser = await CdpBrowser.launch();
+    try {
+      await browser.navigate(server.url + "/");
+      const state = await browser.evaluate<any>(`(async()=>{
+        const {mountSpa,appSpec}=await import("/dist/app.mjs");
+        const a=document.getElementById("a"),b=document.getElementById("b");
+        const x=mountSpa(a),y=appSpec.mount(b);
+        let calls=0;
+        const off=x.controller.subscribe(()=>calls++);
+        globalThis.__tautHttpFetch=async()=>new Response('{"name":"ok","count":3}');
+        a.querySelector("button").click();
+        for(let i=0;i<100&&!calls;i++)await new Promise(r=>setTimeout(r,10));
+        const first=[a.textContent,b.textContent,calls];
+        off();
+        const old=a.querySelector("button");
+        x.unmount();
+        old.click();
+        const z=mountSpa(a);
+        const second=[a.textContent,b.textContent,calls];
+        y.unmount();z.unmount();
+        return [first,second,a.childElementCount,b.childElementCount];
+      })()`);
+      const start = app === "http" ? "Load" : "0";
+      assert.deepEqual(state, [[app === "http" ? "ok3" : "1", start, 1], [start, start, 1], 0, 0]);
+    } finally { await browser.close(); await server.close(); }
     const serve = createTautHttpServer({staticDir: dir, spaFallback: "index.html"});
     const get = (enc: string, path = "/app.mjs", method = "GET", tag = "") =>
       serve(new Request("http://localhost" + path, { method, headers: {"accept-encoding": enc, "if-none-match": tag} }));

@@ -207,7 +207,7 @@ async function main(): Promise<void> {
       const help = runBin(bin, ["--help"]);
       check(
         help.status === 0 &&
-          help.stdout.includes("--template <core|async|ui|spa>") &&
+          help.stdout.includes("--template <core|async|ui|spa|fullstack>") &&
           help.stdout.includes("--spa") &&
           help.stdout.includes("--cost"),
         `--help must advertise --template spa, --spa, and --cost`,

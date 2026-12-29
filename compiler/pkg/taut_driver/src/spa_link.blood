@@ -1,0 +1,374 @@
+namespace taut_driver
+
+// Only the direct-app emitter's static ESM dialect is eligible. Unsupported
+// syntax, cycles and foreign imports leave the original ESM graph intact.
+struct LinkToken { word: str, space: str, depth: u64, parent: u8, mate: u64 }
+struct LinkPart { lo: u64, hi: u64, root: bool, refs: Vec<u64>, code: std.bytes.Bytes }
+struct LinkModule {
+    path: str,
+    tokens: Vec<LinkToken>,
+    parts: Vec<LinkPart>,
+    bindings: std.Map<str, u64>,
+    namespaces: std.Map<str, u64>,
+    deps: Vec<u64>,
+}
+struct LinkGraph {
+    mods: Vec<LinkModule>,
+    paths: std.Map<str, u64>,
+    reserved: std.Set<str>,
+    names: Vec<str>,
+    owners: Vec<(u64, u64)>,
+    next: u64,
+}
+
+// Retain whitespace from the ASI-aware minifier and never rewrite literals.
+@inline(never)
+fn link_tokens(src: view str, mut reserved: std.Set<str>) -> Vec<LinkToken> {
+    let ts: Vec<LinkToken> = Vec.new()
+    let b: [u8] = src
+    let pos: u64 = 0u64
+    let prev: u8 = 0u8
+    let re: bool = false
+    let stack: Vec<u64> = Vec.new()
+    while pos < b.len() {
+        let start = pos
+        while pos < b.len() && ts_is_ws(b[pos]) { pos = pos + 1u64 }
+        if pos == b.len() { break }
+        let a = pos
+        let c = b[a]
+        if c == 96u8 || c >= 128u8 { return Vec.new() }
+        if c == 34u8 || c == 39u8 { pos = ts_skip_quoted(b, a, c) }
+        else if c == 47u8 && ts_prev_allows_regex(prev, re) { pos = ts_skip_regex(b, a) }
+        else if ts_is_ident_char(c) {
+            while pos < b.len() && ts_is_ident_char(b[pos]) { pos = pos + 1u64 }
+            if ts_is_ident_start(c) { ts_set_add(mut reserved, src[a..pos]) }
+        } else if c == 46u8 && ts_starts_with_at(b, a, "...") { pos = pos + 3u64 }
+        else { pos = pos + 1u64 }
+        let i = ts.len()
+        let mate: u64 = i
+        if c == 41u8 || c == 93u8 || c == 125u8 {
+            mate = try { stack.pop()? } catch { _ => return Vec.new() }
+            ts[mate].mate = i
+        }
+        let parent: u8 = 0u8
+        if stack.len() > 0u64 {
+            let open = stack[stack.len()-1u64]
+            if open > 0u64 && ts[open].word == "{" {
+                let before: view str = ts[open-1u64].word
+                if before == "=" || before == "(" || before == "," || before == "[" || before == "return"
+                    || before == ":" || before == "?" || before == "|" || before == "&" || before == "..." {
+                    parent = 123u8
+                }
+            }
+        }
+        ts.push(LinkToken { word: src[a..pos].clone(), space: src[start..a].clone(), depth: stack.len(), parent, mate })
+        if c == 40u8 || c == 91u8 || c == 123u8 { stack.push(i) }
+        prev = b[pos-1u64]
+        re = ts_word_allows_regex(src[a..pos])
+    }
+    if stack.len() != 0u64 { return Vec.new() }
+    ts
+}
+
+// Disjoint alphabets for module and function bindings. Never capture a free
+// variable, even inside a closure, or collide with an existing local.
+@inline(never)
+fn link_name(mut next: u64, global: bool, reserved: view std.Set<str>) -> str {
+    let alpha: [u8] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    while true {
+        let buf = std.bytes.Bytes.new()
+        if global { buf.push_byte(36u8) }
+        let n = next
+        next = next + 1u64
+        while true {
+            buf.push_byte(alpha[n % 52u64])
+            if n < 52u64 { break }
+            n = n / 52u64 - 1u64
+        }
+        let s = try { buf.to_str()? } catch { _ => "" }
+        if !reserved.contains(s.clone()) && s != "do" && s != "if" && s != "in" && s != "of" && s != "as"
+            && s != "for" && s != "var" && s != "let" && s != "new" && s != "try" { return s }
+    }
+    ""
+}
+
+@inline(never)
+fn link_define(mut g: LinkGraph, mi: u64, name: view str) -> bool {
+    if !ts_is_ident_start(name.byte(0u64)) { return false }
+    match ts_map_u64_get(g.mods[mi].bindings, name) { .Some(_) => return false, .None => {} }
+    let sym = g.names.len()
+    let short = link_name(mut g.next, true, g.reserved)
+    g.names.push(short)
+    g.owners.push((mi, g.mods[mi].parts.len()))
+    g.mods[mi].bindings.insert(name.to_owned(), sym)
+    true
+}
+
+@inline(never)
+fn link_import(mut g: LinkGraph, mi: u64, ts: view Vec<LinkToken>, a: u64, e: u64) -> bool {
+    if e < a+6u64 || ts[e-2u64].word != "from" { return false }
+    let spec: view str = ts[e-1u64].word
+    if spec.len() < 5u64 || !spec.ends_with(".mjs\"") { return false }
+    let path = if spec.starts_with("\"../") { spec[4u64..spec.len()-1u64].clone() }
+        else if spec.starts_with("\"./") {
+            let leaf = spec[3u64..spec.len()-1u64].clone()
+            if g.mods[mi].path.starts_with("_internal/") { "_internal/${leaf}" } else { leaf }
+        } else { return false }
+    let dep = match ts_map_u64_get(g.paths, path) { .Some(v) => v, .None => return false }
+    g.mods[mi].deps.push(dep)
+    if ts[a+1u64].word == "*" && ts[a+2u64].word == "as" {
+        g.mods[mi].namespaces.insert(ts[a+3u64].word.clone(), dep)
+        return true
+    }
+    if ts[a+1u64].word != "{" || ts[e-3u64].word != "}" { return false }
+    let i = a+2u64
+    while i < e-3u64 {
+        let id = match ts_map_u64_get(g.mods[dep].bindings, ts[i].word) { .Some(v) => v, .None => return false }
+        if ts[i+1u64].word == "as" { i = i+2u64 }
+        if i >= e-3u64 { return false }
+        g.mods[mi].bindings.insert(ts[i].word.clone(), id)
+        i = i+1u64
+        if ts[i].word == "," { i = i+1u64 }
+    }
+    true
+}
+
+@inline(never)
+fn link_scan(mut g: LinkGraph, mi: u64, ts: view Vec<LinkToken>, imports: bool) -> bool {
+    let i: u64 = 0u64
+    let pi: u64 = 0u64
+    while i < ts.len() {
+        if ts[i].word == ";" { i = i+1u64; continue }
+        let exported = ts[i].word == "export"
+        if exported && mi != 0u64 { i = i+1u64 }
+        if i >= ts.len() { return false }
+        let a = i
+        let head: view str = ts[i].word
+        if head == "import" || (exported && head == "{") {
+            while i < ts.len() && ts[i].word != ";" {
+                if exported && (ts[i].word == "from" || ts[i].word == "as") { return false }
+                i = i+1u64
+            }
+            if head == "import" && imports && !link_import(mut g, mi, ts, a, i) { return false }
+            continue
+        }
+        if imports {
+            if pi >= g.mods[mi].parts.len() { return false }
+            i = g.mods[mi].parts[pi].hi
+            pi = pi+1u64
+            continue
+        }
+        if head == "async" { i = i+1u64 }
+        if i+1u64 >= ts.len() { return false }
+        let fn_decl = ts[i].word == "function"
+        if fn_decl || ts[i].word == "class" {
+            if !link_define(mut g, mi, ts[i+1u64].word) { return false }
+            while i < ts.len() && !(ts[i].depth == 0u64 && ts[i].word == "{") { i = i+1u64 }
+            if i >= ts.len() { return false }
+            i = ts[i].mate+1u64
+        } else {
+            let vars = head == "let" || head == "const" || head == "var"
+            while i < ts.len() && !(ts[i].depth == 0u64 && ts[i].word == ";") {
+                if vars && ts[i].depth == 0u64 && (i == a || ts[i].word == ",") {
+                    if i+1u64 >= ts.len() || !link_define(mut g, mi, ts[i+1u64].word) { return false }
+                }
+                if ts[i].word == "import" { return false }
+                i = i+1u64
+            }
+        }
+        // Never discard initializers, class evaluation or prototype writes.
+        g.mods[mi].parts.push(LinkPart { lo:a, hi:i, root:mi == 0u64 || !fn_decl, refs:Vec.new(), code:std.bytes.Bytes.new() })
+    }
+    true
+}
+
+// Reuse the local alphabet for each function. Nested shadows with the same
+// spelling take the same fresh name. Only rename parameters and declarations
+// in this function; don't infer bindings from free uses or object keys.
+@inline(never)
+fn link_locals(ts: view Vec<LinkToken>, a: u64, e: u64) -> std.Map<str, str> {
+    let rename: std.Map<str, str> = std.Map.new()
+    let f = if ts[a].word == "async" { a+1u64 } else { a }
+    if f+2u64 >= e || ts[f].word != "function" || ts[f+2u64].word != "(" { return rename }
+    let stop = ts[f+2u64].mate
+    // Non-simple parameter lists have a separate environment for defaults.
+    let k = f+3u64
+    while k < stop {
+        if ts[k].word == "=" || ts[k].word == "{" || ts[k].word == "[" { return rename }
+        k = k+1u64
+    }
+    let reserved: std.Set<str> = std.Set.new()
+    let i = a
+    while i < e {
+        if ts_is_ident_start(ts[i].word.byte(0u64)) { ts_set_add(mut reserved, ts[i].word) }
+        i = i+1u64
+    }
+    let next: u64 = 0u64
+    i = f+3u64
+    let decl: bool = false
+    while i < e {
+        let p: view str = ts[i-1u64].word
+        let w: view str = ts[i].word
+        if ts[i].depth == 1u64 {
+            if p == "let" || p == "var" || p == "const" { decl = true }
+            if w == ";" || w == "}" || w == "return" { decl = false }
+            let param = i < stop && (p == "(" || p == ",")
+            let binding = decl && (p == "let" || p == "var" || p == "const" || p == ",")
+            if (param || binding) && w.len() > 1u64 && ts_is_ident_start(w.byte(0u64)) {
+                let name = link_name(mut next, false, reserved)
+                if name.len() < w.len() { rename.insert(w.to_owned(), name) }
+            }
+        }
+        i = i+1u64
+    }
+    rename
+}
+
+@inline(never)
+fn link_write(g: view LinkGraph, mi: u64, ts: view Vec<LinkToken>, mut part: LinkPart) -> bool {
+    let a = part.lo
+    let e = part.hi
+    let locals = link_locals(ts, a, e)
+    let i = a
+    while i < e {
+        let w: view str = ts[i].word
+        let p: view str = if i > a { ts[i-1u64].word } else { "" }
+        let n: view str = if i+1u64 < e { ts[i+1u64].word } else { "" }
+        // if ((test)) / while ((test)) -> if (test) / while (test).
+        // Match both delimiters, never change comma or operator grouping.
+        if w == "(" && p == "(" && i >= a+2u64 && ts[i].mate+1u64 == ts[i-1u64].mate
+            && (ts[i-2u64].word == "if" || ts[i-2u64].word == "while") {
+            i = i+1u64
+            continue
+        }
+        if w == ")" && n == ")" && ts[i].mate >= a+2u64 && ts[i].mate == ts[i+1u64].mate+1u64 {
+            let keyword: view str = ts[ts[i].mate-2u64].word
+            if keyword == "if" || keyword == "while" { i = i+1u64; continue }
+        }
+        if i > a { part.code.push_str(ts[i].space) }
+        let field = ts[i].parent == 123u8 && (p == "{" || p == ",")
+        let method = n == "(" && (p == "get" || p == "set" || p == "async" || (field && ts[i+1u64].mate+1u64 < e && ts[ts[i+1u64].mate+1u64].word == "{"))
+        if p != "." && !method && !(field && n == ":") && ts_is_ident_start(w.byte(0u64)) {
+            let short = field && (n == "," || n == "}")
+            let local: view str = match locals.get_view(w) { .Some(v) => v, .None => "" }
+            if local.len() > 0u64 {
+                if short { part.code.push_str(w); part.code.push_byte(58u8) }
+                part.code.push_str(local)
+                i = i+1u64
+                continue
+            }
+            let sym = match ts_map_u64_get(g.mods[mi].namespaces, w) {
+                .Some(dep) => {
+                    if n != "." || i+2u64 >= e { return false }
+                    i = i+2u64
+                    match ts_map_u64_get(g.mods[dep].bindings, ts[i].word) {
+                        .Some(v) => Option.Some(v),
+                        .None => return false,
+                    }
+                },
+                .None => ts_map_u64_get(g.mods[mi].bindings, w),
+            }
+            match sym {
+                .Some(id) => {
+                    if short { part.code.push_str(w); part.code.push_byte(58u8) }
+                    part.refs.push(id)
+                    part.code.push_str(g.names[id])
+                },
+                .None => part.code.push_str(w),
+            }
+        } else {
+            part.code.push_str(w)
+        }
+        i = i+1u64
+    }
+    part.code.push_byte(59u8)
+    true
+}
+
+// Depth-first module evaluation, preserving import order. The emitted graph is
+// acyclic. An indirect cycle via a host runtime needs the actual ESM loader.
+@inline(never)
+fn link_visit(g: view LinkGraph, mi: u64, mut seen: Vec<u8>, mut order: Vec<u64>) -> bool {
+    if seen[mi] != 0u8 { return seen[mi] == 2u8 }
+    seen[mi] = 1u8
+    let i: u64 = 0u64
+    while i < g.mods[mi].deps.len() {
+        if !link_visit(g, g.mods[mi].deps[i], mut seen, mut order) { return false }
+        i = i+1u64
+    }
+    order.push(mi)
+    seen[mi] = 2u8
+    true
+}
+
+@inline(never)
+fn spa_link(paths: view Vec<str>, sources: view Vec<std.bytes.Bytes>) -> std.bytes.Bytes {
+    let g = LinkGraph { mods:Vec.new(), paths:std.Map.new(), reserved:std.Set.new(), names:Vec.new(), owners:Vec.new(), next:0u64 }
+    let seen: Vec<u8> = Vec.new()
+    let i: u64 = 0u64
+    while i < paths.len() {
+        let src = try { sources[i].to_str()? } catch { _ => return std.bytes.Bytes.new() }
+        let tokens = link_tokens(src, mut g.reserved)
+        if !paths[i].starts_with("_internal/") && paths[i] != "app.mjs" && paths[i] != "_runtime.mjs"
+            && paths[i] != "_taut_async.mjs" && paths[i] != "_taut_dom.mjs" && paths[i] != "_taut_ui.mjs"
+            && paths[i] != "_taut_rpc.mjs" { return std.bytes.Bytes.new() }
+        if tokens.len() == 0u64 { return std.bytes.Bytes.new() }
+        g.paths.insert(paths[i].clone(), i)
+        g.mods.push(LinkModule { path:paths[i].clone(), tokens, parts:Vec.new(), bindings:std.Map.new(), namespaces:std.Map.new(), deps:Vec.new() })
+        seen.push(0u8)
+        i = i+1u64
+    }
+    let pass: u64 = 0u64
+    while pass < 2u64 {
+        i = 0u64
+        while i < paths.len() {
+            let ts = std.mem.replace(mut g.mods[i].tokens, Vec.new())
+            if !link_scan(mut g, i, ts, pass == 1u64) { return std.bytes.Bytes.new() }
+            g.mods[i].tokens = ts
+            i = i+1u64
+        }
+        pass = pass+1u64
+    }
+    let order: Vec<u64> = Vec.new()
+    if !link_visit(g, 0u64, mut seen, mut order) { return std.bytes.Bytes.new() }
+    let queue: Vec<(u64,u64)> = Vec.new()
+    i = 0u64
+    while i < order.len() {
+        let mi = order[i]
+        let parts = std.mem.replace(mut g.mods[mi].parts, Vec.new())
+        let j: u64 = 0u64
+        while j < parts.len() {
+            if !link_write(g, mi, g.mods[mi].tokens, mut parts[j]) { return std.bytes.Bytes.new() }
+            if parts[j].root { queue.push((mi,j)) }
+            j = j+1u64
+        }
+        g.mods[mi].parts = parts
+        i = i+1u64
+    }
+    i = 0u64
+    while i < queue.len() {
+        let (m,d) = queue[i]
+        let j: u64 = 0u64
+        while j < g.mods[m].parts[d].refs.len() {
+            let (tm,td) = g.owners[g.mods[m].parts[d].refs[j]]
+            if !g.mods[tm].parts[td].root {
+                g.mods[tm].parts[td].root = true
+                queue.push((tm,td))
+            }
+            j = j+1u64
+        }
+        i = i+1u64
+    }
+    let out = std.bytes.Bytes.new()
+    i = 0u64
+    while i < order.len() {
+        let mi = order[i]
+        let j: u64 = 0u64
+        while j < g.mods[mi].parts.len() {
+            if g.mods[mi].parts[j].root { out.push_bytes(g.mods[mi].parts[j].code.view_of()) }
+            j = j+1u64
+        }
+        i = i+1u64
+    }
+    out
+}
