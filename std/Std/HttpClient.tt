@@ -1,0 +1,550 @@
+-- Taut Standard Library — Std.HttpClient (RFC-0002 Stage 1b, §5.2 & §6 P1)
+-- Resilient, SSRF-protected outbound HTTP client usable from `realm shared`,
+-- `realm client`, and `realm server`. Enforces private/loopback/metadata IP &
+-- non-HTTP(S) scheme blocking by default, redirect hop re-validation, bounded
+-- streaming `Core.Bytes` (`Uint8Array`) responses, `Retry-After` parsing, safe
+-- same-origin/allowlisted W3C `traceparent` propagation, and clean integration
+-- with `Std.Schedule` and `Std.CircuitBreaker`.
+module Std.HttpClient
+level L1
+realm shared
+
+import Core.Array
+import Core.Bytes
+import Core.Int
+import Core.Option
+import Core.Outcome
+import Core.Text
+import Std.CircuitBreaker
+import Std.Schedule
+
+pub type HttpMethod =
+  | Get
+  | Head
+  | Post
+  | Put
+  | Patch
+  | Delete
+  | Options
+
+-- Safe outbound W3C `traceparent` propagation policy (RFC-0002 §5.2).
+-- Never leaks `traceparent` to arbitrary third-party origins.
+pub type TracePropagation =
+  | SameOrigin(Text)
+  | Allowlist(Array(Text))
+  | Disabled
+
+pub type ClientError =
+  | SsrfBlocked(Text)
+  | Transport(Text)
+  | Timeout
+  | Aborted(Text)
+  | ResponseTooLarge { max_bytes: Int, seen_bytes: Int }
+  | CircuitOpen { retry_after_ms: Int }
+  | RedirectBlocked(Text)
+  | InvalidConfig(Text)
+
+pub struct ClientConfig {
+  timeout_ms: Int,
+  max_response_bytes: Int,
+  allow_private_ips: Bool,
+  allowed_hosts: Array(Text),
+  max_redirects: Int,
+  trace_propagation: TracePropagation,
+  allow_non_idempotent_retry: Bool,
+}
+
+pub struct ClientRequest {
+  method: HttpMethod,
+  url: Text,
+  headers: Array((Text, Text)),
+  body: Core.Option.Option(Core.Bytes.Bytes),
+  traceparent: Core.Option.Option(Text),
+  config: ClientConfig,
+}
+
+pub struct ClientResponse {
+  status: Int,
+  headers: Array((Text, Text)),
+  body: Core.Bytes.Bytes,
+  final_url: Text,
+}
+
+pub struct RawClientRequest {
+  method: Text,
+  url: Text,
+  headers: Array((Text, Text)),
+  body: Core.Bytes.Bytes,
+  hasBody: Bool,
+  timeoutMs: Int,
+  maxBytes: Int,
+  allowPrivate: Bool,
+  allowedHosts: Array(Text),
+  maxRedirects: Int,
+  tracePolicy: Int,
+  traceOrigin: Text,
+  traceAllow: Array(Text),
+  traceparent: Text,
+}
+
+pub struct RawClientResponse {
+  ok: Bool,
+  status: Int,
+  headers: Array((Text, Text)),
+  body: Core.Bytes.Bytes,
+  finalUrl: Text,
+  kind: Text,
+  message: Text,
+  seenBytes: Int,
+}
+
+struct RawSsrfCheck {
+  ok: Bool,
+  url: Text,
+  origin: Text,
+  reason: Text,
+}
+
+struct RawRetryAfter {
+  ok: Bool,
+  delayMs: Int,
+}
+
+foreign npm "../_taut_http_client.mjs" as HttpClientRt
+
+foreign fn HttpClientRt.liveRequest(
+  req: RawClientRequest,
+) -> RawClientResponse
+  uses { Async }
+  via Promise
+  cancel AbortSignal
+  access read
+  idempotent true
+
+foreign fn HttpClientRt.simRequest(
+  req: RawClientRequest,
+) -> RawClientResponse
+  uses { Async }
+  via Promise
+  cancel AbortSignal
+  access read
+  idempotent true
+
+@pure_foreign
+foreign fn HttpClientRt.validateUrlSsrf(
+  rawUrl: Text,
+  allowPrivateIps: Bool,
+  allowedHosts: Array(Text),
+) -> RawSsrfCheck
+  access read
+  idempotent true
+
+@pure_foreign
+foreign fn HttpClientRt.shouldPropagateTrace(
+  policyKind: Int,
+  selfOrigin: Text,
+  allowOrigins: Array(Text),
+  targetUrl: Text,
+) -> Bool
+  access read
+  idempotent true
+
+@pure_foreign
+foreign fn HttpClientRt.parseRetryAfter(
+  raw: Text,
+  nowMs: Int,
+  maxWaitMs: Int,
+) -> RawRetryAfter
+  access read
+  idempotent true
+
+@pure_foreign
+foreign fn HttpClientRt.isValidTraceparent(
+  raw: Text,
+) -> Bool
+  access read
+  idempotent true
+
+foreign fn HttpClientRt.monoNow() -> Int
+  access read
+  idempotent true
+
+pub cap OutboundHttp in realm shared {
+  pub fn send(
+    req: RawClientRequest,
+  ) -> RawClientResponse uses { Async }
+}
+
+fn sim_send_op(
+  req: RawClientRequest,
+) -> RawClientResponse
+  uses { Async }
+= HttpClientRt.simRequest(req: req).await
+
+fn live_send_op(
+  req: RawClientRequest,
+) -> RawClientResponse
+  uses { Async }
+= HttpClientRt.liveRequest(req: req).await
+
+-- Deterministic in-memory mock HTTP client layer (zero network I/O).
+pub layer SimHttpClient provides { OutboundHttp } = provide { OutboundHttp: { send: sim_send_op } }
+
+-- Real Fetch-backed HTTP client layer for Bun, Node, Workers, and Browsers.
+pub layer LiveHttpClient provides { OutboundHttp } = provide { OutboundHttp: { send: live_send_op } }
+
+-- Safe defaults: SSRF protection ON (`allow_private_ips: false`), redirects
+-- disabled (`max_redirects: 0`), `1 MiB` streaming cap, `30s` deadline,
+-- `TracePropagation.SameOrigin("")` (zero third-party traceparent leakage).
+pub fn default_config() -> ClientConfig
+= ClientConfig { timeout_ms: 30_000, max_response_bytes: 1_048_576, allow_private_ips: false, allowed_hosts: [], max_redirects: 0, trace_propagation: TracePropagation.SameOrigin(""), allow_non_idempotent_retry: false }
+
+fn method_str(
+  _ method: HttpMethod,
+) -> Text
+= match method {
+  HttpMethod.Get => "GET",
+  HttpMethod.Head => "HEAD",
+  HttpMethod.Post => "POST",
+  HttpMethod.Put => "PUT",
+  HttpMethod.Patch => "PATCH",
+  HttpMethod.Delete => "DELETE",
+  HttpMethod.Options => "OPTIONS",
+}
+
+-- True iff `method` is RFC 9110 idempotent and safe to retry automatically.
+pub fn is_retryable_method(
+  _ method: HttpMethod,
+) -> Bool
+= match method {
+  HttpMethod.Get | HttpMethod.Head | HttpMethod.Put | HttpMethod.Delete | HttpMethod.Options => true,
+  HttpMethod.Post | HttpMethod.Patch => false,
+}
+
+-- True iff `status` is a transient retryable HTTP status (`429`, `502`, `503`, `504`).
+pub fn is_retryable_status(
+  _ status: Int,
+) -> Bool
+= status == 429 || status == 502 || status == 503 || status == 504
+
+-- Parses RFC 9110 `Retry-After` numeric seconds or HTTP-date into milliseconds,
+-- clamped to `[0, max_wait_ms]` when `max_wait_ms >= 0`.
+pub fn parse_retry_after(
+  header_value: Text,
+  now_ms: Int,
+  max_wait_ms: Int,
+) -> Core.Option.Option(Int)
+= {
+  let r = HttpClientRt.parseRetryAfter(raw: header_value, nowMs: now_ms, maxWaitMs: max_wait_ms)
+  if r.ok {
+    Core.Option.Option.Some(r.delayMs)
+  } else {
+    Core.Option.Option.None
+  }
+}
+
+-- Validates `url` against SSRF rules (blocks loopback/private/metadata IPs,
+-- IPv4-mapped IPv6, `localhost`, `*.local`, and non-`http:`/`https:` schemes).
+pub fn validate_url(
+  url: Text,
+  allow_private_ips: Bool,
+  allowed_hosts: Array(Text),
+) -> Outcome(Text, ClientError)
+= {
+  let chk = HttpClientRt.validateUrlSsrf(rawUrl: url, allowPrivateIps: allow_private_ips, allowedHosts: allowed_hosts)
+  if chk.ok {
+    Ok(chk.url)
+  } else {
+    Fail(ClientError.SsrfBlocked(chk.reason))
+  }
+}
+
+-- Returns `true` iff outbound `traceparent` propagation is permitted for `target_url`.
+pub fn should_propagate_trace(
+  policy: TracePropagation,
+  target_url: Text,
+) -> Bool
+= match policy {
+  TracePropagation.Disabled => false,
+  TracePropagation.SameOrigin(self_orig) => HttpClientRt.shouldPropagateTrace(policyKind: 1, selfOrigin: self_orig, allowOrigins: [], targetUrl: target_url),
+  TracePropagation.Allowlist(origins) => HttpClientRt.shouldPropagateTrace(policyKind: 2, selfOrigin: "", allowOrigins: origins, targetUrl: target_url),
+}
+
+-- Returns `true` iff `raw` is a valid W3C Trace Context v2 `traceparent`.
+pub fn is_valid_traceparent(
+  raw: Text,
+) -> Bool
+= HttpClientRt.isValidTraceparent(raw: raw)
+
+-- Finds the first response header matching lowercase `name`.
+pub fn find_header(
+  headers: Array((Text, Text)),
+  name: Text,
+) -> Core.Option.Option(Text)
+= find_header_loop(headers: headers, name: name, idx: 0)
+
+fn find_header_loop(
+  headers: Array((Text, Text)),
+  name: Text,
+  idx: Int,
+) -> Core.Option.Option(Text)
+= if idx >= Array.len(headers) {
+  Core.Option.Option.None
+} else {
+  let pair = headers[idx]
+  if pair.0 == name {
+    Core.Option.Option.Some(pair.1)
+  } else {
+    find_header_loop(headers: headers, name: name, idx: idx + 1)
+  }
+}
+
+fn build_raw_req(
+  req: ClientRequest,
+  attempt_timeout_ms: Int,
+) -> RawClientRequest
+= {
+  let (has_body, body_bytes) = match req.body {
+    Core.Option.Option.None => (false, Core.Bytes.empty()),
+    Core.Option.Option.Some(b) => (true, b),
+  }
+  let tp = match req.traceparent {
+    Core.Option.Option.None => "",
+    Core.Option.Option.Some(s) => s,
+  }
+  let empty_origins: Array(Text) = []
+  let (tp_policy, tp_self, tp_allow) = match req.config.trace_propagation {
+    TracePropagation.Disabled => (0, "", empty_origins),
+    TracePropagation.SameOrigin(orig) => (1, orig, empty_origins),
+    TracePropagation.Allowlist(list) => (2, "", list),
+  }
+  RawClientRequest { method: method_str(req.method), url: req.url, headers: req.headers, body: body_bytes, hasBody: has_body, timeoutMs: attempt_timeout_ms, maxBytes: req.config.max_response_bytes, allowPrivate: req.config.allow_private_ips, allowedHosts: req.config.allowed_hosts, maxRedirects: req.config.max_redirects, tracePolicy: tp_policy, traceOrigin: tp_self, traceAllow: tp_allow, traceparent: tp }
+}
+
+fn map_raw_resp(
+  raw: RawClientResponse,
+  max_bytes: Int,
+) -> Outcome(ClientResponse, ClientError)
+= if raw.ok {
+  Ok(ClientResponse { status: raw.status, headers: raw.headers, body: Core.Bytes.from_transferred(b: raw.body), final_url: raw.finalUrl })
+} else if raw.kind == "ssrf" {
+  Fail(ClientError.SsrfBlocked(raw.message))
+} else if raw.kind == "timeout" {
+  Fail(ClientError.Timeout)
+} else if raw.kind == "aborted" {
+  Fail(ClientError.Aborted(raw.message))
+} else if raw.kind == "too_large" {
+  Fail(ClientError.ResponseTooLarge { max_bytes: max_bytes, seen_bytes: raw.seenBytes })
+} else if raw.kind == "redirect" {
+  Fail(ClientError.RedirectBlocked(raw.message))
+} else if raw.kind == "invalid_config" {
+  Fail(ClientError.InvalidConfig(raw.message))
+} else {
+  Fail(ClientError.Transport(raw.message))
+}
+
+-- Executes a single SSRF-checked, streaming-bounded HTTP request returning zero-copy `Core.Bytes`.
+pub fn request(
+  req: ClientRequest,
+) -> Outcome(ClientResponse, ClientError)
+  uses { OutboundHttp, Async }
+= if req.config.max_response_bytes < 0 {
+  Fail(ClientError.InvalidConfig("max_response_bytes must be >= 0"))
+} else if req.config.max_redirects < 0 {
+  Fail(ClientError.InvalidConfig("max_redirects must be >= 0"))
+} else {
+  let raw_req = build_raw_req(req: req, attempt_timeout_ms: req.config.timeout_ms)
+  let raw = OutboundHttp.send(req: raw_req).await
+  map_raw_resp(raw: raw, max_bytes: req.config.max_response_bytes)
+}
+
+-- Convenience `GET` helper using `config`.
+pub fn get(
+  url: Text,
+  config: ClientConfig,
+) -> Outcome(ClientResponse, ClientError)
+  uses { OutboundHttp, Async }
+= request(req: ClientRequest { method: HttpMethod.Get, url: url, headers: [], body: Core.Option.Option.None, traceparent: Core.Option.Option.None, config: config }).await
+
+fn clamp_elapsed(
+  elapsed: Int,
+) -> Int
+= if elapsed < 0 {
+  0
+} else if elapsed > 315_576_000_000_000 {
+  315_576_000_000_000
+} else {
+  elapsed
+}
+
+fn clamp_jitter(
+  jitter_permille: Int,
+) -> Int
+= if jitter_permille < 0 {
+  0
+} else if jitter_permille > 1000 {
+  1000
+} else {
+  jitter_permille
+}
+
+fn compute_wait_ms(
+  sched: Std.Schedule.Schedule,
+  attempt: Int,
+  elapsed_ms: Int,
+  jitter_permille: Int,
+  retry_after_opt: Core.Option.Option(Int),
+  total_timeout_ms: Int,
+) -> Core.Option.Option(Int)
+= {
+  let dec = Std.Schedule.retry_decision(sched, attempt: attempt, elapsed_ms: clamp_elapsed(elapsed: elapsed_ms), jitter_permille: clamp_jitter(jitter_permille: jitter_permille), retryable: true)
+  match dec {
+    Std.Schedule.ScheduleDecision.Stop => Core.Option.Option.None,
+    Std.Schedule.ScheduleDecision.Wait(sched_ms) => {
+      let base_wait = match retry_after_opt {
+        Core.Option.Option.Some(ra_ms) => Int.max(sched_ms, ra_ms),
+        Core.Option.Option.None => sched_ms,
+      }
+      if total_timeout_ms > 0 {
+        let rem = total_timeout_ms - elapsed_ms
+        if rem <= 0 {
+          Core.Option.Option.None
+        } else {
+          Core.Option.Option.Some(Int.min(base_wait, rem))
+        }
+      } else {
+        Core.Option.Option.Some(base_wait)
+      }
+    },
+  }
+}
+
+fn retry_loop(
+  req: ClientRequest,
+  schedule: Std.Schedule.Schedule,
+  now_ms: Int,
+  start_mono: Int,
+  attempt: Int,
+  jitter_permille: Int,
+) -> Outcome(ClientResponse, ClientError)
+  uses { OutboundHttp, Async }
+= {
+  let elapsed = clamp_elapsed(elapsed: HttpClientRt.monoNow() - start_mono)
+  let total_to = req.config.timeout_ms
+  let rem_to = if total_to > 0 {
+    total_to - elapsed
+  } else {
+    0
+  }
+  if total_to > 0 && rem_to <= 0 {
+    Fail(ClientError.Timeout)
+  } else {
+    let raw_req = build_raw_req(req: req, attempt_timeout_ms: rem_to)
+    let raw = OutboundHttp.send(req: raw_req).await
+    let res = map_raw_resp(raw: raw, max_bytes: req.config.max_response_bytes)
+    let can_retry_method = is_retryable_method(req.method) || req.config.allow_non_idempotent_retry
+    if !can_retry_method || attempt >= 1_000_000_000 {
+      res
+    } else {
+      let elapsed_after = clamp_elapsed(elapsed: HttpClientRt.monoNow() - start_mono)
+      let max_wait = if total_to > 0 {
+        Int.max(0, total_to - elapsed_after)
+      } else {
+        -1
+      }
+      match res {
+        Ok(resp) => if is_retryable_status(resp.status) {
+          let ra_opt = match find_header(headers: resp.headers, name: "retry-after") {
+            Core.Option.Option.Some(hv) => parse_retry_after(header_value: hv, now_ms: now_ms + elapsed_after, max_wait_ms: max_wait),
+            Core.Option.Option.None => Core.Option.Option.None,
+          }
+          match compute_wait_ms(sched: schedule, attempt: attempt, elapsed_ms: elapsed_after, jitter_permille: jitter_permille, retry_after_opt: ra_opt, total_timeout_ms: total_to) {
+            Core.Option.Option.Some(wait_ms) => {
+              if wait_ms > 0 {
+                Scope.sleep(wait_ms).await
+              } else {
+                ()
+              }
+              retry_loop(req: req, schedule: schedule, now_ms: now_ms, start_mono: start_mono, attempt: attempt + 1, jitter_permille: jitter_permille).await
+            },
+            Core.Option.Option.None => Ok(resp),
+          }
+        } else {
+          Ok(resp)
+        },
+        Fail(err) => match err {
+          ClientError.Transport(_) | ClientError.Timeout => match compute_wait_ms(sched: schedule, attempt: attempt, elapsed_ms: elapsed_after, jitter_permille: jitter_permille, retry_after_opt: Core.Option.Option.None, total_timeout_ms: total_to) {
+            Core.Option.Option.Some(wait_ms) => {
+              if wait_ms > 0 {
+                Scope.sleep(wait_ms).await
+              } else {
+                ()
+              }
+              retry_loop(req: req, schedule: schedule, now_ms: now_ms, start_mono: start_mono, attempt: attempt + 1, jitter_permille: jitter_permille).await
+            },
+            Core.Option.Option.None => Fail(err),
+          },
+          ClientError.SsrfBlocked(_) | ClientError.Aborted(_) | ClientError.ResponseTooLarge { .. } | ClientError.CircuitOpen { .. } | ClientError.RedirectBlocked(_) | ClientError.InvalidConfig(_) => Fail(err),
+        },
+      }
+    }
+  }
+}
+
+-- Executes `req` with `Std.Schedule` retries, honoring `Retry-After` headers
+-- clamped to the remaining deadline and retrying ONLY idempotent/opted-in
+-- methods on transient statuses (`429`, `502`, `503`, `504`) or transport/timeout errors.
+pub fn request_with_retry(
+  req: ClientRequest,
+  schedule: Std.Schedule.Schedule,
+  now_ms: Int,
+  jitter_permille: Int,
+) -> Outcome(ClientResponse, ClientError)
+  uses { OutboundHttp, Async }
+= if req.config.max_response_bytes < 0 {
+  Fail(ClientError.InvalidConfig("max_response_bytes must be >= 0"))
+} else if req.config.max_redirects < 0 {
+  Fail(ClientError.InvalidConfig("max_redirects must be >= 0"))
+} else {
+  let start_mono = HttpClientRt.monoNow()
+  retry_loop(req: req, schedule: schedule, now_ms: now_ms, start_mono: start_mono, attempt: 0, jitter_permille: jitter_permille).await
+}
+
+-- Executes `req` guarded by an epoch-fenced `Std.CircuitBreaker` and
+-- `Std.Schedule` retry policy, returning `(next_breaker_state, outcome)`.
+pub fn request_with_breaker(
+  req: ClientRequest,
+  schedule: Std.Schedule.Schedule,
+  breaker_cfg: Std.CircuitBreaker.Config,
+  breaker_state: Std.CircuitBreaker.State,
+  now_ms: Int,
+  jitter_permille: Int,
+) -> (Std.CircuitBreaker.State, Outcome(ClientResponse, ClientError))
+  uses { OutboundHttp, Async }
+= {
+  let safe_now = clamp_elapsed(elapsed: now_ms)
+  let (st1, dec) = Std.CircuitBreaker.allow(breaker_state, cfg: breaker_cfg, now_ms: safe_now)
+  match dec {
+    Std.CircuitBreaker.AllowDecision.Reject => {
+      let rem = Std.CircuitBreaker.remaining_cooldown_ms(st1, cfg: breaker_cfg, now_ms: safe_now)
+      (st1, Fail(ClientError.CircuitOpen { retry_after_ms: rem }))
+    },
+    Std.CircuitBreaker.AllowDecision.Admit(token) => {
+      let start_mono = HttpClientRt.monoNow()
+      let res = request_with_retry(req: req, schedule: schedule, now_ms: safe_now, jitter_permille: jitter_permille).await
+      let end_now = clamp_elapsed(elapsed: safe_now + clamp_elapsed(elapsed: HttpClientRt.monoNow() - start_mono))
+      let st2 = match res {
+        Ok(resp) => if resp.status >= 500 || resp.status == 429 {
+          Std.CircuitBreaker.on_failure(st1, cfg: breaker_cfg, token: token, now_ms: end_now)
+        } else {
+          Std.CircuitBreaker.on_success(st1, cfg: breaker_cfg, token: token)
+        },
+        Fail(err) => match err {
+          ClientError.Transport(_) | ClientError.Timeout => Std.CircuitBreaker.on_failure(st1, cfg: breaker_cfg, token: token, now_ms: end_now),
+          ClientError.SsrfBlocked(_) | ClientError.Aborted(_) | ClientError.ResponseTooLarge { .. } | ClientError.CircuitOpen { .. } | ClientError.RedirectBlocked(_) | ClientError.InvalidConfig(_) => Std.CircuitBreaker.on_cancel(st1, token: token),
+        },
+      }
+      (st2, res)
+    },
+  }
+}
