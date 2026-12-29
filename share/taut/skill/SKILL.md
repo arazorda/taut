@@ -7,11 +7,11 @@ description: Author, verify, test, audit, and ship Taut applications (Z3-verifie
 
 ## Cold-Start Rule (NEVER GUESS)
 Before writing helper functions, adding npm dependencies, or claiming Taut lacks a feature:
-1. Run `tautc docs "<task or keyword>"` (or `tautc docs -s "<query>"`) to search the offline catalog (134 intrinsics, 782 stdlib decls, 19 official packages, 2 JS tools, 25 runtime units).
+1. Run `tautc docs "<task or keyword>"` (or `tautc docs -s "<query>"`) to search the offline catalog (134 intrinsics, 784 stdlib decls, 19 official packages, 2 JS tools, 25 runtime units).
 2. Check your own project declarations and emitted JS symbols with `tautc query <pattern>` and `tautc query --emitted`.
 3. Only an explicit `NOT SHIPPED` result (such as `host.clipboard`) means a capability is absent — and its entry links the exact `foreign npm` recipe.
 4. For fast offline symbol grepping, inspect sibling indexes in this skill directory:
-   - `std.sig` (916 Core/Std signatures)
+   - `std.sig` (918 Core/Std signatures)
    - `pkg.sig` (631 official package signatures across 19 packages)
    - `runtime.sig` (25 runtime units & host/compiler/sim exports)
 

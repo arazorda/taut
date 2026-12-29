@@ -38,6 +38,7 @@ pub struct DomEmitState {
     pub node_counter: u32,
     pub used_mask: u32,
     pub is_never_msg: bool,
+    pub hydrate: bool,
     pub hyd_helpers_emitted: bool,
     pub hpush_helper_emitted: bool,
     layout_active: bool,
@@ -153,6 +154,7 @@ pub fn DomEmitState.new() -> DomEmitState {
         node_counter: 0u32,
         used_mask: 0u32,
         is_never_msg: false,
+        hydrate: true,
         hyd_helpers_emitted: false,
         hpush_helper_emitted: false,
         layout_active: false,
@@ -2207,12 +2209,15 @@ fn dom_emit_subblock_factory_js(
     } else {
         jw(mut out, "let _d;")
     }
-    jw(mut out, "const _ru=()=>{")
-    if sub_blk.events.len() > 0u64 {
-        jw(mut out, "for(const _f of _u)_f();_u.length=0;")
+    if st.hydrate {
+        jw(mut out, "const _ru=()=>{")
+        if sub_blk.events.len() > 0u64 {
+            jw(mut out, "for(const _f of _u)_f();_u.length=0;")
+        }
+        dom_pb(mut out, sub_blk.reset)
+        jw(mut out, "};")
     }
-    dom_pb(mut out, sub_blk.reset)
-    jw(mut out, "};return{")
+    jw(mut out, "return{")
     if emit_nodes {
         if sub_blk.has_top_dyn {
             jw(mut out, "get nodes(){const _n=[];")
@@ -2254,30 +2259,30 @@ fn dom_emit_subblock_factory_js(
         }
         jw(mut out, "];")
     }
-    jw(mut out, "},hydrate(_p,_hc,_disp){_d=_disp;")
-    if sub_blk.has_top_dyn {
-        jw2(mut out, hp_var, "=_p;")
-    }
-    jw(mut out, "const _ok=(()=>{")
-    dom_pb(mut out, sub_blk.hydrate)
-    jw(mut out, "return true;})();if(!_ok){_ru();return false;}")
-    if emit_sdm {
-        jw(mut out, "_bi=1;")
-    }
-    dom_emit_delegated_events_setup(mut st, sub_blk.events.view_of(), sub_blk.root_vars.view_of(), "_p", mut out)
-    if sub_blk.root_vars.len() == 1u64 {
-        jw3(mut out, "return ", sub_blk.root_vars[0], ";")
-    } else {
-        jw(mut out, "return[")
-        let rj2: u64 = 0u64
-        while rj2 < sub_blk.root_vars.len() {
-            if rj2 > 0u64 { dom_pc(mut out, 44u8) }
-            jw(mut out, sub_blk.root_vars[rj2])
-            rj2 = rj2 + 1u64
+    if st.hydrate {
+        jw(mut out, "},hydrate(_p,_hc,_disp){_d=_disp;")
+        if sub_blk.has_top_dyn {
+            jw2(mut out, hp_var, "=_p;")
         }
-        jw(mut out, "];")
+        jw(mut out, "const _ok=(()=>{")
+        dom_pb(mut out, sub_blk.hydrate)
+        jw(mut out, "return true;})();if(!_ok){_ru();return false;}")
+        if emit_sdm { jw(mut out, "_bi=1;") }
+        dom_emit_delegated_events_setup(mut st, sub_blk.events.view_of(), sub_blk.root_vars.view_of(), "_p", mut out)
+        if sub_blk.root_vars.len() == 1u64 {
+            jw3(mut out, "return ", sub_blk.root_vars[0], ";")
+        } else {
+            jw(mut out, "return[")
+            let rj2: u64 = 0u64
+            while rj2 < sub_blk.root_vars.len() {
+                if rj2 > 0u64 { dom_pc(mut out, 44u8) }
+                jw(mut out, sub_blk.root_vars[rj2])
+                rj2 = rj2 + 1u64
+            }
+            jw(mut out, "];")
+        }
     }
-    jw3(mut out, "},_ru,patch(", extra_params, "){")
+    jw3(mut out, if st.hydrate { "},_ru,patch(" } else { "},patch(" }, extra_params, "){")
     if emit_sdm {
         jw(mut out, "const _sdm=_bi?_dm:-1;_bi=1;")
     }
@@ -2306,6 +2311,19 @@ fn dom_emit_delegated_events_setup(
     mut out: std.bytes.Bytes,
 ) {
     if events.len() == 0u64 || st.is_never_msg { return }
+    // A literal click on the sole root needs no registry or payload
+    // adapter. Retain the live ancestor check (an earlier listener may
+    // already have moved the target), preventDefault and explicit teardown.
+    if !st.hydrate && events.len() == 1u64 && root_vars.len() == 1u64
+        && events[0].el_var == root_vars[0] && events[0].ev_name == "click"
+        && events[0].handler_var.starts_with("#") {
+        let root = root_vars[0]
+        jw3(mut out, "if(_d&&", root, "){const _click=_e=>{for(let _t=_e.target;_t;_t=_t.parentNode){")
+        dom_emit_ev_dispatch_cases(mut out, events, "click", false)
+        jw3(mut out, "}};", root, ".addEventListener(\"click\",_click);_u.push(()=>")
+        jw2(mut out, root, ".removeEventListener(\"click\",_click))}\n")
+        return
+    }
     st.used_mask = st.used_mask | DOM_USE_DELEGATE
     let non_lit: u64 = 0u64
     let nl_i: u64 = 0u64
@@ -2387,6 +2405,8 @@ fn dom_emit_dynamic_slot_at(
             let then_fac: str = dom_emit_subblock_factory_js(mut ctx, mut st, then_blk, "", parent_allow_cmt, collect_top)
             let else_fac: str = if else_expr != taut_syntax.NO_ID {
                 dom_emit_subblock_factory_js(mut ctx, mut st, else_expr, "", parent_allow_cmt, collect_top)
+            } else if !st.hydrate {
+                "({create(){return null},patch(){},destroy(){}})"
             } else {
                 "({create(){return null},hydrate(){return null},_ru(){},patch(){},destroy(){}})"
             }
@@ -2649,7 +2669,9 @@ fn dom_emit_dynamic_slot_at(
             }
             let map_var: str = dom_fresh_var(mut st, "_km")
             let hq_var: str = dom_fresh_var(mut st, "_hq")
-            jw5(mut blk.decls, "let ", map_var, "=new Map();const ", hq_var, "=[];\n")
+            if st.hydrate {
+                jw5(mut blk.decls, "let ", map_var, "=new Map();const ", hq_var, "=[];\n")
+            } else { jw3(mut blk.decls, "let ", map_var, "=new Map();") }
             let kr_var: str = if ksel.found { dom_fresh_var(mut st, "_kr") } else { "" }
             let ks_var: str = if ksel.found { dom_fresh_var(mut st, "_ks") } else { "" }
             let ko_var: str = if ksel.found { dom_fresh_var(mut st, "_ko") } else { "" }
@@ -2868,15 +2890,19 @@ fn dom_emit_dynamic_slot_at(
                 }
                 dom_pc(mut row_obj_b, 125u8)
             }
-            jw(mut row_obj_b, "},_ru(){")
-            if row_blk.events.len() > 0u64 && !can_hoist_ev {
-                jw(mut row_obj_b, "for(const _f of _u)_f();_u.length=0;")
+            if st.hydrate {
+                jw(mut row_obj_b, "},_ru(){")
+                if row_blk.events.len() > 0u64 && !can_hoist_ev {
+                    jw(mut row_obj_b, "for(const _f of _u)_f();_u.length=0;")
+                }
+                dom_pb(mut row_obj_b, row_blk.reset)
             }
-            dom_pb(mut row_obj_b, row_blk.reset)
             jw(mut row_obj_b, "}};")
 
             let rb = std.bytes.Bytes.new()
-            jw5(mut rb, "_it=>{if(", hq_var, ".length){const _hr=", hq_var, ".shift();_hr.patch(_it);return _hr;}")
+            if st.hydrate {
+                jw5(mut rb, "_it=>{if(", hq_var, ".length){const _hr=", hq_var, ".shift();_hr.patch(_it);return _hr;}")
+            } else { jw(mut rb, "_it=>{") }
             dom_pb(mut rb, rpat_decls)
             dom_push_let_vars(mut rb, row_blk.let_vars.view_of())
             dom_pb(mut rb, row_blk.decls)
@@ -2905,60 +2931,62 @@ fn dom_emit_dynamic_slot_at(
             jw5(mut blk.decls, "const ", kf_var, "=", key_fn_js, ";\n")
             jw5(mut blk.decls, "const ", rff_var, "=", row_fac, ";\n")
 
-            // Emit in-place row hydrator inside `blk.hydrate`
-            let rh = std.bytes.Bytes.new()
-            jw(mut rh, "(_it,_hc)=>{")
-            dom_pb(mut rh, rpat_decls)
-            dom_push_let_vars(mut rh, row_blk.let_vars.view_of())
-            dom_pb(mut rh, row_blk.decls)
-            if can_memo_ksel { jw(mut rh, "let _rp,_rs;") }
-            if row_blk.events.len() > 0u64 && !can_hoist_ev { jw(mut rh, "let _u=[];") }
-            dom_pb(mut rh, rpat_patch)
-            if row_has_top_dyn {
-                jw5(mut rh, "const ", rs_var, "=document.createComment(\"\");", hyd_parent, "?.insertBefore(")
-                jw2(mut rh, rs_var, ",_hc.n||null);")
-            }
-            jw(mut rh, "const _ok=(()=>{")
-            dom_pb(mut rh, row_blk.hydrate)
-            jw(mut rh, "return true;})();if(!_ok){")
-            if row_has_top_dyn { jw2(mut rh, rs_var, ".remove();") }
-            if row_blk.events.len() > 0u64 && !can_hoist_ev {
-                jw(mut rh, "for(const _f of _u)_f();_u.length=0;")
-            }
-            dom_pb(mut rh, row_blk.reset)
-            jw(mut rh, "return null;}")
-            if row_has_top_dyn {
-                jw5(mut rh, "const ", re_var, "=document.createComment(\"\");", hyd_parent, "?.insertBefore(")
-                jw2(mut rh, re_var, ",_hc.n||null);")
-            }
-            if can_hoist_ev {
-                dom_pb(mut rh, hoist_reg_b)
-            } else {
-                dom_emit_delegated_events_setup(mut st, row_blk.events.view_of(), row_blk.root_vars.view_of(), hyd_parent, mut rh)
-            }
-            dom_pb(mut rh, row_obj_b)
-            jw(mut rh, "return _row;}")
+            if st.hydrate {
+                // Emit in-place row hydrator inside `blk.hydrate`
+                let rh = std.bytes.Bytes.new()
+                jw(mut rh, "(_it,_hc)=>{")
+                dom_pb(mut rh, rpat_decls)
+                dom_push_let_vars(mut rh, row_blk.let_vars.view_of())
+                dom_pb(mut rh, row_blk.decls)
+                if can_memo_ksel { jw(mut rh, "let _rp,_rs;") }
+                if row_blk.events.len() > 0u64 && !can_hoist_ev { jw(mut rh, "let _u=[];") }
+                dom_pb(mut rh, rpat_patch)
+                if row_has_top_dyn {
+                    jw5(mut rh, "const ", rs_var, "=document.createComment(\"\");", hyd_parent, "?.insertBefore(")
+                    jw2(mut rh, rs_var, ",_hc.n||null);")
+                }
+                jw(mut rh, "const _ok=(()=>{")
+                dom_pb(mut rh, row_blk.hydrate)
+                jw(mut rh, "return true;})();if(!_ok){")
+                if row_has_top_dyn { jw2(mut rh, rs_var, ".remove();") }
+                if row_blk.events.len() > 0u64 && !can_hoist_ev {
+                    jw(mut rh, "for(const _f of _u)_f();_u.length=0;")
+                }
+                dom_pb(mut rh, row_blk.reset)
+                jw(mut rh, "return null;}")
+                if row_has_top_dyn {
+                    jw5(mut rh, "const ", re_var, "=document.createComment(\"\");", hyd_parent, "?.insertBefore(")
+                    jw2(mut rh, re_var, ",_hc.n||null);")
+                }
+                if can_hoist_ev {
+                    dom_pb(mut rh, hoist_reg_b)
+                } else {
+                    dom_emit_delegated_events_setup(mut st, row_blk.events.view_of(), row_blk.root_vars.view_of(), hyd_parent, mut rh)
+                }
+                dom_pb(mut rh, row_obj_b)
+                jw(mut rh, "return _row;}")
 
-            jw3(mut blk.hydrate, "{const _hl=", iter_js, ",_rh=")
-            dom_pb(mut blk.hydrate, rh)
-            jw5(mut blk.hydrate, ";for(let _hi=0;_hi<_hl.length;_hi++){const _hr=_rh(_hl[_hi],", hyd_cur_var, ");if(!_hr)return false;", hq_var, ".push(_hr);}")
-            jw5(mut blk.hydrate, anchor_var, "=_hA(", hyd_parent, ",", hyd_cur_var)
-            jw5(mut blk.hydrate, ",0);_dom_patchKeyed(", patch_parent, ",", anchor_var, ",")
-            jw5(mut blk.hydrate, map_var, ",_hl,", kf_var, ",", rff_var)
-            jw(mut blk.hydrate, ");")
-            if ksel.found {
-                jw5(mut blk.hydrate, ko_var, "=1;", kr_var, "=_hl;", ks_var)
-                jw3(mut blk.hydrate, "=", sel_expr_outer, ";")
-            }
-            jw(mut blk.hydrate, "}\n")
+                jw3(mut blk.hydrate, "{const _hl=", iter_js, ",_rh=")
+                dom_pb(mut blk.hydrate, rh)
+                jw5(mut blk.hydrate, ";for(let _hi=0;_hi<_hl.length;_hi++){const _hr=_rh(_hl[_hi],", hyd_cur_var, ");if(!_hr)return false;", hq_var, ".push(_hr);}")
+                jw5(mut blk.hydrate, anchor_var, "=_hA(", hyd_parent, ",", hyd_cur_var)
+                jw5(mut blk.hydrate, ",0);_dom_patchKeyed(", patch_parent, ",", anchor_var, ",")
+                jw5(mut blk.hydrate, map_var, ",_hl,", kf_var, ",", rff_var)
+                jw(mut blk.hydrate, ");")
+                if ksel.found {
+                    jw5(mut blk.hydrate, ko_var, "=1;", kr_var, "=_hl;", ks_var)
+                    jw3(mut blk.hydrate, "=", sel_expr_outer, ";")
+                }
+                jw(mut blk.hydrate, "}\n")
 
-            jw4(mut blk.reset, hq_var, ".length=0;", map_var, ".forEach(_rb=>_rb?._ru?.());")
-            jw2(mut blk.reset, map_var, "=new Map();\n")
-            if ksel.found {
-                jw5(mut blk.reset, ko_var, "=0;", kr_var, "=", ks_var)
-                jw(mut blk.reset, "=void 0;\n")
-            }
+                jw4(mut blk.reset, hq_var, ".length=0;", map_var, ".forEach(_rb=>_rb?._ru?.());")
+                jw2(mut blk.reset, map_var, "=new Map();\n")
+                if ksel.found {
+                    jw5(mut blk.reset, ko_var, "=0;", kr_var, "=", ks_var)
+                    jw(mut blk.reset, "=void 0;\n")
+                }
 
+            }
             let g: bool = dom_begin_guard(mut blk.patch, mut st, for_m, for_u)
             if ksel.found {
                 let sel_expr: view str = sel_expr_outer
@@ -3793,7 +3821,7 @@ pub fn emit_dom_view_decl_js(
 ) {
     let raw_sym: str = "_dom$$${mprefix}$$${vinfo.name}"
     internal_exports.push(raw_sym.clone())
-    dom_ensure_hyd_helpers(mut dom_st)
+    if dom_st.hydrate { dom_ensure_hyd_helpers(mut dom_st) }
 
     let prev_never: bool = dom_st.is_never_msg
     dom_st.is_never_msg = vinfo.msg_ty.raw == taut_typecheck.TY_NEVER.raw
@@ -3844,12 +3872,15 @@ pub fn emit_dom_view_decl_js(
     if blk.events.len() > 0u64 { jw(mut fn_b, ",_u=[]") }
     if emit_dm { jw(mut fn_b, ",_prev,_dm") }
     else if has_single_param { jw(mut fn_b, ",_prev") }
-    jw(mut fn_b, ";\nconst _ru=()=>{")
-    if blk.events.len() > 0u64 { jw(mut fn_b, "for(const _f of _u)_f();_u.length=0;") }
-    dom_pb(mut fn_b, blk.reset)
-    jw(mut fn_b, "};\nconst _reset=()=>{_ru();")
-    if emit_dm || has_single_param { jw(mut fn_b, "_prev=void 0;") }
-    jw(mut fn_b, "};\nreturn{\n")
+    if dom_st.hydrate {
+        jw(mut fn_b, ";\nconst _ru=()=>{")
+        if blk.events.len() > 0u64 { jw(mut fn_b, "for(const _f of _u)_f();_u.length=0;") }
+        dom_pb(mut fn_b, blk.reset)
+        jw(mut fn_b, "};\nconst _reset=()=>{_ru();")
+        if emit_dm || has_single_param { jw(mut fn_b, "_prev=void 0;") }
+        jw(mut fn_b, "};\n")
+    } else { jw(mut fn_b, ";\n") }
+    jw(mut fn_b, "return{\n")
     if blk.has_top_dyn {
         jw(mut fn_b, "get el(){const _n=this.nodes;return _n[0]||null;},\nget nodes(){const _n=[];")
         dom_pb(mut fn_b, blk.collect_nodes)
@@ -3894,23 +3925,27 @@ pub fn emit_dom_view_decl_js(
         }
         jw(mut fn_b, "];\n")
     }
-    jw(mut fn_b, "},\nhydrate(_r,_dp,_va0,_cur,_args){\n_d=_dp;")
-    if need_root { jw(mut fn_b, "_root=_r;") }
-    dom_pc(mut fn_b, 10u8)
-    dom_pb(mut fn_b, hyd_assigns_b)
-    jw(mut fn_b, "const _hc={n:_cur?(\"n\" in _cur?_cur.n:_cur.current):(_r?_r.firstChild:null)};\nconst _ok=(()=>{\n")
-    dom_pb(mut fn_b, blk.hydrate)
-    if blk.ends_with_text {
-        jw(mut fn_b, "if(!_args&&!_hDone(_hc,0))return false;\nreturn true;\n})();\n")
+    if dom_st.hydrate {
+        jw(mut fn_b, "},\nhydrate(_r,_dp,_va0,_cur,_args){\n_d=_dp;")
+        if need_root { jw(mut fn_b, "_root=_r;") }
+        dom_pc(mut fn_b, 10u8)
+        dom_pb(mut fn_b, hyd_assigns_b)
+        jw(mut fn_b, "const _hc={n:_cur?(\"n\" in _cur?_cur.n:_cur.current):(_r?_r.firstChild:null)};\nconst _ok=(()=>{\n")
+        dom_pb(mut fn_b, blk.hydrate)
+        if blk.ends_with_text {
+            jw(mut fn_b, "if(!_args&&!_hDone(_hc,0))return false;\nreturn true;\n})();\n")
+        } else {
+            jw(mut fn_b, "if(!_args&&!_hDone(_hc,1))return false;\nreturn true;\n})();\n")
+        }
+        jw(mut fn_b, "if(!_ok){_reset();return false;}\nif(_cur){if(\"n\" in _cur)_cur.n=_hc.n;else if(typeof _cur.next===\"function\"){while(_cur.current&&_cur.current!==_hc.n)_cur.next();}}\n")
+        dom_emit_delegated_events_setup(mut dom_st, blk.events.view_of(), blk.root_vars.view_of(), "_root", mut fn_b)
+        if emit_dm || has_single_param {
+            jw3(mut fn_b, "return true;\n},\n_seed(_va0){_prev=_va0;},\n_ru,\npatch(", params_s, "){\n")
+        } else {
+            jw3(mut fn_b, "return true;\n},\n_seed(){},\n_ru,\npatch(", params_s, "){\n")
+        }
     } else {
-        jw(mut fn_b, "if(!_args&&!_hDone(_hc,1))return false;\nreturn true;\n})();\n")
-    }
-    jw(mut fn_b, "if(!_ok){_reset();return false;}\nif(_cur){if(\"n\" in _cur)_cur.n=_hc.n;else if(typeof _cur.next===\"function\"){while(_cur.current&&_cur.current!==_hc.n)_cur.next();}}\n")
-    dom_emit_delegated_events_setup(mut dom_st, blk.events.view_of(), blk.root_vars.view_of(), "_root", mut fn_b)
-    if emit_dm || has_single_param {
-        jw3(mut fn_b, "return true;\n},\n_seed(_va0){_prev=_va0;},\n_ru,\npatch(", params_s, "){\n")
-    } else {
-        jw3(mut fn_b, "return true;\n},\n_seed(){},\n_ru,\npatch(", params_s, "){\n")
+        jw3(mut fn_b, "},\npatch(", params_s, "){\n")
     }
     if has_single_param {
         jw(mut fn_b, "if(_va0===_prev)return;\n")

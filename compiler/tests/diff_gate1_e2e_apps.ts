@@ -794,8 +794,10 @@ pub export app RestApp {
 
       const bld = runBin(bin, ["build", "--spa", "--opt", "--no-sourcemap", "--out", distDir, "--json"], appDir);
       check(bld.status === 0, `App2 build --spa --opt failed: ${bld.stdout}\n${bld.stderr}`);
-      check(existsSync(join(distDir, "_taut_http.mjs")), `App2 must copy _taut_http.mjs`);
-      check(existsSync(join(distDir, "_taut_dom.mjs")), `App2 must copy _taut_dom.mjs`);
+      const manifest = JSON.parse(readFileSync(join(distDir, "spa_manifest.json"), "utf8"));
+      check(manifest.runtime_files.includes("_taut_http.mjs"), `App2 must include HTTP transport`);
+      check(manifest.runtime_files.includes("_taut_dom.mjs"), `App2 must include DOM runtime`);
+      check(manifest.js_requests === 1, `App2 must link the live HTTP subset into app.mjs`);
       check(!existsSync(join(distDir, "_taut_sql.mjs")), `App2 must NOT copy _taut_sql.mjs`);
 
       const stats = measureDirJsBudget(distDir);

@@ -25,6 +25,7 @@ pub struct JsOpMutBind {
 }
 
 pub struct JsEmitCtx {
+    pub compact_spa: bool,
     pub out: std.bytes.Bytes,
     pub indent: u32,
     pub mod_name: str,
@@ -345,6 +346,7 @@ pub fn JsEmitCtx.new(
     runtime_check_specs: bool,
 ) -> JsEmitCtx {
     JsEmitCtx {
+        compact_spa: false,
         out: std.bytes.Bytes.with_capacity(8192u64),
         indent: 0u32,
         mod_name: mname.to_owned(),
@@ -2734,6 +2736,15 @@ fn ensure_p1_cmp(mut ctx: JsEmitCtx) {
 
 @inline(never)
 fn ensure_p1_helper(mut ctx: JsEmitCtx, name: view str) -> str {
+    if ctx.compact_spa && name == "intToText" {
+        // Capture the primordial on first use, as _p1_init does, without
+        // retaining the general initialization block in a numeric view.
+        if !ctx.narrow_helper_ids.contains_str("__p1_intToText") {
+            ctx.narrow_helper_ids.insert("__p1_intToText", 1u32)
+            jw(mut ctx.narrow_helpers_out, "var _p1_decimal = null;\nfunction _p1_intToText(n) { if (!_p1_decimal) _p1_decimal = Function.prototype.call.bind(Number.prototype.toString); return _p1_decimal(n + 0, 10); }\n")
+        }
+        return "_p1_intToText"
+    }
     ensure_p1_base(mut ctx)
     let key: str = "__p1_${name}"
     if ctx.narrow_helper_ids.contains_str(key) { return "_p1_${name}" }
@@ -7574,6 +7585,46 @@ fn emit_expr_js_inner(mut ctx: JsEmitCtx, expr_id: u32) {
                             src_tmps.push(vt)
                             sk = sk + 1u32
                         }
+                        // Overrides have already been evaluated and narrowed in
+                        // source order. Pass their temporaries in slot order.
+                        if ctx.compact_spa && s_fnames.len() >= 8u64 && s_fnames.len() <= 30u64 && fields.len.to_u64()*2u64 < s_fnames.len() {
+                            let copy = "_copy$$${s.def.raw}"
+                            if !ctx.narrow_helper_ids.contains(copy.clone()) {
+                                ctx.narrow_helper_ids.insert(copy.clone(), 1u32)
+                                jw5(mut ctx.narrow_helpers_out, "function ", copy, "(s,m,...v){let i=0;return new ", cls, "(")
+                                let j: u64 = 0u64
+                                while j < s_fnames.len() {
+                                    if j > 0u64 { jw(mut ctx.narrow_helpers_out, ",") }
+                                    jw(mut ctx.narrow_helpers_out, "m&")
+                                    jwu(mut ctx.narrow_helpers_out, 1u64 << j)
+                                    jw(mut ctx.narrow_helpers_out, "?v[i++]:s")
+                                    push_prop_access(mut ctx.narrow_helpers_out, s_fnames[j])
+                                    j = j + 1u64
+                                }
+                                jw(mut ctx.narrow_helpers_out, ")}\n")
+                            }
+                            let mask: u64 = 0u64
+                            let args = std.bytes.Bytes.new()
+                            let j: u64 = 0u64
+                            while j < s_fnames.len() {
+                                let k: u32 = 0u32
+                                while k < fields.len {
+                                    let node = ctx.ast.field_inits[(fields.start + k).to_u64()]
+                                    if ctx.ast.idents[node.name.to_u64()].name == s_fnames[j] {
+                                        mask = mask | (1u64 << j)
+                                        jw2(mut args, ",", src_tmps[k.to_u64()])
+                                        break
+                                    }
+                                    k = k + 1u32
+                                }
+                                j = j + 1u64
+                            }
+                            jw4(mut ctx.out, copy, "(", st, ",")
+                            jwu(mut ctx.out, mask)
+                            dom_pb(mut ctx.out, args)
+                            jw(mut ctx.out, ")")
+                            return
+                        }
                         jw3(mut ctx.out, "new ", cls, "(")
                         let fi: u64 = 0u64
                         while fi < s_fnames.len() {
@@ -9841,6 +9892,13 @@ fn emit_binary_js(mut ctx: JsEmitCtx, op: taut_syntax.BinOp, left: u32, right: u
     if op is taut_syntax.BinOp.Eq || op is taut_syntax.BinOp.Neq {
         let is_neq = op is taut_syntax.BinOp.Neq
         if ctx.contract_mode {
+            if ctx.compact_spa && ty_is_contract_numeric_js(ctx.type_env, lt) && ty_is_contract_numeric_js(ctx.type_env, rt)
+                && !lhs_js_ov.is_empty() && !rhs_js_ov.is_empty() {
+                // Both sides are checked integers or exact coefficients.
+                // BigInt preserves the mathematical domain, including intermediates.
+                jw5(mut ctx.out, "(BigInt(", lhs_js_ov, if is_neq { ")!==BigInt(" } else { ")===BigInt(" }, rhs_js_ov, "))")
+                return
+            }
             if is_neq { dom_pc(mut ctx.out, 33u8) }
             jw(mut ctx.out, "_cEq(")
             if !lhs_js_ov.is_empty() { jw(mut ctx.out, lhs_js_ov) } else { emit_expr_js(mut ctx, left) }

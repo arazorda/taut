@@ -360,6 +360,8 @@ function main(): void {
       ["GATE1", "diff_gate1_std_spa.ts", true],
       ["GATE1", "diff_gate1_compiler_dom.ts", true],
       ["GATE1", "diff_gate1_cli_cost.ts", true],
+      ["GATE1", "diff_browser_bundle.ts", true],
+      ["GATE1", "diff_http_readers.ts", true],
       ["GATE1", "diff_gate1_e2e_apps.ts", true],
     ];
     for (const [phase, file, passBin] of gate1Suites) {

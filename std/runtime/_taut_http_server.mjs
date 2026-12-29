@@ -2072,6 +2072,21 @@ function wrapCompilerAuthVerifier(fn) {
   return wrapped;
 }
 
+// Explicit preferences override '*'. Identity is acceptable by default, but
+// without an explicit q value it is the fallback after supported encodings.
+function staticEncodings(header) {
+  const weights = new Map();
+  for (const item of (header || "").toLowerCase().split(",")) {
+    const [name, ...params] = item.trim().split(/\s*;\s*/);
+    const q = params.length === 1 && /^q=(0(?:\.\d{0,3})?|1(?:\.0{0,3})?)$/.exec(params[0]);
+    weights.set(name, !params.length ? 1 : q ? Number(q[1]) : 0);
+  }
+  const weight = name => weights.get(name) ?? (name === "identity"
+    ? weights.get("*") === 0 ? 0 : 0.0001
+    : weights.get("*") ?? 0);
+  return ["br", "gzip", "identity"].filter(k => weight(k) > 0).sort((a, b) => weight(b) - weight(a));
+}
+
 /**
  * Creates a full-stack Taut Fetch HTTP/SSE handler mounting compiled
  * `__tautHttpRoutes` / `__tautSseRoutes` alongside path-contained static file
@@ -2141,7 +2156,22 @@ export function createTautHttpServer({
     return staticRootPromise;
   }
 
-  async function tryServeContainedFile(staticRoot, relPath, headOnly) {
+  // Bounded cache for validators. Atomic replacement changes the inode.
+  const staticHashes = new Map();
+  async function staticDigest(file, st) {
+    const key = [st.dev, st.ino, st.ctimeMs, st.mtimeMs, st.size, file].join("/");
+    if (!staticHashes.has(key)) {
+      const { createHash } = await import("node:crypto");
+      const { createReadStream } = await import("node:fs");
+      const hash = createHash("sha256");
+      for await (const chunk of createReadStream(file)) hash.update(chunk);
+      if (staticHashes.size >= 512) staticHashes.delete(staticHashes.keys().next().value);
+      staticHashes.set(key, hash.digest("hex"));
+    }
+    return staticHashes.get(key);
+  }
+
+  async function tryServeContainedFile(staticRoot, relPath, req) {
     const { fs, path } = await loadFsMods();
     const cleaned = String(relPath || "").replace(/^\/+/, "");
     const cand = path.resolve(staticRoot, cleaned || "index.html");
@@ -2184,15 +2214,48 @@ export function createTautHttpServer({
     } else if (!st.isFile()) {
       return { status: "not_found" };
     }
-    const bytes = await fs.readFile(realPath);
+    // Ignore Range and return the entire negotiated representation. Sidecars
+    // are keyed by the exact source, so old builds can never shadow new bytes.
+    const digest = await staticDigest(realPath, st);
+    let encoding, etag;
+    const type = mimeTypeForPath(realPath);
+    for (const name of staticEncodings(req.headers.get("accept-encoding"))) {
+      if (name === "identity") {
+        encoding = name;
+        etag = digest;
+        break;
+      }
+      if (!/\.(?:m?js|html|css)$/i.test(realPath)) continue;
+      const variant = realPath + "." + digest + (name === "br" ? ".br" : ".gz");
+      try {
+        const vs = await fs.lstat(variant);
+        if (!vs.isFile() || vs.size >= st.size || await fs.realpath(variant) !== variant) continue;
+        etag = await staticDigest(variant, vs);
+        realPath = variant;
+        st = vs;
+        encoding = name;
+        break;
+      } catch (err) {
+        if (err.code !== "ENOENT") throw err;
+      }
+    }
     const headers = new Headers({
-      "content-type": mimeTypeForPath(realPath),
-      "content-length": String(bytes.byteLength),
+      "content-type": type,
       "x-content-type-options": "nosniff",
+      "vary": "Accept-Encoding",
+      "cache-control": "no-cache",
     });
+    if (!encoding) return { status: "ok", response: new Response(null, { status: 406, headers }) };
+    if (encoding !== "identity") headers.set("content-encoding", encoding);
+    headers.set("content-length", String(st.size));
+    const tag = '"' + encoding + '-' + etag + '"';
+    headers.set("etag", tag);
+    const fresh = req.headers.get("if-none-match")?.split(",").some(s =>
+      s.trim() === "*" || s.trim().replace(/^W\//, "") === tag);
     return {
       status: "ok",
-      response: new Response(headOnly ? null : bytes, { status: 200, headers }),
+      response: new Response(fresh || req.method === "HEAD" ? null : await fs.readFile(realPath),
+        { status: fresh ? 304 : 200, headers }),
     };
   }
 
@@ -2314,7 +2377,7 @@ export function createTautHttpServer({
         }
       }
 
-      const fileRes = await tryServeContainedFile(staticRoot, decodedPathname, method === "HEAD");
+      const fileRes = await tryServeContainedFile(staticRoot, decodedPathname, req);
       if (fileRes.status === "ok") return fileRes.response;
       if (fileRes.status === "forbidden") {
         return jsonResponse(403, { error: "Forbidden", message: "Path traversal blocked" });
@@ -2323,7 +2386,7 @@ export function createTautHttpServer({
       // 5. Optional SPA fallback for non-`/api/` GET/HEAD requests
       const isApiPath = url.pathname === "/api" || url.pathname.startsWith("/api/");
       if (normSpaFallback && !isApiPath) {
-        const fbRes = await tryServeContainedFile(staticRoot, normSpaFallback, method === "HEAD");
+        const fbRes = await tryServeContainedFile(staticRoot, normSpaFallback, req);
         if (fbRes.status === "ok") return fbRes.response;
         if (fbRes.status === "forbidden") {
           return jsonResponse(403, { error: "Forbidden", message: "Path traversal blocked" });
