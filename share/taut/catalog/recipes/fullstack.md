@@ -34,6 +34,7 @@ level L3
 realm shared
 
 import Core.Array
+import Core.Option
 import App.Domain
 
 pub type UiMsg = | AddClicked(Text) | Refresh
@@ -71,6 +72,7 @@ import App.Domain
 
 pub remote fn list_items() -> Array(App.Domain.Item)
   fails { App.Domain.ItemErr }
+  uses { Async }
   http GET "/api/items"
   auth public
   status { ok: 200, App.Domain.ItemErr: 404 }
@@ -85,10 +87,15 @@ import App.Domain
 
 pub remote fn list_items() -> Array(App.Domain.Item)
   fails { App.Domain.ItemErr }
+  uses { Async }
+  http GET "/api/items"
+  auth public
+  status { ok: 200, App.Domain.ItemErr: 404 }
 = [App.Domain.Item { id: 1, title: "Verified full-stack item" }]
 ```
 
-## 4. Shared View (`src/App/View.tt`) — Emits `pageSsr`, `pageBlock`, `__tautSsrMeta`
+## 4. Shared View (`src/App/View.tt`) & Client App (`src/App/Client.tt`)
+`App.View` emits `page`, `pageSsr`, `pageBlock`, and `__tautSsrMeta`. `App.Client` wires the machine, view, and remote API into a compiled zero-React app entrypoint (`hydrateFullstackApp`, `mountFullstackApp`, `createFullstackAppController`).
 ```taut
 module App.View
 level L2
@@ -105,32 +112,65 @@ pub view page(state: App.Machine.State) -> View(App.Machine.UiMsg)
   }
 }
 ```
+```taut
+module App.Client
+level L1
+realm client
+
+import App.Domain
+import App.Machine
+import App.Api
+import App.View
+
+fn perform_cmd(cmd: App.Machine.Cmd) -> App.Machine.ServerMsg
+  uses { Async }
+= match cmd {
+  App.Machine.Cmd.FetchItems => try {
+    let xs = App.Api.list_items().await?
+    App.Machine.ServerMsg.Loaded(xs)
+  } catch {
+    App.Domain.ItemErr.NotFound => App.Machine.ServerMsg.Failed("not found"),
+    App.Domain.ItemErr.EmptyTitle => App.Machine.ServerMsg.Failed("empty title"),
+  },
+  App.Machine.Cmd.PostItem(_title) => App.Machine.ServerMsg.Failed("read-only demo"),
+}
+
+fn on_defect(info: Text) -> App.Machine.ServerMsg
+= App.Machine.ServerMsg.Failed(info)
+
+pub export app FullstackApp {
+  machine: App.Machine.AppMachine,
+  view: App.View.page,
+  perform: perform_cmd,
+  on_defect: on_defect,
+}
+```
 
 ## 5. Thin JS Host Entrypoints (`server.mjs` & `client.mjs`)
-What is **Taut**: domain logic, state machine, HTTP contract/handlers, view HTML/DOM compilation.
-What is **JS host glue**: wiring `createTautHttpServer` + `createSsrResponse` on the server (since `serve_modules` handles API/SSE/static/SPA, not `.tt` SSR page routes yet) and in-place `hydrateDirect` hydration (with clean mismatch fallback) on the browser.
+What is **Taut**: domain logic, state machine, HTTP contract/handlers, view HTML/DOM compilation, and client app wiring.
+What is **JS host glue**: wiring `createTautHttpServer` + `createSsrResponse` on the server (since `serve_modules` handles API/SSE/static/SPA, not `.tt` SSR page routes yet) and mounting the compiled `App.Client` app in the browser.
 
 ```js
 // server.mjs (Node 24+ or Bun 1.4+)
 import { createTautHttpServer, serveHttp } from "./dist/_taut_http_server.mjs";
 import { createSsrResponse } from "./dist/_taut_ssr.mjs";
-import { __tautHttpRoutes, __tautAuthVerifiers } from "./dist/App.Server.mjs";
+import { __tautHttpRoutes } from "./dist/App.Server.mjs";
 import { pageSsr } from "./dist/App.View.mjs";
-import { init } from "./dist/App.Machine.mjs";
+import { createAppMachine } from "./dist/App.Machine.mjs";
 
 const apiHandler = createTautHttpServer({
   routes: __tautHttpRoutes,
-  authVerifiers: __tautAuthVerifiers,
   staticDir: "./dist",
   healthPath: "/healthz",
 });
 
+const port = Number(process.env.PORT ?? 3000);
 const srv = await serveHttp(async (req) => {
   const url = new URL(req.url);
   if (url.pathname.startsWith("/api/") || url.pathname === "/healthz" || url.pathname.endsWith(".mjs")) {
     return apiHandler(req);
   }
-  const [initialState] = init();
+  const initialState = createAppMachine().getSnapshot();
   return createSsrResponse({
     request: req,
     resolveShell: () => ({
@@ -141,19 +181,27 @@ const srv = await serveHttp(async (req) => {
       clientScriptSrc: "/client.mjs",
     }),
   });
-}, { hostname: "127.0.0.1", port: 3000 });
+}, { hostname: "127.0.0.1", port });
 
 console.log(`Listening on ${srv.url}`);
 ```
 
 ```js
-// client.mjs (browser — in-place SSR hydration with clean mismatch fallback)
+// client.mjs (browser — in-place SSR hydration with clean client-mount fallback)
 import { hydrateDirect } from "./dist/_taut_hydrate.mjs";
-import { pageBlock } from "./dist/App.View.mjs";
-import { createController } from "./dist/App.Client.mjs";
+import { hydrateFullstackApp, mountFullstackApp } from "./dist/App.Client.mjs";
 
-const rootEl = document.getElementById("app");
-hydrateDirect(rootEl, createController(), pageBlock);
+export function bootClient(rootEl = typeof document !== "undefined" ? document.getElementById("app") : null) {
+  if (!rootEl) return null;
+  if (rootEl.childNodes.length > 0) {
+    return hydrateFullstackApp(rootEl, { hydrateDirect });
+  }
+  return mountFullstackApp(rootEl);
+}
+
+if (typeof document !== "undefined") {
+  bootClient();
+}
 ```
 
 ```sh

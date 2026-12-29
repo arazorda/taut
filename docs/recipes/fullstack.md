@@ -95,7 +95,7 @@ pub remote fn list_items() -> Array(App.Domain.Item)
 ```
 
 ## 4. Shared View (`src/App/View.tt`) & Client App (`src/App/Client.tt`)
-`App.View` emits `page`, `pageSsr`, `pageBlock`, and `__tautSsrMeta`. `App.Client` wires the machine, view, and remote API into a compiled zero-React app entrypoint (`mountFullstackApp`, `createFullstackAppController`).
+`App.View` emits `page`, `pageSsr`, `pageBlock`, and `__tautSsrMeta`. `App.Client` wires the machine, view, and remote API into a compiled zero-React app entrypoint (`hydrateFullstackApp`, `mountFullstackApp`, `createFullstackAppController`).
 ```taut
 module App.View
 level L2
@@ -187,11 +187,15 @@ console.log(`Listening on ${srv.url}`);
 ```
 
 ```js
-// client.mjs (browser — boots the compiled Taut client app)
-import { mountFullstackApp } from "./dist/App.Client.mjs";
+// client.mjs (browser — in-place SSR hydration with clean client-mount fallback)
+import { hydrateDirect } from "./dist/_taut_hydrate.mjs";
+import { hydrateFullstackApp, mountFullstackApp } from "./dist/App.Client.mjs";
 
 export function bootClient(rootEl = typeof document !== "undefined" ? document.getElementById("app") : null) {
   if (!rootEl) return null;
+  if (rootEl.childNodes.length > 0) {
+    return hydrateFullstackApp(rootEl, { hydrateDirect });
+  }
   return mountFullstackApp(rootEl);
 }
 
