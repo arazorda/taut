@@ -32,6 +32,9 @@ pub struct PollRow {
 
 pub struct VoteFlowSummary {
   poll_id: Text,
+  taut_votes: Int,
+  z3_votes: Int,
+  otel_votes: Int,
   total_votes: Int,
   revision: Int,
   debug_enabled: Bool,
@@ -65,6 +68,20 @@ fn biz_init_schema() -> Unit
   let migs = [Std.Sql.Migration { version: 1, name: "create_workshop_otel_polls", sql: "CREATE TABLE IF NOT EXISTS polls (id TEXT PRIMARY KEY, phase TEXT NOT NULL, taut_votes INTEGER NOT NULL, z3_votes INTEGER NOT NULL, otel_votes INTEGER NOT NULL, revision INTEGER NOT NULL); INSERT OR IGNORE INTO polls (id, phase, taut_votes, z3_votes, otel_votes, revision) VALUES ('poll-1', 'open', 0, 0, 0, 1);" }]
   Std.Sql.migrate(migrations: migs)?
   Std.Log.Log.info(message: "workshop_db_ready", fields: [Std.Log.field_static(key: "poll_id", value: "poll-1")])
+}
+
+fn biz_seed_poll_state(
+  poll_id: Text,
+  taut_votes: Int,
+  z3_votes: Int,
+  otel_votes: Int,
+  revision: Int,
+) -> Unit
+  fails Std.Sql.SqlError
+  uses { Std.Sql.Db, Write }
+= {
+  let _ = Std.Sql.execute(q: Std.Sql.write(sql: "UPDATE polls SET taut_votes = ?, z3_votes = ?, otel_votes = ?, revision = ? WHERE id = ?", params: [Std.Sql.SqlParam.Int(taut_votes), Std.Sql.SqlParam.Int(z3_votes), Std.Sql.SqlParam.Int(otel_votes), Std.Sql.SqlParam.Int(revision), Std.Sql.SqlParam.Text(poll_id)]))?
+  ()
 }
 
 fn biz_cast_vote(
@@ -131,12 +148,37 @@ fn biz_get_poll(
   Std.Sql.one(q: Std.Sql.read(sql: "SELECT id, phase, taut_votes, z3_votes, otel_votes, revision FROM polls WHERE id = ?", params: [Std.Sql.SqlParam.Text(poll_id)]), row: PollRow.schema)?
 }
 
+fn run_vote_flow_inner(
+  choice: WorkshopOtel.Policy.VoteChoice,
+  taut_votes: Int,
+  z3_votes: Int,
+  otel_votes: Int,
+  revision: Int,
+) -> VoteFlowSummary
+  fails { Std.Sql.SqlError, WorkshopVoteError }
+  uses { Std.Sql.Db, Std.Log.Log, Std.Metrics.Metrics, Write }
+= {
+  let dbg_on = Std.Log.enabled(level: Std.Log.LogLevel.Debug)
+  let inf_on = Std.Log.enabled(level: Std.Log.LogLevel.Info)
+  biz_init_schema()?
+  biz_seed_poll_state(poll_id: "poll-1", taut_votes: taut_votes, z3_votes: z3_votes, otel_votes: otel_votes, revision: revision)?
+  let _ = biz_cast_vote(poll_id: "poll-1", choice: choice, zero_guard: 0)?
+  let row = biz_get_poll(poll_id: "poll-1")?
+  let snap = Std.Metrics.snapshot()
+  VoteFlowSummary { poll_id: row.id, taut_votes: row.taut_votes, z3_votes: row.z3_votes, otel_votes: row.otel_votes, total_votes: row.taut_votes + row.z3_votes + row.otel_votes, revision: row.revision, debug_enabled: dbg_on, info_enabled: inf_on, metrics_snapshot: snap }
+}
+
 -- ---------------------------------------------------------------------------
 -- Composition Root: Decorates `SimSql` with `TracedDb` and `SimLog` with
 -- `FilteredLog(LogLevel.Info)` without touching business function signatures!
 -- ---------------------------------------------------------------------------
-pub export fn run_decorated_vote_flow(
+pub export fn run_decorated_vote_flow_with_state(
   option_code: Int,
+  taut_votes: Int,
+  z3_votes: Int,
+  otel_votes: Int,
+  revision: Int,
+  sampled: Bool,
 ) -> VoteFlowSummary
   fails { Std.Sql.SqlError, WorkshopVoteError }
   uses { Write }
@@ -151,26 +193,23 @@ pub export fn run_decorated_vote_flow(
         Layer.decorate(Std.Log.SimLog, Std.Log.FilteredLog(Std.Log.LogLevel.Info)),
         fn() => with_scoped_layer(
           Layer.decorate(Std.Sql.SimSql, Std.Sql.TracedDb),
-          fn() => Std.Trace.with_span_opts(
-            name: "workshop.http.vote",
-            kind: Std.Trace.SpanKind.Server,
-            links: [],
-            attrs: [Std.Trace.attr_static(key: "http.route", value: "/api/vote"), Std.Trace.attr_static(key: "http.method", value: "POST")],
-            body: fn() => {
-              let dbg_on = Std.Log.enabled(level: Std.Log.LogLevel.Debug)
-              let inf_on = Std.Log.enabled(level: Std.Log.LogLevel.Info)
-              biz_init_schema()?
-              let _ = biz_cast_vote(poll_id: "poll-1", choice: choice, zero_guard: 0)?
-              let row = biz_get_poll(poll_id: "poll-1")?
-              let snap = Std.Metrics.snapshot()
-              VoteFlowSummary { poll_id: row.id, total_votes: row.taut_votes + row.z3_votes + row.otel_votes, revision: row.revision, debug_enabled: dbg_on, info_enabled: inf_on, metrics_snapshot: snap }
-            },
-          )?,
+          fn() => if sampled {
+            Std.Trace.with_span_opts(name: "workshop.http.vote", kind: Std.Trace.SpanKind.Server, links: [], attrs: [Std.Trace.attr_static(key: "http.route", value: "/api/vote"), Std.Trace.attr_static(key: "http.method", value: "POST")], body: fn() => run_vote_flow_inner(choice: choice, taut_votes: taut_votes, z3_votes: z3_votes, otel_votes: otel_votes, revision: revision)?)?
+          } else {
+            Std.Trace.without_tracing(body: fn() => run_vote_flow_inner(choice: choice, taut_votes: taut_votes, z3_votes: z3_votes, otel_votes: otel_votes, revision: revision)?)?
+          },
         )?,
       ),
     ),
   )
 }
+
+pub export fn run_decorated_vote_flow(
+  option_code: Int,
+) -> VoteFlowSummary
+  fails { Std.Sql.SqlError, WorkshopVoteError }
+  uses { Write }
+= run_decorated_vote_flow_with_state(option_code: option_code, taut_votes: 0, z3_votes: 0, otel_votes: 0, revision: 1, sampled: true)?
 
 -- Verifies default public ingress trace configuration is `LinkOnly`.
 pub export fn default_public_ingress_is_link_only() -> Bool

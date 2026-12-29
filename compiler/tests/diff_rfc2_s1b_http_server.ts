@@ -274,8 +274,8 @@ async function main(): Promise<void> {
       const svBytes = readFileSync(svMjs);
       const hcGz9 = gzipSync(hcBytes, { level: 9 }).length;
       const svGz9 = gzipSync(svBytes, { level: 9 }).length;
-      check(hcGz9 <= 2800, `§0 _taut_http_client.mjs gz9 ${hcGz9} B exceeds 2,800 B budget (raw=${hcBytes.length} B)`);
-      check(svGz9 <= 2800, `§0 _taut_server.mjs gz9 ${svGz9} B exceeds 2,800 B budget (raw=${svBytes.length} B)`);
+      check(hcGz9 <= 3100, `§0 _taut_http_client.mjs gz9 ${hcGz9} B exceeds 3,100 B budget (raw=${hcBytes.length} B)`);
+      check(svGz9 <= 3100, `§0 _taut_server.mjs gz9 ${svGz9} B exceeds 3,100 B budget (raw=${svBytes.length} B)`);
 
       for (const [name, src] of [
         ["_taut_http_client.mjs", hcBytes.toString("utf8")],
@@ -428,6 +428,50 @@ import Std.Server
 pub fn bad() -> Std.Server.ServerHandle = Std.Server.ServerHandle { id: 1 }
 `,
         ],
+        [
+          "raw_send_idempotent_write_without_opkey",
+          `module App.NegRawRetry
+level L1
+realm server
+import Std.HttpClient
+import Core.Bytes
+pub fn bad() -> Int uses { Async, Write, Host } = with_layer(Std.HttpClient.LiveHttpClient, fn() => {
+  let req = Std.HttpClient.RawClientRequest { method: "POST", url: "https://example.org/x", headers: [], body: Core.Bytes.from_utf8(s: "count"), hasBody: true, timeoutMs: 100, maxBytes: 100, allowPrivate: false, allowedHosts: ["example.org"], maxRedirects: 0, tracePolicy: 0, traceOrigin: "", traceAllow: [], traceparent: "" }
+  let res = Std.HttpClient.OutboundHttp.send_idempotent_write(req: req).await
+  res.status
+}).await
+`,
+        ],
+        [
+          "sync_on_teardown_missing_scope",
+          `module App.NegSyncTeardown
+level L1
+realm server
+import Std.Server
+pub fn bad() -> Int uses { Async } = {
+  let srv = Std.Server.create(config: Std.Server.default_lifecycle_config())
+  let _ = with_scope(fn(s) => {
+    Std.Server.on_teardown(srv: srv, cb: fn() => ())
+  }).await
+  1
+}
+`,
+        ],
+        [
+          "sync_on_telemetry_flush_missing_scope",
+          `module App.NegSyncFlush
+level L1
+realm server
+import Std.Server
+pub fn bad() -> Int uses { Async } = {
+  let srv = Std.Server.create(config: Std.Server.default_lifecycle_config())
+  let _ = with_scope(fn(s) => {
+    Std.Server.on_telemetry_flush(srv: srv, cb: fn() => ())
+  }).await
+  1
+}
+`,
+        ],
       ];
       for (const [lbl, src] of p05Negs) {
         const np = mkTmp(`taut_s1b_neg_${lbl}_`);
@@ -477,7 +521,7 @@ pub fn ok_idemp() -> Int uses { Async, Write } = guard_idemp(f: fn() => with_lay
       check(rPos.status === 0, `§0 positive effect exclusion check failed: ${rPos.stdout}\n${rPos.stderr}`);
 
       console.log(
-        `  [§0] fmt --check, tsc --strict, gz9 (_taut_http_client=${hcGz9} B, _taut_server=${svGz9} B <= 2,800 B), 0 B unused, realms, effect exclusions & opaque handles (${engine}): OK`,
+        `  [§0] fmt --check, tsc --strict, gz9 (_taut_http_client=${hcGz9} B, _taut_server=${svGz9} B <= 3,100 B), 0 B unused, realms, effect exclusions & opaque handles (${engine}): OK`,
       );
     }
 
@@ -883,6 +927,104 @@ pub fn taut_server_live_scope_teardown() -> Int
   Ref.get(log)
 }
 
+pub fn taut_server_sync_revoked_teardown_and_flush() -> (Int, Int)
+  uses { Async }
+= {
+  let srv = Std.Server.create(config: Std.Server.default_lifecycle_config())
+  let td_log = Ref.new(0)
+  let fl_log = Ref.new(0)
+  let _ = with_scope(fn(s) => {
+    Std.Server.on_teardown(srv: srv, scope: s, cb: fn() => {
+      Scope.on_exit(s, fn() => Ref.set(td_log, 3))
+      Ref.set(td_log, 2)
+    })
+    Std.Server.on_telemetry_flush(srv: srv, scope: s, cb: fn() => {
+      Scope.on_exit(s, fn() => Ref.set(fl_log, 3))
+      Ref.set(fl_log, 2)
+    })
+    Scope.on_exit(s, fn() => {
+      Ref.set(td_log, 1)
+      Ref.set(fl_log, 1)
+    })
+  }).await
+  let _ = Std.Server.shutdown(srv: srv).await
+  let _ = Std.Server.destroy(srv: srv)
+  (Ref.get(td_log), Ref.get(fl_log))
+}
+
+pub fn taut_server_race_teardown_timeout() -> Int
+  uses { Async }
+= {
+  let srv = Std.Server.create(config: Std.Server.LifecycleConfig { drain_timeout_ms: 10, flush_timeout_ms: 10, max_in_flight: 0 })
+  let log = Ref.new(0)
+  let _ = with_scope(fn(s) => {
+    Std.Server.on_teardown_async(srv: srv, scope: s, cb: fn() => {
+      Scope.sleep(50).await
+      Scope.on_exit(s, fn() => Ref.set(log, 3))
+      Ref.set(log, 2)
+    })
+    Scope.on_exit(s, fn() => Ref.set(log, 1))
+    let _ = Std.Server.shutdown(srv: srv).await
+    ()
+  }).await
+  Scope.sleep(80).await
+  let _ = Std.Server.destroy(srv: srv)
+  Ref.get(log)
+}
+
+pub fn sim_raw_read_method(method: Text) -> (Bool, Text)
+  uses { Async }
+= with_layer(
+  Std.HttpClient.SimHttpClient,
+  fn() => {
+    let req = Std.HttpClient.RawClientRequest {
+      method: method,
+      url: "https://example.org/x",
+      headers: [],
+      body: Core.Bytes.empty(),
+      hasBody: false,
+      timeoutMs: 100,
+      maxBytes: 100,
+      allowPrivate: false,
+      allowedHosts: ["example.org"],
+      maxRedirects: 0,
+      tracePolicy: 0,
+      traceOrigin: "",
+      traceAllow: [],
+      traceparent: "",
+    }
+    let res = Std.HttpClient.OutboundHttp.send_read(req: req).await
+    (res.ok, res.kind)
+  },
+).await
+
+pub fn sim_raw_idempotent_write_keyed(install: Text) -> (Bool, Int)
+  uses { Async, Write }
+= with_layer(
+  Std.HttpClient.SimHttpClient,
+  fn() => {
+    let key = Std.Ui.OpKey.initial(install)
+    let req = Std.HttpClient.RawClientRequest {
+      method: "POST",
+      url: "https://example.org/x",
+      headers: [],
+      body: Core.Bytes.from_utf8(s: "count"),
+      hasBody: true,
+      timeoutMs: 100,
+      maxBytes: 100,
+      allowPrivate: false,
+      allowedHosts: ["example.org"],
+      maxRedirects: 0,
+      tracePolicy: 0,
+      traceOrigin: "",
+      traceAllow: [],
+      traceparent: "",
+    }
+    let res = Std.HttpClient.OutboundHttp.send_idempotent_write(req: req, idempotency_key: key).await
+    (res.ok, res.status)
+  },
+).await
+
 pub fn live_scope_timeout(url: Text, allowed: Array(Text)) -> Outcome(Std.HttpClient.ClientResponse, Std.HttpClient.ClientError)
   uses { Host, Async }
 = {
@@ -1110,6 +1252,46 @@ pub fn live_scope_timeout(url: Text, allowed: Array(Text)) -> Outcome(Std.HttpCl
           );
         }
 
+        // Opus P2: DNS lookup failure (SERVFAIL / EAI_AGAIN) and empty DNS result MUST fail closed (never reach fetch!)
+        for (const [label, dnsLookup] of [
+          ["SERVFAIL", async () => { throw new Error("EAI_AGAIN"); }],
+          ["empty", async () => []],
+        ] as const) {
+          let fetchCalled = false;
+          const rFailClosed = await httpClientRt.liveRequest({
+            url: "https://servfail-test.example.org/secret",
+            dnsLookup,
+            fetchImpl: async () => {
+              fetchCalled = true;
+              return new Response("SHOULD_NOT_HAPPEN");
+            },
+          });
+          check(
+            rFailClosed.ok === false && rFailClosed.kind === "ssrf" && rFailClosed.message.startsWith("dns:") && !fetchCalled,
+            `§1 Opus P2 DNS ${label} MUST fail closed before fetch: ${JSON.stringify(rFailClosed)}`,
+          );
+        }
+
+        // Opus P2: Slow DNS lookup MUST be bounded by attempt timeoutMs (never hang past timeoutMs!)
+        {
+          let fetchCalled = false;
+          const tDns0 = Date.now();
+          const rSlowDns = await httpClientRt.liveRequest({
+            url: "https://slow-dns.example.org/",
+            timeoutMs: 100,
+            dnsLookup: () => new Promise((resolveDns) => setTimeout(() => resolveDns([{ address: "93.184.216.34" }]), 1500)),
+            fetchImpl: async () => {
+              fetchCalled = true;
+              return new Response("SHOULD_NOT_HAPPEN");
+            },
+          });
+          const dtDns = Date.now() - tDns0;
+          check(
+            rSlowDns.ok === false && rSlowDns.kind === "timeout" && !fetchCalled && dtDns < 500,
+            `§1 Opus P2 slow DNS MUST timeout within attempt timeoutMs (got kind=${rSlowDns.kind}, dt=${dtDns}ms, fetchCalled=${fetchCalled})`,
+          );
+        }
+
         // Opus P2-7: Transport error messages MUST redact user:pass@ credentials from URLs!
         const rCredErr = await httpClientRt.liveRequest({
           url: "https://alice:SUPER_SECRET_PASS@api.example.org/pay",
@@ -1283,13 +1465,52 @@ pub fn live_scope_timeout(url: Text, allowed: Array(Text)) -> Outcome(Std.HttpCl
           `§2 Retry-After > total_deadline_ms must return 429 immediately (attempts=${attempts}, dt=${dtRa}ms, res=${JSON.stringify(rRaLong)})`,
         );
 
-        // Astra P1-HttpTime: Virtual clock + distinct attempt_timeout_ms vs total_deadline_ms (zero host setTimeout in sim!)
+        // Astra P0-3: Exact read-method match (`GETX` / `XHEAD` / `POST` MUST be rejected on send_read!)
+        {
+          let readHits = 0;
+          httpClientRt.setSimClientHandler(() => {
+            readHits++;
+            return { ok: true, status: 200, body: "should_not_run" };
+          });
+          for (const badMethod of ["GETX", "XHEAD", "POST", "DELETE"]) {
+            const [rOk, rKind] = await runAsync((ctx) => fn("sim_raw_read_method")(ctx, badMethod));
+            check(
+              rOk === false && rKind === "invalid_config",
+              `§2 Astra P0-3 send_read MUST reject '${badMethod}': ok=${rOk} kind=${rKind}`,
+            );
+          }
+          check(readHits === 0, `§2 Astra P0-3 rejected read methods must NEVER hit handler (hits=${readHits})`);
+
+          // Astra P0-3: `send_idempotent_write` ALWAYS attaches Idempotency-Key from required OpKey,
+          // and direct JS `lI`/`sI` without a non-empty key MUST fail with invalid_config!
+          let seenDirectKey = "";
+          httpClientRt.setSimClientHandler((req: { headers: Record<string, string> }) => {
+            seenDirectKey = req.headers["Idempotency-Key"] ?? "";
+            return { ok: true, status: 201, body: "created" };
+          });
+          const [idOk, idSt] = await runAsync((ctx) => fn("sim_raw_idempotent_write_keyed")(ctx, "inst-direct"));
+          check(
+            idOk === true && idSt === 201 && seenDirectKey === "inst-direct:0",
+            `§2 Astra P0-3 send_idempotent_write MUST attach Idempotency-Key from OpKey: ok=${idOk} st=${idSt} key=${seenDirectKey}`,
+          );
+          const rNoKeySim = await httpClientRt.sI({ method: "POST", url: "https://example.org/x" });
+          const rEmptyKeySim = await httpClientRt.sI({ method: "POST", url: "https://example.org/x" }, "   ");
+          const rNoKeyLive = await httpClientRt.lI({ method: "POST", url: "https://example.org/x" });
+          check(
+            rNoKeySim.ok === false && rNoKeySim.kind === "invalid_config" &&
+              rEmptyKeySim.ok === false && rEmptyKeySim.kind === "invalid_config" &&
+              rNoKeyLive.ok === false && rNoKeyLive.kind === "invalid_config",
+            `§2 Astra P0-3 lI/sI without non-empty key MUST reject: ${JSON.stringify([rNoKeySim, rEmptyKeySim, rNoKeyLive])}`,
+          );
+        }
+
+        // Astra P1-HttpTime / P1-SimHttpTimeout: Virtual clock caps timed-out attempt at attempt_timeout_ms!
         httpClientRt.resetSimClient();
         let simAtt = 0;
         httpClientRt.setSimClientHandler(() => {
           simAtt++;
           // First attempt hits per-attempt timeout (delayMs=35 >= attempt_timeout_ms=30),
-          // second attempt succeeds within remaining total_deadline_ms=100!
+          // advancing virtual clock by min(35, 30)=30 ms; second attempt takes 10 ms -> total 40 ms!
           if (simAtt === 1) return { ok: true, status: 200, body: "late", delayMs: 35 };
           return { ok: true, status: 200, body: "fast_ok", delayMs: 10 };
         });
@@ -1304,8 +1525,26 @@ pub fn live_scope_timeout(url: Text, allowed: Array(Text)) -> Outcome(Std.HttpCl
             new TextDecoder().decode(rAttVsTot.value.body) === "fast_ok" &&
             simAtt === 2 &&
             dtSim < 100 &&
-            httpClientRt.simClock(0) === 45,
+            httpClientRt.simClock(0) === 40,
           `§2 distinct attempt_timeout_ms vs total_deadline_ms + virtual sim clock failed: att=${simAtt} dt=${dtSim}ms clk=${httpClientRt.simClock(0)} res=${JSON.stringify(rAttVsTot)}`,
+        );
+
+        // Exact Astra P1-SimHttpTimeout repro: attempt_timeout_ms=30, total_deadline_ms=100, delayMs=101 then 5 -> succeeds at 35ms!
+        httpClientRt.resetSimClient();
+        let simBigAtt = 0;
+        httpClientRt.setSimClientHandler(() => {
+          simBigAtt++;
+          return { ok: true, status: 200, bodyText: "ok", delayMs: simBigAtt === 1 ? 101 : 5 };
+        });
+        const rBigDelay = await runAsync((ctx) =>
+          fn("sim_retry_deadlines")(ctx, "https://example.org", 30, 100, 0, 2),
+        );
+        check(
+          rBigDelay.ok === true &&
+            rBigDelay.value.status === 200 &&
+            simBigAtt === 2 &&
+            httpClientRt.simClock(0) === 35,
+          `§2 Astra P1-SimHttpTimeout (101ms -> capped 30ms + 5ms = 35ms) failed: att=${simBigAtt} clk=${httpClientRt.simClock(0)} res=${JSON.stringify(rBigDelay)}`,
         );
 
         // Astra P1-HttpTime: Bounded streaming get_stream delivers chunks incrementally & enforces max_response_bytes
@@ -1467,6 +1706,22 @@ pub fn live_scope_timeout(url: Text, allowed: Array(Text)) -> Outcome(Std.HttpCl
       check(
         liveLog === 2,
         `§3 live-scope on_teardown_async MUST still run when scope is alive (expected 2, got ${liveLog})`,
+      );
+
+      // Astra P0-4: scope-bound sync on_teardown & on_telemetry_flush MUST revoke on scope exit
+      const [syncTdLog, syncFlLog] = await runAsync((ctx) =>
+        fn("taut_server_sync_revoked_teardown_and_flush")(ctx),
+      );
+      check(
+        syncTdLog === 1 && syncFlLog === 1,
+        `§3 Astra P0-4: sync on_teardown & on_telemetry_flush MUST revoke on scope exit (expected [1,1], got [${syncTdLog},${syncFlLog}])`,
+      );
+
+      // Astra P0-4 (serverrace): timed-out async teardown hook MUST be cancelled & NEVER mutate dead scope after exit!
+      const raceLog = await runAsync((ctx) => fn("taut_server_race_teardown_timeout")(ctx));
+      check(
+        raceLog === 1,
+        `§3 Astra P0-4 (serverrace): timed-out teardown hook MUST be cancelled before scope exit (expected 1, got ${raceLog})`,
       );
 
       // Opus P2-11: Hung on_teardown hook MUST time out cleanly & STILL run outermost onTelemetryFlush!

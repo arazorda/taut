@@ -858,6 +858,92 @@ pub export fn live_metrics_static_and_snapshot() -> Std.Metrics.MetricsSnapshot 
     Std.Metrics.snapshot()
   })
 
+-- Opus P2: Nested LiveLog / SimLog layer installed INSIDE an active span must still stamp active trace/span IDs
+fn nested_cur_tid() -> Text uses { Std.Trace.Trace } =
+  match Std.Trace.current_context() {
+    Core.Option.Option.Some(c) => c.trace_id,
+    Core.Option.Option.None => "none",
+  }
+
+fn nested_emit_tag(tag: Text) -> Unit uses { Std.Trace.Trace, Std.Log.Log } =
+  Std.Log.Log.info(
+    message: "nested_log_probe",
+    fields: [
+      Std.Log.field_static(key: "tag", value: tag),
+      Std.Log.field_static(key: "true_trace", value: nested_cur_tid()),
+    ],
+  )
+
+pub export fn log_layer_inside_span_async() -> Int uses { Async, Host } =
+  with_layer(
+    Std.Host.Server.LiveTrace,
+    fn() => Std.Trace.with_span(
+      name: "outer_span_for_nested_log",
+      attrs: [],
+      body: fn() => with_layer(
+        Std.Host.Server.LiveLog,
+        fn() => {
+          Scope.sleep(2).await
+          nested_emit_tag(tag: "layer_inside_span")
+          1
+        },
+      ).await,
+    ).await,
+  ).await
+
+pub export fn log_layer_inside_span_sync() -> Int =
+  with_layer(
+    Std.Trace.SimTrace,
+    fn() => Std.Trace.with_span(
+      name: "sync_span_for_nested_log",
+      attrs: [],
+      body: fn() => with_layer(
+        Std.Log.SimLog,
+        fn() => {
+          nested_emit_tag(tag: "sync_layer_inside_span")
+          1
+        },
+      ),
+    ),
+  )
+
+pub export fn log_layer_child_and_suppressed_async() -> Int uses { Async, Host } =
+  with_layer(
+    Std.Host.Server.LiveTrace,
+    fn() => with_layer(
+      Std.Host.Server.LiveLog,
+      fn() => Std.Trace.with_span(
+        name: "parent_span",
+        attrs: [],
+        body: fn() => with_scope(fn(s) => {
+          let t = Scope.spawn(s, fn() => {
+            Scope.sleep(3).await
+            nested_emit_tag(tag: "child_fiber")
+            1
+          })
+          let n = Std.Trace.with_span(
+            name: "nested_span",
+            attrs: [],
+            body: fn() => {
+              Scope.sleep(4).await
+              nested_emit_tag(tag: "nested_span")
+              1
+            },
+          ).await
+          let _ = Std.Trace.without_tracing(
+            body: fn() => {
+              Scope.sleep(1).await
+              Std.Log.Log.info(message: "nested_supp", fields: [])
+              1
+            },
+          ).await
+          nested_emit_tag(tag: "after_supp")
+          Task.join(t).await + n
+        }).await,
+      ).await,
+    ).await,
+  ).await
+
 -- 7. Determinism under --sim: identical business return value with telemetry ON vs OFF
 fn business_calc(x: Int) -> Int uses { Std.Clock.Clock, Std.Log.Log, Std.Trace.Trace, Std.Metrics.Metrics, Async } =
   Std.Trace.with_span_opts(
@@ -1085,7 +1171,60 @@ pub fn sim_biz_telemetry_off(x: Int) -> Int uses { Async } =
         `§3 Astra P1-CrossFiberLogs: Fiber A/B logs contaminated! spans=${JSON.stringify(cfSpans.map((s: any) => [s.name, s.traceId, s.spanId]))} logs=${JSON.stringify(cfLogs.map((l: any) => [l.message, l.trace_id, l.span_id]))}`,
       );
 
-      console.log(`  [§3] Std.Log with_fields (sync, async spawn, cross-fiber trace correlation, fail/defect pop, _ctx.tel O(1), ${engine}): OK`);
+      // Opus P2: Nested LiveLog / SimLog layer installed INSIDE an active span MUST carry active trace_id/span_id!
+      {
+        const capturedLive: Array<any> = [];
+        svc.configureLogging({
+          minLevel: "debug",
+          writer: (_line: string, rec: any) => capturedLive.push(rec),
+        });
+        try {
+          const [rInner, rChild] = await Promise.all([
+            mod.log_layer_inside_span_async(),
+            mod.log_layer_child_and_suppressed_async(),
+          ]);
+          check(rInner.ok && rInner.value === 1 && rChild.ok && rChild.value === 2, "§3 Opus P2 nested LiveLog runs cleanly");
+          const byTag = new Map<string, any>();
+          let suppRec: any = null;
+          for (const rec of capturedLive) {
+            if (rec.message === "nested_supp") suppRec = rec;
+            else if (rec.fields?.tag) byTag.set(rec.fields.tag, rec);
+          }
+          for (const tag of ["layer_inside_span", "child_fiber", "nested_span", "after_supp"]) {
+            const rec = byTag.get(tag);
+            check(
+              rec &&
+                typeof rec.trace_id === "string" &&
+                rec.trace_id.length === 32 &&
+                rec.trace_id === rec.fields.true_trace,
+              `§3 Opus P2 nested LiveLog '${tag}' MUST be stamped with active trace_id: ${JSON.stringify(rec)}`,
+            );
+          }
+          check(
+            suppRec && suppRec.trace_id === undefined,
+            `§3 Opus P2 suppressed log inside span MUST NOT be stamped: ${JSON.stringify(suppRec)}`,
+          );
+        } finally {
+          svc.resetLiveLogging();
+        }
+
+        // Sync nested SimLog inside active span
+        svc.resetAllSimServices({ seed: 920, logMinLevel: "debug" });
+        const rSyncNested = mod.log_layer_inside_span_sync();
+        check(rSyncNested.ok && rSyncNested.value === 1, "§3 Opus P2 sync nested SimLog ok");
+        const syncNestedLogs = svc.getSimLogs();
+        const syncNestedSpans = svc.getSimSpans();
+        check(
+          syncNestedLogs.length === 1 &&
+            syncNestedSpans.length === 1 &&
+            syncNestedLogs[0].trace_id === syncNestedSpans[0].traceId &&
+            syncNestedLogs[0].span_id === syncNestedSpans[0].spanId &&
+            syncNestedLogs[0].trace_id === syncNestedLogs[0].fields.true_trace,
+          `§3 Opus P2 sync nested SimLog MUST stamp active trace_id/span_id: logs=${JSON.stringify(syncNestedLogs)} spans=${JSON.stringify(syncNestedSpans)}`,
+        );
+      }
+
+      console.log(`  [§3] Std.Log with_fields (sync, async spawn, cross-fiber & nested-layer trace correlation, fail/defect pop, _ctx.tel O(1), ${engine}): OK`);
     }
 
     // -------------------------------------------------------------------------

@@ -1189,11 +1189,29 @@ async function main(): Promise<void> {
       const allSpans = collectAllSpans(collector.requests);
       const voteSpanEntry = allSpans.find((e) => e.span.name === "workshop.cast_vote");
       const pollSpanEntry = allSpans.find((e) => e.span.name === "workshop.get_poll");
+      const pollSnapSpanEntry = allSpans.find((e) => e.span.name === "poll.snapshot.read");
+      const fakePollDbSpan = allSpans.find(
+        (e) =>
+          e.span.name === "db.query" &&
+          pollSpanEntry &&
+          e.span.parentSpanId === pollSpanEntry.span.spanId,
+      );
       const dbExecEntry = allSpans.find((e) => e.span.name === "db.exec");
       const teardownSpanEntry = allSpans.find((e) => e.span.name === "workshop.layer.teardown");
 
       check(Boolean(voteSpanEntry), "§5 collector must receive workshop.cast_vote span");
       check(Boolean(pollSpanEntry), "§5 collector must receive workshop.get_poll span");
+      check(
+        Boolean(pollSnapSpanEntry) && !fakePollDbSpan,
+        `§5 GET /api/poll MUST emit honest 'poll.snapshot.read' span (not fake sqlite db.query): spans=${allSpans.map((e) => e.span.name).join(",")}`,
+      );
+      if (pollSpanEntry && pollSnapSpanEntry) {
+        check(
+          pollSnapSpanEntry.span.traceId === pollSpanEntry.span.traceId &&
+            pollSnapSpanEntry.span.parentSpanId === pollSpanEntry.span.spanId,
+          "§5 poll.snapshot.read must be a child of workshop.get_poll",
+        );
+      }
       check(Boolean(dbExecEntry), "§5 collector must receive nested db.exec span");
       check(
         Boolean(teardownSpanEntry),
@@ -1389,12 +1407,30 @@ async function main(): Promise<void> {
           headers: { "content-type": "application/json" },
           body: JSON.stringify({ optionId: "z3" }),
         });
-        const voteJson = (await rVote.json()) as { ok?: boolean; poll?: { totalVotes?: number } };
+        const voteJson = (await rVote.json()) as {
+          ok?: boolean;
+          poll?: { totalVotes?: number; revision?: number };
+        };
+        const rVote2 = await fetch(`${srvComp.baseUrl}/api/vote`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ optionId: "taut" }),
+        });
+        const voteJson2 = (await rVote2.json()) as {
+          ok?: boolean;
+          poll?: { totalVotes?: number; revision?: number };
+        };
         check(
           rVote.status === 200 &&
             voteJson.ok === true &&
-            srvComp.app.compiledInvocations === 1,
-          `§6b compiled POST /api/vote must invoke WorkshopOtel.App (invocations=${srvComp.app.compiledInvocations})`,
+            voteJson.poll?.totalVotes === 1 &&
+            voteJson.poll?.revision === 2 &&
+            rVote2.status === 200 &&
+            voteJson2.ok === true &&
+            voteJson2.poll?.totalVotes === 2 &&
+            voteJson2.poll?.revision === 3 &&
+            srvComp.app.compiledInvocations === 2,
+          `§6b Astra P1-Workshop compiled consecutive votes MUST return totals 1,2 & revisions 2,3 (got ${JSON.stringify([voteJson, voteJson2])}, invocations=${srvComp.app.compiledInvocations})`,
         );
 
         // Opus P1-6: TRACE method returns 405 cleanly & malformed Host returns 400 cleanly!
@@ -1451,6 +1487,53 @@ async function main(): Promise<void> {
       } finally {
         await srvComp.shutdown();
         await collector.close();
+      }
+
+      // 3. Exact Astra P1-Workshop repro: two separate compiled servers with samplerKind='off'
+      //    must advance poll totals (1, 2) & revisions (2, 3) independently AND keep queuedSpans=0 & simSpans=0!
+      const compAppMod = await import(pathToFileURL(join(compiledWorkshopOutDir, "WorkshopOtel.App.mjs")).href);
+      const compSvcMod = await import(pathToFileURL(join(compiledWorkshopOutDir, "_taut_services.mjs")).href);
+      compSvcMod.resetSimTraces?.();
+      for (const id of [1, 2]) {
+        const appOffComp = createWorkshopOtelServer({
+          compiledApp: compAppMod,
+          compiledServices: compSvcMod,
+          fetch: async () => new Response("{}"),
+          samplerKind: "off",
+          samplerBurst: 0,
+          samplerMaxPerSec: 0,
+        });
+        const v1 = await appOffComp.fetch(
+          new Request("https://example.org/api/vote", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ optionId: "taut" }),
+          }),
+        );
+        const b1 = (await v1.json()) as { poll?: { totalVotes?: number; revision?: number } };
+        const simAfter1 = compSvcMod.getSimSpans?.().length ?? -1;
+        const v2 = await appOffComp.fetch(
+          new Request("https://example.org/api/vote", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ optionId: "z3" }),
+          }),
+        );
+        const b2 = (await v2.json()) as { poll?: { totalVotes?: number; revision?: number } };
+        const simAfter2 = compSvcMod.getSimSpans?.().length ?? -1;
+        check(
+          v1.status === 200 &&
+            b1.poll?.totalVotes === 1 &&
+            b1.poll?.revision === 2 &&
+            v2.status === 200 &&
+            b2.poll?.totalVotes === 2 &&
+            b2.poll?.revision === 3 &&
+            appOffComp.exporter.stats().queuedSpans === 0 &&
+            simAfter1 === 0 &&
+            simAfter2 === 0,
+          `§6b Astra P1-Workshop server#${id} sampling=off failed: b1=${JSON.stringify(b1)} b2=${JSON.stringify(b2)} queued=${appOffComp.exporter.stats().queuedSpans} sim=[${simAfter1},${simAfter2}]`,
+        );
+        await appOffComp.shutdown();
       }
     }
     console.log(`  [§6b] Sampling off=0 spans, compiled WorkshopOtel.App HTTP/collector wiring, TRACE/400 & SSE cap (${ENGINE}): OK`);

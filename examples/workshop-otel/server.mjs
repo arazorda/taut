@@ -500,11 +500,11 @@ export function createWorkshopOtelServer(opts = {}) {
             },
           })
         : null;
-      const dbSpan = sampled
-        ? exporter.startSpan("db.query", {
+      const snapSpan = sampled
+        ? exporter.startSpan("poll.snapshot.read", {
             parent: reqSpan,
-            kind: SPAN_KIND.CLIENT,
-            attributes: { "db.system": "sqlite", "db.operation": "get_poll" },
+            kind: SPAN_KIND.INTERNAL,
+            attributes: { "workshop.storage": "in_memory", "workshop.operation": "get_poll" },
           })
         : null;
       if (compiledBackend && typeof compiledApp.default_public_ingress_is_link_only === "function") {
@@ -513,7 +513,7 @@ export function createWorkshopOtelServer(opts = {}) {
         exporter.counterInc("workshop_poll_reads_total", 1, { route: "/api/poll" });
       }
       const snap = pollSnapshot();
-      if (dbSpan) exporter.endSpan(dbSpan, { code: STATUS_CODE.OK });
+      if (snapSpan) exporter.endSpan(snapSpan, { code: STATUS_CODE.OK });
       exporter.recordLog(
         "INFO",
         "workshop_poll_fetched",
@@ -565,25 +565,59 @@ export function createWorkshopOtelServer(opts = {}) {
 
       if (compiledBackend) {
         const optionCode = OPTION_CODE_BY_ID[optionId] ?? 0;
-        const prevSpanCount = compiledServices?.getSimSpans?.().length ?? 0;
-        const rawFlow = compiledApp.run_decorated_vote_flow(optionCode);
-        const unwrapped = unwrapCompiledOutcome(rawFlow);
-        if (!unwrapped.ok || !unwrapped.value) {
-          if (reqSpan) exporter.endSpan(reqSpan, { code: STATUS_CODE.ERROR });
-          recordHttpMetrics("POST", "/api/vote", 500, performance.now() - t0);
-          return Response.json({ error: "CompiledVoteFailed" }, { status: 500 });
+        let flow = null;
+        let newDbSpans = [];
+        compiledServices?.resetSimTraces?.();
+        try {
+          const rawFlow =
+            typeof compiledApp.run_decorated_vote_flow_with_state === "function"
+              ? compiledApp.run_decorated_vote_flow_with_state(
+                  optionCode,
+                  poll.votes.taut,
+                  poll.votes.z3,
+                  poll.votes.otel,
+                  poll.revision,
+                  sampled,
+                )
+              : compiledApp.run_decorated_vote_flow(optionCode);
+          const unwrapped = unwrapCompiledOutcome(rawFlow);
+          if (!unwrapped.ok || !unwrapped.value) {
+            if (reqSpan) exporter.endSpan(reqSpan, { code: STATUS_CODE.ERROR });
+            recordHttpMetrics("POST", "/api/vote", 500, performance.now() - t0);
+            return Response.json({ error: "CompiledVoteFailed" }, { status: 500 });
+          }
+          flow = unwrapped.value;
+          if (sampled && reqSpan) {
+            const allCompiledSpans = compiledServices?.getSimSpans?.() ?? [];
+            newDbSpans = allCompiledSpans.filter(
+              (s) => s.name === "db.exec" || s.name === "db.query" || s.name === "db.tx",
+            );
+          }
+        } finally {
+          compiledServices?.resetSimTraces?.();
+          compiledServices?.resetSimLogs?.();
+          compiledServices?.resetSimMetrics?.();
         }
-        const flow = unwrapped.value;
-        poll.votes[optionId] += 1;
-        poll.revision = typeof flow.revision === "number" ? flow.revision : poll.revision + 1;
+        if (
+          typeof flow.taut_votes === "number" &&
+          typeof flow.z3_votes === "number" &&
+          typeof flow.otel_votes === "number"
+        ) {
+          poll.votes.taut = flow.taut_votes;
+          poll.votes.z3 = flow.z3_votes;
+          poll.votes.otel = flow.otel_votes;
+        } else {
+          poll.votes[optionId] += 1;
+        }
+        poll.revision =
+          typeof compiledApp.run_decorated_vote_flow_with_state === "function" &&
+          typeof flow.revision === "number"
+            ? flow.revision
+            : poll.revision + 1;
         poll.compiledInvocations += 1;
 
         // Forward real compiled `TracedDb` child spans under `reqSpan` when sampled.
         if (sampled && reqSpan) {
-          const allCompiledSpans = compiledServices?.getSimSpans?.() ?? [];
-          const newDbSpans = allCompiledSpans
-            .slice(prevSpanCount)
-            .filter((s) => s.name === "db.exec" || s.name === "db.query" || s.name === "db.tx");
           if (newDbSpans.length > 0) {
             for (const sp of newDbSpans) {
               const child = exporter.startSpan(sp.name, {

@@ -1,12 +1,14 @@
 -- Taut Standard Library — Std.HttpClient (RFC-0002 Stage 1b, §5.2 & §6 P1)
 -- Resilient, SSRF-protected server outbound HTTP client (`realm server`).
--- Enforces private/loopback/metadata IP, DNS rebinding, and non-HTTP(S) scheme
--- blocking by default, redirect hop re-validation, bounded streaming
--- `Core.Bytes` (`Uint8Array`) responses, `Retry-After` parsing, distinct
--- per-attempt vs total deadlines, virtual-clock deterministic simulation,
--- explicit `Std.Ui.OpKey.OpKey` idempotency evidence for mutating retries,
--- split read/write/idempotent capability effects (`LiveHttpClient` requires
--- `Host`), and safe same-origin/allowlisted W3C `traceparent` propagation.
+-- Enforces private/loopback/metadata IP, fail-closed pre-request DNS
+-- validation (bounded by attempt timeout; fetch does not pin sockets),
+-- and non-HTTP(S) scheme blocking by default, redirect hop re-validation,
+-- bounded streaming `Core.Bytes` (`Uint8Array`) responses, `Retry-After`
+-- parsing, distinct per-attempt vs total deadlines, virtual-clock
+-- deterministic simulation, explicit `Std.Ui.OpKey.OpKey` idempotency
+-- evidence for mutating retries, split read/write/idempotent capability
+-- effects (`LiveHttpClient` requires `Host`), and safe same-origin/allowlisted
+-- W3C `traceparent` propagation.
 module Std.HttpClient
 level L1
 realm server
@@ -148,6 +150,7 @@ foreign fn HttpClientRt.liveRequest(
 
 foreign fn HttpClientRt.lI(
   req: RawClientRequest,
+  idempotencyKey: Text,
 ) -> RawClientResponse
   uses { Host, Async, Write }
   via Promise
@@ -185,6 +188,7 @@ foreign fn HttpClientRt.simRequest(
 
 foreign fn HttpClientRt.sI(
   req: RawClientRequest,
+  idempotencyKey: Text,
 ) -> RawClientResponse
   uses { Async, Write }
   via Promise
@@ -258,6 +262,7 @@ pub cap OutboundHttp in realm server {
   ) -> RawClientResponse uses { Async, Write, NonIdempotent }
   pub fn send_idempotent_write(
     req: RawClientRequest,
+    idempotency_key: Std.Ui.OpKey.OpKey,
   ) -> RawClientResponse uses { Async, Write }
   pub fn send_stream_read(
     req: RawClientRequest,
@@ -280,9 +285,10 @@ fn sim_send_write_op(
 
 fn sim_send_idempotent_write_op(
   req: RawClientRequest,
+  idempotency_key: Std.Ui.OpKey.OpKey,
 ) -> RawClientResponse
   uses { Async, Write }
-= HttpClientRt.sI(req: req).await
+= HttpClientRt.sI(req: req, idempotencyKey: idempotency_key_header(key: idempotency_key)).await
 
 fn sim_send_stream_read_op(
   req: RawClientRequest,
@@ -308,9 +314,10 @@ fn live_send_write_op(
 
 fn live_send_idempotent_write_op(
   req: RawClientRequest,
+  idempotency_key: Std.Ui.OpKey.OpKey,
 ) -> RawClientResponse
   uses { Host, Async, Write }
-= HttpClientRt.lI(req: req).await
+= HttpClientRt.lI(req: req, idempotencyKey: idempotency_key_header(key: idempotency_key)).await
 
 fn live_send_stream_read_op(
   req: RawClientRequest,
@@ -501,7 +508,7 @@ pub layer TracedHttpClient(origin_policy: TracePropagation) provides { OutboundH
         }
         Ref.get(out)
       },
-      send_idempotent_write: fn(req: RawClientRequest) => {
+      send_idempotent_write: fn(req: RawClientRequest, idempotency_key: Std.Ui.OpKey.OpKey) => {
         let out = Ref.new(empty_raw_resp())
         let _ = try {
           Std.Trace.with_span_opts(
@@ -511,7 +518,7 @@ pub layer TracedHttpClient(origin_policy: TracePropagation) provides { OutboundH
             attrs: [Std.Trace.attr_static(key: "http.request.method", value: req.method), Std.Trace.attr_static(key: "url.path", value: sanitize_url_path(url: req.url))],
             body: fn() => {
               let traced_req = attach_trace_to_raw(req: req, pol_kind: pol_kind, pol_orig: pol_orig, pol_allow: pol_allow)
-              let resp = OutboundHttp.send_idempotent_write(req: traced_req).await
+              let resp = OutboundHttp.send_idempotent_write(req: traced_req, idempotency_key: idempotency_key).await
               Ref.set(out, resp)
               record_raw_resp_on_span(resp: resp)?
             },
@@ -853,7 +860,7 @@ pub fn request_idempotent_write(
   Core.Option.Option.Some(err) => Fail(err),
   Core.Option.Option.None => {
     let raw_req = build_raw_req(method: method_str(req.method), url: req.url, headers: req.headers, body_opt: req.body, traceparent: req.traceparent, idempotency_key: Core.Option.Option.Some(idempotency_key), cfg: req.config, attempt_timeout_ms: effective_attempt_timeout(cfg: req.config, elapsed_ms: 0))
-    let raw = OutboundHttp.send_idempotent_write(req: raw_req).await
+    let raw = OutboundHttp.send_idempotent_write(req: raw_req, idempotency_key: idempotency_key).await
     map_raw_resp(raw: raw, max_bytes: req.config.max_response_bytes)
   },
 }
@@ -888,7 +895,7 @@ pub fn request(
       OutboundHttp.send_read(req: raw_req).await
     } else {
       match req.idempotency_key {
-        Core.Option.Option.Some(_) => OutboundHttp.send_idempotent_write(req: raw_req).await,
+        Core.Option.Option.Some(k) => OutboundHttp.send_idempotent_write(req: raw_req, idempotency_key: k).await,
         Core.Option.Option.None => OutboundHttp.send_write(req: raw_req).await,
       }
     }
@@ -1140,10 +1147,11 @@ fn retry_loop(
     let t0 = OutboundHttp.now_ms()
     let raw = if is_read_method(req.method) {
       OutboundHttp.send_read(req: raw_req).await
-    } else if has_idempotency_key(key_opt: req.idempotency_key) {
-      OutboundHttp.send_idempotent_write(req: raw_req).await
     } else {
-      OutboundHttp.send_write(req: raw_req).await
+      match req.idempotency_key {
+        Core.Option.Option.Some(k) => OutboundHttp.send_idempotent_write(req: raw_req, idempotency_key: k).await,
+        Core.Option.Option.None => OutboundHttp.send_write(req: raw_req).await,
+      }
     }
     let req_dt = clamp_elapsed(elapsed: OutboundHttp.now_ms() - t0)
     let elapsed_after = clamp_elapsed(elapsed: elapsed_ms + req_dt)

@@ -42,6 +42,7 @@ export interface RawClientRequest {
   readonly traceOrigin?: string;
   readonly traceAllow?: readonly string[];
   readonly traceparent?: string;
+  readonly idempotencyKey?: string;
   readonly signal?: AbortSignal | null;
   readonly fetchImpl?: typeof globalThis.fetch;
   readonly dnsLookup?: DnsLookupFn;
@@ -128,10 +129,11 @@ export declare function lR(
   signal: AbortSignal | null,
   req: RawClientRequest,
 ): Promise<RawClientResponse>;
-export declare function lI(req: RawClientRequest): Promise<RawClientResponse>;
+export declare function lI(req: RawClientRequest, idempotencyKey?: string): Promise<RawClientResponse>;
 export declare function lI(
   signal: AbortSignal | null,
   req: RawClientRequest,
+  idempotencyKey?: string,
 ): Promise<RawClientResponse>;
 export declare function lS(
   signal: AbortSignal | null,
@@ -148,10 +150,11 @@ export declare function sR(
   signal: AbortSignal | null,
   req: RawClientRequest,
 ): Promise<RawClientResponse>;
-export declare function sI(req: RawClientRequest): Promise<RawClientResponse>;
+export declare function sI(req: RawClientRequest, idempotencyKey?: string): Promise<RawClientResponse>;
 export declare function sI(
   signal: AbortSignal | null,
   req: RawClientRequest,
+  idempotencyKey?: string,
 ): Promise<RawClientResponse>;
 export declare function sS(
   signal: AbortSignal | null,

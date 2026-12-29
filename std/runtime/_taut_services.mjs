@@ -940,6 +940,7 @@ export function withSuppressedTracing(ctx, fn) {
 }
 
 const TAUT_TEL_LOG_RAW = Symbol.for("taut.telLogRaw");
+const TAUT_TEL_WITH_CAPS = Symbol.for("taut.telWithCaps");
 let _currentSyncLogTel = null;
 
 function wrapLogCapForTel(logCap) {
@@ -966,6 +967,46 @@ function wrapLogCapForTel(logCap) {
   });
 }
 
+function wrapLogCapsObj(caps) {
+  if (!caps || typeof caps !== "object") return caps;
+  let nextCaps = null;
+  for (const k of Object.keys(caps)) {
+    if (
+      k.endsWith(".Log.Log") &&
+      caps[k] &&
+      typeof caps[k].info === "function" &&
+      !caps[k][TAUT_TEL_LOG_RAW]
+    ) {
+      if (!nextCaps) nextCaps = { ...caps };
+      nextCaps[k] = wrapLogCapForTel(caps[k]);
+    }
+  }
+  return nextCaps ?? caps;
+}
+
+function wrapWithCapsForTel(baseWithCaps) {
+  const wrapped = function withCapsTelWrapped(v) {
+    const wv = wrapLogCapsObj(v);
+    const res = baseWithCaps.call(this, wv);
+    if (res && typeof res === "object" && Object.isExtensible(res) && res.caps && typeof res.caps === "object") {
+      const wc = wrapLogCapsObj(res.caps);
+      if (wc !== res.caps) res.caps = Object.freeze(wc);
+    }
+    return res;
+  };
+  wrapped[TAUT_TEL_WITH_CAPS] = baseWithCaps;
+  return wrapped;
+}
+
+function plainWithCapsForTel(v) {
+  const wv = wrapLogCapsObj(v);
+  return Object.freeze({
+    ...this,
+    caps: Object.freeze({ ...(this && typeof this === "object" ? this.caps : undefined), ...wv }),
+  });
+}
+plainWithCapsForTel[TAUT_TEL_WITH_CAPS] = plainWithCapsForTel;
+
 function attachTelToScope(scope, telPatch) {
   if (!scope || typeof scope !== "object") return;
   const baseTel = scope.tel && typeof scope.tel === "object" ? scope.tel : {};
@@ -974,21 +1015,17 @@ function attachTelToScope(scope, telPatch) {
     scope.tel = nextTel;
     const caps = scope.caps;
     if (caps && typeof caps === "object") {
-      let nextCaps = null;
-      for (const k of Object.keys(caps)) {
-        if (
-          k.endsWith(".Log.Log") &&
-          caps[k] &&
-          typeof caps[k].info === "function" &&
-          !caps[k][TAUT_TEL_LOG_RAW]
-        ) {
-          if (!nextCaps) nextCaps = { ...caps };
-          nextCaps[k] = wrapLogCapForTel(caps[k]);
-        }
-      }
-      if (nextCaps) {
+      const nextCaps = wrapLogCapsObj(caps);
+      if (nextCaps !== caps) {
         scope.caps = Object.freeze(nextCaps);
       }
+    }
+    if (typeof scope.withCaps === "function") {
+      if (!scope.withCaps[TAUT_TEL_WITH_CAPS]) {
+        scope.withCaps = wrapWithCapsForTel(scope.withCaps);
+      }
+    } else {
+      scope.withCaps = plainWithCapsForTel;
     }
   }
 }
