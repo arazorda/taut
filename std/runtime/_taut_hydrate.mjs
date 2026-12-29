@@ -19,6 +19,21 @@ function blockNodes(b) {
   return [];
 }
 
+function collectSubtreeNodes(parent) {
+  const set = new Set();
+  if (!parent || !parent.childNodes) return set;
+  const stack = [];
+  for (let i = 0; i < parent.childNodes.length; i++) stack.push(parent.childNodes[i]);
+  while (stack.length > 0) {
+    const n = stack.pop();
+    set.add(n);
+    if (n.childNodes && n.childNodes.length > 0) {
+      for (let i = 0; i < n.childNodes.length; i++) stack.push(n.childNodes[i]);
+    }
+  }
+  return set;
+}
+
 function trySelection(el) {
   try {
     return [el.selectionStart, el.selectionEnd];
@@ -455,6 +470,8 @@ export function hydrateDirect(rootEl, controller, blockFactory, opts = {}) {
   else if (typeof controller.start === "function") controller.start();
 
   const initialState = controller.getSnapshot().state;
+  // Snapshot pre-existing SSR DOM nodes BEFORE invoking blockFactory / hydrate / create
+  const existingNodes = collectSubtreeNodes(rootEl);
   const cursor = hydrateCursor(rootEl);
 
   // 4. Adopt SSR DOM nodes without unnecessary full teardown
@@ -470,27 +487,68 @@ export function hydrateDirect(rootEl, controller, blockFactory, opts = {}) {
     block = blockFactory;
   }
 
-  if (block && typeof block.hydrate === "function") {
-    block.hydrate(rootEl, dispatchUi, initialState, cursor);
-    adoptedInPlace = true;
-  } else {
+  const fallbackCreate = () => {
+    rootEl.textContent = "";
     if (block && typeof block.create === "function") {
-      block.create(rootEl, dispatchUi);
-    }
-    const nodes = blockNodes(block);
-    if (nodes.length > 0) {
-      const allInside = nodes.every((n) => rootEl.contains(n));
-      if (allInside) {
-        adoptedInPlace = true;
-      } else {
-        // Fallback for non-hydration-aware block factories: clear and insert fresh block nodes
-        rootEl.textContent = "";
-        for (let i = 0; i < nodes.length; i++) {
-          rootEl.appendChild(nodes[i]);
+      const created = block.create(rootEl, dispatchUi);
+      const cNodes = blockNodes(created);
+      const finalNodes = cNodes.length > 0 ? cNodes : blockNodes(block);
+      for (let i = 0; i < finalNodes.length; i++) {
+        if (finalNodes[i] && finalNodes[i].parentNode !== rootEl) {
+          rootEl.appendChild(finalNodes[i]);
         }
       }
     } else {
+      const bNodes = blockNodes(block);
+      for (let i = 0; i < bNodes.length; i++) {
+        if (bNodes[i] && bNodes[i].parentNode !== rootEl) {
+          rootEl.appendChild(bNodes[i]);
+        }
+      }
+    }
+  };
+
+  if (block && typeof block.hydrate === "function") {
+    const hydRes = block.hydrate(rootEl, dispatchUi, initialState, cursor);
+    if (hydRes === false) {
+      fallbackCreate();
+      adoptedInPlace = false;
+    } else {
+      const rNodes = blockNodes(hydRes);
+      const nodes = rNodes.length > 0 ? rNodes : blockNodes(block);
+      if (nodes.length > 0) {
+        const nonComment = nodes.filter((n) => n && n.nodeType !== 8);
+        if (nonComment.length > 0) {
+          adoptedInPlace =
+            existingNodes.size > 0 &&
+            nonComment.every((n) => existingNodes.has(n) && rootEl.contains(n));
+        } else {
+          const curKids = rootEl.childNodes ? [...rootEl.childNodes].filter((n) => n.nodeType !== 8) : [];
+          adoptedInPlace =
+            existingNodes.size > 0 &&
+            curKids.length > 0 &&
+            curKids.some((n) => existingNodes.has(n));
+        }
+      } else {
+        const curKids = rootEl.childNodes ? [...rootEl.childNodes] : [];
+        adoptedInPlace =
+          existingNodes.size > 0 &&
+          curKids.length > 0 &&
+          curKids.some((n) => existingNodes.has(n));
+      }
+    }
+  } else {
+    const preNodes = blockNodes(block);
+    const preNonComment = preNodes.filter((n) => n && n.nodeType !== 8);
+    const preAdopted =
+      existingNodes.size > 0 &&
+      preNonComment.length > 0 &&
+      preNonComment.every((n) => existingNodes.has(n) && rootEl.contains(n));
+    if (preAdopted) {
       adoptedInPlace = true;
+    } else {
+      fallbackCreate();
+      adoptedInPlace = false;
     }
   }
 
