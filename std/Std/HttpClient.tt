@@ -17,6 +17,7 @@ import Core.Outcome
 import Core.Text
 import Std.CircuitBreaker
 import Std.Schedule
+import Std.Trace
 
 pub type HttpMethod =
   | Get
@@ -193,6 +194,141 @@ pub layer SimHttpClient provides { OutboundHttp } = provide { OutboundHttp: { se
 -- Real Fetch-backed HTTP client layer for Bun, Node, Workers, and Browsers.
 pub layer LiveHttpClient provides { OutboundHttp } = provide { OutboundHttp: { send: live_send_op } }
 
+error ClientSpanError =
+  | SsrfBlocked
+  | Timeout
+  | Aborted
+  | ResponseTooLarge
+  | RedirectBlocked
+  | InvalidConfig
+  | Transport
+  | ClientError
+  | ServerError
+
+-- Extracts strictly the sanitized URL path (stripping `#fragment`, `?query`,
+-- and `scheme://user:pass@host:port` / `//user:pass@host:port`) so query tokens,
+-- credentials, and fragments NEVER leak into trace span attributes.
+fn sanitize_url_path(
+  url: Text,
+) -> Text
+= {
+  let no_frag = match Text.split_once(url, "#") {
+    Core.Option.Option.Some(pair) => pair.0,
+    Core.Option.Option.None => url,
+  }
+  let no_query = match Text.split_once(no_frag, "?") {
+    Core.Option.Option.Some(pair) => pair.0,
+    Core.Option.Option.None => no_frag,
+  }
+  match Text.split_once(no_query, "://") {
+    Core.Option.Option.Some(scheme_rest) => match Text.split_once(scheme_rest.1, "/") {
+      Core.Option.Option.Some(host_path) => "/" ++ host_path.1,
+      Core.Option.Option.None => "/",
+    },
+    Core.Option.Option.None => match Text.split_once(no_query, "//") {
+      Core.Option.Option.Some(proto_rel) => if Text.is_empty(proto_rel.0) {
+        match Text.split_once(proto_rel.1, "/") {
+          Core.Option.Option.Some(host_path) => "/" ++ host_path.1,
+          Core.Option.Option.None => "/",
+        }
+      } else {
+        no_query
+      },
+      Core.Option.Option.None => no_query,
+    },
+  }
+}
+
+fn trace_policy_parts(
+  policy: TracePropagation,
+) -> (Int, Text, Array(Text))
+= {
+  let empty_origins: Array(Text) = []
+  match policy {
+    TracePropagation.Disabled => (0, "", empty_origins),
+    TracePropagation.SameOrigin(orig) => (1, orig, empty_origins),
+    TracePropagation.Allowlist(list) => (2, "", list),
+  }
+}
+
+fn map_client_span_error(
+  kind: Text,
+) -> ClientSpanError
+= if kind == "ssrf" {
+  ClientSpanError.SsrfBlocked
+} else if kind == "timeout" {
+  ClientSpanError.Timeout
+} else if kind == "aborted" {
+  ClientSpanError.Aborted
+} else if kind == "too_large" {
+  ClientSpanError.ResponseTooLarge
+} else if kind == "redirect" {
+  ClientSpanError.RedirectBlocked
+} else if kind == "invalid_config" {
+  ClientSpanError.InvalidConfig
+} else {
+  ClientSpanError.Transport
+}
+
+-- Parameterized outbound HTTP client telemetry decorator composable via
+-- `Layer.decorate(SimHttpClient, TracedHttpClient(origin_policy))`.
+-- Emits nested `SpanKind.Client` `"http.client"` spans with method, sanitized
+-- path, and response status code (never leaking headers, query tokens, or
+-- bodies) and propagates W3C `traceparent` from `Std.Trace.current_context()`
+-- strictly under `origin_policy` (same-origin / allowlisted origins only;
+-- explicit per-request `TracePropagation.Disabled` opt-out is always honored).
+pub layer TracedHttpClient(origin_policy: TracePropagation) provides { OutboundHttp } uses { OutboundHttp, Std.Trace.Trace } = {
+  let (pol_kind, pol_orig, pol_allow) = trace_policy_parts(policy: origin_policy)
+  provide {
+    OutboundHttp: {
+      send: fn(req: RawClientRequest) => {
+        let out = Ref.new(RawClientResponse { ok: false, status: 0, headers: [], body: Core.Bytes.empty(), finalUrl: "", kind: "transport", message: "", seenBytes: 0 })
+        let _ = try {
+          Std.Trace.with_span_opts(
+            name: "http.client",
+            kind: Std.Trace.SpanKind.Client,
+            links: [],
+            attrs: [Std.Trace.attr_static(key: "http.request.method", value: req.method), Std.Trace.attr_static(key: "url.path", value: sanitize_url_path(url: req.url))],
+            body: fn() => {
+              let active_tp = if Text.is_empty(req.traceparent) {
+                match Std.Trace.current_context() {
+                  Core.Option.Option.Some(ctx) => Std.Trace.format_traceparent(ctx: ctx),
+                  Core.Option.Option.None => "",
+                }
+              } else {
+                req.traceparent
+              }
+              let (eff_policy, eff_orig, eff_allow) = if req.tracePolicy == 0 {
+                (0, "", req.traceAllow)
+              } else {
+                (pol_kind, pol_orig, pol_allow)
+              }
+              let traced_req = RawClientRequest { method: req.method, url: req.url, headers: req.headers, body: req.body, hasBody: req.hasBody, timeoutMs: req.timeoutMs, maxBytes: req.maxBytes, allowPrivate: req.allowPrivate, allowedHosts: req.allowedHosts, maxRedirects: req.maxRedirects, tracePolicy: eff_policy, traceOrigin: eff_orig, traceAllow: eff_allow, traceparent: active_tp }
+              let resp = OutboundHttp.send(req: traced_req).await
+              Ref.set(out, resp)
+              if !resp.ok {
+                fail map_client_span_error(kind: resp.kind)
+              } else {
+                Std.Trace.set_attr(attr: Std.Trace.attr_static_int(key: "http.response.status_code", value: resp.status))
+                if resp.status >= 500 {
+                  fail ClientSpanError.ServerError
+                } else if resp.status >= 400 {
+                  fail ClientSpanError.ClientError
+                } else {
+                  ()
+                }
+              }
+            },
+          ).await
+        } catch {
+          ClientSpanError.SsrfBlocked | ClientSpanError.Timeout | ClientSpanError.Aborted | ClientSpanError.ResponseTooLarge | ClientSpanError.RedirectBlocked | ClientSpanError.InvalidConfig | ClientSpanError.Transport | ClientSpanError.ClientError | ClientSpanError.ServerError => (),
+        }
+        Ref.get(out)
+      },
+    },
+  }
+}
+
 -- Safe defaults: SSRF protection ON (`allow_private_ips: false`), redirects
 -- disabled (`max_redirects: 0`), `1 MiB` streaming cap, `30s` deadline,
 -- `TracePropagation.SameOrigin("")` (zero third-party traceparent leakage).
@@ -365,6 +501,61 @@ pub fn get(
 ) -> Outcome(ClientResponse, ClientError)
   uses { OutboundHttp, Async }
 = request(req: ClientRequest { method: HttpMethod.Get, url: url, headers: [], body: Core.Option.Option.None, traceparent: Core.Option.Option.None, config: config }).await
+
+-- Explicit traced request helper wrapping `request` in a nested `SpanKind.Client`
+-- `"http.client"` span and attaching W3C `traceparent` from `Std.Trace.current_context()`
+-- governed by `req.config.trace_propagation` (same-origin / allowlisted only).
+pub fn traced_request(
+  req: ClientRequest,
+) -> Outcome(ClientResponse, ClientError)
+  uses { OutboundHttp, Std.Trace.Trace, Async }
+= {
+  let out = Ref.new(Fail(ClientError.Transport("traced_request did not complete")))
+  let _ = try {
+    Std.Trace.with_span_opts(
+      name: "http.client",
+      kind: Std.Trace.SpanKind.Client,
+      links: [],
+      attrs: [Std.Trace.attr_static(key: "http.request.method", value: method_str(req.method)), Std.Trace.attr_static(key: "url.path", value: sanitize_url_path(url: req.url))],
+      body: fn() => {
+        let eff_tp = match req.traceparent {
+          Core.Option.Option.Some(s) => Core.Option.Option.Some(s),
+          Core.Option.Option.None => match Std.Trace.current_context() {
+            Core.Option.Option.Some(ctx) => Core.Option.Option.Some(Std.Trace.format_traceparent(ctx: ctx)),
+            Core.Option.Option.None => Core.Option.Option.None,
+          },
+        }
+        let req2 = ClientRequest { method: req.method, url: req.url, headers: req.headers, body: req.body, traceparent: eff_tp, config: req.config }
+        let res = request(req: req2).await
+        Ref.set(out, res)
+        match res {
+          Ok(resp) => {
+            Std.Trace.set_attr(attr: Std.Trace.attr_static_int(key: "http.response.status_code", value: resp.status))
+            if resp.status >= 500 {
+              fail ClientSpanError.ServerError
+            } else if resp.status >= 400 {
+              fail ClientSpanError.ClientError
+            } else {
+              ()
+            }
+          },
+          Fail(err) => match err {
+            ClientError.SsrfBlocked(_) => fail ClientSpanError.SsrfBlocked,
+            ClientError.Timeout => fail ClientSpanError.Timeout,
+            ClientError.Aborted(_) => fail ClientSpanError.Aborted,
+            ClientError.ResponseTooLarge { .. } => fail ClientSpanError.ResponseTooLarge,
+            ClientError.RedirectBlocked(_) => fail ClientSpanError.RedirectBlocked,
+            ClientError.InvalidConfig(_) => fail ClientSpanError.InvalidConfig,
+            ClientError.CircuitOpen { .. } | ClientError.Transport(_) => fail ClientSpanError.Transport,
+          },
+        }
+      },
+    ).await
+  } catch {
+    ClientSpanError.SsrfBlocked | ClientSpanError.Timeout | ClientSpanError.Aborted | ClientSpanError.ResponseTooLarge | ClientSpanError.RedirectBlocked | ClientSpanError.InvalidConfig | ClientSpanError.Transport | ClientSpanError.ClientError | ClientSpanError.ServerError => (),
+  }
+  Ref.get(out)
+}
 
 fn clamp_elapsed(
   elapsed: Int,

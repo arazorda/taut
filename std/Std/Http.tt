@@ -13,6 +13,7 @@ realm shared
 import Core.Option
 import Core.Outcome
 import Core.Text
+import Std.Trace
 import Std.Ui.OpKey
 
 pub type HttpMethod =
@@ -106,6 +107,94 @@ fn sim_request_op(
 
 -- Deterministic in-memory simulation HTTP layer (`uses {}`).
 pub layer SimHttp provides { HttpClient } = provide { HttpClient: { request: sim_request_op } }
+
+error HttpSpanError =
+  | Timeout
+  | Aborted
+  | Transport
+  | ClientError
+  | ServerError
+
+-- Extracts strictly the sanitized URL path (stripping `#fragment`, `?query`,
+-- and `scheme://user:pass@host:port` / `//user:pass@host:port`) so query tokens,
+-- credentials, and fragments NEVER leak into trace span attributes.
+fn sanitize_url_path(
+  url: Text,
+) -> Text
+= {
+  let no_frag = match Text.split_once(url, "#") {
+    Core.Option.Option.Some(pair) => pair.0,
+    Core.Option.Option.None => url,
+  }
+  let no_query = match Text.split_once(no_frag, "?") {
+    Core.Option.Option.Some(pair) => pair.0,
+    Core.Option.Option.None => no_frag,
+  }
+  match Text.split_once(no_query, "://") {
+    Core.Option.Option.Some(scheme_rest) => match Text.split_once(scheme_rest.1, "/") {
+      Core.Option.Option.Some(host_path) => "/" ++ host_path.1,
+      Core.Option.Option.None => "/",
+    },
+    Core.Option.Option.None => match Text.split_once(no_query, "//") {
+      Core.Option.Option.Some(proto_rel) => if Text.is_empty(proto_rel.0) {
+        match Text.split_once(proto_rel.1, "/") {
+          Core.Option.Option.Some(host_path) => "/" ++ host_path.1,
+          Core.Option.Option.None => "/",
+        }
+      } else {
+        no_query
+      },
+      Core.Option.Option.None => no_query,
+    },
+  }
+}
+
+-- Opt-in outbound HTTP telemetry decorator composable via
+-- `Layer.decorate(base_http, TracedHttp)`. Wraps every outbound HTTP request in
+-- a nested `SpanKind.Client` `"http.client"` span recording method, sanitized
+-- path, and response status code while never recording headers (`Authorization`,
+-- `Cookie`), query parameters, or bodies. Business code keeps
+-- `uses { HttpClient, Async }` unchanged.
+pub layer TracedHttp provides { HttpClient } uses { HttpClient, Std.Trace.Trace } = provide {
+  HttpClient: {
+    request: fn(req: RawHttpRequest) => {
+      let out = Ref.new(RawHttpResponse { ok: false, status: 0, headerList: [], bodyText: "", kind: "transport", message: "" })
+      let _ = try {
+        Std.Trace.with_span_opts(
+          name: "http.client",
+          kind: Std.Trace.SpanKind.Client,
+          links: [],
+          attrs: [Std.Trace.attr_static(key: "http.request.method", value: req.method), Std.Trace.attr_static(key: "url.path", value: sanitize_url_path(url: req.url))],
+          body: fn() => {
+            let resp = HttpClient.request(req: req).await
+            Ref.set(out, resp)
+            if !resp.ok {
+              if resp.kind == "timeout" {
+                fail HttpSpanError.Timeout
+              } else if resp.kind == "aborted" {
+                fail HttpSpanError.Aborted
+              } else {
+                fail HttpSpanError.Transport
+              }
+            } else {
+              Std.Trace.set_attr(attr: Std.Trace.attr_static_int(key: "http.response.status_code", value: resp.status))
+              if resp.status >= 500 {
+                fail HttpSpanError.ServerError
+              } else if resp.status >= 400 {
+                fail HttpSpanError.ClientError
+              } else {
+                ()
+              }
+            }
+          },
+        ).await
+      } catch {
+        HttpSpanError.Timeout | HttpSpanError.Aborted | HttpSpanError.Transport | HttpSpanError.ClientError | HttpSpanError.ServerError => (),
+      }
+      Ref.get(out)
+    },
+  },
+}
 
 fn method_name(
   _ method: HttpMethod,

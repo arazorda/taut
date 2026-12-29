@@ -10,6 +10,7 @@ realm server
 
 import Core.Bytes
 import Core.Option
+import Std.Trace
 
 -- Phantom access-mode markers for `Sql(mode)` and transaction scope marker.
 pub type SqlRead =
@@ -131,14 +132,14 @@ pub cap Db in realm server {
   fn raw_capture_ctx(
     tok: DbInternalToken,
     tx_id: Int,
-  ) -> Unit uses { Db }
+  ) -> Unit
   fn raw_begin_tx(
     tok: DbInternalToken,
   ) -> RawTxResult uses { Write }
   fn raw_commit_tx(
     tok: DbInternalToken,
     tx_id: Int,
-  ) -> RawSqlStatus uses { Db, Write }
+  ) -> RawSqlStatus uses { Write }
   fn raw_rollback_tx_if_open(
     tok: DbInternalToken,
     tx_id: Int,
@@ -152,6 +153,20 @@ pub cap Db in realm server {
     tok: DbInternalToken,
     migrations: Array(Migration),
   ) -> RawSqlStatus uses { Write }
+  fn raw_query_rows(
+    tok: DbInternalToken,
+    op: StaticText,
+    run: fn(Int) -> RawSqlRowsMeta,
+  ) -> RawSqlRowsMeta
+  fn raw_query_one(
+    tok: DbInternalToken,
+    op: StaticText,
+    run: fn(Int) -> RawSqlOneMeta,
+  ) -> RawSqlOneMeta
+  fn raw_write_query_rows(
+    tok: DbInternalToken,
+    run: fn(Int) -> RawSqlRowsMeta,
+  ) -> RawSqlRowsMeta uses { Write }
 }
 
 cap TxRollbackGuardCap in realm server {
@@ -224,7 +239,7 @@ foreign fn SqlRt.sql_configure_sim_key(
 
 foreign fn SqlRt.sql_make_db_cap(
   conn_id: Int,
-) -> { raw_conn_id: fn(DbInternalToken) -> Int, raw_write_conn_id: fn(DbInternalToken) -> Int uses { Write }, raw_capture_ctx: fn(DbInternalToken, Int) -> Unit uses { Db }, raw_begin_tx: fn(DbInternalToken) -> RawTxResult uses { Write }, raw_commit_tx: fn(DbInternalToken, Int) -> RawSqlStatus uses { Db, Write }, raw_rollback_tx_if_open: fn(DbInternalToken, Int) -> Unit, raw_execute: fn(DbInternalToken, Text, Array(SqlParam)) -> RawSqlCount uses { Write }, raw_migrate: fn(DbInternalToken, Array(Migration)) -> RawSqlStatus uses { Write } }
+) -> { raw_conn_id: fn(DbInternalToken) -> Int, raw_write_conn_id: fn(DbInternalToken) -> Int uses { Write }, raw_capture_ctx: fn(DbInternalToken, Int) -> Unit uses { TxRollbackGuardCap }, raw_begin_tx: fn(DbInternalToken) -> RawTxResult uses { Write }, raw_commit_tx: fn(DbInternalToken, Int) -> RawSqlStatus uses { TxRollbackGuardCap, Write }, raw_rollback_tx_if_open: fn(DbInternalToken, Int) -> Unit, raw_execute: fn(DbInternalToken, Text, Array(SqlParam)) -> RawSqlCount uses { Write }, raw_migrate: fn(DbInternalToken, Array(Migration)) -> RawSqlStatus uses { Write } }
   access read
   idempotent true
 
@@ -403,8 +418,7 @@ pub fn all(
   uses { Db }
 = {
   let inner = unwrap_sql(q: q)
-  let cid = Db.raw_conn_id(tok: db_seal())
-  let meta = SqlRt.sql_query_read_all(conn_id: cid, sql: inner.sql, fragments: inner.fragments, params: inner.params, row_schema: row)
+  let meta = Db.raw_query_rows(tok: db_seal(), op: "all", run: fn(cid: Int) => SqlRt.sql_query_read_all(conn_id: cid, sql: inner.sql, fragments: inner.fragments, params: inner.params, row_schema: row))
   if meta.err_code == 0 {
     SqlRt.sql_take_decoded_rows()
   } else {
@@ -422,8 +436,7 @@ pub fn maybe_one(
   uses { Db }
 = {
   let inner = unwrap_sql(q: q)
-  let cid = Db.raw_conn_id(tok: db_seal())
-  let meta = SqlRt.sql_query_read_maybe_one(conn_id: cid, sql: inner.sql, fragments: inner.fragments, params: inner.params, row_schema: row)
+  let meta = Db.raw_query_one(tok: db_seal(), op: "maybe_one", run: fn(cid: Int) => SqlRt.sql_query_read_maybe_one(conn_id: cid, sql: inner.sql, fragments: inner.fragments, params: inner.params, row_schema: row))
   if meta.err_code == 0 {
     if meta.found {
       Core.Option.Option.Some(SqlRt.sql_take_decoded_one())
@@ -445,8 +458,7 @@ pub fn one(
   uses { Db }
 = {
   let inner = unwrap_sql(q: q)
-  let cid = Db.raw_conn_id(tok: db_seal())
-  let meta = SqlRt.sql_query_read_one(conn_id: cid, sql: inner.sql, fragments: inner.fragments, params: inner.params, row_schema: row)
+  let meta = Db.raw_query_one(tok: db_seal(), op: "one", run: fn(cid: Int) => SqlRt.sql_query_read_one(conn_id: cid, sql: inner.sql, fragments: inner.fragments, params: inner.params, row_schema: row))
   if meta.err_code == 0 {
     SqlRt.sql_take_decoded_one()
   } else {
@@ -480,8 +492,7 @@ pub fn all_writing(
   uses { Db, Write }
 = {
   let inner = unwrap_sql(q: q)
-  let cid = Db.raw_write_conn_id(tok: db_seal())
-  let meta = SqlRt.sql_query_write_all(conn_id: cid, sql: inner.sql, params: inner.params, row_schema: row)
+  let meta = Db.raw_write_query_rows(tok: db_seal(), run: fn(cid: Int) => SqlRt.sql_query_write_all(conn_id: cid, sql: inner.sql, params: inner.params, row_schema: row))
   if meta.err_code == 0 {
     SqlRt.sql_take_decoded_rows()
   } else {
@@ -559,8 +570,11 @@ pub fn migrate(
   }
 }
 
+layer DbCtxBridge provides { TxRollbackGuardCap } = provide { TxRollbackGuardCap: { active: fn() => true } }
+
 -- ---------------------------------------------------------------------------
--- Scoped Database Layers (`Memory`, `File`, `DurableObject`, `SimSql`)
+-- Scoped Database Layers (`MemoryDb`, `FileDb`, `DurableObjectDb`, `SimSql`)
+-- & Opt-In Telemetry Decorator (`TracedDb`)
 -- ---------------------------------------------------------------------------
 -- Real in-memory SQLite (`:memory:`) scoped layer. Automatically closes the
 -- connection via `Scope.on_exit`. Pure of `Host` for deterministic tests.
@@ -571,7 +585,8 @@ pub layer MemoryDb(scope: Scope(r)) provides { Db } fails SqlError = {
   }
   let cid = opened.conn_id
   Scope.on_exit(scope, fn() => SqlRt.sql_close_conn(conn_id: cid))
-  provide { Db: SqlRt.sql_make_db_cap(conn_id: cid) }
+  let base = SqlRt.sql_make_db_cap(conn_id: cid)
+  provide { Db: { raw_conn_id: base.raw_conn_id, raw_write_conn_id: base.raw_write_conn_id, raw_capture_ctx: fn(tok: DbInternalToken, tx_id: Int) => with_layer(DbCtxBridge, fn() => base.raw_capture_ctx(tok, tx_id)), raw_begin_tx: base.raw_begin_tx, raw_commit_tx: fn(tok: DbInternalToken, tx_id: Int) => with_layer(DbCtxBridge, fn() => base.raw_commit_tx(tok, tx_id)), raw_rollback_tx_if_open: base.raw_rollback_tx_if_open, raw_execute: base.raw_execute, raw_migrate: base.raw_migrate, raw_query_rows: fn(tok: DbInternalToken, op: StaticText, run: fn(Int) -> RawSqlRowsMeta) => run(cid), raw_query_one: fn(tok: DbInternalToken, op: StaticText, run: fn(Int) -> RawSqlOneMeta) => run(cid), raw_write_query_rows: fn(tok: DbInternalToken, run: fn(Int) -> RawSqlRowsMeta) => run(cid) } }
 }
 
 -- Production file-backed SQLite scoped layer (`uses { Host }`).
@@ -583,7 +598,8 @@ pub layer FileDb(scope: Scope(r)) provides { Db } uses { Host } fails SqlError =
   }
   let cid = opened.conn_id
   Scope.on_exit(scope, fn() => SqlRt.sql_close_conn(conn_id: cid))
-  provide { Db: SqlRt.sql_make_db_cap(conn_id: cid) }
+  let base = SqlRt.sql_make_db_cap(conn_id: cid)
+  provide { Db: { raw_conn_id: base.raw_conn_id, raw_write_conn_id: base.raw_write_conn_id, raw_capture_ctx: fn(tok: DbInternalToken, tx_id: Int) => with_layer(DbCtxBridge, fn() => base.raw_capture_ctx(tok, tx_id)), raw_begin_tx: base.raw_begin_tx, raw_commit_tx: fn(tok: DbInternalToken, tx_id: Int) => with_layer(DbCtxBridge, fn() => base.raw_commit_tx(tok, tx_id)), raw_rollback_tx_if_open: base.raw_rollback_tx_if_open, raw_execute: base.raw_execute, raw_migrate: base.raw_migrate, raw_query_rows: fn(tok: DbInternalToken, op: StaticText, run: fn(Int) -> RawSqlRowsMeta) => run(cid), raw_query_one: fn(tok: DbInternalToken, op: StaticText, run: fn(Int) -> RawSqlOneMeta) => run(cid), raw_write_query_rows: fn(tok: DbInternalToken, run: fn(Int) -> RawSqlRowsMeta) => run(cid) } }
 }
 
 -- Cloudflare Durable Object `SqlStorage` scoped layer (`uses { Host }`).
@@ -595,7 +611,8 @@ pub layer DurableObjectDb(scope: Scope(r)) provides { Db } uses { Host } fails S
   }
   let cid = opened.conn_id
   Scope.on_exit(scope, fn() => SqlRt.sql_close_conn(conn_id: cid))
-  provide { Db: SqlRt.sql_make_db_cap(conn_id: cid) }
+  let base = SqlRt.sql_make_db_cap(conn_id: cid)
+  provide { Db: { raw_conn_id: base.raw_conn_id, raw_write_conn_id: base.raw_write_conn_id, raw_capture_ctx: fn(tok: DbInternalToken, tx_id: Int) => with_layer(DbCtxBridge, fn() => base.raw_capture_ctx(tok, tx_id)), raw_begin_tx: base.raw_begin_tx, raw_commit_tx: fn(tok: DbInternalToken, tx_id: Int) => with_layer(DbCtxBridge, fn() => base.raw_commit_tx(tok, tx_id)), raw_rollback_tx_if_open: base.raw_rollback_tx_if_open, raw_execute: base.raw_execute, raw_migrate: base.raw_migrate, raw_query_rows: fn(tok: DbInternalToken, op: StaticText, run: fn(Int) -> RawSqlRowsMeta) => run(cid), raw_query_one: fn(tok: DbInternalToken, op: StaticText, run: fn(Int) -> RawSqlOneMeta) => run(cid), raw_write_query_rows: fn(tok: DbInternalToken, run: fn(Int) -> RawSqlRowsMeta) => run(cid) } }
 }
 
 -- Deterministic simulation SQLite (`:memory:`) scoped layer recording DB-keyed
@@ -607,7 +624,184 @@ pub layer SimSql(scope: Scope(r)) provides { Db } fails SqlError = {
   }
   let cid = opened.conn_id
   Scope.on_exit(scope, fn() => SqlRt.sql_close_conn(conn_id: cid))
-  provide { Db: SqlRt.sql_make_db_cap(conn_id: cid) }
+  let base = SqlRt.sql_make_db_cap(conn_id: cid)
+  provide { Db: { raw_conn_id: base.raw_conn_id, raw_write_conn_id: base.raw_write_conn_id, raw_capture_ctx: fn(tok: DbInternalToken, tx_id: Int) => with_layer(DbCtxBridge, fn() => base.raw_capture_ctx(tok, tx_id)), raw_begin_tx: base.raw_begin_tx, raw_commit_tx: fn(tok: DbInternalToken, tx_id: Int) => with_layer(DbCtxBridge, fn() => base.raw_commit_tx(tok, tx_id)), raw_rollback_tx_if_open: base.raw_rollback_tx_if_open, raw_execute: base.raw_execute, raw_migrate: base.raw_migrate, raw_query_rows: fn(tok: DbInternalToken, op: StaticText, run: fn(Int) -> RawSqlRowsMeta) => run(cid), raw_query_one: fn(tok: DbInternalToken, op: StaticText, run: fn(Int) -> RawSqlOneMeta) => run(cid), raw_write_query_rows: fn(tok: DbInternalToken, run: fn(Int) -> RawSqlRowsMeta) => run(cid) } }
+}
+
+-- Opt-in database telemetry decorator layer composable via
+-- `Layer.decorate(base_db, TracedDb)`. Emits nested `SpanKind.Client` spans
+-- (`"db.query"`, `"db.exec"`, `"db.tx"`) with safe static attributes
+-- (`db.system="sqlite"`, `db.operation=...`), never recording raw SQL text,
+-- bound parameters, or secrets. Business code keeps `uses { Db }` unchanged;
+-- `Std.Trace.Trace` surfaces ONLY at the composition root.
+pub layer TracedDb provides { Db } uses { Db, Std.Trace.Trace } = provide {
+  Db: {
+    raw_conn_id: fn(tok: DbInternalToken) => Db.raw_conn_id(tok: tok),
+    raw_write_conn_id: fn(tok: DbInternalToken) => Db.raw_write_conn_id(tok: tok),
+    raw_capture_ctx: fn(tok: DbInternalToken, tx_id: Int) => Db.raw_capture_ctx(tok: tok, tx_id: tx_id),
+    raw_begin_tx: fn(tok: DbInternalToken) => {
+      let out = Ref.new(RawTxResult { err_code: 0, message: "", tx_id: 0, conn_id: 0 })
+      let _ = try {
+        Std.Trace.with_span_opts(
+          name: "db.tx",
+          kind: Std.Trace.SpanKind.Client,
+          links: [],
+          attrs: [Std.Trace.attr_static(key: "db.system", value: "sqlite"), Std.Trace.attr_static(key: "db.operation", value: "tx.begin")],
+          body: fn() => {
+            let res = Db.raw_begin_tx(tok: tok)
+            Ref.set(out, res)
+            if res.err_code != 0 {
+              fail map_sql_error(code: res.err_code, message: "", detail_int: 0)
+            } else {
+              ()
+            }
+          },
+        )
+      } catch {
+        SqlError.ReadOnlyViolation(_) | SqlError.SyntaxError(_) | SqlError.ConstraintViolation(_) | SqlError.Decode(_) | SqlError.NotFound | SqlError.MultipleRows(_) | SqlError.TransactionError(_) | SqlError.MigrationTampered(_, _) | SqlError.MigrationMissing(_, _) | SqlError.MigrationError(_) | SqlError.DriverError(_) => (),
+      }
+      Ref.get(out)
+    },
+    raw_commit_tx: fn(tok: DbInternalToken, tx_id: Int) => {
+      let out = Ref.new(RawSqlStatus { err_code: 0, message: "", detail_int: 0 })
+      let _ = try {
+        Std.Trace.with_span_opts(
+          name: "db.tx",
+          kind: Std.Trace.SpanKind.Client,
+          links: [],
+          attrs: [Std.Trace.attr_static(key: "db.system", value: "sqlite"), Std.Trace.attr_static(key: "db.operation", value: "tx.commit")],
+          body: fn() => {
+            let res = Db.raw_commit_tx(tok: tok, tx_id: tx_id)
+            Ref.set(out, res)
+            if res.err_code != 0 {
+              fail map_sql_error(code: res.err_code, message: "", detail_int: res.detail_int)
+            } else {
+              ()
+            }
+          },
+        )
+      } catch {
+        SqlError.ReadOnlyViolation(_) | SqlError.SyntaxError(_) | SqlError.ConstraintViolation(_) | SqlError.Decode(_) | SqlError.NotFound | SqlError.MultipleRows(_) | SqlError.TransactionError(_) | SqlError.MigrationTampered(_, _) | SqlError.MigrationMissing(_, _) | SqlError.MigrationError(_) | SqlError.DriverError(_) => (),
+      }
+      Ref.get(out)
+    },
+    raw_rollback_tx_if_open: fn(tok: DbInternalToken, tx_id: Int) => Db.raw_rollback_tx_if_open(tok: tok, tx_id: tx_id),
+    raw_execute: fn(tok: DbInternalToken, sql: Text, params: Array(SqlParam)) => {
+      let out = Ref.new(RawSqlCount { err_code: 0, message: "", changes: 0 })
+      let _ = try {
+        Std.Trace.with_span_opts(
+          name: "db.exec",
+          kind: Std.Trace.SpanKind.Client,
+          links: [],
+          attrs: [Std.Trace.attr_static(key: "db.system", value: "sqlite"), Std.Trace.attr_static(key: "db.operation", value: "exec")],
+          body: fn() => {
+            let res = Db.raw_execute(tok: tok, sql: sql, params: params)
+            Ref.set(out, res)
+            if res.err_code != 0 {
+              fail map_sql_error(code: res.err_code, message: "", detail_int: 0)
+            } else {
+              ()
+            }
+          },
+        )
+      } catch {
+        SqlError.ReadOnlyViolation(_) | SqlError.SyntaxError(_) | SqlError.ConstraintViolation(_) | SqlError.Decode(_) | SqlError.NotFound | SqlError.MultipleRows(_) | SqlError.TransactionError(_) | SqlError.MigrationTampered(_, _) | SqlError.MigrationMissing(_, _) | SqlError.MigrationError(_) | SqlError.DriverError(_) => (),
+      }
+      Ref.get(out)
+    },
+    raw_migrate: fn(tok: DbInternalToken, migrations: Array(Migration)) => {
+      let out = Ref.new(RawSqlStatus { err_code: 0, message: "", detail_int: 0 })
+      let _ = try {
+        Std.Trace.with_span_opts(
+          name: "db.exec",
+          kind: Std.Trace.SpanKind.Client,
+          links: [],
+          attrs: [Std.Trace.attr_static(key: "db.system", value: "sqlite"), Std.Trace.attr_static(key: "db.operation", value: "migrate")],
+          body: fn() => {
+            let res = Db.raw_migrate(tok: tok, migrations: migrations)
+            Ref.set(out, res)
+            if res.err_code != 0 {
+              fail map_sql_error(code: res.err_code, message: "", detail_int: res.detail_int)
+            } else {
+              ()
+            }
+          },
+        )
+      } catch {
+        SqlError.ReadOnlyViolation(_) | SqlError.SyntaxError(_) | SqlError.ConstraintViolation(_) | SqlError.Decode(_) | SqlError.NotFound | SqlError.MultipleRows(_) | SqlError.TransactionError(_) | SqlError.MigrationTampered(_, _) | SqlError.MigrationMissing(_, _) | SqlError.MigrationError(_) | SqlError.DriverError(_) => (),
+      }
+      Ref.get(out)
+    },
+    raw_query_rows: fn(tok: DbInternalToken, op: StaticText, run: fn(Int) -> RawSqlRowsMeta) => {
+      let out = Ref.new(RawSqlRowsMeta { err_code: 0, message: "", count: 0 })
+      let _ = try {
+        Std.Trace.with_span_opts(
+          name: "db.query",
+          kind: Std.Trace.SpanKind.Client,
+          links: [],
+          attrs: [Std.Trace.attr_static(key: "db.system", value: "sqlite"), Std.Trace.attr_static(key: "db.operation", value: op)],
+          body: fn() => {
+            let meta = Db.raw_query_rows(tok: tok, op: op, run: run)
+            Ref.set(out, meta)
+            if meta.err_code != 0 {
+              fail map_sql_error(code: meta.err_code, message: "", detail_int: meta.count)
+            } else {
+              ()
+            }
+          },
+        )
+      } catch {
+        SqlError.ReadOnlyViolation(_) | SqlError.SyntaxError(_) | SqlError.ConstraintViolation(_) | SqlError.Decode(_) | SqlError.NotFound | SqlError.MultipleRows(_) | SqlError.TransactionError(_) | SqlError.MigrationTampered(_, _) | SqlError.MigrationMissing(_, _) | SqlError.MigrationError(_) | SqlError.DriverError(_) => (),
+      }
+      Ref.get(out)
+    },
+    raw_query_one: fn(tok: DbInternalToken, op: StaticText, run: fn(Int) -> RawSqlOneMeta) => {
+      let out = Ref.new(RawSqlOneMeta { err_code: 0, message: "", found: false, count: 0 })
+      let _ = try {
+        Std.Trace.with_span_opts(
+          name: "db.query",
+          kind: Std.Trace.SpanKind.Client,
+          links: [],
+          attrs: [Std.Trace.attr_static(key: "db.system", value: "sqlite"), Std.Trace.attr_static(key: "db.operation", value: op)],
+          body: fn() => {
+            let meta = Db.raw_query_one(tok: tok, op: op, run: run)
+            Ref.set(out, meta)
+            if meta.err_code != 0 {
+              fail map_sql_error(code: meta.err_code, message: "", detail_int: meta.count)
+            } else {
+              ()
+            }
+          },
+        )
+      } catch {
+        SqlError.ReadOnlyViolation(_) | SqlError.SyntaxError(_) | SqlError.ConstraintViolation(_) | SqlError.Decode(_) | SqlError.NotFound | SqlError.MultipleRows(_) | SqlError.TransactionError(_) | SqlError.MigrationTampered(_, _) | SqlError.MigrationMissing(_, _) | SqlError.MigrationError(_) | SqlError.DriverError(_) => (),
+      }
+      Ref.get(out)
+    },
+    raw_write_query_rows: fn(tok: DbInternalToken, run: fn(Int) -> RawSqlRowsMeta) => {
+      let out = Ref.new(RawSqlRowsMeta { err_code: 0, message: "", count: 0 })
+      let _ = try {
+        Std.Trace.with_span_opts(
+          name: "db.query",
+          kind: Std.Trace.SpanKind.Client,
+          links: [],
+          attrs: [Std.Trace.attr_static(key: "db.system", value: "sqlite"), Std.Trace.attr_static(key: "db.operation", value: "all_writing")],
+          body: fn() => {
+            let meta = Db.raw_write_query_rows(tok: tok, run: run)
+            Ref.set(out, meta)
+            if meta.err_code != 0 {
+              fail map_sql_error(code: meta.err_code, message: "", detail_int: meta.count)
+            } else {
+              ()
+            }
+          },
+        )
+      } catch {
+        SqlError.ReadOnlyViolation(_) | SqlError.SyntaxError(_) | SqlError.ConstraintViolation(_) | SqlError.Decode(_) | SqlError.NotFound | SqlError.MultipleRows(_) | SqlError.TransactionError(_) | SqlError.MigrationTampered(_, _) | SqlError.MigrationMissing(_, _) | SqlError.MigrationError(_) | SqlError.DriverError(_) => (),
+      }
+      Ref.get(out)
+    },
+  },
 }
 
 pub fn configure_file_path(
