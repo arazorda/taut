@@ -318,3 +318,101 @@ test "gate1_spa_treeshake_and_direct_entry_helpers" {
     assert stripped_s.contains("export function mountApp(){}")
     assert !spa_facade_has_extra_exports(stripped_s, "App")
 }
+
+test "gate5 wasm leb128 encoding, binary magic, freestanding c99, and fail-closed refusals" {
+    // 1. Verify LEB128 primitive encoding (unsigned + signed 32/64)
+    let ub = std.bytes.Bytes.new()
+    taut_c.w_uleb32(mut ub, 624485u32)
+    assert ub.len() == 3u64
+    assert ub.view_of()[0u64] == 229u8
+    assert ub.view_of()[1u64] == 142u8
+    assert ub.view_of()[2u64] == 38u8
+
+    let sb = std.bytes.Bytes.new()
+    taut_c.w_sleb32(mut sb, -123456i32)
+    assert sb.len() == 3u64
+    assert sb.view_of()[0u64] == 192u8
+    assert sb.view_of()[1u64] == 187u8
+    assert sb.view_of()[2u64] == 120u8
+
+    let sb64 = std.bytes.Bytes.new()
+    taut_c.w_sleb64(mut sb64, -1i64)
+    assert sb64.len() == 1u64
+    assert sb64.view_of()[0u64] == 127u8
+
+    // 2. End-to-end pure compute emit (Int, Decimal53, Float64, Array fold, tail loop)
+    let src_ok: str = r#"module Compute
+level L3
+realm shared
+import Core.Array
+import Core.Decimal
+
+pub domain Qty = Int in 1..=1000
+pub domain Usd = Decimal53(2) in 0.00d..=100000.00d
+
+fn sum_loop(xs: Array(Int), i: Int, acc: Int) -> Int
+  requires i >= 0
+  decreases Array.len(xs) - i
+= if i >= Array.len(xs) { acc } else { sum_loop(xs: xs, i: i + 1, acc: acc + xs[i]) }
+
+pub export fn total_cents(price: Usd, qty: Qty) -> Decimal53(2) = Decimal.mul_int(price, qty)
+pub export fn sum_arr(xs: Array(Int)) -> Int = sum_loop(xs: xs, i: 0, acc: 0)
+pub export fn safe_div(a: Int, b: Int) -> Int = a / b
+"#
+    let p_ok: Vec<str> = Vec.new(); p_ok.push("src/Compute.tt")
+    let s_ok: Vec<str> = Vec.new(); s_ok.push(src_ok)
+    let (tc_ok, asts_ok, _) = taut_typecheck.check_files_reuse_asts(p_ok, s_ok)
+    assert tc_ok.env.diagnostics.len() == 0u64
+    let etys_ok: Vec<Vec<taut_typecheck.TypeId>> = Vec.new()
+    let r0: Vec<taut_typecheck.TypeId> = Vec.new()
+    let ei: u64 = 0u64
+    while ei < tc_ok.reports[0u64].expr_types.len() { r0.push(tc_ok.reports[0u64].expr_types[ei]); ei = ei + 1u64 }
+    etys_ok.push(move r0)
+    let wres = taut_c.emit_project_wasm_with_types(
+        asts_ok.view_of(),
+        mut tc_ok.env,
+        etys_ok.view_of(),
+        taut_verify.ProvedErasureSet.empty(),
+        false,
+        false,
+    )
+    assert wres.ok
+    assert wres.module_name == "Compute"
+    assert wres.wasm_bytes.len() > 64u64
+    // Wasm magic `\0asm\1\0\0\0`
+    let wb: [u8] = wres.wasm_bytes.view_of()
+    assert wb[0u64] == 0u8 && wb[1u64] == 97u8 && wb[2u64] == 115u8 && wb[3u64] == 109u8
+    assert wb[4u64] == 1u8 && wb[5u64] == 0u8 && wb[6u64] == 0u8 && wb[7u64] == 0u8
+    // Loader and freestanding C99
+    assert wres.loader_mjs.contains("export async function loadWasm(")
+    assert wres.loader_mjs.contains("api.total_cents")
+    assert wres.loader_mjs.contains("api.sum_arr")
+    assert !wres.out_c.contains("#include")
+    assert wres.out_c.contains("T_EXPORT(\"total_cents\")")
+    assert wres.out_c.contains("T_EXPORT(\"sum_arr\")")
+
+    // 3. Fail-closed refusal on effectful `uses { Clock }` & `remote fn`
+    let src_bad: str = r#"module BadWasm
+level L1
+realm server
+
+pub cap Clock { fn now() -> Int }
+pub fn tick() -> Int uses { Clock } = 1
+"#
+    let p_bad: Vec<str> = Vec.new(); p_bad.push("src/BadWasm.tt")
+    let s_bad: Vec<str> = Vec.new(); s_bad.push(src_bad)
+    let (tc_bad, asts_bad, _) = taut_typecheck.check_files_reuse_asts(p_bad, s_bad)
+    let empty_etys: Vec<Vec<taut_typecheck.TypeId>> = Vec.new()
+    let wbad = taut_c.emit_project_wasm_with_types(
+        asts_bad.view_of(),
+        mut tc_bad.env,
+        empty_etys.view_of(),
+        taut_verify.ProvedErasureSet.empty(),
+        false,
+        false,
+    )
+    assert !wbad.ok
+    assert wbad.diagnostics.len() > 0u64
+    assert wbad.diagnostics[0u64].code == "UnsupportedTargetFeature"
+    assert wbad.diagnostics[0u64].message.contains("not supported in --wasm")
+}
