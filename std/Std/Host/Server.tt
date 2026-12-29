@@ -44,6 +44,10 @@ struct RawJwtVerifyOptions {
   clock_skew_seconds: Int,
 }
 
+struct TracerState {
+  id: Int,
+}
+
 foreign npm "../_taut_services.mjs" as Services
 
 foreign fn Services.live_clock_now() -> Int
@@ -80,32 +84,44 @@ foreign fn Services.live_log_emit(
   access read
   idempotent true
 
-foreign fn Services.trace_create_live_tracer() -> Int
+foreign fn Services.live_log_enabled(
+  level: Text,
+) -> Bool
   uses { Host }
   access read
   idempotent true
 
-foreign fn Services.trace_start_root(
-  tracer_id: Int,
-  name: StaticText,
-  attrs: Array(Std.Trace.TraceAttr),
-) -> Std.Trace.SpanHandle
+foreign fn Services.trace_create_live_tracer_state() -> TracerState
+  uses { Host }
   access read
   idempotent true
 
-foreign fn Services.trace_end_span_raw(
+foreign fn Services.trace_start_span_owned(
+  tracer: TracerState,
+  name: StaticText,
+  attrs: Array(Std.Trace.TraceAttr),
+) -> Std.Trace.SpanHandle
+  uses { Host }
+  access read
+  idempotent true
+
+foreign fn Services.trace_end_span_owned(
+  tracer: TracerState,
   handle: Std.Trace.SpanHandle,
   is_ok: Bool,
   err_msg: Text,
 ) -> Unit
+  uses { Host }
   access read
   idempotent true
 
-foreign fn Services.trace_record_event(
+foreign fn Services.trace_record_event_owned(
+  tracer: TracerState,
   handle: Std.Trace.SpanHandle,
   name: StaticText,
   attrs: Array(Std.Trace.TraceAttr),
 ) -> Unit
+  uses { Host }
   access read
   idempotent true
 
@@ -137,6 +153,11 @@ foreign fn Services.live_metrics_histogram_observe(
   idempotent true
 
 foreign fn Services.live_metrics_flush() -> Unit
+  uses { Host }
+  access read
+  idempotent true
+
+foreign fn Services.live_metrics_get_stats() -> Std.Metrics.MetricStats
   uses { Host }
   access read
   idempotent true
@@ -236,12 +257,14 @@ fn log_level_name(
 }
 
 fn end_span_helper(
+  tracer: TracerState,
   handle: Std.Trace.SpanHandle,
   status: Std.Trace.SpanStatus,
 ) -> Unit
+  uses { Host }
 = match status {
-  Std.Trace.SpanStatus.Ok => Services.trace_end_span_raw(handle: handle, is_ok: true, err_msg: ""),
-  Std.Trace.SpanStatus.Error(msg) => Services.trace_end_span_raw(handle: handle, is_ok: false, err_msg: msg),
+  Std.Trace.SpanStatus.Ok => Services.trace_end_span_owned(tracer: tracer, handle: handle, is_ok: true, err_msg: ""),
+  Std.Trace.SpanStatus.Error(msg) => Services.trace_end_span_owned(tracer: tracer, handle: handle, is_ok: false, err_msg: msg),
 }
 
 fn alg_to_text(
@@ -365,16 +388,16 @@ pub layer LiveClock provides { Std.Clock.Clock } uses { Host } = provide { Std.C
 pub layer LiveRandom provides { Std.Random.Random } uses { Host } = provide { Std.Random.Random: { bytes: fn(n: Int) => unwrap_random_bytes(r: Services.live_random_bytes_raw(n: n))?, int_range: fn(lo: Int, hi: Int) => unwrap_random_int(r: Services.live_random_int_range_raw(lo: lo, hi: hi))? } }
 
 -- Production structured JSON-lines logger (`uses { Host }`).
-pub layer LiveLog provides { Std.Log.Log } uses { Host } = provide { Std.Log.Log: { debug: fn(message: StaticText, fields: Array(Std.Log.LogField)) => Services.live_log_emit(level: "debug", message: message, fields: fields), info: fn(message: StaticText, fields: Array(Std.Log.LogField)) => Services.live_log_emit(level: "info", message: message, fields: fields), warn: fn(message: StaticText, fields: Array(Std.Log.LogField)) => Services.live_log_emit(level: "warn", message: message, fields: fields), err: fn(message: StaticText, fields: Array(Std.Log.LogField)) => Services.live_log_emit(level: "error", message: message, fields: fields), emit: fn(level: Std.Log.LogLevel, message: StaticText, fields: Array(Std.Log.LogField)) => Services.live_log_emit(level: log_level_name(level: level), message: message, fields: fields) } }
+pub layer LiveLog provides { Std.Log.Log } uses { Host } = provide { Std.Log.Log: { debug: fn(message: StaticText, fields: Array(Std.Log.LogField)) => Services.live_log_emit(level: "debug", message: message, fields: fields), info: fn(message: StaticText, fields: Array(Std.Log.LogField)) => Services.live_log_emit(level: "info", message: message, fields: fields), warn: fn(message: StaticText, fields: Array(Std.Log.LogField)) => Services.live_log_emit(level: "warn", message: message, fields: fields), err: fn(message: StaticText, fields: Array(Std.Log.LogField)) => Services.live_log_emit(level: "error", message: message, fields: fields), emit: fn(level: Std.Log.LogLevel, message: StaticText, fields: Array(Std.Log.LogField)) => Services.live_log_emit(level: log_level_name(level: level), message: message, fields: fields), enabled: fn(level: Std.Log.LogLevel) => Services.live_log_enabled(level: log_level_name(level: level)) } }
 
 -- Production OTLP/HTTP JSON tracer (`uses { Host }`).
 pub layer LiveTrace provides { Std.Trace.Trace } uses { Host } = {
-  let tid = Services.trace_create_live_tracer()
-  provide { Std.Trace.Trace: { start_span: fn(name: StaticText, attrs: Array(Std.Trace.TraceAttr)) => Services.trace_start_root(tracer_id: tid, name: name, attrs: attrs), end_span: fn(handle: Std.Trace.SpanHandle, status: Std.Trace.SpanStatus) => end_span_helper(handle: handle, status: status), record_event: fn(handle: Std.Trace.SpanHandle, name: StaticText, attrs: Array(Std.Trace.TraceAttr)) => Services.trace_record_event(handle: handle, name: name, attrs: attrs), current_traceparent: fn() => Std.Trace.Traceparent.NoTraceparent } }
+  let tracer = Services.trace_create_live_tracer_state()
+  provide { Std.Trace.Trace: { start_span: fn(name: StaticText, attrs: Array(Std.Trace.TraceAttr)) => Services.trace_start_span_owned(tracer: tracer, name: name, attrs: attrs), end_span: fn(handle: Std.Trace.SpanHandle, status: Std.Trace.SpanStatus) => end_span_helper(tracer: tracer, handle: handle, status: status), record_event: fn(handle: Std.Trace.SpanHandle, name: StaticText, attrs: Array(Std.Trace.TraceAttr)) => Services.trace_record_event_owned(tracer: tracer, handle: handle, name: name, attrs: attrs), current_traceparent: fn() => Std.Trace.Traceparent.NoTraceparent } }
 }
 
 -- Production OTLP metrics collector (`uses { Host }`).
-pub layer LiveMetrics provides { Std.Metrics.Metrics } uses { Host } = provide { Std.Metrics.Metrics: { counter_inc: fn(name: StaticText, delta: Int, labels: Array(Std.Metrics.MetricLabel)) => Services.live_metrics_counter_inc(name: name, delta: delta, labels: labels), gauge_set: fn(name: StaticText, value: Float64, labels: Array(Std.Metrics.MetricLabel)) => Services.live_metrics_gauge_set(name: name, value: value, labels: labels), histogram_observe: fn(name: StaticText, value: Float64, labels: Array(Std.Metrics.MetricLabel)) => Services.live_metrics_histogram_observe(name: name, value: value, labels: labels), flush: fn() => Services.live_metrics_flush() } }
+pub layer LiveMetrics provides { Std.Metrics.Metrics } uses { Host } = provide { Std.Metrics.Metrics: { counter_inc: fn(name: StaticText, delta: Int, labels: Array(Std.Metrics.MetricLabel)) => Services.live_metrics_counter_inc(name: name, delta: delta, labels: labels), gauge_set: fn(name: StaticText, value: Float64, labels: Array(Std.Metrics.MetricLabel)) => Services.live_metrics_gauge_set(name: name, value: value, labels: labels), histogram_observe: fn(name: StaticText, value: Float64, labels: Array(Std.Metrics.MetricLabel)) => Services.live_metrics_histogram_observe(name: name, value: value, labels: labels), flush: fn() => Services.live_metrics_flush(), stats: fn() => Services.live_metrics_get_stats() } }
 
 -- Production WebCrypto + Fetch JWKS layer (`uses { Host }`).
 pub layer LiveCrypto provides { Std.Crypto.Crypto } uses { Host } = provide { Std.Crypto.Crypto: { sha256: live_sha256_op, hmac_sha256: live_hmac_sha256_op, jwt_sign_hs256: live_jwt_sign_hs256_op, jwt_verify_hs256: live_jwt_verify_hs256_op, jwt_verify_rs256_jwk: live_jwt_verify_rs256_jwk_op, jwt_verify_jwks: live_jwt_verify_jwks_op } }

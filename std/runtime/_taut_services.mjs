@@ -210,12 +210,259 @@ function csprngU32() {
 }
 
 // ---------------------------------------------------------------------------
-// 1. Std.Clock (LiveClock & SimClock bound to virtual `S.t`)
+// Bounded O(1) Ring Buffer & Per-Schedule Simulation Environment (`SimEnv`)
 // ---------------------------------------------------------------------------
 
+class BoundedRing {
+  constructor(capacity) {
+    this.cap = Math.max(1, Math.trunc(capacity));
+    this.buf = new Array(this.cap);
+    this.head = 0;
+    this.tail = 0;
+    this.size = 0;
+  }
+  push(item) {
+    if (this.size >= this.cap) return false;
+    this.buf[this.tail] = item;
+    this.tail = (this.tail + 1) % this.cap;
+    this.size++;
+    return true;
+  }
+  shift() {
+    if (this.size === 0) return undefined;
+    const item = this.buf[this.head];
+    this.buf[this.head] = undefined;
+    this.head = (this.head + 1) % this.cap;
+    this.size--;
+    return item;
+  }
+  clear() {
+    this.buf.fill(undefined);
+    this.head = 0;
+    this.tail = 0;
+    this.size = 0;
+  }
+}
+
+export const DEFAULT_HISTOGRAM_BOUNDS = Object.freeze([
+  0, 5, 10, 25, 50, 75, 100, 250, 500, 750, 1000, 2500, 5000, 7500, 10000,
+]);
+
+function normalizeHistogramBounds(bounds) {
+  if (!Array.isArray(bounds) || bounds.length === 0) return DEFAULT_HISTOGRAM_BOUNDS;
+  const out = [];
+  for (let i = 0; i < bounds.length; i++) {
+    const b = Number(bounds[i]);
+    if (!Number.isFinite(b)) return DEFAULT_HISTOGRAM_BOUNDS;
+    if (i > 0 && b <= out[i - 1]) return DEFAULT_HISTOGRAM_BOUNDS;
+    out.push(b);
+  }
+  return Object.freeze(out);
+}
+
+const LOG_LEVEL_RANK = {
+  debug: 10,
+  info: 20,
+  warn: 30,
+  error: 40,
+  off: 100,
+};
+
+function normalizeLogLevel(level) {
+  if (typeof level === "string") {
+    const l = level.toLowerCase();
+    return Object.hasOwn(LOG_LEVEL_RANK, l) ? l : "info";
+  }
+  if (level && typeof level === "object" && typeof level.tag === "string") {
+    const l = level.tag.toLowerCase();
+    return Object.hasOwn(LOG_LEVEL_RANK, l) ? l : "info";
+  }
+  if (level && typeof level === "object" && typeof level._tag === "number") {
+    const names = ["debug", "info", "warn", "error"];
+    return names[level._tag] ?? "info";
+  }
+  return "info";
+}
+
+function isLogLevelEnabled(level, minLevel) {
+  const r = LOG_LEVEL_RANK[normalizeLogLevel(level)] ?? 20;
+  const minR = LOG_LEVEL_RANK[normalizeLogLevel(minLevel)] ?? 10;
+  return r >= minR;
+}
+
+function extractExporterFns(exporter, flush_async) {
+  const exportFn =
+    typeof exporter === "function"
+      ? exporter
+      : exporter && typeof exporter.export === "function"
+        ? (item) => exporter.export(item)
+        : null;
+  const flushAsyncHook =
+    typeof flush_async === "function"
+      ? flush_async
+      : exporter && typeof exporter.flush_async === "function"
+        ? (deadlineMs) => exporter.flush_async(deadlineMs)
+        : null;
+  return { exportFn, flushAsyncHook };
+}
+
+function awaitWithDeadline(promise, deadlineMs) {
+  if (!promise || typeof promise.then !== "function") {
+    return Promise.resolve({ timedOut: false });
+  }
+  const hasDeadline = typeof deadlineMs === "number" && Number.isFinite(deadlineMs) && deadlineMs >= 0;
+  if (!hasDeadline) {
+    return promise.then(
+      () => ({ timedOut: false }),
+      () => ({ timedOut: false }),
+    );
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        resolve({ timedOut: true });
+      }
+    }, Math.trunc(deadlineMs));
+    promise.then(
+      () => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve({ timedOut: false });
+        }
+      },
+      () => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve({ timedOut: false });
+        }
+      },
+    );
+  });
+}
+
+function createMetricsCollector({
+  maxCardinality = 256,
+  maxBufferSize = 1024,
+  exporter = null,
+  flush_async = null,
+  histogramBounds = DEFAULT_HISTOGRAM_BOUNDS,
+  isSim = false,
+} = {}) {
+  const { exportFn, flushAsyncHook } = extractExporterFns(exporter, flush_async);
+  return {
+    isSim,
+    maxCardinality: Math.max(1, Math.trunc(maxCardinality)),
+    maxBufferSize: Math.max(1, Math.trunc(maxBufferSize)),
+    histogramBounds: normalizeHistogramBounds(histogramBounds),
+    exporter: exportFn,
+    flushAsyncHook,
+    counters: new Map(),
+    gauges: new Map(),
+    histograms: new Map(),
+    labelSets: new Map(), // metricName -> Set<canonicalLabelKey>
+    exportQueue: [], // bounded sim sample queue (6C compatibility)
+    dirtySeriesCount: 0, // live mode direct-aggregation dirty counter
+    exportedCount: 0,
+    droppedCount: 0,
+    cardinalityOverflowCount: 0,
+    inFlight: false,
+    inFlightPromise: null,
+    pendingFlush: false,
+    closed: false,
+  };
+}
+
+const SIM_ENV_TAG = Symbol.for("taut.simEnv");
+
+function isSimEnv(x) {
+  return x !== null && typeof x === "object" && x[SIM_ENV_TAG] === true;
+}
+
+export function createSimEnv({
+  seed = 0,
+  startMs = 0,
+  config = {},
+  metrics = {},
+  logMinLevel = "debug",
+} = {}) {
+  const clamped = Math.max(EPOCH_MS_MIN, Math.min(EPOCH_MS_MAX, Math.trunc(startMs)));
+  const env = {
+    [SIM_ENV_TAG]: true,
+    clock: {
+      nowMs: clamped,
+      monoMs: Math.max(0, clamped),
+    },
+    rng: createXoshiro128StarStar(seed >>> 0),
+    config: config && typeof config === "object" ? { ...config } : {},
+    logMinLevel: normalizeLogLevel(logMinLevel),
+    logs: [],
+    trace: {
+      spans: [],
+      activeSpans: new Map(),
+      pendingHandle: null,
+      rng: createXoshiro128StarStar(seed >>> 0),
+      droppedCount: 0,
+    },
+    metrics: createMetricsCollector({ ...metrics, isSim: true }),
+    jwksRegistry: new Map(),
+    jwksCache: new Map(),
+    jwksFetchCount: 0,
+  };
+  return env;
+}
+
+let _defaultSimEnv = createSimEnv();
 let _simBoundCtx = null;
-let _simVirtualNowMs = 0;
-let _simVirtualMonoMs = 0;
+
+function resolveSimEnv(ctxOrEnv) {
+  if (isSimEnv(ctxOrEnv)) return ctxOrEnv;
+  if (ctxOrEnv && typeof ctxOrEnv === "object" && isSimEnv(ctxOrEnv.sim)) {
+    return ctxOrEnv.sim;
+  }
+  if (_simBoundCtx && typeof _simBoundCtx === "object" && isSimEnv(_simBoundCtx.sim)) {
+    return _simBoundCtx.sim;
+  }
+  return _defaultSimEnv;
+}
+
+export function attachSimEnv(ctx, optsOrEnv) {
+  const env = isSimEnv(optsOrEnv) ? optsOrEnv : createSimEnv(optsOrEnv);
+  if (ctx && typeof ctx === "object") {
+    ctx.sim = env;
+  }
+  return env;
+}
+
+export function getSimEnv(ctxOrEnv) {
+  return resolveSimEnv(ctxOrEnv);
+}
+
+export function withSimEnv(envOrOpts, fn) {
+  const env = isSimEnv(envOrOpts) ? envOrOpts : createSimEnv(envOrOpts);
+  const prev = _simBoundCtx;
+  _simBoundCtx = { sim: env };
+  let isAsync = false;
+  try {
+    const res = fn(env);
+    if (res && typeof res.then === "function") {
+      isAsync = true;
+      return res.finally(() => {
+        _simBoundCtx = prev;
+      });
+    }
+    return res;
+  } finally {
+    if (!isAsync) _simBoundCtx = prev;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Std.Clock (LiveClock & SimClock bound to virtual `S.t`)
+// ---------------------------------------------------------------------------
 
 export function bindSimContext(simCtx) {
   const prev = _simBoundCtx;
@@ -225,66 +472,80 @@ export function bindSimContext(simCtx) {
   };
 }
 
-export function setSimClock(epochMs, monoMs = epochMs) {
-  _simVirtualNowMs = Math.max(EPOCH_MS_MIN, Math.min(EPOCH_MS_MAX, Math.trunc(epochMs)));
-  _simVirtualMonoMs = Math.max(0, Math.trunc(monoMs));
+export function setSimClock(epochMs, monoMs = epochMs, ctxOrEnv) {
+  const env = resolveSimEnv(ctxOrEnv);
+  env.clock.nowMs = Math.max(EPOCH_MS_MIN, Math.min(EPOCH_MS_MAX, Math.trunc(epochMs)));
+  env.clock.monoMs = Math.max(0, Math.trunc(monoMs));
 }
 
-export function advanceSimClock(deltaMs) {
+export function advanceSimClock(deltaMs, ctxOrEnv) {
+  const env = resolveSimEnv(ctxOrEnv);
   const d = Math.trunc(deltaMs);
-  _simVirtualNowMs = Math.max(EPOCH_MS_MIN, Math.min(EPOCH_MS_MAX, _simVirtualNowMs + d));
-  _simVirtualMonoMs = Math.max(0, _simVirtualMonoMs + Math.max(0, d));
+  env.clock.nowMs = Math.max(EPOCH_MS_MIN, Math.min(EPOCH_MS_MAX, env.clock.nowMs + d));
+  env.clock.monoMs = Math.max(0, env.clock.monoMs + Math.max(0, d));
 }
 
-export function resetSimClock(startMs = 0) {
-  _simBoundCtx = null;
-  setSimClock(startMs, Math.max(0, startMs));
+export function resetSimClock(startMs = 0, ctxOrEnv) {
+  if (!ctxOrEnv) _simBoundCtx = null;
+  setSimClock(startMs, Math.max(0, startMs), ctxOrEnv);
 }
 
 export function live_clock_now() {
   return Date.now();
 }
 
-export function live_clock_monotonic() {
+function liveMonoNowFractional() {
   const perf = globalThis.performance;
   if (perf && typeof perf.now === "function") {
-    return Math.max(0, Math.trunc(perf.now()));
+    return perf.now();
   }
-  return Math.max(0, Date.now());
+  return Date.now();
 }
 
-export function sim_clock_now() {
-  if (_simBoundCtx) {
-    if (_simBoundCtx.S && typeof _simBoundCtx.S.t === "number") {
-      return Math.trunc(_simBoundCtx.S.t);
-    }
-    if (typeof _simBoundCtx.now === "number") {
-      return Math.trunc(_simBoundCtx.now);
-    }
-  }
-  return _simVirtualNowMs;
+export function live_clock_monotonic() {
+  return Math.max(0, Math.trunc(liveMonoNowFractional()));
 }
 
-export function sim_clock_monotonic() {
-  if (_simBoundCtx) {
-    if (_simBoundCtx.S && typeof _simBoundCtx.S.t === "number") {
-      return Math.max(0, Math.trunc(_simBoundCtx.S.t));
-    }
-    if (typeof _simBoundCtx.now === "number") {
-      return Math.max(0, Math.trunc(_simBoundCtx.now));
+function readBoundVirtualTime(ctxOrEnv) {
+  if (ctxOrEnv && typeof ctxOrEnv === "object" && !isSimEnv(ctxOrEnv)) {
+    if (ctxOrEnv.S && typeof ctxOrEnv.S.t === "number") return Math.trunc(ctxOrEnv.S.t);
+    if (typeof ctxOrEnv.now === "number") return Math.trunc(ctxOrEnv.now);
+  }
+  if (_simBoundCtx && typeof _simBoundCtx === "object") {
+    const matchesEnv =
+      !isSimEnv(ctxOrEnv) ||
+      _simBoundCtx.sim === ctxOrEnv ||
+      (_simBoundCtx.sim === undefined && ctxOrEnv === _defaultSimEnv);
+    if (matchesEnv) {
+      if (_simBoundCtx.S && typeof _simBoundCtx.S.t === "number") {
+        return Math.trunc(_simBoundCtx.S.t);
+      }
+      if (typeof _simBoundCtx.now === "number") {
+        return Math.trunc(_simBoundCtx.now);
+      }
     }
   }
-  return _simVirtualMonoMs;
+  return null;
+}
+
+export function sim_clock_now(ctx) {
+  const vt = readBoundVirtualTime(ctx);
+  if (vt !== null) return vt;
+  return resolveSimEnv(ctx).clock.nowMs;
+}
+
+export function sim_clock_monotonic(ctx) {
+  const vt = readBoundVirtualTime(ctx);
+  if (vt !== null) return Math.max(0, vt);
+  return resolveSimEnv(ctx).clock.monoMs;
 }
 
 // ---------------------------------------------------------------------------
 // 2. Std.Random (LiveRandom CSPRNG & SimRandom xoshiro128** + UUID v4/v7)
 // ---------------------------------------------------------------------------
 
-let _simRng = createXoshiro128StarStar(0);
-
-export function resetSimRandom(seed = 0) {
-  _simRng = createXoshiro128StarStar(seed >>> 0);
+export function resetSimRandom(seed = 0, ctxOrEnv) {
+  resolveSimEnv(ctxOrEnv).rng = createXoshiro128StarStar(seed >>> 0);
 }
 
 export function live_random_bytes_raw(n) {
@@ -298,15 +559,15 @@ export function live_random_int_range_raw(lo, hi) {
   return unbiasedIntRange(lo, hi, csprngU32);
 }
 
-export function sim_random_bytes_raw(n) {
+export function sim_random_bytes_raw(n, ctx) {
   if (!Number.isSafeInteger(n) || n < 0 || n > 16777216) {
     return { err_code: 1, bytes: EMPTY_BYTES };
   }
-  return { err_code: 0, bytes: fromUint8Array(_simRng.nextBytes(n)) };
+  return { err_code: 0, bytes: fromUint8Array(resolveSimEnv(ctx).rng.nextBytes(n)) };
 }
 
-export function sim_random_int_range_raw(lo, hi) {
-  return unbiasedIntRange(lo, hi, _simRng.nextU32);
+export function sim_random_int_range_raw(lo, hi, ctx) {
+  return unbiasedIntRange(lo, hi, resolveSimEnv(ctx).rng.nextU32);
 }
 
 export function live_random_bytes(n) {
@@ -321,14 +582,14 @@ export function live_random_int_range(lo, hi) {
   return r.value;
 }
 
-export function sim_random_bytes(n) {
-  const r = sim_random_bytes_raw(n);
+export function sim_random_bytes(n, ctx) {
+  const r = sim_random_bytes_raw(n, ctx);
   if (r.err_code !== 0) throw new RangeError("InvalidLength");
   return r.bytes;
 }
 
-export function sim_random_int_range(lo, hi) {
-  const r = sim_random_int_range_raw(lo, hi);
+export function sim_random_int_range(lo, hi, ctx) {
+  const r = sim_random_int_range_raw(lo, hi, ctx);
   if (r.err_code !== 0) throw new RangeError("InvalidRange");
   return r.value;
 }
@@ -407,14 +668,13 @@ export function format_uuid_v7(epochMs, rand10) {
 // ---------------------------------------------------------------------------
 
 let _liveEnvBinding = null;
-let _simConfigRecord = {};
 
 export function setLiveEnv(envObj) {
   _liveEnvBinding = envObj ?? null;
 }
 
-export function setSimConfig(record) {
-  _simConfigRecord = record && typeof record === "object" ? { ...record } : {};
+export function setSimConfig(record, ctxOrEnv) {
+  resolveSimEnv(ctxOrEnv).config = record && typeof record === "object" ? { ...record } : {};
 }
 
 export function live_config_snapshot() {
@@ -431,8 +691,8 @@ export function live_config_snapshot() {
   return JSON.stringify(out);
 }
 
-export function sim_config_snapshot() {
-  return JSON.stringify(_simConfigRecord);
+export function sim_config_snapshot(ctx) {
+  return JSON.stringify(resolveSimEnv(ctx).config);
 }
 
 function collectPossibleSecretStrings(rawObj) {
@@ -590,27 +850,35 @@ export function decodeConfigJs(schema, rawObjOrJson) {
 // 4. Std.Log (Structured JSON Lines & Deterministic Sim Sink)
 // ---------------------------------------------------------------------------
 
-const _simLogs = [];
 let _liveLogWriter = null;
+let _liveLogMinLevel = "debug";
 
 export function setLiveLogWriter(fn) {
   _liveLogWriter = typeof fn === "function" ? fn : null;
 }
 
-export function getSimLogs() {
-  return _simLogs.slice();
+export function setLiveLogLevel(level) {
+  _liveLogMinLevel = normalizeLogLevel(level);
 }
 
-export function resetSimLogs() {
-  _simLogs.length = 0;
+export function setSimLogLevel(level, ctxOrEnv) {
+  resolveSimEnv(ctxOrEnv).logMinLevel = normalizeLogLevel(level);
 }
 
-function normalizeLogLevel(level) {
-  if (typeof level === "string") return level.toLowerCase();
-  if (level && typeof level === "object" && typeof level.tag === "string") {
-    return level.tag.toLowerCase();
-  }
-  return "info";
+export function getSimLogs(ctxOrEnv) {
+  return resolveSimEnv(ctxOrEnv).logs.slice();
+}
+
+export function resetSimLogs(ctxOrEnv) {
+  resolveSimEnv(ctxOrEnv).logs.length = 0;
+}
+
+export function live_log_enabled(level) {
+  return isLogLevelEnabled(level, _liveLogMinLevel);
+}
+
+export function sim_log_enabled(level, ctx) {
+  return isLogLevelEnabled(level, resolveSimEnv(ctx).logMinLevel);
 }
 
 function normalizeFields(fields) {
@@ -628,9 +896,11 @@ function normalizeFields(fields) {
 
 export function live_log_emit(level, message, fields) {
   try {
+    const normLevel = normalizeLogLevel(level);
+    if (!isLogLevelEnabled(normLevel, _liveLogMinLevel)) return;
     const rec = {
       timestamp_ms: live_clock_now(),
-      level: normalizeLogLevel(level),
+      level: normLevel,
       message: String(message ?? ""),
       fields: normalizeFields(fields),
     };
@@ -647,53 +917,252 @@ export function live_log_emit(level, message, fields) {
   }
 }
 
-export function sim_log_emit(level, message, fields) {
+export function sim_log_emit(level, message, fields, ctx) {
+  const env = resolveSimEnv(ctx);
+  const normLevel = normalizeLogLevel(level);
+  if (!isLogLevelEnabled(normLevel, env.logMinLevel)) return;
   const rec = {
-    timestamp_ms: sim_clock_now(),
-    level: normalizeLogLevel(level),
+    timestamp_ms: sim_clock_now(ctx),
+    level: normLevel,
     message: String(message ?? ""),
     fields: normalizeFields(fields),
   };
-  _simLogs.push(rec);
+  env.logs.push(rec);
 }
 
 // ---------------------------------------------------------------------------
-// 5. Std.Trace (Monomorphic Ops + Immutable `_ctx` Propagation + OTLP Drop-on-Full)
+// 5. Std.Trace (Owner-Authenticated Tracers, Draining Ring Buffer, Monotonic Timing)
 // ---------------------------------------------------------------------------
+
+function createLiveTracePipeline({ maxBuffer = 1024, exporter = null, flush_async = null } = {}) {
+  const { exportFn, flushAsyncHook } = extractExporterFns(exporter, flush_async);
+  return {
+    ring: new BoundedRing(maxBuffer),
+    maxBuffer: Math.max(1, Math.trunc(maxBuffer)),
+    exporter: exportFn,
+    flushAsyncHook,
+    exportedCount: 0,
+    droppedCount: 0,
+    inFlight: false,
+    inFlightPromise: null,
+    closed: false,
+  };
+}
 
 let _nextTracerId = 1;
-const _tracers = new Map();
-const _activeSpans = new Map();
-let _pendingHandle = null;
-const _simSpans = [];
-let _simTraceRng = createXoshiro128StarStar(0);
-let _traceDroppedCount = 0;
-let _traceMaxBuffer = 1024;
-let _traceExporter = null;
+let _liveTracePipeline = createLiveTracePipeline();
+const _legacyLiveActiveSpans = new Map();
+let _legacyLivePendingHandle = null;
 
-export function configureTracing({ maxBuffer = 1024, exporter = null } = {}) {
-  _traceMaxBuffer = Math.max(1, Math.trunc(maxBuffer));
-  _traceExporter = typeof exporter === "function" ? exporter : null;
+// Synchronous active-span guard table (entries deleted immediately on span close; size == open depth)
+let _nextSpanGuardId = 1;
+const _activeSpanGuards = new Map();
+let _stagedSpanGuardId = 0;
+
+// Synchronous parent-hint slot (innermost ActiveSpanTrace wins; consumed synchronously in startSpan)
+let _activeParentHint = null;
+let _nextParentHintToken = 1;
+
+function isValidLowerHexNonZero(str, expectedLen) {
+  if (typeof str !== "string" || str.length !== expectedLen) return false;
+  let allZero = true;
+  for (let i = 0; i < expectedLen; i++) {
+    const c = str.charCodeAt(i);
+    const isDigit = c >= 0x30 && c <= 0x39;
+    const isLowerHex = c >= 0x61 && c <= 0x66;
+    if (!isDigit && !isLowerHex) return false;
+    if (c !== 0x30) allZero = false;
+  }
+  return !allZero;
 }
 
-export function getSimSpans() {
-  return _simSpans.slice();
+function pumpLiveTracePipeline(pipe) {
+  if (pipe.closed || pipe.inFlight || !pipe.exporter) return pipe.inFlightPromise;
+
+  // Synchronous fast path drains immediately without allocating Promises.
+  while (!pipe.closed && pipe.ring.size > 0) {
+    const span = pipe.ring.shift();
+    let res;
+    try {
+      res = pipe.exporter(span);
+    } catch {
+      if (!pipe.closed) pipe.droppedCount++;
+      continue;
+    }
+    if (res && typeof res.then === "function") {
+      pipe.inFlight = true;
+      const loopPromise = (async () => {
+        let curPromise = res;
+        while (true) {
+          try {
+            await curPromise;
+            if (!pipe.closed) pipe.exportedCount++;
+          } catch {
+            if (!pipe.closed) pipe.droppedCount++;
+          }
+          if (pipe.closed || pipe.ring.size === 0) break;
+          let nextRes = null;
+          let gotAsync = false;
+          while (!pipe.closed && pipe.ring.size > 0) {
+            const nextSpan = pipe.ring.shift();
+            try {
+              nextRes = pipe.exporter(nextSpan);
+            } catch {
+              if (!pipe.closed) pipe.droppedCount++;
+              continue;
+            }
+            if (nextRes && typeof nextRes.then === "function") {
+              gotAsync = true;
+              break;
+            } else {
+              if (!pipe.closed) pipe.exportedCount++;
+            }
+          }
+          if (!gotAsync) break;
+          curPromise = nextRes;
+        }
+        pipe.inFlight = false;
+        pipe.inFlightPromise = null;
+      })();
+      pipe.inFlightPromise = loopPromise;
+      return loopPromise;
+    } else {
+      if (!pipe.closed) pipe.exportedCount++;
+    }
+  }
+  return null;
 }
 
-export function getTraceDropCount() {
-  return _traceDroppedCount;
+function enqueueLiveSpan(span) {
+  const pipe = _liveTracePipeline;
+  if (!pipe.ring.push(span)) {
+    pipe.droppedCount++;
+    return;
+  }
+  pumpLiveTracePipeline(pipe);
 }
 
-export function resetSimTraces(seed = 0) {
-  _simSpans.length = 0;
-  _activeSpans.clear();
-  _pendingHandle = null;
-  _traceDroppedCount = 0;
-  _simTraceRng = createXoshiro128StarStar(seed >>> 0);
+export function configureTracing({ maxBuffer = 1024, exporter = null, flush_async = null } = {}) {
+  _liveTracePipeline.closed = true;
+  _liveTracePipeline.ring.clear();
+  _liveTracePipeline = createLiveTracePipeline({ maxBuffer, exporter, flush_async });
 }
 
-function randomHexBytes(n, isSim) {
-  const bytes = isSim ? _simTraceRng.nextBytes(n) : csprngBytes(n);
+export function resetLiveTracing(opts) {
+  _legacyLiveActiveSpans.clear();
+  _legacyLivePendingHandle = null;
+  configureTracing(opts);
+}
+
+export function live_trace_flush() {
+  const pipe = _liveTracePipeline;
+  if (pipe.closed) return;
+  if (!pipe.exporter) {
+    const n = pipe.ring.size;
+    pipe.ring.clear();
+    pipe.exportedCount += n;
+    return;
+  }
+  pumpLiveTracePipeline(pipe);
+}
+
+export async function live_trace_flush_async(deadlineMs) {
+  const pipe = _liveTracePipeline;
+  if (pipe.closed) {
+    return { ok: true, timedOut: false, exported_count: 0, dropped_count: 0 };
+  }
+  if (!pipe.exporter) {
+    const n = pipe.ring.size;
+    pipe.ring.clear();
+    pipe.exportedCount += n;
+  } else {
+    pumpLiveTracePipeline(pipe);
+  }
+  const tasks = [];
+  if (pipe.inFlightPromise) tasks.push(pipe.inFlightPromise);
+  if (pipe.flushAsyncHook) {
+    try {
+      const hr = pipe.flushAsyncHook(deadlineMs);
+      if (hr && typeof hr.then === "function") {
+        tasks.push(
+          hr.catch(() => {
+            if (!pipe.closed) pipe.droppedCount++;
+          }),
+        );
+      }
+    } catch {
+      if (!pipe.closed) pipe.droppedCount++;
+    }
+  }
+  const combined = tasks.length > 0 ? Promise.all(tasks) : null;
+  const { timedOut } = await awaitWithDeadline(combined, deadlineMs);
+  return {
+    ok: !timedOut,
+    timedOut,
+    exported_count: pipe.exportedCount,
+    dropped_count: pipe.droppedCount,
+  };
+}
+
+export function flushTraceAsync(deadlineMs) {
+  return live_trace_flush_async(deadlineMs);
+}
+
+export function getTraceStats() {
+  const pipe = _liveTracePipeline;
+  return {
+    exported_count: pipe.exportedCount,
+    dropped_count: pipe.droppedCount,
+    buffered_count: pipe.ring.size,
+    in_flight: pipe.inFlight,
+  };
+}
+
+export function getSimSpans(ctxOrEnv) {
+  return resolveSimEnv(ctxOrEnv).trace.spans.slice();
+}
+
+export function getTraceDropCount(ctxOrEnv) {
+  return _liveTracePipeline.droppedCount + resolveSimEnv(ctxOrEnv).trace.droppedCount;
+}
+
+export function resetSimTraces(seed = 0, ctxOrEnv) {
+  const env = resolveSimEnv(ctxOrEnv);
+  env.trace.spans.length = 0;
+  env.trace.activeSpans.clear();
+  env.trace.pendingHandle = null;
+  env.trace.droppedCount = 0;
+  env.trace.rng = createXoshiro128StarStar(seed >>> 0);
+  if (!ctxOrEnv) {
+    _liveTracePipeline.droppedCount = 0;
+    _legacyLiveActiveSpans.clear();
+    _legacyLivePendingHandle = null;
+    _activeSpanGuards.clear();
+    _stagedSpanGuardId = 0;
+    _activeParentHint = null;
+  }
+}
+
+export function spanTimesToUnixNanoStrings(span) {
+  if (!span || typeof span.startMs !== "number") {
+    return { startTimeUnixNano: "0", endTimeUnixNano: "0" };
+  }
+  const startNs = BigInt(Math.trunc(span.startMs)) * 1_000_000n;
+  const durMs =
+    typeof span.durationMs === "number" && Number.isFinite(span.durationMs)
+      ? Math.max(0, span.durationMs)
+      : typeof span.endMs === "number" && Number.isFinite(span.endMs)
+        ? Math.max(0, span.endMs - span.startMs)
+        : 0;
+  const endNs = startNs + BigInt(Math.round(durMs * 1_000_000));
+  return {
+    startTimeUnixNano: startNs.toString(),
+    endTimeUnixNano: endNs.toString(),
+  };
+}
+
+function randomHexBytes(n, isSim, simEnv) {
+  const bytes = isSim ? simEnv.trace.rng.nextBytes(n) : csprngBytes(n);
   // W3C Trace Context forbids all-zero trace-id / span-id.
   let allZero = true;
   for (let i = 0; i < n; i++) {
@@ -708,130 +1177,293 @@ function randomHexBytes(n, isSim) {
   return out;
 }
 
+// GC-reclaimable tracer state held directly in `LiveTrace` / `SimTrace` layer instances
+// (eliminates unbounded global `_tracers` Map leak!).
+export function trace_create_live_tracer_state() {
+  const id = (_nextTracerId++) * 2 - 1; // odd = live
+  return { id, isSim: false, simEnv: null, activeSpans: new Map() };
+}
+
+export function trace_create_sim_tracer_state(ctx) {
+  const id = (_nextTracerId++) * 2; // even = sim
+  return { id, isSim: true, simEnv: resolveSimEnv(ctx), activeSpans: new Map() };
+}
+
+// Backward-compatible numeric tracer IDs (still zero `_tracers` Map!).
 export function trace_create_live_tracer() {
-  const id = _nextTracerId++;
-  _tracers.set(id, { isSim: false, queue: [] });
-  return id;
+  return (_nextTracerId++) * 2 - 1; // odd = live
 }
 
 export function trace_create_sim_tracer() {
-  const id = _nextTracerId++;
-  _tracers.set(id, { isSim: true, queue: [] });
-  return id;
+  return (_nextTracerId++) * 2; // even = sim
 }
 
-function startSpanInternal(tracerId, parentTraceId, parentSpanId, name, attrs) {
-  const tracer = _tracers.get(tracerId) ?? { isSim: true, queue: [] };
-  const isSim = tracer.isSim;
-  const traceId = parentTraceId && parentTraceId.length === 32 ? parentTraceId : randomHexBytes(16, isSim);
-  const spanId = randomHexBytes(8, isSim);
+function createSpanObject(tracerId, isSim, simEnv, parentTraceId, parentSpanId, name, attrs) {
+  const validParentTrace = isValidLowerHexNonZero(parentTraceId, 32) ? parentTraceId : "";
+  const validParentSpan = isValidLowerHexNonZero(parentSpanId, 16) ? parentSpanId : "";
+  const traceId = validParentTrace || randomHexBytes(16, isSim, simEnv);
+  const spanId = randomHexBytes(8, isSim, simEnv);
   const handle = {
     tracer_id: tracerId,
     trace_id: traceId,
     span_id: spanId,
   };
-  const key = `${traceId}:${spanId}`;
   const span = {
     tracerId,
     traceId,
     spanId,
-    parentSpanId: parentSpanId || null,
+    parentSpanId: validParentSpan || null,
     name: String(name ?? ""),
     attrs: normalizeFields(attrs),
     events: [],
-    startMs: isSim ? sim_clock_now() : live_clock_now(),
+    startMs: isSim ? sim_clock_now(simEnv) : live_clock_now(),
     endMs: null,
+    durationMs: null,
     status: "Open",
     closed: false,
   };
-  _activeSpans.set(key, span);
-  _pendingHandle = handle;
+  if (!isSim) {
+    // Anchor fractional monotonic clock non-enumerably so JSON.stringify stays clean.
+    Object.defineProperty(span, "_startMonoMs", {
+      value: liveMonoNowFractional(),
+      enumerable: false,
+      writable: false,
+    });
+  }
+  return { handle, span, key: `${traceId}:${spanId}` };
+}
+
+function finalizeSpanRecord(span, isSim, simEnv, statusText) {
+  span.closed = true;
+  if (isSim) {
+    const endMs = Math.max(span.startMs, sim_clock_now(simEnv));
+    span.endMs = endMs;
+    span.durationMs = endMs - span.startMs;
+  } else {
+    const startMono = typeof span._startMonoMs === "number" ? span._startMonoMs : liveMonoNowFractional();
+    const deltaMs = Math.max(0, liveMonoNowFractional() - startMono);
+    span.durationMs = deltaMs;
+    span.endMs = span.startMs + deltaMs;
+  }
+  span.status = statusText;
+  if (isSim) {
+    simEnv.trace.spans.push(span);
+  } else {
+    enqueueLiveSpan(span);
+  }
+}
+
+export function trace_start_span_owned(tracer, name, attrs) {
+  const isOwnedObj = tracer && typeof tracer === "object" && tracer.activeSpans instanceof Map;
+  const isSim = isOwnedObj ? !!tracer.isSim : true;
+  const simEnv = isSim ? (tracer?.simEnv ?? resolveSimEnv()) : null;
+  const tracerId = isOwnedObj ? tracer.id : 0;
+  let parentTraceId = "";
+  let parentSpanId = "";
+  if (_activeParentHint !== null) {
+    parentTraceId = _activeParentHint.traceId;
+    parentSpanId = _activeParentHint.spanId;
+    _activeParentHint = null;
+  }
+  const { handle, span, key } = createSpanObject(
+    tracerId,
+    isSim,
+    simEnv,
+    parentTraceId,
+    parentSpanId,
+    name,
+    attrs,
+  );
+  if (isOwnedObj) {
+    tracer.activeSpans.set(key, span);
+  } else {
+    resolveSimEnv().trace.activeSpans.set(key, span);
+  }
   return handle;
 }
 
-export function trace_start_root(tracer_id, name, attrs) {
-  return startSpanInternal(tracer_id, "", "", name, attrs);
-}
-
-export function trace_start_child(tracer_id, parent_trace_id, parent_span_id, name, attrs) {
-  return startSpanInternal(tracer_id, parent_trace_id, parent_span_id, name, attrs);
-}
-
-export function trace_take_pending_handle() {
-  if (_pendingHandle === null) {
-    return { tracer_id: 0, trace_id: "", span_id: "" };
-  }
-  const h = _pendingHandle;
-  _pendingHandle = null;
-  return h;
-}
-
-function finishSpan(handle, statusText) {
+export function trace_end_span_owned(tracer, handle, is_ok, err_msg) {
+  if (!tracer || typeof tracer !== "object" || !(tracer.activeSpans instanceof Map)) return;
   if (!handle || typeof handle !== "object") return;
+  // Strict owner authentication: wrong tracer owner cannot close another tracer's span.
+  if (handle.tracer_id !== tracer.id) return;
   const key = `${handle.trace_id}:${handle.span_id}`;
-  const span = _activeSpans.get(key);
-  if (!span || span.closed) return;
-  span.closed = true;
-  const tracer = _tracers.get(span.tracerId) ?? { isSim: true, queue: [] };
-  span.endMs = tracer.isSim ? sim_clock_now() : live_clock_now();
-  span.status = statusText;
-  _activeSpans.delete(key);
-  if (tracer.isSim) {
-    _simSpans.push(span);
-  } else {
-    if (tracer.queue.length >= _traceMaxBuffer) {
-      _traceDroppedCount++;
-      return;
-    }
-    tracer.queue.push(span);
-    if (_traceExporter) {
-      try {
-        const res = _traceExporter(span);
-        if (res && typeof res.catch === "function") {
-          res.catch(() => {
-            _traceDroppedCount++;
-          });
-        }
-      } catch {
-        _traceDroppedCount++;
-      }
-    }
+  const span = tracer.activeSpans.get(key);
+  if (!span || span.closed || span.tracerId !== tracer.id) return;
+  tracer.activeSpans.delete(key);
+  const statusText = is_ok ? "Ok" : `Error(${String(err_msg ?? "")})`;
+  finalizeSpanRecord(span, !!tracer.isSim, tracer.simEnv ?? resolveSimEnv(), statusText);
+}
+
+export function trace_record_event_owned(tracer, handle, name, attrs) {
+  if (!tracer || typeof tracer !== "object" || !(tracer.activeSpans instanceof Map)) return;
+  if (!handle || typeof handle !== "object") return;
+  if (handle.tracer_id !== tracer.id) return;
+  const key = `${handle.trace_id}:${handle.span_id}`;
+  const span = tracer.activeSpans.get(key);
+  if (!span || span.closed || span.tracerId !== tracer.id) return;
+  const ts = tracer.isSim
+    ? sim_clock_now(tracer.simEnv ?? resolveSimEnv())
+    : span.startMs +
+      Math.max(
+        0,
+        liveMonoNowFractional() -
+          (typeof span._startMonoMs === "number" ? span._startMonoMs : liveMonoNowFractional()),
+      );
+  span.events.push({
+    name: String(name ?? ""),
+    attrs: normalizeFields(attrs),
+    timestamp_ms: ts,
+  });
+}
+
+// ActiveSpanTrace guard & parent-hint helpers (zero leaks: deleted on span close)
+export function trace_begin_active_span(handle) {
+  const id = _nextSpanGuardId++;
+  _activeSpanGuards.set(id, handle);
+  _stagedSpanGuardId = id;
+  return id;
+}
+
+export function trace_take_active_guard() {
+  const id = _stagedSpanGuardId;
+  _stagedSpanGuardId = 0;
+  return id;
+}
+
+export function trace_guard_handle(guard) {
+  return _activeSpanGuards.get(guard) ?? { tracer_id: 0, trace_id: "", span_id: "" };
+}
+
+export function trace_claim_guard_close(guard) {
+  if (!_activeSpanGuards.has(guard)) return false;
+  _activeSpanGuards.delete(guard);
+  return true;
+}
+
+export function trace_push_parent_hint(trace_id, span_id) {
+  if (_activeParentHint !== null) return 0;
+  const token = _nextParentHintToken++;
+  _activeParentHint = {
+    traceId: String(trace_id ?? ""),
+    spanId: String(span_id ?? ""),
+    token,
+  };
+  return token;
+}
+
+export function trace_pop_parent_hint(token) {
+  if (token > 0 && _activeParentHint !== null && _activeParentHint.token === token) {
+    _activeParentHint = null;
   }
 }
 
-export function trace_end_span_raw(handle, is_ok, err_msg) {
-  finishSpan(handle, is_ok ? "Ok" : `Error(${String(err_msg ?? "")})`);
+// Legacy numeric-ID trace functions (owner-authenticated, zero `_tracers` Map)
+function isLegacySimTracerId(tracerId) {
+  return !Number.isSafeInteger(tracerId) || tracerId <= 0 || (tracerId & 1) === 0;
 }
 
-export function trace_end_span(handle, status) {
+function startSpanLegacy(tracerId, parentTraceId, parentSpanId, name, attrs, ctx) {
+  const isSim = isLegacySimTracerId(tracerId);
+  const simEnv = isSim ? resolveSimEnv(ctx) : null;
+  const { handle, span, key } = createSpanObject(
+    tracerId,
+    isSim,
+    simEnv,
+    parentTraceId,
+    parentSpanId,
+    name,
+    attrs,
+  );
+  if (isSim) {
+    simEnv.trace.activeSpans.set(key, span);
+    simEnv.trace.pendingHandle = handle;
+  } else {
+    _legacyLiveActiveSpans.set(key, span);
+    _legacyLivePendingHandle = handle;
+  }
+  return handle;
+}
+
+export function trace_start_root(tracer_id, name, attrs, ctx) {
+  return startSpanLegacy(tracer_id, "", "", name, attrs, ctx);
+}
+
+export function trace_start_child(tracer_id, parent_trace_id, parent_span_id, name, attrs, ctx) {
+  return startSpanLegacy(tracer_id, parent_trace_id, parent_span_id, name, attrs, ctx);
+}
+
+export function trace_take_pending_handle(ctx) {
+  const env = resolveSimEnv(ctx);
+  if (env.trace.pendingHandle !== null) {
+    const h = env.trace.pendingHandle;
+    env.trace.pendingHandle = null;
+    return h;
+  }
+  if (_legacyLivePendingHandle !== null) {
+    const h = _legacyLivePendingHandle;
+    _legacyLivePendingHandle = null;
+    return h;
+  }
+  return { tracer_id: 0, trace_id: "", span_id: "" };
+}
+
+function finishSpanLegacy(handle, statusText, ctx) {
+  if (!handle || typeof handle !== "object") return;
+  const isSim = isLegacySimTracerId(handle.tracer_id);
+  const simEnv = isSim ? resolveSimEnv(ctx) : null;
+  const table = isSim ? simEnv.trace.activeSpans : _legacyLiveActiveSpans;
+  const key = `${handle.trace_id}:${handle.span_id}`;
+  const span = table.get(key);
+  // Owner authentication: handle.tracer_id MUST match span.tracerId!
+  if (!span || span.closed || span.tracerId !== handle.tracer_id) return;
+  table.delete(key);
+  finalizeSpanRecord(span, isSim, simEnv, statusText);
+}
+
+export function trace_end_span_raw(handle, is_ok, err_msg, ctx) {
+  finishSpanLegacy(handle, is_ok ? "Ok" : `Error(${String(err_msg ?? "")})`, ctx);
+}
+
+export function trace_end_span(handle, status, ctx) {
   const st =
     status && typeof status === "object"
       ? status._tag === 1 || status.tag === "Error"
         ? `Error(${String(status._0 ?? status.value ?? "")})`
         : "Ok"
       : "Ok";
-  finishSpan(handle, st);
+  finishSpanLegacy(handle, st, ctx);
 }
 
-export function trace_end_span_if_open(handle) {
-  finishSpan(handle, "Error(AbortedOrFailed)");
+export function trace_end_span_if_open(handle, ctx) {
+  finishSpanLegacy(handle, "Error(AbortedOrFailed)", ctx);
 }
 
-export function trace_record_event(handle, name, attrs) {
+export function trace_record_event(handle, name, attrs, ctx) {
   if (!handle || typeof handle !== "object") return;
+  const isSim = isLegacySimTracerId(handle.tracer_id);
+  const simEnv = isSim ? resolveSimEnv(ctx) : null;
+  const table = isSim ? simEnv.trace.activeSpans : _legacyLiveActiveSpans;
   const key = `${handle.trace_id}:${handle.span_id}`;
-  const span = _activeSpans.get(key);
-  if (!span || span.closed) return;
-  const tracer = _tracers.get(span.tracerId) ?? { isSim: true };
+  const span = table.get(key);
+  if (!span || span.closed || span.tracerId !== handle.tracer_id) return;
+  const ts = isSim
+    ? sim_clock_now(simEnv)
+    : span.startMs +
+      Math.max(
+        0,
+        liveMonoNowFractional() -
+          (typeof span._startMonoMs === "number" ? span._startMonoMs : liveMonoNowFractional()),
+      );
   span.events.push({
     name: String(name ?? ""),
     attrs: normalizeFields(attrs),
-    timestamp_ms: tracer.isSim ? sim_clock_now() : live_clock_now(),
+    timestamp_ms: ts,
   });
 }
 
 export function trace_format_traceparent_str(trace_id, span_id) {
-  if (!trace_id || !span_id || trace_id.length !== 32 || span_id.length !== 16) {
+  if (!isValidLowerHexNonZero(trace_id, 32) || !isValidLowerHexNonZero(span_id, 16)) {
     return "";
   }
   return `00-${trace_id}-${span_id}-01`;
@@ -843,61 +1475,108 @@ export function trace_format_traceparent(trace_id, span_id) {
 }
 
 // ---------------------------------------------------------------------------
-// 6. Std.Metrics (Bounded Label Cardinality + OTLP Drop-on-Full Resilience)
+// 6. Std.Metrics (Explicit Buckets, Direct Live Aggregation, Escaped Labels, Single-Flight Flush)
 // ---------------------------------------------------------------------------
 
-function createMetricsCollector() {
+let _liveMetrics = createMetricsCollector({ isSim: false });
+
+function applyMetricsConfig(col, { maxCardinality, maxBufferSize, exporter, flush_async, histogramBounds } = {}) {
+  if (maxCardinality !== undefined) col.maxCardinality = Math.max(1, Math.trunc(maxCardinality));
+  if (maxBufferSize !== undefined) col.maxBufferSize = Math.max(1, Math.trunc(maxBufferSize));
+  if (histogramBounds !== undefined) col.histogramBounds = normalizeHistogramBounds(histogramBounds);
+  if (exporter !== undefined || flush_async !== undefined) {
+    const { exportFn, flushAsyncHook } = extractExporterFns(exporter, flush_async);
+    if (exporter !== undefined) col.exporter = exportFn;
+    if (flush_async !== undefined || exporter !== undefined) col.flushAsyncHook = flushAsyncHook;
+  }
+}
+
+export function configureMetrics(opts = {}, ctxOrEnv) {
+  applyMetricsConfig(resolveSimEnv(ctxOrEnv).metrics, opts);
+  if (!ctxOrEnv) {
+    applyMetricsConfig(_liveMetrics, opts);
+  }
+}
+
+export function configureLiveMetrics(opts = {}) {
+  applyMetricsConfig(_liveMetrics, opts);
+}
+
+export function resetSimMetrics(opts, ctxOrEnv) {
+  const env = resolveSimEnv(ctxOrEnv);
+  if (env.metrics) env.metrics.closed = true;
+  env.metrics = createMetricsCollector({ ...(opts ?? {}), isSim: true });
+}
+
+export function resetLiveMetrics(opts) {
+  _liveMetrics.closed = true;
+  _liveMetrics = createMetricsCollector({ ...(opts ?? {}), isSim: false });
+}
+
+function statsForCollector(col) {
   return {
-    maxCardinality: 256,
-    maxBufferSize: 1024,
-    exporter: null,
-    counters: new Map(),
-    gauges: new Map(),
-    histograms: new Map(),
-    labelSets: new Map(), // metricName -> Set<canonicalLabelKey>
-    exportQueue: [],
-    exportedCount: 0,
-    droppedCount: 0,
-    cardinalityOverflowCount: 0,
+    exported_count: col.exportedCount,
+    dropped_count: col.droppedCount,
+    cardinality_overflow_count: col.cardinalityOverflowCount,
   };
 }
 
-let _metrics = createMetricsCollector();
-
-export function configureMetrics({ maxCardinality = 256, maxBufferSize = 1024, exporter = null } = {}) {
-  _metrics.maxCardinality = Math.max(1, Math.trunc(maxCardinality));
-  _metrics.maxBufferSize = Math.max(1, Math.trunc(maxBufferSize));
-  _metrics.exporter = typeof exporter === "function" ? exporter : null;
-}
-
-export function resetSimMetrics(opts) {
-  _metrics = createMetricsCollector();
-  if (opts) configureMetrics(opts);
-}
-
-export function getSimMetrics() {
+function snapshotForCollector(col) {
   return {
-    counters: Object.fromEntries(_metrics.counters),
-    gauges: Object.fromEntries(_metrics.gauges),
-    histograms: Object.fromEntries(_metrics.histograms),
-    queueLength: _metrics.exportQueue.length,
-    stats: metrics_get_stats(),
+    counters: Object.fromEntries(col.counters),
+    gauges: Object.fromEntries(col.gauges),
+    histograms: Object.fromEntries(col.histograms),
+    queueLength: col.exportQueue.length,
+    stats: statsForCollector(col),
   };
 }
 
-export function getMetricsStats() {
-  return metrics_get_stats();
+export function getSimMetrics(ctxOrEnv) {
+  return snapshotForCollector(resolveSimEnv(ctxOrEnv).metrics);
 }
 
-export function metrics_get_stats() {
-  return {
-    exported_count: _metrics.exportedCount,
-    dropped_count: _metrics.droppedCount,
-    cardinality_overflow_count: _metrics.cardinalityOverflowCount,
-  };
+export function getLiveMetrics() {
+  return snapshotForCollector(_liveMetrics);
 }
 
-function canonicalizeMetricLabels(metricName, labels) {
+export function getMetricsStats(ctxOrEnv) {
+  return statsForCollector(resolveSimEnv(ctxOrEnv).metrics);
+}
+
+export function metrics_get_stats(ctxOrEnv) {
+  return statsForCollector(resolveSimEnv(ctxOrEnv).metrics);
+}
+
+export function sim_metrics_get_stats(ctx) {
+  return statsForCollector(resolveSimEnv(ctx).metrics);
+}
+
+export function live_metrics_get_stats() {
+  return statsForCollector(_liveMetrics);
+}
+
+// Injective label escaping: prevents `,`/`=`/`|`/`%` delimiter collisions while
+// keeping clean ASCII labels readable and preserving `|__overflow=true` sentinel.
+function escapeLabelPart(s) {
+  let out = "";
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (ch === "%") out += "%25";
+    else if (ch === ",") out += "%2C";
+    else if (ch === "=") out += "%3D";
+    else if (ch === "|") out += "%7C";
+    else out += ch;
+  }
+  return out;
+}
+
+function escapeLabelKey(k) {
+  // Prevent user-supplied key `__overflow` from colliding with synthetic `__overflow=true`.
+  if (k === "__overflow") return "%5F_overflow";
+  return escapeLabelPart(k);
+}
+
+function canonicalizeMetricLabels(col, metricName, labels) {
   const pairs = [];
   if (Array.isArray(labels)) {
     for (const item of labels) {
@@ -909,16 +1588,16 @@ function canonicalizeMetricLabels(metricName, labels) {
     }
   }
   pairs.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0));
-  const rawKey = pairs.map(([k, v]) => `${k}=${v}`).join(",");
+  const rawKey = pairs.map(([k, v]) => `${escapeLabelKey(k)}=${escapeLabelPart(v)}`).join(",");
 
-  let set = _metrics.labelSets.get(metricName);
+  let set = col.labelSets.get(metricName);
   if (!set) {
     set = new Set();
-    _metrics.labelSets.set(metricName, set);
+    col.labelSets.set(metricName, set);
   }
   if (!set.has(rawKey)) {
-    if (set.size >= _metrics.maxCardinality) {
-      _metrics.cardinalityOverflowCount++;
+    if (set.size >= col.maxCardinality) {
+      col.cardinalityOverflowCount++;
       return "__overflow=true";
     }
     set.add(rawKey);
@@ -926,131 +1605,315 @@ function canonicalizeMetricLabels(metricName, labels) {
   return rawKey;
 }
 
-function enqueueMetricSample(sample) {
-  if (_metrics.exportQueue.length >= _metrics.maxBufferSize) {
-    _metrics.droppedCount++;
+function enqueueSimMetricSample(col, sample) {
+  if (col.exportQueue.length >= col.maxBufferSize) {
+    col.droppedCount++;
     return;
   }
-  _metrics.exportQueue.push(sample);
+  col.exportQueue.push(sample);
 }
 
-function recordCounter(name, delta, labels, isSim) {
+function recordCounter(col, name, delta, labels, ctx) {
   try {
-    const mName = String(name ?? "");
-    const lKey = canonicalizeMetricLabels(mName, labels);
-    const fullKey = `${mName}|${lKey}`;
-    const prev = _metrics.counters.get(fullKey) ?? 0;
-    const next = prev + Number(delta ?? 0);
-    _metrics.counters.set(fullKey, next);
-    enqueueMetricSample({
-      kind: "counter",
-      name: mName,
-      labels: lKey,
-      value: Number(delta ?? 0),
-      timestamp_ms: isSim ? sim_clock_now() : live_clock_now(),
-    });
-  } catch {
-    _metrics.droppedCount++;
-  }
-}
-
-function recordGauge(name, value, labels, isSim) {
-  try {
-    const mName = String(name ?? "");
-    const lKey = canonicalizeMetricLabels(mName, labels);
-    const fullKey = `${mName}|${lKey}`;
-    _metrics.gauges.set(fullKey, Number(value));
-    enqueueMetricSample({
-      kind: "gauge",
-      name: mName,
-      labels: lKey,
-      value: Number(value),
-      timestamp_ms: isSim ? sim_clock_now() : live_clock_now(),
-    });
-  } catch {
-    _metrics.droppedCount++;
-  }
-}
-
-function recordHistogram(name, value, labels, isSim) {
-  try {
-    const mName = String(name ?? "");
-    const lKey = canonicalizeMetricLabels(mName, labels);
-    const fullKey = `${mName}|${lKey}`;
-    let bucket = _metrics.histograms.get(fullKey);
-    if (!bucket) {
-      bucket = { count: 0, sum: 0, min: Infinity, max: -Infinity, values: [] };
-      _metrics.histograms.set(fullKey, bucket);
+    const d = Number(delta ?? 0);
+    if (!Number.isFinite(d)) {
+      col.droppedCount++;
+      return;
     }
+    const mName = String(name ?? "");
+    const lKey = canonicalizeMetricLabels(col, mName, labels);
+    const fullKey = `${mName}|${lKey}`;
+    const prev = col.counters.get(fullKey) ?? 0;
+    col.counters.set(fullKey, prev + d);
+    if (col.isSim) {
+      enqueueSimMetricSample(col, {
+        kind: "counter",
+        name: mName,
+        labels: lKey,
+        value: d,
+        timestamp_ms: sim_clock_now(ctx),
+      });
+    } else {
+      col.dirtySeriesCount++;
+    }
+  } catch {
+    col.droppedCount++;
+  }
+}
+
+function recordGauge(col, name, value, labels, ctx) {
+  try {
     const v = Number(value);
+    if (!Number.isFinite(v)) {
+      col.droppedCount++;
+      return;
+    }
+    const mName = String(name ?? "");
+    const lKey = canonicalizeMetricLabels(col, mName, labels);
+    const fullKey = `${mName}|${lKey}`;
+    col.gauges.set(fullKey, v);
+    if (col.isSim) {
+      enqueueSimMetricSample(col, {
+        kind: "gauge",
+        name: mName,
+        labels: lKey,
+        value: v,
+        timestamp_ms: sim_clock_now(ctx),
+      });
+    } else {
+      col.dirtySeriesCount++;
+    }
+  } catch {
+    col.droppedCount++;
+  }
+}
+
+function recordHistogram(col, name, value, labels, ctx) {
+  try {
+    const v = Number(value);
+    // Reject NaN and ±Infinity BEFORE mutating count/sum/min/max or allocating a bucket.
+    if (!Number.isFinite(v)) {
+      col.droppedCount++;
+      return;
+    }
+    const mName = String(name ?? "");
+    const lKey = canonicalizeMetricLabels(col, mName, labels);
+    const fullKey = `${mName}|${lKey}`;
+    let bucket = col.histograms.get(fullKey);
+    if (!bucket) {
+      const bounds = col.histogramBounds;
+      bucket = {
+        count: 0,
+        sum: 0,
+        min: Infinity,
+        max: -Infinity,
+        bounds,
+        counts: new Uint32Array(bounds.length + 1),
+      };
+      col.histograms.set(fullKey, bucket);
+    }
     bucket.count++;
     bucket.sum += v;
     if (v < bucket.min) bucket.min = v;
     if (v > bucket.max) bucket.max = v;
-    bucket.values.push(v);
-    enqueueMetricSample({
-      kind: "histogram",
-      name: mName,
-      labels: lKey,
-      value: v,
-      timestamp_ms: isSim ? sim_clock_now() : live_clock_now(),
-    });
+    const bounds = bucket.bounds;
+    let bi = bounds.length;
+    for (let i = 0; i < bounds.length; i++) {
+      if (v <= bounds[i]) {
+        bi = i;
+        break;
+      }
+    }
+    bucket.counts[bi] = (bucket.counts[bi] + 1) >>> 0;
+    if (col.isSim) {
+      enqueueSimMetricSample(col, {
+        kind: "histogram",
+        name: mName,
+        labels: lKey,
+        value: v,
+        timestamp_ms: sim_clock_now(ctx),
+      });
+    } else {
+      col.dirtySeriesCount++;
+    }
   } catch {
-    _metrics.droppedCount++;
+    col.droppedCount++;
   }
 }
 
-function flushMetricsCollector() {
-  const batch = _metrics.exportQueue.splice(0);
-  if (batch.length === 0) return;
-  if (!_metrics.exporter) {
-    _metrics.exportedCount += batch.length;
-    return;
+function takeMetricsFlushBatch(col) {
+  if (col.isSim) {
+    return col.exportQueue.splice(0);
   }
+  if (col.dirtySeriesCount === 0) return [];
+  col.dirtySeriesCount = 0;
+  const nowMs = live_clock_now();
+  const batch = [];
+  for (const [fullKey, value] of col.counters) {
+    const sep = fullKey.indexOf("|");
+    batch.push({
+      kind: "counter",
+      name: sep >= 0 ? fullKey.slice(0, sep) : fullKey,
+      labels: sep >= 0 ? fullKey.slice(sep + 1) : "",
+      value,
+      timestamp_ms: nowMs,
+    });
+  }
+  for (const [fullKey, value] of col.gauges) {
+    const sep = fullKey.indexOf("|");
+    batch.push({
+      kind: "gauge",
+      name: sep >= 0 ? fullKey.slice(0, sep) : fullKey,
+      labels: sep >= 0 ? fullKey.slice(sep + 1) : "",
+      value,
+      timestamp_ms: nowMs,
+    });
+  }
+  for (const [fullKey, b] of col.histograms) {
+    const sep = fullKey.indexOf("|");
+    batch.push({
+      kind: "histogram",
+      name: sep >= 0 ? fullKey.slice(0, sep) : fullKey,
+      labels: sep >= 0 ? fullKey.slice(sep + 1) : "",
+      count: b.count,
+      sum: b.sum,
+      min: b.min,
+      max: b.max,
+      bounds: b.bounds,
+      counts: new Uint32Array(b.counts),
+      timestamp_ms: nowMs,
+    });
+  }
+  return batch;
+}
+
+function flushMetricsCollector(col) {
+  if (col.closed) return null;
+  // Single-flight guard: repeated flush() while pending never spawns concurrent Promises!
+  if (col.inFlight) {
+    col.pendingFlush = true;
+    return col.inFlightPromise;
+  }
+  const batch = takeMetricsFlushBatch(col);
+  if (batch.length === 0) return null;
+  if (!col.exporter) {
+    col.exportedCount += batch.length;
+    return null;
+  }
+  let res;
   try {
-    const res = _metrics.exporter(batch);
-    if (res && typeof res.then === "function") {
-      res.then(
-        () => {
-          _metrics.exportedCount += batch.length;
-        },
-        () => {
-          _metrics.droppedCount += batch.length;
-        },
-      );
-    } else {
-      _metrics.exportedCount += batch.length;
-    }
+    res = col.exporter(batch);
   } catch {
     // Drop-on-exporter-failure: increment drop counter and NEVER fail business requests!
-    _metrics.droppedCount += batch.length;
+    col.droppedCount += batch.length;
+    return null;
   }
+  if (res && typeof res.then === "function") {
+    col.inFlight = true;
+    const loopPromise = (async () => {
+      let curRes = res;
+      let curLen = batch.length;
+      while (true) {
+        try {
+          await curRes;
+          if (!col.closed) col.exportedCount += curLen;
+        } catch {
+          if (!col.closed) col.droppedCount += curLen;
+        }
+        if (col.closed || !col.pendingFlush) break;
+        col.pendingFlush = false;
+        const nextBatch = takeMetricsFlushBatch(col);
+        if (nextBatch.length === 0) break;
+        if (!col.exporter) {
+          if (!col.closed) col.exportedCount += nextBatch.length;
+          break;
+        }
+        let nextRes;
+        try {
+          nextRes = col.exporter(nextBatch);
+        } catch {
+          if (!col.closed) col.droppedCount += nextBatch.length;
+          continue;
+        }
+        if (nextRes && typeof nextRes.then === "function") {
+          curRes = nextRes;
+          curLen = nextBatch.length;
+        } else {
+          if (!col.closed) col.exportedCount += nextBatch.length;
+          if (!col.pendingFlush) break;
+        }
+      }
+      col.inFlight = false;
+      col.inFlightPromise = null;
+    })();
+    col.inFlightPromise = loopPromise;
+    return loopPromise;
+  } else {
+    col.exportedCount += batch.length;
+    return null;
+  }
+}
+
+async function flushMetricsCollectorAsync(col, deadlineMs) {
+  if (col.closed) {
+    return { ok: true, timedOut: false, stats: statsForCollector(col) };
+  }
+  const p = flushMetricsCollector(col);
+  const tasks = [];
+  if (p) tasks.push(p);
+  if (col.flushAsyncHook) {
+    try {
+      const hr = col.flushAsyncHook(deadlineMs);
+      if (hr && typeof hr.then === "function") {
+        tasks.push(
+          hr.catch(() => {
+            if (!col.closed) col.droppedCount++;
+          }),
+        );
+      }
+    } catch {
+      if (!col.closed) col.droppedCount++;
+    }
+  }
+  const combined = tasks.length > 0 ? Promise.all(tasks) : null;
+  const { timedOut } = await awaitWithDeadline(combined, deadlineMs);
+  return {
+    ok: !timedOut,
+    timedOut,
+    stats: statsForCollector(col),
+  };
 }
 
 export function live_metrics_counter_inc(name, delta, labels) {
-  recordCounter(name, delta, labels, false);
+  recordCounter(_liveMetrics, name, delta, labels, null);
 }
 export function live_metrics_gauge_set(name, value, labels) {
-  recordGauge(name, value, labels, false);
+  recordGauge(_liveMetrics, name, value, labels, null);
 }
 export function live_metrics_histogram_observe(name, value, labels) {
-  recordHistogram(name, value, labels, false);
+  recordHistogram(_liveMetrics, name, value, labels, null);
 }
 export function live_metrics_flush() {
-  flushMetricsCollector();
+  flushMetricsCollector(_liveMetrics);
+}
+export function live_metrics_flush_async(deadlineMs) {
+  return flushMetricsCollectorAsync(_liveMetrics, deadlineMs);
 }
 
-export function sim_metrics_counter_inc(name, delta, labels) {
-  recordCounter(name, delta, labels, true);
+export function sim_metrics_counter_inc(name, delta, labels, ctx) {
+  recordCounter(resolveSimEnv(ctx).metrics, name, delta, labels, ctx);
 }
-export function sim_metrics_gauge_set(name, value, labels) {
-  recordGauge(name, value, labels, true);
+export function sim_metrics_gauge_set(name, value, labels, ctx) {
+  recordGauge(resolveSimEnv(ctx).metrics, name, value, labels, ctx);
 }
-export function sim_metrics_histogram_observe(name, value, labels) {
-  recordHistogram(name, value, labels, true);
+export function sim_metrics_histogram_observe(name, value, labels, ctx) {
+  recordHistogram(resolveSimEnv(ctx).metrics, name, value, labels, ctx);
 }
-export function sim_metrics_flush() {
-  flushMetricsCollector();
+export function sim_metrics_flush(ctx) {
+  flushMetricsCollector(resolveSimEnv(ctx).metrics);
+}
+export function sim_metrics_flush_async(deadlineMs, ctx) {
+  return flushMetricsCollectorAsync(resolveSimEnv(ctx).metrics, deadlineMs);
+}
+
+export function flushMetricsAsync(deadlineMs, ctxOrEnv) {
+  if (ctxOrEnv !== undefined) {
+    return flushMetricsCollectorAsync(resolveSimEnv(ctxOrEnv).metrics, deadlineMs);
+  }
+  return flushMetricsCollectorAsync(_liveMetrics, deadlineMs);
+}
+
+export async function flushTelemetryAsync(deadlineMs) {
+  const [trace, metrics] = await Promise.all([
+    live_trace_flush_async(deadlineMs),
+    live_metrics_flush_async(deadlineMs),
+  ]);
+  return {
+    ok: trace.ok && metrics.ok,
+    timedOut: trace.timedOut || metrics.timedOut,
+    trace,
+    metrics,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -1537,10 +2400,9 @@ async function jwtVerifyRs256JwkCore(token, publicJwkJson, opts, nowEpochMs) {
   return verifyRs256WithJwkObj(parsed, jwk, opts, nowEpochMs);
 }
 
-// Cached JWKS Store (with TTL + Key Rotation Refetch)
-const _jwksCache = new Map(); // url -> { keys, fetchedAtMs }
-const _simJwksRegistry = new Map(); // url -> { keys: [...] }
-let _jwksFetchCount = 0;
+// Cached JWKS Store (with TTL + Key Rotation Refetch; isolated per SimEnv in sim mode)
+const _liveJwksCache = new Map(); // url -> { keys, fetchedAtMs }
+let _liveJwksFetchCount = 0;
 
 function extractUrlString(urlVal) {
   if (typeof urlVal === "string") return urlVal;
@@ -1548,27 +2410,33 @@ function extractUrlString(urlVal) {
   return "";
 }
 
-export function setSimJwks(url, jwksObj) {
+export function setSimJwks(url, jwksObj, ctxOrEnv) {
   const u = extractUrlString(url);
-  _simJwksRegistry.set(u, jwksObj);
+  resolveSimEnv(ctxOrEnv).jwksRegistry.set(u, jwksObj);
 }
 
-export function clearJwksCache() {
-  _jwksCache.clear();
-  _jwksFetchCount = 0;
+export function clearJwksCache(ctxOrEnv) {
+  const env = resolveSimEnv(ctxOrEnv);
+  env.jwksCache.clear();
+  env.jwksFetchCount = 0;
+  if (!ctxOrEnv) {
+    _liveJwksCache.clear();
+    _liveJwksFetchCount = 0;
+  }
 }
 
-export function getJwksFetchCount() {
-  return _jwksFetchCount;
+export function getJwksFetchCount(ctxOrEnv) {
+  return resolveSimEnv(ctxOrEnv).jwksFetchCount + (ctxOrEnv ? 0 : _liveJwksFetchCount);
 }
 
-async function fetchJwks(urlStr, isSim) {
-  _jwksFetchCount++;
+async function fetchJwks(urlStr, isSim, simEnv) {
   if (isSim) {
-    const entry = _simJwksRegistry.get(urlStr);
+    simEnv.jwksFetchCount++;
+    const entry = simEnv.jwksRegistry.get(urlStr);
     if (!entry || !Array.isArray(entry.keys)) return null;
     return entry.keys;
   }
+  _liveJwksFetchCount++;
   if (typeof globalThis.fetch !== "function") return null;
   try {
     const resp = await globalThis.fetch(urlStr, {
@@ -1593,7 +2461,7 @@ function findJwkForHeader(keys, kid) {
   return rsaKeys.length === 1 ? rsaKeys[0] : null;
 }
 
-async function jwtVerifyJwksCore(token, jwksUrl, cacheTtlMs, opts, nowEpochMs, isSim) {
+async function jwtVerifyJwksCore(token, jwksUrl, cacheTtlMs, opts, nowEpochMs, isSim, ctx) {
   const allowed = extractAllowedAlgs(opts);
   if (!allowed || !allowed.has("RS256")) {
     return errClaims("AlgorithmNotAllowed");
@@ -1609,25 +2477,27 @@ async function jwtVerifyJwksCore(token, jwksUrl, cacheTtlMs, opts, nowEpochMs, i
   const urlStr = extractUrlString(jwksUrl);
   if (!urlStr) return errClaims("JwksFetchFailed");
 
+  const simEnv = isSim ? resolveSimEnv(ctx) : null;
+  const cache = isSim ? simEnv.jwksCache : _liveJwksCache;
   const ttl = Math.max(0, Math.trunc(Number(cacheTtlMs ?? 300000)));
-  const cached = _jwksCache.get(urlStr);
+  const cached = cache.get(urlStr);
   let keys = null;
   let usedCache = false;
   if (cached && nowEpochMs - cached.fetchedAtMs < ttl && nowEpochMs >= cached.fetchedAtMs) {
     keys = cached.keys;
     usedCache = true;
   } else {
-    keys = await fetchJwks(urlStr, isSim);
+    keys = await fetchJwks(urlStr, isSim, simEnv);
     if (!keys) return errClaims("JwksFetchFailed");
-    _jwksCache.set(urlStr, { keys, fetchedAtMs: nowEpochMs });
+    cache.set(urlStr, { keys, fetchedAtMs: nowEpochMs });
   }
 
   let jwk = findJwkForHeader(keys, parsed.header.kid);
   // Automatic key rotation handling: if `kid` missed in cached JWKS, force one fresh fetch!
   if (!jwk && usedCache) {
-    const freshKeys = await fetchJwks(urlStr, isSim);
+    const freshKeys = await fetchJwks(urlStr, isSim, simEnv);
     if (!freshKeys) return errClaims("JwksFetchFailed");
-    _jwksCache.set(urlStr, { keys: freshKeys, fetchedAtMs: nowEpochMs });
+    cache.set(urlStr, { keys: freshKeys, fetchedAtMs: nowEpochMs });
     jwk = findJwkForHeader(freshKeys, parsed.header.kid);
   }
   if (!jwk) return errClaims("KeyNotFound");
@@ -1738,13 +2608,17 @@ export async function signJwtRs256(privateKey, payload, kid = undefined) {
   return `${h64}.${p64}.${base64urlEncodeBytes(new Uint8Array(sigBuf))}`;
 }
 
-export function resetAllSimServices({ seed = 0, startMs = 0, config = {}, metrics = {} } = {}) {
-  resetSimClock(startMs);
-  resetSimRandom(seed);
-  setSimConfig(config);
-  resetSimLogs();
-  resetSimTraces(seed);
-  resetSimMetrics(metrics);
-  clearJwksCache();
-  _simJwksRegistry.clear();
+export function resetAllSimServices(
+  { seed = 0, startMs = 0, config = {}, metrics = {}, logMinLevel = "debug" } = {},
+  ctxOrEnv,
+) {
+  resetSimClock(startMs, ctxOrEnv);
+  resetSimRandom(seed, ctxOrEnv);
+  setSimConfig(config, ctxOrEnv);
+  setSimLogLevel(logMinLevel, ctxOrEnv);
+  resetSimLogs(ctxOrEnv);
+  resetSimTraces(seed, ctxOrEnv);
+  resetSimMetrics(metrics, ctxOrEnv);
+  clearJwksCache(ctxOrEnv);
+  resolveSimEnv(ctxOrEnv).jwksRegistry.clear();
 }
