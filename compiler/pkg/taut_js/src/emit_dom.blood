@@ -208,6 +208,8 @@ struct DomBlockBuf {
     destroy: std.bytes.Bytes,
     root_vars: Vec<str>,
     events: Vec<DomEventBinding>,
+    roots_attached: bool,
+    has_top_dyn: bool,
 }
 
 fn DomBlockBuf.new() -> DomBlockBuf {
@@ -219,6 +221,8 @@ fn DomBlockBuf.new() -> DomBlockBuf {
         destroy: std.bytes.Bytes.new(),
         root_vars: Vec.new(),
         events: Vec.new(),
+        roots_attached: false,
+        has_top_dyn: false,
     }
 }
 
@@ -445,10 +449,11 @@ fn dom_capture_static_bool(ast: taut_syntax.Ast, expr_id: u32) -> Option<bool> {
 fn dom_extract_children_ids(ast: taut_syntax.Ast, blk_id: u32) -> (Vec<u32>, Vec<u32>) {
     let let_stmts: Vec<u32> = Vec.new()
     let child_ids: Vec<u32> = Vec.new()
-    if blk_id == taut_syntax.NO_ID || blk_id.to_u64() >= ast.exprs.len() {
+    let bid: u32 = unwrap_paren_expr(ast, blk_id)
+    if bid == taut_syntax.NO_ID || bid.to_u64() >= ast.exprs.len() {
         return (let_stmts, child_ids)
     }
-    match ast.exprs[blk_id.to_u64()].kind {
+    match ast.exprs[bid.to_u64()].kind {
         taut_syntax.ExprKind.Block { stmts, tail, .. } => {
             let i: u32 = 0u32
             while i < stmts.len {
@@ -464,7 +469,7 @@ fn dom_extract_children_ids(ast: taut_syntax.Ast, blk_id: u32) -> (Vec<u32>, Vec
             }
         },
         _ => {
-            child_ids.push(blk_id)
+            child_ids.push(bid)
         },
     }
     (let_stmts, child_ids)
@@ -1983,7 +1988,7 @@ fn dom_emit_svg_subtree(
                             blk.let_vars.push(av.clone())
                             jw2(mut blk.create, av, "=document.createComment(\"\");\n")
                             jw4(mut blk.create, sv, ".appendChild(", av, ");\n")
-                            dom_emit_dynamic_slot_at(mut ctx, mut st, mut blk, cid, sv, av)
+                            dom_emit_dynamic_slot_at(mut ctx, mut st, mut blk, cid, sv, sv, av)
                         },
                     },
                 },
@@ -1997,10 +2002,10 @@ fn dom_emit_svg_subtree(
     }
     if !parent_var.is_empty() {
         if !anchor_var.is_empty() {
-            jw5(mut blk.create, "      ", parent_var, ".insertBefore(", sv, ", ")
+            jw5(mut blk.create, "      ", parent_var, "?.insertBefore(", sv, ", ")
             jw2(mut blk.create, anchor_var, ");\n")
         } else {
-            jw5(mut blk.create, "      ", parent_var, ".appendChild(", sv, ");\n")
+            jw5(mut blk.create, "      ", parent_var, "?.appendChild(", sv, ");\n")
         }
     }
     sv
@@ -2019,12 +2024,16 @@ fn dom_emit_subblock_factory_js(
     let use_sub_dm: bool = st.layout_active && !saved_dm.is_empty()
     if use_sub_dm { st.dm_var = "_sdm"; st.used_sdm = false }
     let sub_blk: DomBlockBuf = DomBlockBuf.new()
-    dom_emit_top_children(mut ctx, mut st, mut sub_blk, body_expr)
+    let hp_var: str = dom_fresh_var(mut st, "_hp")
+    dom_emit_top_children(mut ctx, mut st, mut sub_blk, body_expr, hp_var, "_anc", false)
     let emit_sdm: bool = use_sub_dm && st.used_sdm
     st.dm_var = saved_dm
     st.used_sdm = saved_usdm
     let out = std.bytes.Bytes.new()
     out.push_str("(()=>{")
+    if sub_blk.has_top_dyn {
+        sub_blk.let_vars.push(hp_var.clone())
+    }
     dom_push_let_vars(mut out, sub_blk.let_vars.view_of())
     out.push_bytes(sub_blk.decls.view_of())
     if emit_sdm {
@@ -2036,12 +2045,17 @@ fn dom_emit_subblock_factory_js(
         out.push_str("let _d;")
     }
     out.push_str("return{create(_p,_anc,_disp){_d=_disp;")
+    if sub_blk.has_top_dyn {
+        jw2(mut out, hp_var, "=_p;")
+    }
     out.push_bytes(sub_blk.create.view_of())
-    let ri: u64 = 0u64
-    while ri < sub_blk.root_vars.len() {
-        let rv: view str = sub_blk.root_vars[ri]
-        jw3(mut out, "_p?.insertBefore(", rv, ",_anc||null);")
-        ri = ri + 1u64
+    if !sub_blk.roots_attached {
+        let ri: u64 = 0u64
+        while ri < sub_blk.root_vars.len() {
+            let rv: view str = sub_blk.root_vars[ri]
+            jw3(mut out, "_p?.insertBefore(", rv, ",_anc||null);")
+            ri = ri + 1u64
+        }
     }
     dom_emit_delegated_events_setup(mut st, sub_blk.events.view_of(), sub_blk.root_vars.view_of(), "_p", mut out)
     if sub_blk.root_vars.len() == 1u64 {
@@ -2153,19 +2167,33 @@ fn dom_emit_delegated_events_setup(
 }
 
 /// Emits a dynamic child slot (`if`, `match`, `for ... key ...`, SVG, `foreign element`, `foreign surface`,
-/// or nested `view` call) mounted before `anchor_var` inside `parent_var`.
+/// nested `view` call, or nested block) mounted before `anchor_var` inside `create_parent` / `patch_parent`.
 @inline(never)
 fn dom_emit_dynamic_slot_at(
     mut ctx: JsEmitCtx,
     mut st: DomEmitState,
     mut blk: DomBlockBuf,
     expr_id: u32,
-    parent_var: view str,
+    create_parent: view str,
+    patch_parent: view str,
     anchor_var: view str,
 ) {
     let eu: u32 = unwrap_paren_expr(ctx.ast, expr_id)
     if eu == taut_syntax.NO_ID || eu.to_u64() >= ctx.ast.exprs.len() { return }
     match ctx.ast.exprs[eu.to_u64()].kind {
+        taut_syntax.ExprKind.Block { .. } => {
+            let (bm, bu) = dom_analyze_expr_reads(ctx.ast, mut st, st.local_masks, eu, 0u32)
+            let b_var: str = dom_fresh_var(mut st, "_fb")
+            let b_fac: str = dom_emit_subblock_factory_js(mut ctx, mut st, eu, "")
+            blk.let_vars.push(b_var.clone())
+            jw4(mut blk.create, b_var, "=", b_fac, ";\n")
+            jw5(mut blk.create, b_var, ".create(", create_parent, ",", anchor_var)
+            blk.create.push_str(",_d);\n")
+            dom_emit_guard_prefix(mut blk.patch, mut st, bm, bu)
+            jw2(mut blk.patch, b_var, "?.patch?.();\n")
+            jw2(mut blk.destroy, b_var, "?.destroy?.();\n")
+            return
+        },
         taut_syntax.ExprKind.If { cond, then_blk, else_expr } => {
             st.used_mask = st.used_mask | DOM_USE_PATCH_COND
             let (if_m, if_u) = dom_analyze_expr_reads(ctx.ast, mut st, st.local_masks, eu, 0u32)
@@ -2179,7 +2207,7 @@ fn dom_emit_dynamic_slot_at(
                 "({create(){return null},patch(){},destroy(){}})"
             }
             dom_emit_guard_prefix(mut blk.patch, mut st, if_m, if_u)
-            jw5(mut blk.patch, "_dom_patchCond(", parent_var, ",", anchor_var, ",")
+            jw5(mut blk.patch, "_dom_patchCond(", patch_parent, ",", anchor_var, ",")
             jw5(mut blk.patch, slot_var, ",(", cond_js, ")?0:1,[(_p,_anc)=>{const _b=", then_fac)
             jw3(mut blk.patch, ";_b.create(_p,_anc,_d);return _b},(_p,_anc)=>{const _b=", else_fac, ";_b.create(_p,_anc,_d);return _b}])?.patch?.();\n")
             jw2(mut blk.destroy, slot_var, ".b?.destroy?.();\n")
@@ -2200,6 +2228,7 @@ fn dom_emit_dynamic_slot_at(
             let arm_conds: Vec<str> = Vec.with_capacity(arms.len.to_u64())
             let arm_facs: Vec<str> = Vec.with_capacity(arms.len.to_u64())
             let is_seq_enum: bool = arms.len > 0u32
+            let any_pure_static: bool = false
             let saved_dm_m: str = st.dm_var.clone()
             let saved_usdm_m: bool = st.used_sdm
             let use_sub_dm_m: bool = st.layout_active && !saved_dm_m.is_empty()
@@ -2222,7 +2251,7 @@ fn dom_emit_dynamic_slot_at(
                 dom_emit_pat_bindings_hoisted(mut ctx, mut st, arm.pat, "_scr", scr_ty, mut pat_decls, mut pat_patch, scr_m, scr_u)
 
                 let sub_blk: DomBlockBuf = DomBlockBuf.new()
-                dom_emit_top_children(mut ctx, mut st, mut sub_blk, arm.body)
+                dom_emit_top_children(mut ctx, mut st, mut sub_blk, arm.body, "_p", "_anc", false)
                 let emit_sdm_a: bool = use_sub_dm_m && st.used_sdm
                 st.dm_var = saved_dm_m.clone()
                 st.used_sdm = saved_usdm_m
@@ -2236,10 +2265,10 @@ fn dom_emit_dynamic_slot_at(
                     && sub_blk.patch.len() == 0u64
                     && sub_blk.destroy.len() == 0u64
                     && sub_blk.root_vars.len() == 1u64
-                    && parent_var != "_p"
-                    && parent_var != "_root"
+                    && !sub_blk.roots_attached
                 let fb = std.bytes.Bytes.new()
                 if is_pure_static_arm {
+                    any_pure_static = true
                     fb.push_str("()=>{")
                     dom_push_let_vars(mut fb, sub_blk.let_vars.view_of())
                     fb.push_bytes(sub_blk.create.view_of())
@@ -2252,11 +2281,13 @@ fn dom_emit_dynamic_slot_at(
                     if emit_sdm_a { fb.push_str("let _bi=0;") }
                     if sub_blk.events.len() > 0u64 { fb.push_str("let _u=[];") }
                     fb.push_bytes(sub_blk.create.view_of())
-                    let ri: u64 = 0u64
-                    while ri < sub_blk.root_vars.len() {
-                        let rv: view str = sub_blk.root_vars[ri]
-                        jw3(mut fb, "_p?.insertBefore(", rv, ",_anc||null);")
-                        ri = ri + 1u64
+                    if !sub_blk.roots_attached {
+                        let ri: u64 = 0u64
+                        while ri < sub_blk.root_vars.len() {
+                            let rv: view str = sub_blk.root_vars[ri]
+                            jw3(mut fb, "_p?.insertBefore(", rv, ",_anc||null);")
+                            ri = ri + 1u64
+                        }
                     }
                     dom_emit_delegated_events_setup(mut st, sub_blk.events.view_of(), sub_blk.root_vars.view_of(), "_p", mut fb)
                     fb.push_str("return{patch(_scr){")
@@ -2297,7 +2328,7 @@ fn dom_emit_dynamic_slot_at(
                 }
             }
             let idx_arg: view str = if is_seq_enum { scr_var } else { bidx_var }
-            jw5(mut blk.patch, "_dom_patchCond(", parent_var, ",", anchor_var, ",")
+            jw5(mut blk.patch, "_dom_patchCond(", patch_parent, ",", anchor_var, ",")
             jw4(mut blk.patch, slot_var, ",", idx_arg, ",[")
             let fi: u64 = 0u64
             while fi < arm_facs.len() {
@@ -2307,7 +2338,11 @@ fn dom_emit_dynamic_slot_at(
             }
             jw3(mut blk.patch, "])?.patch?.(", scr_var, ");\n")
             dom_end_guard(mut blk.patch, g)
-            jw2(mut blk.destroy, slot_var, ".b?.destroy?.();\n")
+            if any_pure_static {
+                jw3(mut blk.destroy, "_dom_patchCond(0,0,", slot_var, ",-1);\n")
+            } else {
+                jw2(mut blk.destroy, slot_var, ".b?.destroy?.();\n")
+            }
             return
         },
         taut_syntax.ExprKind.For { pat, iter, key, body } => {
@@ -2398,12 +2433,23 @@ fn dom_emit_dynamic_slot_at(
             let rpat_patch = std.bytes.Bytes.new()
             dom_emit_pat_bindings_hoisted(mut ctx, mut st, pat, "_it", elem_ty, mut rpat_decls, mut rpat_patch, 0u32, true)
             let row_blk: DomBlockBuf = DomBlockBuf.new()
-            dom_emit_top_children(mut ctx, mut st, mut row_blk, body)
+            let rf_var: str = dom_fresh_var(mut st, "_rf")
+            let rs_var: str = dom_fresh_var(mut st, "_rs")
+            let re_var: str = dom_fresh_var(mut st, "_re")
+            dom_emit_top_children(mut ctx, mut st, mut row_blk, body, rf_var, "", true)
             st.dm_var = saved_dm_f
             st.local_masks = saved_lm_f
             ctx.pop_scope()
 
-            let can_hoist_ev: bool = row_blk.events.len() > 0u64 && row_blk.root_vars.len() == 1u64 && !st.is_never_msg
+            let row_has_top_dyn: bool = row_blk.has_top_dyn
+            let can_hoist_ev: bool = row_blk.events.len() > 0u64
+                && row_blk.root_vars.len() == 1u64
+                && !st.is_never_msg
+                && !row_has_top_dyn
+                && create_parent != "_p"
+                && create_parent != "_root"
+                && !create_parent.starts_with("_rf")
+                && !create_parent.starts_with("_hp")
             let hoist_ev_names: Vec<str> = Vec.new()
             let hoist_em_vars: Vec<str> = Vec.new()
             if can_hoist_ev {
@@ -2419,9 +2465,9 @@ fn dom_emit_dynamic_slot_at(
                         hoist_ev_names.push(ev_nm.to_owned())
                         hoist_em_vars.push(em_v.clone())
                         jw5(mut blk.decls, "const ", em_v, "=new WeakMap();let ", hu_v, ";\n")
-                        jw5(mut blk.create, "if(_d&&", parent_var, ")", hu_v, "=_dom_delegate(")
-                        jw4(mut blk.create, parent_var, ",\"", ev_nm, "\",_e=>{for(let _t=_e?.target;_t&&_t!==")
-                        jw4(mut blk.create, parent_var, ";_t=_t.parentNode){const _f=", em_v, ".get(_t);if(_f)return _f(_e)}});\n")
+                        jw5(mut blk.create, "if(_d&&", create_parent, ")", hu_v, "=_dom_delegate(")
+                        jw4(mut blk.create, create_parent, ",\"", ev_nm, "\",_e=>{for(let _t=_e?.target;_t&&_t!==")
+                        jw4(mut blk.create, create_parent, ";_t=_t.parentNode){const _f=", em_v, ".get(_t);if(_f)return _f(_e)}});\n")
                         jw2(mut blk.destroy, hu_v, "?.();\n")
                     }
                     hi = hi + 1u64
@@ -2444,8 +2490,16 @@ fn dom_emit_dynamic_slot_at(
             rb.push_bytes(row_blk.decls.view_of())
             if can_memo_ksel { rb.push_str("let _rp,_rs;") }
             if row_blk.events.len() > 0u64 && !can_hoist_ev { rb.push_str("let _u=[];") }
+            if row_has_top_dyn {
+                jw5(mut rb, "const ", rf_var, "=document.createDocumentFragment(),", rs_var, "=document.createComment(\"\"),")
+                jw5(mut rb, re_var, "=document.createComment(\"\");", rf_var, ".appendChild(", rs_var)
+                rb.push_str(");")
+            }
             rb.push_bytes(row_blk.create.view_of())
-            let r_el: view str = if row_blk.root_vars.len() == 1u64 { row_blk.root_vars[0] } else { "null" }
+            if row_has_top_dyn {
+                jw4(mut rb, rf_var, ".appendChild(", re_var, ");")
+            }
+            let r_el: view str = if row_blk.root_vars.len() == 1u64 && !row_has_top_dyn { row_blk.root_vars[0] } else { "null" }
             if can_hoist_ev {
                 let non_lit_r: u64 = 0u64
                 let nlr_i: u64 = 0u64
@@ -2500,16 +2554,20 @@ fn dom_emit_dynamic_slot_at(
                     hei = hei + 1u64
                 }
             } else {
-                dom_emit_delegated_events_setup(mut st, row_blk.events.view_of(), row_blk.root_vars.view_of(), parent_var, mut rb)
+                dom_emit_delegated_events_setup(mut st, row_blk.events.view_of(), row_blk.root_vars.view_of(), create_parent, mut rb)
             }
-            jw3(mut rb, "const _row={el:", r_el, ",nodes:[")
-            let rni: u64 = 0u64
-            while rni < row_blk.root_vars.len() {
-                if rni > 0u64 { rb.push_byte(44u8) }
-                rb.push_str(row_blk.root_vars[rni])
-                rni = rni + 1u64
+            if row_has_top_dyn {
+                jw5(mut rb, "const _row={el:null,get nodes(){const _a=[];for(let _c=", rs_var, ";_c;_c=_c.nextSibling){_a.push(_c);if(_c===", re_var, ")break}return _a},patch(_it){")
+            } else {
+                jw3(mut rb, "const _row={el:", r_el, ",nodes:[")
+                let rni: u64 = 0u64
+                while rni < row_blk.root_vars.len() {
+                    if rni > 0u64 { rb.push_byte(44u8) }
+                    rb.push_str(row_blk.root_vars[rni])
+                    rni = rni + 1u64
+                }
+                rb.push_str("],patch(_it){")
             }
-            rb.push_str("],patch(_it){")
             if can_memo_ksel {
                 if ksel.key_is_prim {
                     let k_acc = std.bytes.Bytes.new()
@@ -2534,7 +2592,16 @@ fn dom_emit_dynamic_slot_at(
                 rb.push_str("for(const _f of _u)_f();_u.length=0;")
             }
             rb.push_bytes(row_blk.destroy.view_of())
-            if row_blk.root_vars.len() == 1u64 {
+            if row_has_top_dyn {
+                jw3(mut rb, "if(!_sk){", rs_var, "?.remove();")
+                let rnk: u64 = 0u64
+                while rnk < row_blk.root_vars.len() {
+                    let rv: view str = row_blk.root_vars[rnk]
+                    jw2(mut rb, rv, "?.remove();")
+                    rnk = rnk + 1u64
+                }
+                jw2(mut rb, re_var, "?.remove();}")
+            } else if row_blk.root_vars.len() == 1u64 {
                 jw3(mut rb, "if(!_sk)", row_blk.root_vars[0], "?.remove();")
             } else if row_blk.root_vars.len() > 1u64 {
                 rb.push_str("if(!_sk){")
@@ -2571,7 +2638,7 @@ fn dom_emit_dynamic_slot_at(
                     jw5(mut blk.patch, "_dom_patchKeyedSelect(", map_var, ",", ks_var, ",_ns);")
                 }
                 blk.patch.push_str("}}else{")
-                jw5(mut blk.patch, "_dom_patchKeyed(", parent_var, ",", anchor_var, ",")
+                jw5(mut blk.patch, "_dom_patchKeyed(", patch_parent, ",", anchor_var, ",")
                 jw5(mut blk.patch, map_var, ",_nr,", key_fn_js, ",", row_fac)
                 blk.patch.push_str(");")
                 jw2(mut blk.patch, ko_var, "=1;}")
@@ -2580,7 +2647,7 @@ fn dom_emit_dynamic_slot_at(
                 jw5(mut blk.destroy, ko_var, "=0;", kr_var, "=", ks_var)
                 blk.destroy.push_str("=void 0;\n")
             } else {
-                jw5(mut blk.patch, "_dom_patchKeyed(", parent_var, ",", anchor_var, ",")
+                jw5(mut blk.patch, "_dom_patchKeyed(", patch_parent, ",", anchor_var, ",")
                 jw5(mut blk.patch, map_var, ",", iter_js, ",", key_fn_js)
                 jw3(mut blk.patch, ",", row_fac, ");\n")
                 dom_end_guard(mut blk.patch, g)
@@ -2592,7 +2659,7 @@ fn dom_emit_dynamic_slot_at(
             // SVG subtree
             match dom_is_svg_elem_call(ctx, eu) {
                 Option.Some((stag, sargs, stb)) => {
-                    let sv: str = dom_emit_svg_subtree(mut ctx, mut st, mut blk, stag, sargs, stb, parent_var, anchor_var)
+                    let sv: str = dom_emit_svg_subtree(mut ctx, mut st, mut blk, stag, sargs, stb, create_parent, anchor_var)
                     jw5(mut blk.destroy, "      if (", sv, " && ", sv, ".parentNode) ")
                     jw4(mut blk.destroy, sv, ".parentNode.removeChild(", sv, ");\n")
                     return
@@ -2614,7 +2681,7 @@ fn dom_emit_dynamic_slot_at(
                             push_ui_json_str(mut blk.create, fei.tag_name)
                             blk.create.push_str(", {}, {}, {});\n")
                             jw5(mut blk.create, "      if (", fe_var, " && ", fe_var, ".el) ")
-                            jw5(mut blk.create, parent_var, ".insertBefore(", fe_var, ".el, ", anchor_var)
+                            jw5(mut blk.create, create_parent, "?.insertBefore(", fe_var, ".el, ", anchor_var)
                             jw(mut blk.create, ");\n")
                             let feg: bool = dom_begin_guard(mut blk.patch, mut st, fe_m, fe_u)
                             if trailing_block != taut_syntax.NO_ID {
@@ -2677,7 +2744,7 @@ fn dom_emit_dynamic_slot_at(
                             jw3(mut blk.create, "      ", cv_var, ".setAttribute(\"data-taut-surface\", ")
                             push_ui_json_str(mut blk.create, fsi.name)
                             blk.create.push_str(");\n")
-                            jw5(mut blk.create, "      ", parent_var, ".insertBefore(", cv_var, ", ")
+                            jw5(mut blk.create, "      ", create_parent, "?.insertBefore(", cv_var, ", ")
                             jw2(mut blk.create, anchor_var, ");\n")
                             let fsg: bool = dom_begin_guard(mut blk.patch, mut st, fs_m, fs_u)
                             if !attr_w.is_empty() {
@@ -2726,22 +2793,21 @@ fn dom_emit_dynamic_slot_at(
                             let dsym = qualify_mod_sym(ctx, vinfo.mod_idx, dom_view_sym(vmn, vinfo.name))
                             let ordered = collect_ordered_arg_ids(ctx.ast, args, taut_syntax.NO_ID, vinfo.param_names.view_of())
                             let cv: str = dom_fresh_var(mut st, "_vb")
-                            jw3(mut blk.decls, "  let ", cv, ";\n")
-                            jw5(mut blk.create, "      ", cv, " = ", dsym, "();\n")
-                            jw5(mut blk.create, "      const _vr_", cv, " = ", cv, ".create(null, _d);\n")
-                            jw5(mut blk.create, "      if (_vr_", cv, ") ", parent_var, ".insertBefore(_vr_")
-                            jw4(mut blk.create, cv, ", ", anchor_var, ");\n")
+                            blk.let_vars.push(cv.clone())
+                            jw4(mut blk.create, cv, "=", dsym, "();\n")
+                            jw5(mut blk.create, cv, ".create(", create_parent, ",_d,", anchor_var)
+                            blk.create.push_str(");\n")
                             let nvg: bool = dom_begin_guard(mut blk.patch, mut st, nv_m, nv_u)
-                            jw3(mut blk.patch, "      ", cv, ".patch(")
+                            jw2(mut blk.patch, cv, ".patch(")
                             let ai: u64 = 0u64
                             while ai < ordered.len() {
-                                if ai > 0u64 { blk.patch.push_str(", ") }
+                                if ai > 0u64 { blk.patch.push_byte(44u8) }
                                 blk.patch.push_str(dom_capture_expr_clean(mut ctx, ordered[ai]))
                                 ai = ai + 1u64
                             }
                             blk.patch.push_str(");\n")
                             dom_end_guard(mut blk.patch, nvg)
-                            jw5(mut blk.destroy, "      if (", cv, ") ", cv, ".destroy();\n")
+                            jw2(mut blk.destroy, cv, "?.destroy();\n")
                             return
                         },
                         Option.None => {},
@@ -3046,7 +3112,7 @@ fn dom_build_html_elem_in_tpl(
                             prev_child_var = av.clone()
                             prev_was_text = false
                             prev_was_static_text = false
-                            dom_emit_dynamic_slot_at(mut ctx, mut st, mut blk, cid, el_var, av)
+                            dom_emit_dynamic_slot_at(mut ctx, mut st, mut blk, cid, el_var, el_var, av)
                         },
                     },
                 },
@@ -3061,6 +3127,29 @@ fn dom_build_html_elem_in_tpl(
     jw3(mut html, "</", elem_name, ">")
 }
 
+fn dom_child_is_top_dyn(ctx: JsEmitCtx, cid: u32) -> bool {
+    if dom_capture_static_str(ctx.ast, cid) is Option.Some(_) { return false }
+    if dom_is_text_call(ctx, cid) is Option.Some(_) { return false }
+    if dom_is_pure_static_html_elem(ctx, cid) is Option.Some(_) { return false }
+    if dom_is_svg_elem_call(ctx, cid) is Option.Some(_) { return false }
+    true
+}
+
+fn dom_emit_attach_top_node(
+    mut create_out: std.bytes.Bytes,
+    host_parent: view str,
+    host_anchor: view str,
+    node_var: view str,
+    is_row_frag: bool,
+) {
+    if is_row_frag {
+        jw4(mut create_out, host_parent, ".appendChild(", node_var, ");\n")
+    } else {
+        jw5(mut create_out, host_parent, "?.insertBefore(", node_var, ",", host_anchor)
+        create_out.push_str("||null);\n")
+    }
+}
+
 /// Emits top-level children of a view block or sub-block into `blk`.
 @inline(never)
 fn dom_emit_top_children(
@@ -3068,6 +3157,9 @@ fn dom_emit_top_children(
     mut st: DomEmitState,
     mut blk: DomBlockBuf,
     body_expr: u32,
+    host_parent: view str,
+    host_anchor: view str,
+    is_row_frag: bool,
 ) {
     let (l_stmts, kids) = dom_extract_children_ids(ctx.ast, body_expr)
     let has_ls: bool = l_stmts.len() > 0u64
@@ -3076,6 +3168,18 @@ fn dom_emit_top_children(
         ctx.push_scope()
         dom_emit_let_stmts_into(mut ctx, mut st, l_stmts.view_of(), mut blk.decls, mut blk.patch)
     }
+    let has_dyn: bool = false
+    let di: u64 = 0u64
+    while di < kids.len() {
+        if dom_child_is_top_dyn(ctx, kids[di]) {
+            has_dyn = true
+            break
+        }
+        di = di + 1u64
+    }
+    blk.has_top_dyn = has_dyn
+    let attach_inline: bool = has_dyn && !host_parent.is_empty()
+    blk.roots_attached = attach_inline
     let ki: u64 = 0u64
     while ki < kids.len() {
         let cid: u32 = kids[ki]
@@ -3086,6 +3190,7 @@ fn dom_emit_top_children(
                 jw2(mut blk.create, tv, "=document.createTextNode(")
                 push_ui_json_str(mut blk.create, sv)
                 blk.create.push_str(");\n")
+                if attach_inline { dom_emit_attach_top_node(mut blk.create, host_parent, host_anchor, tv, is_row_frag) }
                 blk.root_vars.push(tv)
             },
             Option.None => match dom_is_text_call(ctx, cid) {
@@ -3097,6 +3202,7 @@ fn dom_emit_top_children(
                             jw2(mut blk.create, tv, "=document.createTextNode(")
                             push_ui_json_str(mut blk.create, sv)
                             blk.create.push_str(");\n")
+                            if attach_inline { dom_emit_attach_top_node(mut blk.create, host_parent, host_anchor, tv, is_row_frag) }
                             blk.root_vars.push(tv)
                         },
                         Option.None => {
@@ -3104,6 +3210,7 @@ fn dom_emit_top_children(
                             let tv: str = dom_fresh_var(mut st, "_dt")
                             blk.let_vars.push(tv.clone())
                             jw2(mut blk.create, tv, "=document.createTextNode(\"\");\n")
+                            if attach_inline { dom_emit_attach_top_node(mut blk.create, host_parent, host_anchor, tv, is_row_frag) }
                             let (tm, tu) = dom_analyze_expr_reads(ctx.ast, mut st, st.local_masks, texpr, 0u32)
                             let tjs: str = dom_capture_expr_clean(mut ctx, texpr)
                             dom_emit_guard_prefix(mut blk.patch, mut st, tm, tu)
@@ -3129,6 +3236,7 @@ fn dom_emit_top_children(
                         blk.decls.push_bytes(child_blk.decls.view_of())
                         jw4(mut blk.create, root_v, "=", tpl_sym, "().firstChild;\n")
                         blk.create.push_bytes(child_blk.create.view_of())
+                        if attach_inline { dom_emit_attach_top_node(mut blk.create, host_parent, host_anchor, root_v, is_row_frag) }
                         blk.patch.push_bytes(child_blk.patch.view_of())
                         blk.destroy.push_bytes(child_blk.destroy.view_of())
                         let ei: u64 = 0u64
@@ -3141,15 +3249,17 @@ fn dom_emit_top_children(
                     Option.None => match dom_is_svg_elem_call(ctx, cid) {
                         Option.Some((stag, sargs, stb)) => {
                             let sv: str = dom_emit_svg_subtree(mut ctx, mut st, mut blk, stag, sargs, stb, "", "")
+                            if attach_inline { dom_emit_attach_top_node(mut blk.create, host_parent, host_anchor, sv, is_row_frag) }
                             blk.root_vars.push(sv)
                         },
                         Option.None => {
-                            // Top-level dynamic expression (`if`, `match`, `for`, `foreign element`, `foreign surface`, nested view)
+                            // Top-level dynamic expression (`if`, `match`, `for`, `foreign element`, `foreign surface`, nested view, block)
                             let av: str = dom_fresh_var(mut st, "_da")
-                            jw5(mut blk.decls, "  let ", av, ", _hp_", av, ";\n")
-                            jw3(mut blk.create, "      ", av, " = document.createComment(\"\");\n")
-                            jw3(mut blk.create, "      _hp_", av, " = _root;\n")
-                            dom_emit_dynamic_slot_at(mut ctx, mut st, mut blk, cid, "_hp_${av}", av)
+                            blk.let_vars.push(av.clone())
+                            jw2(mut blk.create, av, "=document.createComment(\"\");\n")
+                            if attach_inline { dom_emit_attach_top_node(mut blk.create, host_parent, host_anchor, av, is_row_frag) }
+                            let patch_p: str = "(${av}.parentNode||${host_parent})"
+                            dom_emit_dynamic_slot_at(mut ctx, mut st, mut blk, cid, host_parent, patch_p, av)
                             blk.root_vars.push(av)
                         },
                     },
@@ -3205,32 +3315,32 @@ pub fn emit_dom_view_decl_js(
     let params_s: str = try { std.bytes.Bytes.into_str(move params_b)? } catch { _ => "" }
 
     let blk: DomBlockBuf = DomBlockBuf.new()
-    dom_emit_top_children(mut ctx, mut dom_st, mut blk, vd.body)
+    dom_emit_top_children(mut ctx, mut dom_st, mut blk, vd.body, "_root", "_anc", false)
     ctx.pop_scope()
 
     let emit_dm: bool = dom_st.layout_active && dom_st.used_dm
+    let need_root: bool = blk.has_top_dyn || (blk.events.len() > 0u64 && blk.root_vars.len() != 1u64)
     let fn_b = std.bytes.Bytes.new()
     jw3(mut fn_b, "export function ", raw_sym, "() {\n")
     fn_b.push_bytes(cell_decls_b.view_of())
     dom_push_let_vars(mut fn_b, blk.let_vars.view_of())
     fn_b.push_bytes(blk.decls.view_of())
-    if emit_dm {
-        if blk.events.len() > 0u64 { fn_b.push_str("let _d,_root,_u=[],_prev,_dm;\n") }
-        else { fn_b.push_str("let _d,_root,_prev,_dm;\n") }
-    } else if has_single_param {
-        if blk.events.len() > 0u64 { fn_b.push_str("let _d,_root,_u=[],_prev;\n") }
-        else { fn_b.push_str("let _d,_root,_prev;\n") }
-    } else {
-        if blk.events.len() > 0u64 { fn_b.push_str("let _d,_root,_u=[];\n") }
-        else { fn_b.push_str("let _d,_root;\n") }
-    }
-    fn_b.push_str("return{\ncreate(root,dispatch){\n_root=root;_d=dispatch;\n")
+    fn_b.push_str("let _d")
+    if need_root { fn_b.push_str(",_root") }
+    if blk.events.len() > 0u64 { fn_b.push_str(",_u=[]") }
+    if emit_dm { fn_b.push_str(",_prev,_dm") }
+    else if has_single_param { fn_b.push_str(",_prev") }
+    fn_b.push_str(";\nreturn{\ncreate(_r,_dp,_anc){\n_d=_dp;")
+    if need_root { fn_b.push_str("_root=_r;") }
+    fn_b.push_byte(10u8)
     fn_b.push_bytes(blk.create.view_of())
-    let ri: u64 = 0u64
-    while ri < blk.root_vars.len() {
-        let rv: view str = blk.root_vars[ri]
-        jw3(mut fn_b, "root?.appendChild(", rv, ");\n")
-        ri = ri + 1u64
+    if !blk.roots_attached {
+        let ri: u64 = 0u64
+        while ri < blk.root_vars.len() {
+            let rv: view str = blk.root_vars[ri]
+            jw3(mut fn_b, "_r?.insertBefore(", rv, ",_anc||null);\n")
+            ri = ri + 1u64
+        }
     }
     dom_emit_delegated_events_setup(mut dom_st, blk.events.view_of(), blk.root_vars.view_of(), "_root", mut fn_b)
     if blk.root_vars.len() == 1u64 {
