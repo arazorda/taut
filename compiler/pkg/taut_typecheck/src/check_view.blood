@@ -1138,6 +1138,463 @@ pub fn check_foreign_component_decl(mut ctx: CheckCtx, fc: taut_syntax.ForeignCo
     }
 }
 
+/// Validates a WHATWG custom element tag name (lowercase ASCII, starts with `a-z`, contains `-`,
+/// bans `<script>`/`<iframe>` and WHATWG reserved names).
+pub fn validate_custom_element_tag(tag: view str) -> Option<str> {
+    if tag.len() == 0u64 {
+        return Option.Some("Custom element tag name cannot be empty")
+    }
+    if tag == "script" || tag == "iframe" || tag == "object" || tag == "embed" || tag == "style" || tag == "base" || tag == "meta" || tag == "link" || tag == "foreignobject" || tag == "foreignObject" {
+        return Option.Some("Tag '<${tag}>' is explicitly banned (unsafe HTML/SVG element)")
+    }
+    if tag == "annotation-xml" || tag == "color-profile" || tag == "font-face" || tag == "font-face-src" || tag == "font-face-uri" || tag == "font-face-format" || tag == "font-face-name" || tag == "missing-glyph" {
+        return Option.Some("Custom element tag '${tag}' is reserved by the WHATWG HTML specification")
+    }
+    let b0: u8 = tag.byte(0u64)
+    if !(b0 >= 97u8 && b0 <= 122u8) {
+        return Option.Some("Custom element tag '${tag}' must start with a lowercase ASCII letter (a-z)")
+    }
+    let has_hyphen: bool = false
+    let i: u64 = 0u64
+    while i < tag.len() {
+        let b: u8 = tag.byte(i)
+        if b == 45u8 {
+            has_hyphen = true
+        } else if !((b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 46u8 || b == 95u8) {
+            return Option.Some("Custom element tag '${tag}' must contain only lowercase ASCII letters, digits, '-', '.', or '_'")
+        }
+        i = i + 1u64
+    }
+    if !has_hyphen {
+        return Option.Some("Custom element tag '${tag}' must contain a hyphen '-' per the WHATWG Custom Elements spec")
+    }
+    if tag.byte(tag.len() - 1u64) == 45u8 {
+        return Option.Some("Custom element tag '${tag}' cannot end with a trailing hyphen '-'")
+    }
+    Option.None
+}
+
+fn check_foreign_data_pure_rec(
+    mut env: TypeEnv,
+    ty: TypeId,
+    file: view str,
+    sp: taut_syntax.NodeSpan,
+    owner_desc: view str,
+    field_desc: view str,
+    mut seen_tys: std.Set<u32>,
+    mut seen_defs: std.Set<u64>,
+) {
+    if ty.raw == NO_TYPE || seen_tys.contains(ty.raw) { return }
+    seen_tys.insert(ty.raw)
+    match env.pool.kind(ty) {
+        TypeKind.View { .. } => env.push_diag("TypeMismatch", file, sp.line, sp.col, "${owner_desc} ${field_desc} must be pure data (cannot contain View)"),
+        TypeKind.Fn { .. } => env.push_diag("TypeMismatch", file, sp.line, sp.col, "${owner_desc} ${field_desc} must be pure data (cannot contain function values)"),
+        TypeKind.Scope { .. } => env.push_diag("TypeMismatch", file, sp.line, sp.col, "${owner_desc} ${field_desc} must be pure data (cannot contain Scope)"),
+        TypeKind.Ref { .. } => env.push_diag("TypeMismatch", file, sp.line, sp.col, "${owner_desc} ${field_desc} must be pure data (cannot contain Ref)"),
+        TypeKind.Task { .. } => env.push_diag("TypeMismatch", file, sp.line, sp.col, "${owner_desc} ${field_desc} must be pure data (cannot contain Task)"),
+        TypeKind.ArrayBuilder { .. } => env.push_diag("TypeMismatch", file, sp.line, sp.col, "${owner_desc} ${field_desc} must be pure data (cannot contain ArrayBuilder)"),
+        TypeKind.Array { elem } => check_foreign_data_pure_rec(mut env, elem, file, sp, owner_desc, field_desc, mut seen_tys, mut seen_defs),
+        TypeKind.Tuple { elems } => {
+            let i: u32 = 0u32
+            while i < elems.len {
+                check_foreign_data_pure_rec(mut env, env.pool.id_at(elems, i), file, sp, owner_desc, field_desc, mut seen_tys, mut seen_defs)
+                i = i + 1u32
+            }
+        },
+        TypeKind.Record { fields } => {
+            let i: u32 = 0u32
+            while i < fields.len {
+                check_foreign_data_pure_rec(mut env, env.pool.field_at(fields, i).ty, file, sp, owner_desc, field_desc, mut seen_tys, mut seen_defs)
+                i = i + 1u32
+            }
+        },
+        TypeKind.Struct { def, args } => {
+            let dname: view str = env.pool.def_name(def)
+            if dname == "Sub" || dname.ends_with(".Sub") {
+                env.push_diag("TypeMismatch", file, sp.line, sp.col, "${owner_desc} ${field_desc} must be pure data (cannot contain Sub)")
+                return
+            }
+            let i: u32 = 0u32
+            while i < args.len {
+                check_foreign_data_pure_rec(mut env, env.pool.id_at(args, i), file, sp, owner_desc, field_desc, mut seen_tys, mut seen_defs)
+                i = i + 1u32
+            }
+            let dk: u64 = (1u64 << 32u64) | def.raw.to_u64()
+            if !seen_defs.contains(dk) {
+                seen_defs.insert(dk)
+                match env.payloads.struct_fields.get_view(def.raw) {
+                    .Some(fs) => {
+                        let fs_c: Vec<TypeId> = Vec.with_capacity(fs.len())
+                        let k: u64 = 0u64
+                        while k < fs.len() { fs_c.push(fs[k]); k = k + 1u64 }
+                        let j: u64 = 0u64
+                        while j < fs_c.len() {
+                            check_foreign_data_pure_rec(mut env, fs_c[j], file, sp, owner_desc, field_desc, mut seen_tys, mut seen_defs)
+                            j = j + 1u64
+                        }
+                    },
+                    .None => {},
+                }
+            }
+        },
+        TypeKind.Adt { def, args, .. } => {
+            let dname: view str = env.pool.def_name(def)
+            if dname == "Sub" || dname.ends_with(".Sub") {
+                env.push_diag("TypeMismatch", file, sp.line, sp.col, "${owner_desc} ${field_desc} must be pure data (cannot contain Sub)")
+                return
+            }
+            let i: u32 = 0u32
+            while i < args.len {
+                check_foreign_data_pure_rec(mut env, env.pool.id_at(args, i), file, sp, owner_desc, field_desc, mut seen_tys, mut seen_defs)
+                i = i + 1u32
+            }
+            let dk: u64 = (2u64 << 32u64) | def.raw.to_u64()
+            if !seen_defs.contains(dk) {
+                seen_defs.insert(dk)
+                match env.payloads.adt_payloads.get_view(def.raw) {
+                    .Some(ps) => {
+                        let ps_c: Vec<TypeId> = Vec.with_capacity(ps.len())
+                        let k: u64 = 0u64
+                        while k < ps.len() { ps_c.push(ps[k]); k = k + 1u64 }
+                        let j: u64 = 0u64
+                        while j < ps_c.len() {
+                            check_foreign_data_pure_rec(mut env, ps_c[j], file, sp, owner_desc, field_desc, mut seen_tys, mut seen_defs)
+                            j = j + 1u64
+                        }
+                    },
+                    .None => {},
+                }
+            }
+        },
+        TypeKind.Opaque { def, args } => {
+            let dname: view str = env.pool.def_name(def)
+            if dname == "Sub" || dname.ends_with(".Sub") {
+                env.push_diag("TypeMismatch", file, sp.line, sp.col, "${owner_desc} ${field_desc} must be pure data (cannot contain Sub)")
+                return
+            }
+            let i: u32 = 0u32
+            while i < args.len {
+                check_foreign_data_pure_rec(mut env, env.pool.id_at(args, i), file, sp, owner_desc, field_desc, mut seen_tys, mut seen_defs)
+                i = i + 1u32
+            }
+            let dk: u64 = (4u64 << 32u64) | def.raw.to_u64()
+            if !seen_defs.contains(dk) {
+                seen_defs.insert(dk)
+                let base_opt: Option<TypeId> = match env.payloads.opaque_bases.get_view(def.raw) {
+                    .Some(b) => Option.Some(b.to_owned()),
+                    .None => Option.None,
+                }
+                match base_opt {
+                    .Some(bt) => check_foreign_data_pure_rec(mut env, bt, file, sp, owner_desc, field_desc, mut seen_tys, mut seen_defs),
+                    .None => {},
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
+/// Checks a `TopDecl.ForeignElement` (Web Component) declaration (RFC-0001 §6.4, D1).
+pub fn check_foreign_element_decl(mut ctx: CheckCtx, fe: taut_syntax.ForeignElementDecl) {
+    let ename: str = ctx.ast.idents[fe.name.to_u64()].name.clone()
+    match validate_custom_element_tag(fe.tag_name) {
+        Option.Some(reason) => {
+            ctx.diag("InvalidCustomElementTag", fe.tag_span, "Foreign element '${ename}': ${reason}")
+        },
+        Option.None => {},
+    }
+    if ctx.mod_realm == taut_syntax.Realm.Server {
+        ctx.diag("ForeignElementRealmViolation", fe.span, "Foreign element '${ename}' is not allowed in 'realm server'")
+    }
+    let fe_idx: u64 = match ctx.env.modules[ctx.mod_idx.to_u64()].name_to_idx.get_view(ename) {
+        Option.Some(v) => v.to_u64(),
+        Option.None => return,
+    }
+    let m_count: u64 = ctx.env.foreign_elems[fe_idx].members.len()
+    let seen_names: std.Set<str> = std.Set.new()
+    let mi: u64 = 0u64
+    while mi < m_count {
+        let mk: u8 = ctx.env.foreign_elems[fe_idx].members[mi].kind
+        let mn: str = ctx.env.foreign_elems[fe_idx].members[mi].name.clone()
+        let mty: TypeId = ctx.env.foreign_elems[fe_idx].members[mi].ty
+        let msp: taut_syntax.NodeSpan = if mi < fe.members.len.to_u64() {
+            ctx.ast.foreign_elem_members[fe.members.start.to_u64() + mi].span
+        } else {
+            fe.span
+        }
+        let klabel: view str = if mk == 0u8 { "attr" } else if mk == 1u8 { "prop" } else { "event" }
+        let dedup_key: str = "${klabel}:${mn}"
+        if seen_names.contains(dedup_key) {
+            ctx.diag("DuplicateDeclaration", msp, "Duplicate ${klabel} '${mn}' in foreign element '${ename}'")
+        } else {
+            let _ = seen_names.insert(dedup_key)
+        }
+        if contains_secret(ctx.env.pool, ctx.env.payloads, mty) {
+            ctx.diag("SecretExposureForbidden", msp, "Foreign element '${ename}' ${klabel} '${mn}' cannot contain Secret")
+        }
+        let seen_tys: std.Set<u32> = std.Set.new()
+        let seen_defs: std.Set<u64> = std.Set.new()
+        check_foreign_data_pure_rec(mut ctx.env, mty, ctx.file, msp, "Foreign element '${ename}'", "${klabel} '${mn}'", mut seen_tys, mut seen_defs)
+        mi = mi + 1u64
+    }
+}
+
+/// Checks a `TopDecl.ForeignSurface` (Canvas/WebGL/Editor Island) declaration (RFC-0001 §6.4, D1).
+pub fn check_foreign_surface_decl(mut ctx: CheckCtx, fs: taut_syntax.ForeignSurfaceDecl) {
+    let sname: str = ctx.ast.idents[fs.name.to_u64()].name.clone()
+    if fs.snapshot_ty == taut_syntax.NO_ID || fs.msg_ty == taut_syntax.NO_ID {
+        ctx.diag("InvalidForeignSurface", fs.span, "Foreign surface '${sname}' must declare both 'snapshot' and 'msg' types")
+        return
+    }
+    if ctx.mod_realm == taut_syntax.Realm.Server {
+        ctx.diag("ForeignSurfaceRealmViolation", fs.span, "Foreign surface '${sname}' is not allowed in 'realm server'")
+    }
+    let fs_idx: u64 = match ctx.env.modules[ctx.mod_idx.to_u64()].name_to_idx.get_view(sname) {
+        Option.Some(v) => v.to_u64(),
+        Option.None => return,
+    }
+    let snap_ty: TypeId = ctx.env.foreign_surfaces[fs_idx].snapshot_ty
+    let msg_ty: TypeId = ctx.env.foreign_surfaces[fs_idx].msg_ty
+    if contains_secret(ctx.env.pool, ctx.env.payloads, snap_ty) {
+        ctx.diag("SecretExposureForbidden", fs.span, "Foreign surface '${sname}' snapshot cannot contain Secret")
+    }
+    let seen_tys: std.Set<u32> = std.Set.new()
+    let seen_defs: std.Set<u64> = std.Set.new()
+    check_foreign_data_pure_rec(mut ctx.env, snap_ty, ctx.file, fs.span, "Foreign surface '${sname}'", "snapshot", mut seen_tys, mut seen_defs)
+    if contains_secret(ctx.env.pool, ctx.env.payloads, msg_ty) {
+        ctx.diag("SecretExposureForbidden", fs.span, "Foreign surface '${sname}' msg cannot contain Secret")
+    }
+}
+
+/// Normalizes a hyphenated Web Component attr/prop/event name into a snake_case Taut call label.
+pub fn foreign_elem_member_snake(name: view str) -> str {
+    let b = std.bytes.Bytes.with_capacity(name.len())
+    let i: u64 = 0u64
+    while i < name.len() {
+        let ch: u8 = name.byte(i)
+        if ch == 45u8 {
+            b.push_byte(95u8)
+        } else {
+            b.push_byte(ch)
+        }
+        i = i + 1u64
+    }
+    try { std.bytes.Bytes.into_str(move b)? } catch { _ => name.to_owned() }
+}
+
+fn match_foreign_elem_member(fe: view ForeignElementInfo, lbl: view str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < fe.members.len() {
+        let m: view ForeignElemMemberInfo = fe.members[i]
+        let sn: str = foreign_elem_member_snake(m.name)
+        if lbl == m.name || lbl == sn {
+            return Option.Some(i)
+        }
+        if m.kind == 2u8 && !sn.starts_with("on_") {
+            if lbl == "on_${sn}" {
+                return Option.Some(i)
+            }
+        }
+        i = i + 1u64
+    }
+    Option.None
+}
+
+fn check_foreign_elem_call_cm(
+    mut ctx: CheckCtx,
+    fe_idx: u32,
+    args: taut_syntax.SliceRange,
+    trailing_block: u32,
+    expected_msg: TypeId,
+    permits: u16,
+    active_forbids: u16,
+    parent_model: taut_core.ChildModel,
+    vrefs: ViewStaticRefs,
+    sp: taut_syntax.NodeSpan,
+) -> u16 {
+    let ename: str = ctx.env.foreign_elems[fe_idx.to_u64()].name.clone()
+    let tag_name: str = ctx.env.foreign_elems[fe_idx.to_u64()].tag_name.clone()
+    let emits: u16 = ctx.env.foreign_elems[fe_idx.to_u64()].content_mask
+    if !taut_core.child_model_permits_view_value(parent_model) {
+        ctx.diag("ViewContentModelViolation", sp, "Foreign element '${ename}' (<${tag_name}>) is not permitted inside this HTML/SVG parent slot")
+    } else if (emits & active_forbids) != 0u16 || (permits != VIEW_CONTENT_ALL && (emits & (VIEW_CONTENT_ALL ^ permits)) != 0u16) {
+        let ps: str = format_content_mask(permits)
+        ctx.diag("ViewContentModelViolation", sp, "Foreign element '${ename}' (<${tag_name}>) is not permitted inside slot { ${ps} }")
+    }
+    let seen_labels: std.Set<str> = std.Set.new()
+    let ai: u32 = 0u32
+    while ai < args.len {
+        let a: view taut_syntax.CallArg = ctx.ast.call_args[(args.start + ai).to_u64()]
+        if a.kind != 1u8 || a.label == taut_syntax.NO_ID {
+            ctx.diag("ArgumentOrderOrLabelMismatch", a.span, "Foreign element '${ename}' arguments must be named (e.g. open: true)")
+            let _ = check_expr(mut ctx, a.value, TypeId { raw: NO_TYPE })
+            ai = ai + 1u32
+            continue
+        }
+        let lbl: str = ctx.ast.idents[a.label.to_u64()].name.clone()
+        if seen_labels.contains(lbl) {
+            ctx.diag("ArgumentOrderOrLabelMismatch", a.span, "Duplicate argument '${lbl}:' on foreign element '${ename}'")
+        } else {
+            let _ = seen_labels.insert(lbl.clone())
+        }
+        // Standard safe host attributes allowed on any custom element
+        if lbl == "class" || lbl == "id" || lbl == "slot" || lbl == "style_vars" {
+            let empty_a: Vec<TypeId> = Vec.new()
+            let hint_ty: TypeId = if lbl == "class" {
+                ctx.env.pool.mk_opaque(ctx.env.class_list_def, empty_a.view_of())
+            } else {
+                TY_TEXT
+            }
+            let aty: TypeId = check_expr(mut ctx, a.value, hint_ty)
+            check_html_attr_value_safety(mut ctx, tag_name, lbl, aty, false, a.span)
+            ai = ai + 1u32
+            continue
+        }
+        let m_opt: Option<u64> = match_foreign_elem_member(ctx.env.foreign_elems[fe_idx.to_u64()], lbl)
+        match m_opt {
+            Option.Some(mi) => {
+                let mk: u8 = ctx.env.foreign_elems[fe_idx.to_u64()].members[mi].kind
+                let mty: TypeId = ctx.env.foreign_elems[fe_idx.to_u64()].members[mi].ty
+                if mk == 2u8 {
+                    // Event handler: must produce `expected_msg` (UiMsg) — NEVER ServerMsg!
+                    if mty.raw == TY_UNIT.raw {
+                        let aty: TypeId = check_expr(mut ctx, a.value, expected_msg)
+                        if aty.raw != TY_ERROR.raw {
+                            match ctx.env.pool.kind(aty) {
+                                TypeKind.Fn { params, ret, .. } => {
+                                    if params.len != 0u32 {
+                                        ctx.diag("TypeMismatch", a.span, "Foreign element '${ename}' event '${lbl}:' expects '${format_type(ctx.env.pool, ctx.env.interner, expected_msg)}' or 'fn() -> ...'")
+                                    } else {
+                                        let _ = ctx.check_assign(expected_msg, ret, a.span, "foreign element event")
+                                    }
+                                },
+                                _ => {
+                                    let _ = ctx.check_assign(expected_msg, aty, a.span, "foreign element event")
+                                },
+                            }
+                        }
+                    } else {
+                        match try_match_1arg_msg_ctor(ctx, a.value, expected_msg) {
+                            Option.Some((_, ctor_arg_ty)) => {
+                                let _ = ctx.check_assign(ctor_arg_ty, mty, a.span, "foreign element event payload")
+                            },
+                            Option.None => {
+                                let fn_params: Vec<TypeId> = Vec.new()
+                                fn_params.push(mty)
+                                let ef: Vec<TypeId> = Vec.new()
+                                let eu: Vec<u32> = Vec.new()
+                                let exp_fn: TypeId = ctx.env.pool.mk_fn(fn_params.view_of(), expected_msg, ef.view_of(), eu.view_of(), RegionSetId { raw: 0u32 })
+                                let aty: TypeId = check_expr(mut ctx, a.value, exp_fn)
+                                let _ = ctx.check_assign(exp_fn, aty, a.span, "foreign element event")
+                            },
+                        }
+                    }
+                } else {
+                    let aty: TypeId = check_expr(mut ctx, a.value, mty)
+                    let _ = ctx.check_assign(mty, aty, a.span, "foreign element ${if mk == 0u8 { "attr" } else { "prop" }}")
+                    check_html_attr_value_safety(mut ctx, tag_name, lbl, aty, false, a.span)
+                }
+            },
+            Option.None => {
+                ctx.diag("UnknownViewAttribute", a.span, "Unknown attribute/prop/event '${lbl}:' on foreign element '${ename}' (<${tag_name}>)")
+                let _ = check_expr(mut ctx, a.value, TypeId { raw: NO_TYPE })
+            },
+        }
+        ai = ai + 1u32
+    }
+    let tb_mask: u16 = VIEW_CONTENT_EMPTY
+    if trailing_block != taut_syntax.NO_ID {
+        tb_mask = check_view_child_cm(mut ctx, trailing_block, expected_msg, VIEW_CONTENT_UNRESTRICTED_FLOW, active_forbids, taut_core.ChildModel.Flow, vrefs)
+    }
+    emits | (tb_mask & (VIEW_CONTENT_INTERACTIVE | VIEW_CONTENT_FORM | VIEW_CONTENT_LABEL))
+}
+
+fn check_foreign_surface_call_cm(
+    mut ctx: CheckCtx,
+    fs_idx: u32,
+    args: taut_syntax.SliceRange,
+    trailing_block: u32,
+    expected_msg: TypeId,
+    permits: u16,
+    active_forbids: u16,
+    parent_model: taut_core.ChildModel,
+    vrefs: ViewStaticRefs,
+    sp: taut_syntax.NodeSpan,
+) -> u16 {
+    let sname: str = ctx.env.foreign_surfaces[fs_idx.to_u64()].name.clone()
+    let snap_ty: TypeId = ctx.env.foreign_surfaces[fs_idx.to_u64()].snapshot_ty
+    let surf_msg_ty: TypeId = ctx.env.foreign_surfaces[fs_idx.to_u64()].msg_ty
+    if !taut_core.child_model_permits_view_value(parent_model) {
+        ctx.diag("ViewContentModelViolation", sp, "Foreign surface '${sname}' is not permitted inside this HTML/SVG parent slot")
+    } else if (VIEW_CONTENT_FLOW & active_forbids) != 0u16 || (permits != VIEW_CONTENT_ALL && (VIEW_CONTENT_FLOW & (VIEW_CONTENT_ALL ^ permits)) != 0u16) {
+        let ps: str = format_content_mask(permits)
+        ctx.diag("ViewContentModelViolation", sp, "Foreign surface '${sname}' is not permitted inside slot { ${ps} }")
+    }
+    let has_snapshot: bool = false
+    let has_on_msg: bool = false
+    let ai: u32 = 0u32
+    while ai < args.len {
+        let a: view taut_syntax.CallArg = ctx.ast.call_args[(args.start + ai).to_u64()]
+        if a.kind != 1u8 || a.label == taut_syntax.NO_ID {
+            ctx.diag("ArgumentOrderOrLabelMismatch", a.span, "Foreign surface '${sname}' arguments must be named (expected 'snapshot:')")
+            let _ = check_expr(mut ctx, a.value, TypeId { raw: NO_TYPE })
+            ai = ai + 1u32
+            continue
+        }
+        let lbl: str = ctx.ast.idents[a.label.to_u64()].name.clone()
+        if lbl == "snapshot" {
+            has_snapshot = true
+            let aty: TypeId = check_expr(mut ctx, a.value, snap_ty)
+            let _ = ctx.check_assign(snap_ty, aty, a.span, "foreign surface snapshot")
+            if contains_secret(ctx.env.pool, ctx.env.payloads, aty) {
+                ctx.diag("SecretExposureForbidden", a.span, "Foreign surface '${sname}' snapshot cannot contain Secret")
+            }
+        } else if lbl == "on_msg" {
+            has_on_msg = true
+            match try_match_1arg_msg_ctor(ctx, a.value, expected_msg) {
+                Option.Some((_, ctor_arg_ty)) => {
+                    let _ = ctx.check_assign(ctor_arg_ty, surf_msg_ty, a.span, "foreign surface on_msg")
+                },
+                Option.None => {
+                    let fn_params: Vec<TypeId> = Vec.new()
+                    fn_params.push(surf_msg_ty)
+                    let ef: Vec<TypeId> = Vec.new()
+                    let eu: Vec<u32> = Vec.new()
+                    let exp_fn: TypeId = ctx.env.pool.mk_fn(fn_params.view_of(), expected_msg, ef.view_of(), eu.view_of(), RegionSetId { raw: 0u32 })
+                    let aty: TypeId = check_expr(mut ctx, a.value, exp_fn)
+                    let _ = ctx.check_assign(exp_fn, aty, a.span, "foreign surface on_msg")
+                },
+            }
+        } else if lbl == "width" || lbl == "height" {
+            let aty: TypeId = check_expr(mut ctx, a.value, TY_INT)
+            let _ = ctx.check_assign(TY_INT, aty, a.span, "foreign surface ${lbl}")
+        } else if lbl == "class" || lbl == "id" {
+            let empty_a: Vec<TypeId> = Vec.new()
+            let hint_ty: TypeId = if lbl == "class" {
+                ctx.env.pool.mk_opaque(ctx.env.class_list_def, empty_a.view_of())
+            } else {
+                TY_TEXT
+            }
+            let aty: TypeId = check_expr(mut ctx, a.value, hint_ty)
+            check_html_attr_value_safety(mut ctx, "canvas", lbl, aty, false, a.span)
+        } else {
+            ctx.diag("UnknownViewAttribute", a.span, "Unknown argument '${lbl}:' on foreign surface '${sname}' (expected 'snapshot:', optional 'on_msg:', 'width:', 'height:', 'class:', 'id:')")
+            let _ = check_expr(mut ctx, a.value, TypeId { raw: NO_TYPE })
+        }
+        ai = ai + 1u32
+    }
+    if !has_snapshot {
+        ctx.diag("MissingRequiredAttribute", sp, "Foreign surface '${sname}' requires 'snapshot:' argument")
+    }
+    if !has_on_msg && surf_msg_ty.raw != TY_ERROR.raw && expected_msg.raw != TY_ERROR.raw {
+        let _ = ctx.check_assign(expected_msg, surf_msg_ty, sp, "foreign surface msg")
+    }
+    if trailing_block != taut_syntax.NO_ID {
+        let _ = check_view_child_cm(mut ctx, trailing_block, expected_msg, VIEW_CONTENT_UNRESTRICTED_FLOW, active_forbids, taut_core.ChildModel.Flow, vrefs)
+    }
+    VIEW_CONTENT_FLOW
+}
+
 /// Checks a `TopDecl.View` declaration (strict purity, finite HTML5 content model, XSS, a11y).
 pub fn check_view_decl(mut ctx: CheckCtx, vd: taut_syntax.ViewDecl) {
     let vname: str = ctx.ast.idents[vd.name.to_u64()].name.clone()
@@ -1544,6 +2001,12 @@ fn check_view_call_child(
         let clk: SymbolLookup = resolve_symbol_path(ctx.env, ctx.mod_idx, callee_segs)
         if clk.found && clk.mod_idx != NO_DEF && ctx.mod_realm == taut_syntax.Realm.Shared && ctx.env.modules[clk.mod_idx.to_u64()].realm == taut_syntax.Realm.Server {
             ctx.diag("CrossRealmViolation", sp, "Shared view cannot reference server symbol")
+        }
+        if clk.found && !clk.is_private && clk.kind == DECL_KIND_FOREIGN_ELEM && clk.idx.to_u64() < ctx.env.foreign_elems.len() {
+            return check_foreign_elem_call_cm(mut ctx, clk.idx, args, trailing_block, expected_msg, permits, active_forbids, parent_model, vrefs, sp)
+        }
+        if clk.found && !clk.is_private && clk.kind == DECL_KIND_FOREIGN_SURFACE && clk.idx.to_u64() < ctx.env.foreign_surfaces.len() {
+            return check_foreign_surface_call_cm(mut ctx, clk.idx, args, trailing_block, expected_msg, permits, active_forbids, parent_model, vrefs, sp)
         }
         if trailing_block != taut_syntax.NO_ID && clk.found && clk.kind == DECL_KIND_VIEW {
             let has_children_param: bool = false

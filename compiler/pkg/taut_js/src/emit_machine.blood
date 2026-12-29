@@ -646,6 +646,13 @@ pub fn emit_app_internal_init(
     } else {
         capture_expr_js(mut ctx, ainfo.view_expr)
     }
+    let dom_view_js: str = if !ainfo.view_is_fn && ainfo.view_idx != taut_syntax.NO_ID && ainfo.view_idx.to_u64() < ctx.type_env.views.len() {
+        let vinfo = ctx.type_env.views[ainfo.view_idx.to_u64()]
+        let vmp = mangle_mod_prefix(mod_name_of_idx(ctx.type_env, vinfo.mod_idx))
+        if vinfo.mod_idx == ctx.mod_idx { "_dom$$${vmp}$$${vinfo.name}" } else { "_M$$${vmp}._dom$$${vmp}$$${vinfo.name}" }
+    } else {
+        "null"
+    }
     let needs_js: str = if ainfo.needs_expr != taut_syntax.NO_ID { capture_expr_js(mut ctx, ainfo.needs_expr) } else { "null" }
     let load_js: str = if ainfo.load_expr != taut_syntax.NO_ID { capture_expr_js(mut ctx, ainfo.load_expr) } else { "null" }
     let perform_js: str = if ainfo.perform_expr != taut_syntax.NO_ID { capture_expr_js(mut ctx, ainfo.perform_expr) } else { "null" }
@@ -678,6 +685,7 @@ pub fn emit_app_internal_init(
     ctx.emit_str("    onUi: _mp[1],\n")
     ctx.emit_str("    onServer: _mp.length > 2 ? _mp[2] : null,\n")
     ctx.emit_str("    view: ${view_js},\n")
+    ctx.emit_str("    domView: ${dom_view_js},\n")
     ctx.emit_str("    needs: ${needs_js},\n")
     ctx.emit_str("    load: ${load_js},\n")
     ctx.emit_str("    loadHasCtx: ${if load_ctx { "true" } else { "false" }},\n")
@@ -701,6 +709,7 @@ pub fn emit_app_facade(
     app_sym: view str,
     init_is_pair: bool,
     emit_top_aliases: bool,
+    mut pub_dom_mask: u32,
 ) -> u32 {
     if ainfo.machine_idx == taut_syntax.NO_ID || ainfo.machine_idx.to_u64() >= ctx.type_env.machines.len() {
         return 0u32
@@ -734,7 +743,8 @@ pub fn emit_app_facade(
     let cmd_eg_expr = fg_emit_egress_call(mut fg, ctx.type_env, arr_cmd_ty, "_rawCmds")
 
     let b = std.bytes.Bytes.new()
-    b.push_str("export function create${ainfo.name}Controller(rawFlags) {\n")
+    pub_dom_mask = pub_dom_mask | DOM_USE_MOUNT_DIRECT
+    b.push_str("function _create${ainfo.name}Internal(rawFlags) {\n")
     if has_non_unit_flags {
         b.push_str("  let _flags;\n")
         b.push_str("  try {\n")
@@ -874,10 +884,20 @@ pub fn emit_app_facade(
     b.push_str("    _msgQueue.length = 0;\n")
     b.push_str("    _cmdQueue.length = 0;\n")
     b.push_str("  }\n")
-    b.push_str("  return Object.freeze({ getSnapshot, getServerSnapshot, dispatch, subscribe, start, destroy, render });\n")
+    b.push_str("  const _pub = Object.freeze({ getSnapshot, getServerSnapshot, dispatch, subscribe, start, destroy, render });\n")
+    b.push_str("  const _domCtrl = { getState: () => _state, getSnapshot: () => _state, dispatch: (_m) => _enqueue(0, _m), subscribe, start, destroy };\n")
+    b.push_str("  return { pub: _pub, domCtrl: _domCtrl, spec: _spec };\n")
+    b.push_str("}\n")
+    b.push_str("export function create${ainfo.name}Controller(rawFlags) {\n")
+    b.push_str("  return _create${ainfo.name}Internal(rawFlags).pub;\n")
     b.push_str("}\n")
     b.push_str("export function mount${ainfo.name}(element, rawFlags) {\n")
-    b.push_str("  const _ctrl = create${ainfo.name}Controller(rawFlags);\n")
+    b.push_str("  const _bundle = _create${ainfo.name}Internal(rawFlags);\n")
+    b.push_str("  const _ctrl = _bundle.pub;\n")
+    b.push_str("  if (element && typeof element.appendChild === \"function\" && typeof _bundle.spec.domView === \"function\") {\n")
+    b.push_str("    const _dm = _dom_mountDirect(element, _bundle.domCtrl, (_r, _d) => { const _b = _bundle.spec.domView(); _b.create(_r, _d); return _b; });\n")
+    b.push_str("    return Object.freeze({ controller: _ctrl, unmount() { if (_dm && typeof _dm.unmount === \"function\") _dm.unmount(); else if (_dm && typeof _dm.destroy === \"function\") _dm.destroy(); _ctrl.destroy(); } });\n")
+    b.push_str("  }\n")
     b.push_str("  _ctrl.start();\n")
     b.push_str("  const _unsub = _ctrl.subscribe(() => { if (element && typeof element === \"object\") { element.__tautVNode = _ctrl.render(); } });\n")
     b.push_str("  if (element && typeof element === \"object\") { element.__tautVNode = _ctrl.render(); }\n")
@@ -909,4 +929,157 @@ pub fn emit_app_facade(
     let export_line: u32 = count_newlines_u32(ctx.out.view_of())
     ctx.out.push_bytes(b.view_of())
     export_line
+}
+
+fn snake_to_kebab(s: view str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c: u8 = s.byte(i)
+        b.push_byte(if c == 95u8 { 45u8 } else { c })
+        i = i + 1u64
+    }
+    try { std.bytes.Bytes.into_str(move b)? } catch { _ => s.to_owned() }
+}
+
+/// Emits `pub export widget` Custom Element registration (`defineWidget("<tag>", ...)`)
+/// with schema-validated attributes/flags and typed `CustomEvent` dispatch (`0 B` React!).
+pub fn emit_widget_facade(
+    mut ctx: JsEmitCtx,
+    winfo: view taut_typecheck.WidgetInfo,
+    mprefix: view str,
+    mut pub_dom_mask: u32,
+) {
+    if winfo.app_idx == taut_syntax.NO_ID || winfo.app_idx.to_u64() >= ctx.type_env.apps.len() {
+        return
+    }
+    let ainfo = ctx.type_env.apps[winfo.app_idx.to_u64()].clone()
+    if ainfo.machine_idx == taut_syntax.NO_ID || ainfo.machine_idx.to_u64() >= ctx.type_env.machines.len() {
+        return
+    }
+    let minfo = ctx.type_env.machines[ainfo.machine_idx.to_u64()].clone()
+    pub_dom_mask = pub_dom_mask | DOM_USE_DEFINE_WIDGET
+
+    let has_flags: bool = minfo.has_flags && minfo.flags_ty.raw != taut_typecheck.TY_UNIT.raw
+    let obs_attrs: Vec<(str, str, taut_typecheck.TypeId)> = Vec.new()
+    if has_flags {
+        match ctx.type_env.pool.kind(minfo.flags_ty) {
+            taut_typecheck.TypeKind.Struct { def, .. } => {
+                match ctx.type_env.struct_by_def.get_view(def.raw) {
+                    .Some(si) => {
+                        let s = ctx.type_env.structs[si.to_u64()]
+                        let fi: u64 = 0u64
+                        while fi < s.field_names.len() {
+                            obs_attrs.push((s.field_names[fi].clone(), snake_to_kebab(s.field_names[fi]), s.field_types[fi]))
+                            fi = fi + 1u64
+                        }
+                    },
+                    .None => {},
+                }
+            },
+            taut_typecheck.TypeKind.Record { fields } => {
+                let fi: u32 = 0u32
+                while fi < fields.len {
+                    let f = ctx.type_env.pool.field_at(fields, fi)
+                    let fnm = ctx.type_env.interner.resolve(f.name)
+                    obs_attrs.push((fnm.to_owned(), snake_to_kebab(fnm), f.ty))
+                    fi = fi + 1u32
+                }
+            },
+            _ => {},
+        }
+    }
+
+    let app_int_ref: str = if ainfo.mod_idx == ctx.mod_idx {
+        "_create${ainfo.name}Internal"
+    } else {
+        ""
+    }
+    let mount_ref: str = if ainfo.mod_idx == ctx.mod_idx {
+        "mount${ainfo.name}"
+    } else {
+        let amp = mangle_mod_prefix(mod_name_of_idx(ctx.type_env, ainfo.mod_idx))
+        "_M$$${amp}.mount${ainfo.name}"
+    }
+    let dom_view_ref: str = if !ainfo.view_is_fn && ainfo.view_idx != taut_syntax.NO_ID && ainfo.view_idx.to_u64() < ctx.type_env.views.len() {
+        let vinfo = ctx.type_env.views[ainfo.view_idx.to_u64()]
+        let vmp = mangle_mod_prefix(mod_name_of_idx(ctx.type_env, vinfo.mod_idx))
+        if vinfo.mod_idx == ctx.mod_idx { "_dom$$${vmp}$$${vinfo.name}" } else { "_M$$${vmp}._dom$$${vmp}$$${vinfo.name}" }
+    } else {
+        "null"
+    }
+
+    let b = std.bytes.Bytes.new()
+    b.push_str("export function register${winfo.name}() {\n")
+    b.push_str("  return _dom_defineWidget(")
+    push_ui_json_str(mut b, winfo.tag_name)
+    b.push_str(", {\n")
+    b.push_str("    observedAttributes: [")
+    let oi: u64 = 0u64
+    while oi < obs_attrs.len() {
+        if oi > 0u64 { b.push_str(", ") }
+        let (_, ka, _) = obs_attrs[oi]
+        push_ui_json_str(mut b, ka)
+        oi = oi + 1u64
+    }
+    if obs_attrs.len() > 0u64 { b.push_str(", ") }
+    b.push_str("\"data-flags\"],\n")
+    b.push_str("    parseAttrs(rawAttrs, hostEl) {\n")
+    if !has_flags {
+        b.push_str("      return undefined;\n")
+    } else {
+        b.push_str("      const _rawJson = (rawAttrs && rawAttrs[\"data-flags\"]) ?? (hostEl && typeof hostEl.getAttribute === \"function\" ? hostEl.getAttribute(\"data-flags\") : null);\n")
+        b.push_str("      if (_rawJson) return JSON.parse(_rawJson);\n")
+        b.push_str("      const _out = {};\n")
+        let ai: u64 = 0u64
+        while ai < obs_attrs.len() {
+            let (fnm, ka, fty) = obs_attrs[ai]
+            let rty = unwrap_rep_ty(ctx.type_env, fty)
+            b.push_str("      {\n")
+            b.push_str("        const _v = (rawAttrs && rawAttrs[")
+            push_ui_json_str(mut b, ka)
+            b.push_str("]) ?? (hostEl && typeof hostEl.getAttribute === \"function\" ? hostEl.getAttribute(")
+            push_ui_json_str(mut b, ka)
+            b.push_str(") : null);\n")
+            b.push_str("        if (_v !== null && _v !== undefined) _out[")
+            push_ui_json_str(mut b, fnm)
+            b.push_str("] = ")
+            match ctx.type_env.pool.kind(rty) {
+                taut_typecheck.TypeKind.Int | taut_typecheck.TypeKind.Int32 => b.push_str("Number(_v)"),
+                taut_typecheck.TypeKind.Bool => b.push_str("(_v === \"\" || _v === \"true\" || _v === true)"),
+                _ => b.push_str("_v"),
+            }
+            b.push_str(";\n")
+            b.push_str("      }\n")
+            ai = ai + 1u64
+        }
+        b.push_str("      return _out;\n")
+    }
+    b.push_str("    },\n")
+    if !app_int_ref.is_empty() {
+        b.push_str("    createController(flags, emit) {\n")
+        b.push_str("      const _bundle = ${app_int_ref}(flags);\n")
+        b.push_str("      _bundle.pub.subscribe(() => { if (typeof emit === \"function\") emit(\"taut-state\", _bundle.pub.getSnapshot()); });\n")
+        b.push_str("      return _bundle.domCtrl;\n")
+        b.push_str("    },\n")
+        b.push_str("    blockFactory(_r, _d) {\n")
+        b.push_str("      const _b = ${dom_view_ref}();\n")
+        b.push_str("      _b.create(_r, _d);\n")
+        b.push_str("      return _b;\n")
+        b.push_str("    },\n")
+    }
+    b.push_str("    mount(rootEl, flags, emitEvent) {\n")
+    b.push_str("      const _m = ${mount_ref}(rootEl, flags);\n")
+    b.push_str("      const _unsub = _m.controller.subscribe(() => {\n")
+    b.push_str("        if (typeof emitEvent === \"function\") emitEvent(\"taut-state\", _m.controller.getSnapshot());\n")
+    b.push_str("      });\n")
+    b.push_str("      return Object.freeze({ controller: _m.controller, unmount() { _unsub(); _m.unmount(); } });\n")
+    b.push_str("    },\n")
+    b.push_str("  });\n")
+    b.push_str("}\n")
+    b.push_str("export const ${winfo.name} = Object.freeze({ tag: ")
+    push_ui_json_str(mut b, winfo.tag_name)
+    b.push_str(", register: register${winfo.name}, define: register${winfo.name} });\n")
+    b.push_str("if (typeof customElements !== \"undefined\" && typeof customElements.define === \"function\") { register${winfo.name}(); }\n\n")
+    ctx.out.push_bytes(b.view_of())
 }

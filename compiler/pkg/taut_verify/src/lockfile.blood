@@ -91,6 +91,15 @@ pub struct AppContractLock {
     pub providers_hash: str,
 }
 
+pub struct WidgetContractLock {
+    pub name: str,
+    pub is_pub: bool,
+    pub is_export: bool,
+    pub tag_name: str,
+    pub app_target: str,
+    pub flags_schema_hash: str,
+}
+
 pub struct ModuleContractLock {
     pub module_name: str,
     pub realm: str,
@@ -103,6 +112,7 @@ pub struct ModuleContractLock {
     pub caps: Vec<CapContractLock>,
     pub layers: Vec<LayerContractLock>,
     pub apps: Vec<AppContractLock>,
+    pub widgets: Vec<WidgetContractLock>,
     pub functions: Vec<FunctionContractLock>,
 }
 
@@ -1666,6 +1676,34 @@ pub fn build_module_lock(
                 sort_str_vec(mut clauses)
                 ffi_approvals.push(FfiApprovalLock { name: "foreign_component:${cname}", access: "component", idempotent: memo_flag, clauses })
             },
+            taut_syntax.TopDecl.ForeignElement(fe) => {
+                let ename = ast.idents[fe.name.to_u64()].name.clone()
+                let clauses: Vec<str> = Vec.new()
+                clauses.push("trust=Assumed")
+                clauses.push("realm=${m_realm}")
+                clauses.push("pub=${if fe.is_pub { "1" } else { "0" }}")
+                clauses.push("tag=${fe.tag_name}")
+                let mi_fe: u32 = 0u32
+                while mi_fe < fe.members.len {
+                    let m = ast.foreign_elem_members[(fe.members.start + mi_fe).to_u64()]
+                    let kstr = if m.kind == 0u8 { "attr" } else if m.kind == 1u8 { "prop" } else { "event" }
+                    clauses.push("${kstr}:${m.name}:${canon_lock_type(ast, m.ty)}")
+                    mi_fe = mi_fe + 1u32
+                }
+                sort_str_vec(mut clauses)
+                ffi_approvals.push(FfiApprovalLock { name: "foreign_element:${ename}", access: "Assumed", idempotent: false, clauses })
+            },
+            taut_syntax.TopDecl.ForeignSurface(fs) => {
+                let sname = ast.idents[fs.name.to_u64()].name.clone()
+                let clauses: Vec<str> = Vec.new()
+                clauses.push("trust=Assumed")
+                clauses.push("realm=${m_realm}")
+                clauses.push("pub=${if fs.is_pub { "1" } else { "0" }}")
+                clauses.push("snapshot=${canon_lock_type(ast, fs.snapshot_ty)}")
+                clauses.push("msg=${canon_lock_type(ast, fs.msg_ty)}")
+                sort_str_vec(mut clauses)
+                ffi_approvals.push(FfiApprovalLock { name: "foreign_surface:${sname}", access: "Assumed", idempotent: false, clauses })
+            },
             _ => {},
         }
         fi_decl = fi_decl + 1u64
@@ -1957,6 +1995,55 @@ pub fn build_module_lock(
         ai1 = ai1 + 1u64
     }
 
+    // Gate 1 (RFC-0001 §6.4, D1): Lock every `pub widget` / `export widget` Custom Element boundary.
+    let widget_locks: Vec<WidgetContractLock> = Vec.new()
+    let wi_l: u64 = 0u64
+    while wi_l < tenv.widgets.len() {
+        let wg = tenv.widgets[wi_l]
+        if wg.mod_idx.to_u64() == mod_idx && (wg.is_pub || wg.is_export) {
+            let app_t: str = if wg.app_expr != taut_syntax.NO_ID { canon_lock_expr(ast, wg.app_expr) } else { "" }
+            let w_flags_desc: str = if wg.app_idx != taut_syntax.NO_ID && wg.app_idx.to_u64() < tenv.apps.len() {
+                let ap_w = tenv.apps[wg.app_idx.to_u64()]
+                if ap_w.machine_idx != taut_syntax.NO_ID && ap_w.machine_idx.to_u64() < tenv.machines.len() {
+                    let mc_w = tenv.machines[ap_w.machine_idx.to_u64()]
+                    if mc_w.has_flags && mc_w.flags_ty.raw != taut_typecheck.TY_UNIT.raw {
+                        let fseen_w: std.Set<u32> = std.Set.new()
+                        canon_flags_schema_desc(tenv, mc_w.flags_ty, mut fseen_w, 0u32)
+                    } else {
+                        "Unit"
+                    }
+                } else {
+                    "Unit"
+                }
+            } else {
+                "Unit"
+            }
+            widget_locks.push(WidgetContractLock {
+                name: wg.name.clone(),
+                is_pub: wg.is_pub,
+                is_export: wg.is_export,
+                tag_name: wg.tag_name.clone(),
+                app_target: app_t,
+                flags_schema_hash: sha256_hex_safe(w_flags_desc),
+            })
+        }
+        wi_l = wi_l + 1u64
+    }
+    let wn_l = widget_locks.len()
+    let wi1: u64 = 0u64
+    while wi1 < wn_l {
+        let wi2 = wi1 + 1u64
+        while wi2 < wn_l {
+            if widget_locks[wi2].name < widget_locks[wi1].name {
+                let tmp_w = clone_widget_lock(widget_locks[wi1])
+                widget_locks[wi1] = clone_widget_lock(widget_locks[wi2])
+                widget_locks[wi2] = tmp_w
+            }
+            wi2 = wi2 + 1u64
+        }
+        wi1 = wi1 + 1u64
+    }
+
     sort_str_vec(mut assumes)
     sort_str_vec(mut machines)
     ModuleContractLock {
@@ -1971,6 +2058,7 @@ pub fn build_module_lock(
         caps: cap_locks,
         layers: layer_locks,
         apps: app_locks,
+        widgets: widget_locks,
         functions: fn_locks,
     }
 }
@@ -2153,6 +2241,17 @@ pub fn build_lockfile_with_std(move modules: Vec<ModuleContractLock>, std_sha256
     ContractLockfile { schema_version: 1u32, std_sha256: eff_sha, modules }
 }
 
+pub fn clone_widget_lock(wl: WidgetContractLock) -> WidgetContractLock {
+    WidgetContractLock {
+        name: wl.name.clone(),
+        is_pub: wl.is_pub,
+        is_export: wl.is_export,
+        tag_name: wl.tag_name.clone(),
+        app_target: wl.app_target.clone(),
+        flags_schema_hash: wl.flags_schema_hash.clone(),
+    }
+}
+
 pub fn clone_mod_lock(ml: ModuleContractLock) -> ModuleContractLock {
     let fns: Vec<FunctionContractLock> = Vec.with_capacity(ml.functions.len())
     let i: u64 = 0u64
@@ -2173,6 +2272,9 @@ pub fn clone_mod_lock(ml: ModuleContractLock) -> ModuleContractLock {
     let apps_c: Vec<AppContractLock> = Vec.with_capacity(ml.apps.len())
     let ai_c: u64 = 0u64
     while ai_c < ml.apps.len() { apps_c.push(clone_app_lock(ml.apps[ai_c])); ai_c = ai_c + 1u64 }
+    let widgets_c: Vec<WidgetContractLock> = Vec.with_capacity(ml.widgets.len())
+    let wi_c: u64 = 0u64
+    while wi_c < ml.widgets.len() { widgets_c.push(clone_widget_lock(ml.widgets[wi_c])); wi_c = wi_c + 1u64 }
     ModuleContractLock {
         module_name: ml.module_name.clone(),
         realm: ml.realm.clone(),
@@ -2185,6 +2287,7 @@ pub fn clone_mod_lock(ml: ModuleContractLock) -> ModuleContractLock {
         caps: caps_c,
         layers: layers_c,
         apps: apps_c,
+        widgets: widgets_c,
         functions: fns,
     }
 }
@@ -2348,6 +2451,28 @@ pub fn serialize_lockfile(lf: ContractLockfile) -> str {
             push_ljson_str(mut out, ap.providers_hash)
             out.push_byte(125u8)
             app_i = app_i + 1u64
+        }
+        if m.widgets.len() > 0u64 {
+            out.push_str("],\"widgets\":[")
+            let wi_s: u64 = 0u64
+            while wi_s < m.widgets.len() {
+                if wi_s > 0u64 { out.push_byte(44u8) }
+                let wl = m.widgets[wi_s]
+                out.push_str("{\"name\":")
+                push_ljson_str(mut out, wl.name)
+                out.push_str(",\"isPub\":")
+                out.push_str(if wl.is_pub { "true" } else { "false" })
+                out.push_str(",\"isExport\":")
+                out.push_str(if wl.is_export { "true" } else { "false" })
+                out.push_str(",\"tagName\":")
+                push_ljson_str(mut out, wl.tag_name)
+                out.push_str(",\"appTarget\":")
+                push_ljson_str(mut out, wl.app_target)
+                out.push_str(",\"flagsSchemaHash\":")
+                push_ljson_str(mut out, wl.flags_schema_hash)
+                out.push_byte(125u8)
+                wi_s = wi_s + 1u64
+            }
         }
         out.push_str("],\"functions\":{")
         let fi: u64 = 0u64
@@ -2721,11 +2846,36 @@ priv fn parse_app_lock_obj(mut p: LJson) -> AppContractLock {
     ap
 }
 
+priv fn parse_widget_lock_obj(mut p: LJson) -> WidgetContractLock {
+    let wl = WidgetContractLock {
+        name: "", is_pub: false, is_export: false,
+        tag_name: "", app_target: "", flags_schema_hash: "",
+    }
+    if !p.expect(123u8) { return wl }
+    p.skip_ws()
+    if p.pos < p.s.len() && p.s.byte(p.pos) == 125u8 { p.pos = p.pos + 1u64; return wl }
+    while p.pos < p.s.len() {
+        let key = match p.read_str() { Option.Some(k) => k, Option.None => break }
+        let _ = p.expect(58u8)
+        if key == "name" { wl.name = p.read_str() ?? "" }
+        else if key == "isPub" { wl.is_pub = p.read_bool() }
+        else if key == "isExport" { wl.is_export = p.read_bool() }
+        else if key == "tagName" { wl.tag_name = p.read_str() ?? "" }
+        else if key == "appTarget" { wl.app_target = p.read_str() ?? "" }
+        else if key == "flagsSchemaHash" { wl.flags_schema_hash = p.read_str() ?? "" }
+        else { p.skip_any() }
+        p.skip_ws()
+        if p.pos < p.s.len() && p.s.byte(p.pos) == 44u8 { p.pos = p.pos + 1u64 } else { break }
+    }
+    let _ = p.expect(125u8)
+    wl
+}
+
 priv fn parse_mod_lock_obj(mut p: LJson) -> ModuleContractLock {
     let ml = ModuleContractLock {
         module_name: "", realm: "", level: "L0", types_hash: "", invariants_hash: "",
         assumes: Vec.new(), machines: Vec.new(), ffi_approvals: Vec.new(),
-        caps: Vec.new(), layers: Vec.new(), apps: Vec.new(), functions: Vec.new(),
+        caps: Vec.new(), layers: Vec.new(), apps: Vec.new(), widgets: Vec.new(), functions: Vec.new(),
     }
     if !p.expect(123u8) { return ml }
     p.skip_ws()
@@ -2785,6 +2935,19 @@ priv fn parse_mod_lock_obj(mut p: LJson) -> ModuleContractLock {
                 if !(p.pos < p.s.len() && p.s.byte(p.pos) == 93u8) {
                     while p.pos < p.s.len() {
                         ml.apps.push(parse_app_lock_obj(mut p))
+                        p.skip_ws()
+                        if p.pos < p.s.len() && p.s.byte(p.pos) == 44u8 { p.pos = p.pos + 1u64 } else { break }
+                    }
+                }
+                let _ = p.expect(93u8)
+            }
+        }
+        else if key == "widgets" {
+            if p.expect(91u8) {
+                p.skip_ws()
+                if !(p.pos < p.s.len() && p.s.byte(p.pos) == 93u8) {
+                    while p.pos < p.s.len() {
+                        ml.widgets.push(parse_widget_lock_obj(mut p))
                         p.skip_ws()
                         if p.pos < p.s.len() && p.s.byte(p.pos) == 44u8 { p.pos = p.pos + 1u64 } else { break }
                     }
