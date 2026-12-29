@@ -16,6 +16,16 @@ The generated HTTP client reads real response streams with fatal UTF-8 decoding,
 
 Use Node and Bun to run `compiler/tests/diff_browser_bundle.ts --bin /absolute/path/to/tautc` and `compiler/tests/diff_http_readers.ts --bin /absolute/path/to/tautc`. Both run as part of Gate 1. The first test independently decompresses the HTTP responses and checks cold budgets for the counter, one GET and repeated nested readers. The second exercises the public and internal JS clients. Measure application builds in separate fresh directories with the same flags, including one compressed stream per JS file. Keep the application version and SDK pin next to the measurements.
 
+The Gate 1 byte limits apply to the production JS output, with one request per fixture. Keep the limits in `compiler/tests/diff_browser_bundle.ts` in sync with this table.
+
+| Fixture | Gzip-9 limit | Brotli-11 limit |
+| --- | ---: | ---: |
+| Counter | 1,930 | 1,750 |
+| One GET | 5,400 | 4,920 |
+| Repeated readers and updates | 6,750 | 6,100 |
+
+Spliit is a separate checkout and is measured manually. The repeated-reader fixture exercises schema sharing and large record updates in CI without depending on that checkout.
+
 ## Spliit and the two small apps
 
 Each cell gives JS requests followed by raw / gzip-9 / Brotli-11 bytes. The first row comes from the research snapshot. The second uses the actual base of this implementation, which includes hydration. Earlier releases sent raw files. Compression in those two rows is for comparison. The precompression step changes delivery without changing JS source bytes.
