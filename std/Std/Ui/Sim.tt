@@ -1,0 +1,232 @@
+-- Taut Standard Library — Std.Ui.Sim (Gate 2, RFC-0001 §9.3 & §11 Gate 2)
+-- Pure L3, realm shared types and Z3-verified invariants for Interrupted-Execution
+-- & Deploy-Skew Simulation: checkpoints, fault/skew scenarios, browser IME/draft
+-- boundary protection, idempotent charge-counter reservation, and shrink bounds.
+module Std.Ui.Sim
+level L3
+realm shared
+
+import Core.Option
+
+-- Durable/observable execution checkpoints suspended by `_taut_sim_e2e.mjs`.
+pub type Checkpoint =
+  | IntentPersisted
+  | RequestSubmitted
+  | ProviderAccepted
+  | ServerCommitted
+  | ResponseReceived
+
+-- Systematic fault, concurrency, account-switch, storage-eviction & deploy-skew scenarios.
+pub type FaultScenario =
+  | FreshReload
+  | ConcurrentTabDistinctOpKey
+  | DelayedEarlierReply
+  | DeploySkewPrevClientNewServer
+  | AccountSwitch
+  | ClearedBrowserStorage
+  | BrowserBoundaryEvents
+
+-- Browser-owned boundary observations replayed during interrupted simulation.
+pub type BrowserBoundaryEvent =
+  | CompositionStarted
+  | DraftChanged
+  | RemoteRefreshCompleted
+  | CompositionCommitted
+
+pub struct SimStep {
+  checkpoint: Checkpoint,
+  scenario: FaultScenario,
+  seq: Int,
+}
+  invariant self.seq >= 0
+
+pub struct ChargeCounters {
+  attempts_reserved: Int,
+  provider_charges: Int,
+  receipts_issued: Int,
+}
+  invariant self.attempts_reserved >= 0 && self.provider_charges >= 0 && self.receipts_issued >= 0
+
+pub struct BrowserDraftGuard {
+  composing: Bool,
+  local_draft: Text,
+  remote_pending: Bool,
+}
+
+-- Canonical 0..=4 monotonic index of each execution checkpoint.
+@complete
+pub fn checkpoint_order(
+  _ cp: Checkpoint,
+) -> Int
+  ensures match outcome {
+    Ok(n) => match cp {
+      Checkpoint.IntentPersisted => n == 0,
+      Checkpoint.RequestSubmitted => n == 1,
+      Checkpoint.ProviderAccepted => n == 2,
+      Checkpoint.ServerCommitted => n == 3,
+      Checkpoint.ResponseReceived => n == 4,
+    },
+    Fail(_) => false,
+  }
+= match cp {
+  Checkpoint.IntentPersisted => 0,
+  Checkpoint.RequestSubmitted => 1,
+  Checkpoint.ProviderAccepted => 2,
+  Checkpoint.ServerCommitted => 3,
+  Checkpoint.ResponseReceived => 4,
+}
+
+-- Advances a checkpoint strictly forward until `ResponseReceived`.
+@complete
+pub fn next_checkpoint(
+  _ cp: Checkpoint,
+) -> Core.Option.Option(Checkpoint)
+  ensures match outcome {
+    Ok(next) => match next {
+      Core.Option.Option.Some(nc) => checkpoint_order(nc) == checkpoint_order(cp) + 1,
+      Core.Option.Option.None => checkpoint_order(cp) == 4,
+    },
+    Fail(_) => false,
+  }
+= match cp {
+  Checkpoint.IntentPersisted => Core.Option.Option.Some(Checkpoint.RequestSubmitted),
+  Checkpoint.RequestSubmitted => Core.Option.Option.Some(Checkpoint.ProviderAccepted),
+  Checkpoint.ProviderAccepted => Core.Option.Option.Some(Checkpoint.ServerCommitted),
+  Checkpoint.ServerCommitted => Core.Option.Option.Some(Checkpoint.ResponseReceived),
+  Checkpoint.ResponseReceived => Core.Option.Option.None,
+}
+
+-- Initial zeroed charge counters (`0` attempts, `0` provider charges, `0` receipts).
+@complete
+pub fn initial_counters() -> ChargeCounters
+  ensures match outcome {
+    Ok(c) => c.attempts_reserved == 0 && c.provider_charges == 0 && c.receipts_issued == 0 && no_double_charge(c),
+    Fail(_) => false,
+  }
+= ChargeCounters { attempts_reserved: 0, provider_charges: 0, receipts_issued: 0 }
+
+-- Core checkout safety invariant: at most 1 provider charge and never more
+-- receipts than actual provider charges.
+@complete
+pub fn no_double_charge(
+  _ c: ChargeCounters,
+) -> Bool
+  ensures match outcome {
+    Ok(ok) => ok == (c.provider_charges <= 1 && c.receipts_issued <= c.provider_charges),
+    Fail(_) => false,
+  }
+= c.provider_charges <= 1 && c.receipts_issued <= c.provider_charges
+
+-- Models atomic `reserve_or_resume` on `(order_id, order_version)`:
+-- if no attempt has been reserved yet, reserves 1 attempt and performs 1 charge;
+-- if an attempt already exists (concurrent tab with distinct `OpKey`, retry, or
+-- reload), resumes the existing attempt without ever issuing a second charge.
+@complete
+pub fn reserve_or_resume_charge(
+  _ c: ChargeCounters,
+) -> ChargeCounters
+  requires no_double_charge(c)
+  ensures match outcome {
+    Ok(next) => no_double_charge(next) && next.provider_charges == 1 && next.receipts_issued == c.receipts_issued && next.attempts_reserved == (if c.attempts_reserved == 0 {
+      1
+    } else {
+      c.attempts_reserved
+    }),
+    Fail(_) => false,
+  }
+= if c.attempts_reserved == 0 && c.provider_charges == 0 {
+  ChargeCounters { attempts_reserved: 1, provider_charges: 1, receipts_issued: c.receipts_issued }
+} else {
+  ChargeCounters {
+    attempts_reserved: if c.attempts_reserved == 0 {
+      1
+    } else {
+      c.attempts_reserved
+    },
+    provider_charges: if c.provider_charges == 0 {
+      1
+    } else {
+      c.provider_charges
+    },
+    receipts_issued: c.receipts_issued,
+  }
+}
+
+-- Records an authoritative server receipt for an accepted provider charge,
+-- preserving `no_double_charge` even on duplicate/delayed replies.
+@complete
+pub fn record_receipt(
+  _ c: ChargeCounters,
+) -> ChargeCounters
+  requires no_double_charge(c)
+  requires c.provider_charges == 1
+  ensures match outcome {
+    Ok(next) => no_double_charge(next) && next.attempts_reserved == c.attempts_reserved && next.provider_charges == 1 && next.receipts_issued == 1,
+    Fail(_) => false,
+  }
+= ChargeCounters { attempts_reserved: c.attempts_reserved, provider_charges: c.provider_charges, receipts_issued: 1 }
+
+-- Pure browser IME/draft boundary transition:
+-- PROVES that `RemoteRefreshCompleted` while `composing == true` NEVER
+-- overwrites `local_draft` (instead defers it via `remote_pending = true`).
+@complete
+pub fn apply_boundary_event(
+  _ guard: BrowserDraftGuard,
+  _ ev: BrowserBoundaryEvent,
+  incoming_text: Text,
+) -> BrowserDraftGuard
+  ensures match outcome {
+    Ok(next) => match ev {
+      BrowserBoundaryEvent.CompositionStarted => next.composing && next.local_draft == guard.local_draft && next.remote_pending == guard.remote_pending,
+      BrowserBoundaryEvent.DraftChanged => next.composing == guard.composing && next.local_draft == incoming_text && next.remote_pending == guard.remote_pending,
+      BrowserBoundaryEvent.RemoteRefreshCompleted => if guard.composing {
+        next.composing && next.local_draft == guard.local_draft && next.remote_pending
+      } else {
+        !next.composing && next.local_draft == incoming_text && !next.remote_pending
+      },
+      BrowserBoundaryEvent.CompositionCommitted => !next.composing && next.local_draft == incoming_text && next.remote_pending == guard.remote_pending,
+    },
+    Fail(_) => false,
+  }
+= match ev {
+  BrowserBoundaryEvent.CompositionStarted => BrowserDraftGuard { composing: true, local_draft: guard.local_draft, remote_pending: guard.remote_pending },
+  BrowserBoundaryEvent.DraftChanged => BrowserDraftGuard { composing: guard.composing, local_draft: incoming_text, remote_pending: guard.remote_pending },
+  BrowserBoundaryEvent.RemoteRefreshCompleted => if guard.composing {
+    BrowserDraftGuard { composing: true, local_draft: guard.local_draft, remote_pending: true }
+  } else {
+    BrowserDraftGuard { composing: false, local_draft: incoming_text, remote_pending: false }
+  },
+  BrowserBoundaryEvent.CompositionCommitted => BrowserDraftGuard { composing: false, local_draft: incoming_text, remote_pending: guard.remote_pending },
+}
+
+-- True iff the fault scenario MUST immediately flush all protected per-user
+-- resources, projections, and subscriptions (RFC-0001 §5.1).
+@complete
+pub fn scenario_flushes_user_data(
+  _ sc: FaultScenario,
+) -> Bool
+  ensures match outcome {
+    Ok(flushes) => match sc {
+      FaultScenario.AccountSwitch => flushes,
+      FaultScenario.FreshReload | FaultScenario.ConcurrentTabDistinctOpKey | FaultScenario.DelayedEarlierReply | FaultScenario.DeploySkewPrevClientNewServer | FaultScenario.ClearedBrowserStorage | FaultScenario.BrowserBoundaryEvents => !flushes,
+    },
+    Fail(_) => false,
+  }
+= match sc {
+  FaultScenario.AccountSwitch => true,
+  FaultScenario.FreshReload | FaultScenario.ConcurrentTabDistinctOpKey | FaultScenario.DelayedEarlierReply | FaultScenario.DeploySkewPrevClientNewServer | FaultScenario.ClearedBrowserStorage | FaultScenario.BrowserBoundaryEvents => false,
+}
+
+-- Validates that a delta-debugged counterexample trace is non-empty and no
+-- longer than the original failing trace.
+@complete
+pub fn is_valid_shrink(
+  original_len: Int,
+  shrunk_len: Int,
+) -> Bool
+  requires original_len >= 1
+  ensures match outcome {
+    Ok(valid) => valid == (shrunk_len >= 1 && shrunk_len <= original_len),
+    Fail(_) => false,
+  }
+= shrunk_len >= 1 && shrunk_len <= original_len

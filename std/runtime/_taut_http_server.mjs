@@ -1,0 +1,1660 @@
+// Taut Standard Library — Fetch-Standard HTTP/SSE Server Runtime (`_taut_http_server.mjs`)
+// SPEC v3.4 §C.4 & RFC-0001 §8.3:
+// - Portable Web Fetch `(req: Request) => Promise<Response>` handler (Cloudflare Workers /
+//   Durable Objects / Bun / Node) + portable `serveHttp(handler, { port, hostname })`.
+// - RFC 9110 route dispatch: static + `{param}`, 404, 405+Allow, 413 (streaming chunk cap),
+//   415, 422 (structured Schema.DecodeError), HEAD, OPTIONS, opaque 500 with traceId.
+// - Lexeme-preserving bounded JSON body parsing via `_taut_rpc.mjs` `parseBoundedJson`.
+// - Strict fail-closed CSRF protection on cookie-authenticated unsafe methods.
+// - Pre-header-validated SSE streaming (`taut_meta`, `id`/`data`, `: keep-alive`,
+//   `taut_error`, `taut_defect`, `X-Taut-Stream-Instance`, `Scope` abort cleanup).
+// - Zero-buffering streaming multipart parser (`parseMultipartStream`).
+
+import {
+  TautDefect,
+  TautFail,
+  parseBoundedJson,
+  rpcJsonStringify,
+} from "./_taut_rpc.mjs";
+
+const UNSAFE_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+const DEFAULT_MAX_BODY_BYTES = 1048576; // 1 MiB
+const DEFAULT_KEEP_ALIVE_MS = 25000;
+const TE = new TextEncoder();
+const TD = new TextDecoder("utf-8", { fatal: false });
+const TD_FATAL = new TextDecoder("utf-8", { fatal: true });
+
+function genUuid() {
+  if (typeof globalThis.crypto?.randomUUID === "function") {
+    return globalThis.crypto.randomUUID();
+  }
+  const b = new Uint8Array(16);
+  if (typeof globalThis.crypto?.getRandomValues === "function") {
+    globalThis.crypto.getRandomValues(b);
+  } else {
+    for (let i = 0; i < 16; i++) b[i] = (Math.random() * 256) | 0;
+  }
+  b[6] = (b[6] & 0x0f) | 0x40;
+  b[8] = (b[8] & 0x3f) | 0x80;
+  const h = Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
+}
+
+function jsonResponse(status, body, extraHeaders = null, headOnly = false) {
+  const headers = new Headers({
+    "content-type": "application/json; charset=utf-8",
+  });
+  if (extraHeaders) {
+    for (const [k, v] of Object.entries(extraHeaders)) {
+      if (v != null) headers.set(k, String(v));
+    }
+  }
+  if (status === 204 || headOnly) {
+    return new Response(null, { status, headers });
+  }
+  const serialized = rpcJsonStringify(body);
+  return new Response(serialized === undefined ? "null" : serialized, { status, headers });
+}
+
+function canonicalOrigin(raw) {
+  if (typeof raw !== "string" || !raw.trim()) return null;
+  try {
+    const u = new URL(raw.trim());
+    if (u.origin === "null") return null;
+    return u.origin;
+  } catch {
+    return null;
+  }
+}
+
+function normalizeAllowedOrigins(allowedOrigin) {
+  const out = new Set();
+  if (typeof allowedOrigin === "string") {
+    const c = canonicalOrigin(allowedOrigin);
+    if (c) out.add(c);
+  } else if (Array.isArray(allowedOrigin)) {
+    for (const item of allowedOrigin) {
+      const c = canonicalOrigin(item);
+      if (c) out.add(c);
+    }
+  }
+  return out;
+}
+
+/**
+ * Strict fail-closed CSRF check (SPEC v3.4 §C.4):
+ * On cookie-authenticated unsafe methods (POST/PUT/PATCH/DELETE), rejects with
+ * `{ ok: false, reason }` whenever:
+ *   (a) Origin does not match canonical allowedOrigin,
+ *   (b) Origin is "null" (sandboxed iframe / data: redirect), OR
+ *   (c) Origin is absent AND Sec-Fetch-Site is not "same-origin".
+ */
+export function checkCsrf(req, { allowedOrigin, cookieAuth } = {}) {
+  const method = String(req.method || "GET").toUpperCase();
+  if (!UNSAFE_METHODS.has(method)) {
+    return { ok: true, reason: "SafeMethod" };
+  }
+  const hasCookie = Boolean(req.headers.get("cookie")?.trim());
+  const enforce = cookieAuth === true || (cookieAuth !== false && hasCookie);
+  if (!enforce) {
+    return { ok: true, reason: "NotCookieAuth" };
+  }
+  const allowed = normalizeAllowedOrigins(allowedOrigin);
+  if (allowed.size === 0) {
+    return { ok: false, reason: "NoAllowedOriginConfigured" };
+  }
+  const originHeader = req.headers.get("origin");
+  if (originHeader !== null) {
+    const trimmed = originHeader.trim();
+    if (!trimmed || trimmed.toLowerCase() === "null") {
+      return { ok: false, reason: "OriginNull" };
+    }
+    const canon = canonicalOrigin(trimmed);
+    if (!canon || !allowed.has(canon)) {
+      return { ok: false, reason: "OriginMismatch" };
+    }
+    return { ok: true, reason: "OriginMatched" };
+  }
+  const secFetchSite = req.headers.get("sec-fetch-site");
+  if (secFetchSite && secFetchSite.trim().toLowerCase() === "same-origin") {
+    return { ok: true, reason: "SecFetchSameOrigin" };
+  }
+  return { ok: false, reason: "MissingOrigin" };
+}
+
+/**
+ * Lightweight Request/Stream `Scope` supporting `onAbort` (abort-only) and
+ * `onExit` (unconditional) LIFO finalizers wired directly to `req.signal`.
+ */
+export function createRequestScope(parentSignal = null) {
+  const ac = new AbortController();
+  const finalizers = [];
+  let closed = false;
+  let aborted = false;
+  let abortReason = null;
+
+  const onParentAbort = () => {
+    abort(parentSignal?.reason ?? new Error("RequestAborted"));
+  };
+
+  function abort(reason) {
+    if (aborted) return;
+    aborted = true;
+    abortReason = reason ?? new Error("ScopeAborted");
+    if (!ac.signal.aborted) {
+      ac.abort(abortReason);
+    }
+  }
+
+  async function close(isAbort = aborted) {
+    if (closed) return;
+    closed = true;
+    if (isAbort && !aborted) {
+      abort(new Error("ScopeClosedAbort"));
+    }
+    if (parentSignal && typeof parentSignal.removeEventListener === "function") {
+      try {
+        parentSignal.removeEventListener("abort", onParentAbort);
+      } catch {
+        // ignore
+      }
+    }
+    while (finalizers.length > 0) {
+      const entry = finalizers.pop();
+      if (!isAbort && !entry.onOk) continue;
+      try {
+        await entry.fn(abortReason);
+      } catch {
+        // continue running remaining LIFO finalizers
+      }
+    }
+  }
+
+  if (parentSignal) {
+    if (parentSignal.aborted) {
+      onParentAbort();
+    } else if (typeof parentSignal.addEventListener === "function") {
+      parentSignal.addEventListener("abort", onParentAbort, { once: true });
+    }
+  }
+
+  return {
+    get signal() {
+      return ac.signal;
+    },
+    get aborted() {
+      return aborted || ac.signal.aborted;
+    },
+    get closed() {
+      return closed;
+    },
+    onAbort(fn) {
+      if (typeof fn !== "function") return;
+      if (closed) {
+        if (aborted) {
+          try {
+            fn(abortReason);
+          } catch {}
+        }
+        return;
+      }
+      finalizers.push({ fn, onOk: false });
+    },
+    onExit(fn) {
+      if (typeof fn !== "function") return;
+      if (closed) {
+        try {
+          fn(abortReason);
+        } catch {}
+        return;
+      }
+      finalizers.push({ fn, onOk: true });
+    },
+    abort,
+    close,
+  };
+}
+
+function splitPath(pathname) {
+  let p = pathname || "/";
+  if (!p.startsWith("/")) p = "/" + p;
+  if (p.length > 1 && p.endsWith("/")) p = p.slice(0, -1);
+  if (p === "/") return [];
+  return p.slice(1).split("/");
+}
+
+function compileRoute(route) {
+  const method = String(route.method || "GET").toUpperCase();
+  const path = String(route.path || "/");
+  const rawSegs = splitPath(path);
+  const segs = [];
+  const seenParams = new Set();
+  let staticWeight = 0;
+
+  for (let i = 0; i < rawSegs.length; i++) {
+    const seg = rawSegs[i];
+    if (seg.startsWith("{") && seg.endsWith("}") && seg.length > 2) {
+      const name = seg.slice(1, -1);
+      if (seenParams.has(name)) {
+        throw new Error(`DuplicatePathParam: {${name}} in route ${path}`);
+      }
+      seenParams.add(name);
+      segs.push({ dynamic: true, name });
+    } else {
+      staticWeight += 1 << Math.min(28, 28 - i);
+      segs.push({ dynamic: false, value: seg });
+    }
+  }
+
+  return {
+    route,
+    method,
+    path,
+    segs,
+    staticWeight,
+  };
+}
+
+/**
+ * Matches a pathname against compiled routes, returning matching routes
+ * ordered by static specificity and extracted `{param}` map.
+ */
+export function matchRoute(compiledRoutes, pathname) {
+  const segs = splitPath(pathname);
+  const matches = [];
+
+  for (const cr of compiledRoutes) {
+    if (cr.segs.length !== segs.length) continue;
+    const params = {};
+    let ok = true;
+    let invalidEncoding = false;
+    for (let i = 0; i < cr.segs.length; i++) {
+      const pattern = cr.segs[i];
+      const actual = segs[i];
+      if (pattern.dynamic) {
+        try {
+          params[pattern.name] = decodeURIComponent(actual);
+        } catch {
+          invalidEncoding = true;
+          break;
+        }
+      } else if (pattern.value !== actual) {
+        ok = false;
+        break;
+      }
+    }
+    if (invalidEncoding) {
+      return { matches: [], invalidEncoding: true };
+    }
+    if (ok) {
+      matches.push({ compiled: cr, params });
+    }
+  }
+
+  matches.sort((a, b) => b.compiled.staticWeight - a.compiled.staticWeight);
+  return { matches, invalidEncoding: false };
+}
+
+/**
+ * Enforces a strict streaming byte cap BEFORE buffering the full request body.
+ * Returns `{ ok: true, bytes: Uint8Array }` or `{ ok: false, status: 413 }`.
+ */
+export async function readBoundedBody(req, maxBytes = DEFAULT_MAX_BODY_BYTES) {
+  const clHeader = req.headers.get("content-length");
+  if (clHeader !== null && clHeader.trim() !== "") {
+    const cl = Number(clHeader);
+    if (Number.isFinite(cl) && cl > maxBytes) {
+      try {
+        await req.body?.cancel?.("PayloadTooLarge");
+      } catch {
+        // ignore cancel error
+      }
+      return { ok: false, status: 413, bytes: null };
+    }
+  }
+
+  if (!req.body) {
+    return { ok: true, status: 200, bytes: new Uint8Array(0) };
+  }
+
+  const reader = req.body.getReader();
+  const chunks = [];
+  let total = 0;
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        try {
+          await reader.cancel("PayloadTooLarge");
+        } catch {
+          // ignore
+        }
+        return { ok: false, status: 413, bytes: null };
+      }
+      chunks.push(value);
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // ignore
+    }
+  }
+
+  if (chunks.length === 0) {
+    return { ok: true, status: 200, bytes: new Uint8Array(0) };
+  }
+  if (chunks.length === 1) {
+    return { ok: true, status: 200, bytes: chunks[0] };
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const c of chunks) {
+    out.set(c, offset);
+    offset += c.byteLength;
+  }
+  return { ok: true, status: 200, bytes: out };
+}
+
+function normalizeDecodeIssues(res, fallbackMessage = "Validation failed") {
+  const raw = Array.isArray(res?.errors)
+    ? res.errors
+    : Array.isArray(res?.issues)
+    ? res.issues
+    : [];
+  if (raw.length > 0) {
+    return raw.map((item) => ({
+      path: Array.isArray(item?.path)
+        ? item.path.map(String)
+        : typeof item?.path === "string" && item.path.length > 0
+        ? item.path.split(".")
+        : [],
+      kind: String(item?.kind || item?.code || "DecodeError"),
+      message: String(item?.message || fallbackMessage),
+    }));
+  }
+  return [
+    {
+      path: [],
+      kind: String(res?.kind || res?.code || "DecodeError"),
+      message: String(res?.message || fallbackMessage),
+    },
+  ];
+}
+
+function runDecoder(decoder, raw) {
+  if (!decoder) return { ok: true, value: raw };
+  try {
+    let res;
+    if (typeof decoder === "function") {
+      res = decoder(raw);
+    } else if (typeof decoder === "object" && typeof decoder._decode === "function") {
+      res = decoder._decode(raw);
+    } else {
+      return { ok: true, value: raw };
+    }
+    if (res && typeof res === "object" && "ok" in res) {
+      if (res.ok === true) return { ok: true, value: res.value };
+      return { ok: false, issues: normalizeDecodeIssues(res) };
+    }
+    return { ok: true, value: res };
+  } catch (err) {
+    if (err && (err._tautDefect || err._tautFail)) {
+      return {
+        ok: false,
+        issues: [
+          {
+            path: [],
+            kind: String(err.tag || "DecodeError"),
+            message: String(err.message || "Decode error"),
+          },
+        ],
+      };
+    }
+    return {
+      ok: false,
+      issues: [
+        {
+          path: [],
+          kind: "DecodeError",
+          message: String(err?.message || "Decode error"),
+        },
+      ],
+    };
+  }
+}
+
+function runEncoder(encoder, value) {
+  if (!encoder) return value;
+  if (typeof encoder === "function") return encoder(value);
+  if (typeof encoder === "object" && typeof encoder._encode === "function") {
+    return encoder._encode(value);
+  }
+  return value;
+}
+
+function resolveErrorStatus(route, errValue, fallbackStatus = 400) {
+  const statusMap = route.status || route.statusMap || {};
+  const candidates = [];
+  if (typeof errValue === "string") {
+    candidates.push(errValue);
+  } else if (errValue && typeof errValue === "object") {
+    if (typeof errValue.tag === "string") candidates.push(errValue.tag);
+    if (typeof errValue._tag === "string") candidates.push(errValue._tag);
+    if (typeof errValue._kind === "string") candidates.push(errValue._kind);
+    if (typeof errValue.kind === "string") candidates.push(errValue.kind);
+    if (typeof errValue.error === "string") candidates.push(errValue.error);
+    if (typeof errValue.name === "string") candidates.push(errValue.name);
+  }
+  for (const key of candidates) {
+    if (Object.prototype.hasOwnProperty.call(statusMap, key)) {
+      const code = Number(statusMap[key]);
+      if (Number.isInteger(code) && code >= 400 && code <= 599) return code;
+    }
+  }
+  return fallbackStatus;
+}
+
+function parseMediaType(contentTypeHeader) {
+  if (!contentTypeHeader) return "";
+  return contentTypeHeader.split(";")[0].trim().toLowerCase();
+}
+
+function isJsonMediaType(mt) {
+  return mt === "application/json" || (mt.startsWith("application/") && mt.endsWith("+json"));
+}
+
+function parseQueryObject(url) {
+  const out = {};
+  url.searchParams.forEach((v, k) => {
+    if (k === "__proto__" || k === "constructor" || k === "prototype") return;
+    if (Object.prototype.hasOwnProperty.call(out, k)) {
+      if (Array.isArray(out[k])) out[k].push(v);
+      else out[k] = [out[k], v];
+    } else {
+      out[k] = v;
+    }
+  });
+  return out;
+}
+
+function parseCookies(cookieHeader) {
+  const out = {};
+  if (!cookieHeader) return out;
+  for (const part of cookieHeader.split(";")) {
+    const idx = part.indexOf("=");
+    if (idx <= 0) continue;
+    const k = part.slice(0, idx).trim();
+    if (!k || k === "__proto__" || k === "constructor" || k === "prototype") continue;
+    out[k] = part.slice(idx + 1).trim();
+  }
+  return out;
+}
+
+function formatSseData(eventName, dataStr, idStr) {
+  let out = "";
+  if (eventName) out += `event: ${eventName}\n`;
+  if (idStr != null && String(idStr) !== "") out += `id: ${String(idStr)}\n`;
+  const lines = String(dataStr).split(/\r\n|\n|\r/);
+  for (const line of lines) {
+    out += `data: ${line}\n`;
+  }
+  out += "\n";
+  return out;
+}
+
+/**
+ * Creates a Fetch `Response` for an SSE stream (SPEC v3.4 §C.4):
+ * - Immediately emits `event: taut_meta\ndata: {"instanceId":"<uuid>"}\n\n`
+ *   and sets `X-Taut-Stream-Instance`.
+ * - Items emit `id: <seq>\ndata: <json>\n\n` + periodic `: keep-alive\n\n`.
+ * - Mid-stream declared errors emit `event: taut_error\ndata: <json>\n\n` and close.
+ * - Mid-stream defects emit `event: taut_defect\ndata: {"traceId":"..."}\n\n` and close.
+ * - Abort (`scope.signal` / stream cancel) closes `scope` immediately.
+ */
+export function createSseResponse(source, {
+  scope,
+  instanceId = null,
+  keepAliveMs = DEFAULT_KEEP_ALIVE_MS,
+  encodeEvent = null,
+  encodeError = null,
+  onDefect = null,
+  req = null,
+  route = null,
+  extraHeaders = null,
+} = {}) {
+  const streamScope = scope || createRequestScope(req?.signal ?? null);
+  const instId = instanceId || source?.instanceId || genUuid();
+
+  const headers = new Headers({
+    "content-type": "text/event-stream; charset=utf-8",
+    "cache-control": "no-cache, no-transform",
+    "connection": "keep-alive",
+    "x-taut-stream-instance": instId,
+  });
+  if (extraHeaders) {
+    for (const [k, v] of Object.entries(extraHeaders)) {
+      if (v != null) headers.set(k, String(v));
+    }
+  }
+
+  let closed = false;
+  let seq = 0;
+  let keepAliveTimer = null;
+  let activeIterator = null;
+  let streamController = null;
+
+  function clearKeepAlive() {
+    if (keepAliveTimer !== null) {
+      clearInterval(keepAliveTimer);
+      keepAliveTimer = null;
+    }
+  }
+
+  function enqueueText(text) {
+    if (closed || !streamController) return false;
+    try {
+      streamController.enqueue(TE.encode(text));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async function finishStream(isAbort) {
+    if (closed) return;
+    closed = true;
+    clearKeepAlive();
+    const it = activeIterator;
+    activeIterator = null;
+    if (it && typeof it.return === "function") {
+      try {
+        await it.return();
+      } catch {
+        // ignore iterator cleanup errors
+      }
+    }
+    try {
+      streamController?.close();
+    } catch {
+      // already closed or errored
+    }
+    await streamScope.close(Boolean(isAbort));
+  }
+
+  function emitDeclaredError(errPayload) {
+    if (closed) return;
+    const encoded = runEncoder(encodeError, errPayload);
+    const json = rpcJsonStringify(encoded) ?? "null";
+    enqueueText(formatSseData("taut_error", json, null));
+    void finishStream(false);
+  }
+
+  function emitDefect(err) {
+    if (closed) return;
+    const traceId = genUuid();
+    try {
+      onDefect?.({ traceId, error: err, req, route });
+    } catch {
+      // never throw from defect hook
+    }
+    enqueueText(formatSseData("taut_defect", JSON.stringify({ traceId }), null));
+    void finishStream(true);
+  }
+
+  function emitItem(item, explicitId = null, explicitEvent = null) {
+    if (closed) return;
+    if (item && item._tautFail) {
+      emitDeclaredError(item.error ?? item.message);
+      return;
+    }
+    let payload = item;
+    let idVal = explicitId;
+    let evName = explicitEvent;
+    if (
+      item &&
+      typeof item === "object" &&
+      !Array.isArray(item) &&
+      Object.prototype.hasOwnProperty.call(item, "data") &&
+      (Object.prototype.hasOwnProperty.call(item, "id") ||
+        Object.prototype.hasOwnProperty.call(item, "event"))
+    ) {
+      payload = item.data;
+      if (idVal == null && item.id != null) idVal = item.id;
+      if (evName == null && item.event != null) evName = item.event;
+    }
+    seq += 1;
+    const finalId = idVal != null ? String(idVal) : String(seq);
+    const encoded = runEncoder(encodeEvent, payload);
+    const json = rpcJsonStringify(encoded) ?? "null";
+    enqueueText(formatSseData(evName || null, json, finalId));
+  }
+
+  const body = new ReadableStream({
+    start(controller) {
+      streamController = controller;
+
+      // Immediately emit taut_meta frame on stream start.
+      enqueueText(formatSseData("taut_meta", JSON.stringify({ instanceId: instId }), null));
+
+      if (Number.isFinite(keepAliveMs) && keepAliveMs > 0) {
+        keepAliveTimer = setInterval(() => {
+          if (closed || streamScope.aborted) {
+            clearKeepAlive();
+            return;
+          }
+          enqueueText(": keep-alive\n\n");
+        }, keepAliveMs);
+        // Do not keep Node event loop alive if everything else exits cleanly
+        if (typeof keepAliveTimer === "object" && typeof keepAliveTimer.unref === "function") {
+          keepAliveTimer.unref();
+        }
+      }
+
+      const onAbort = () => {
+        void finishStream(true);
+      };
+      if (streamScope.signal.aborted) {
+        onAbort();
+        return;
+      }
+      streamScope.signal.addEventListener("abort", onAbort, { once: true });
+
+      const emitter = {
+        instanceId: instId,
+        scope: streamScope,
+        signal: streamScope.signal,
+        send(data, id = null, event = null) {
+          emitItem(data, id, event);
+        },
+        error(err) {
+          emitDeclaredError(err);
+        },
+        defect(err) {
+          emitDefect(err);
+        },
+        close() {
+          void finishStream(false);
+        },
+      };
+
+      const startPump = async () => {
+        try {
+          if (source && typeof source[Symbol.asyncIterator] === "function") {
+            activeIterator = source[Symbol.asyncIterator]();
+            while (!closed && !streamScope.aborted) {
+              const step = await activeIterator.next();
+              if (closed || streamScope.aborted) break;
+              if (step.done) break;
+              emitItem(step.value);
+            }
+            await finishStream(streamScope.aborted);
+          } else if (typeof source === "function") {
+            const ret = await source(emitter);
+            if (typeof ret === "function") {
+              streamScope.onExit(ret);
+            }
+          } else if (source && typeof source.start === "function") {
+            const ret = await source.start(emitter);
+            if (typeof ret === "function") {
+              streamScope.onExit(ret);
+            }
+          } else if (source && typeof source.subscribe === "function") {
+            const ret = await source.subscribe(emitter);
+            if (typeof ret === "function") {
+              streamScope.onExit(ret);
+            }
+          } else {
+            await finishStream(false);
+          }
+        } catch (err) {
+          if (closed || streamScope.aborted) {
+            await finishStream(true);
+            return;
+          }
+          if (err && err._tautFail) {
+            emitDeclaredError(err.error ?? err.message);
+          } else {
+            emitDefect(err);
+          }
+        }
+      };
+
+      void startPump();
+    },
+    cancel() {
+      streamScope.abort(new Error("StreamCancelled"));
+      return finishStream(true);
+    },
+  });
+
+  return new Response(body, { status: 200, headers });
+}
+
+// ---------------------------------------------------------------------------
+// Streaming Multipart Parser (zero whole-file RAM buffering)
+// ---------------------------------------------------------------------------
+
+function extractBoundary(contentType) {
+  if (!contentType) return null;
+  const m = /boundary=(?:"([^"]+)"|([^;\s]+))/i.exec(contentType);
+  return m ? (m[1] ?? m[2] ?? null) : null;
+}
+
+function concatBytes(a, b) {
+  if (!a || a.byteLength === 0) return b;
+  if (!b || b.byteLength === 0) return a;
+  const out = new Uint8Array(a.byteLength + b.byteLength);
+  out.set(a, 0);
+  out.set(b, a.byteLength);
+  return out;
+}
+
+function indexOfBytes(haystack, needle, from = 0) {
+  const nLen = needle.byteLength;
+  const limit = haystack.byteLength - nLen;
+  if (nLen === 0) return from;
+  if (limit < from) return -1;
+  const first = needle[0];
+  for (let i = from; i <= limit; i++) {
+    if (haystack[i] !== first) continue;
+    let match = true;
+    for (let j = 1; j < nLen; j++) {
+      if (haystack[i + j] !== needle[j]) {
+        match = false;
+        break;
+      }
+    }
+    if (match) return i;
+  }
+  return -1;
+}
+
+function parsePartHeaders(headerBlock) {
+  const headers = {};
+  const lines = headerBlock.split("\r\n");
+  for (const line of lines) {
+    const idx = line.indexOf(":");
+    if (idx <= 0) continue;
+    const k = line.slice(0, idx).trim().toLowerCase();
+    if (!k || k === "__proto__" || k === "constructor" || k === "prototype") continue;
+    headers[k] = line.slice(idx + 1).trim();
+  }
+  const cd = headers["content-disposition"] || "";
+  const nameMatch = /\bname=(?:"([^"]*)"|([^;\s]+))/i.exec(cd);
+  const fileMatch = /\bfilename=(?:"([^"]*)"|([^;\s]+))/i.exec(cd);
+  const name = nameMatch ? (nameMatch[1] ?? nameMatch[2] ?? "") : "";
+  const filename = fileMatch ? (fileMatch[1] ?? fileMatch[2] ?? null) : null;
+  const contentType = headers["content-type"] || "text/plain";
+  return {
+    name,
+    filename,
+    isFile: filename !== null,
+    contentType,
+    headers,
+  };
+}
+
+/**
+ * Streams multipart/form-data parts directly from `req.body` `ReadableStream`
+ * without buffering whole files in RAM.
+ *
+ * Each yielded part provides:
+ *   `{ name, filename, isFile, contentType, headers, stream, bytes(), text() }`
+ */
+export async function* parseMultipartStream(req, {
+  maxFileBytes = 10 * 1024 * 1024,
+  maxFiles = 16,
+  maxFields = 256,
+  maxFieldBytes = 256 * 1024,
+  maxHeaderBytes = 16 * 1024,
+} = {}) {
+  const ct = req?.headers?.get?.("content-type") || "";
+  if (!parseMediaType(ct).startsWith("multipart/form-data")) {
+    throw new TautDefect("UnsupportedMediaType", "Expected multipart/form-data");
+  }
+  const boundary = extractBoundary(ct);
+  if (!boundary) {
+    throw new TautDefect("InvalidMultipart", "Missing multipart boundary");
+  }
+  if (!req.body) {
+    return;
+  }
+
+  const dashBoundary = TE.encode(`--${boundary}`);
+  const crlfBoundary = TE.encode(`\r\n--${boundary}`);
+  const headerDelim = TE.encode("\r\n\r\n");
+  const keepTail = crlfBoundary.byteLength + 4;
+
+  const reader = req.body.getReader();
+  let buf = new Uint8Array(0);
+  let eof = false;
+  let fileCount = 0;
+  let fieldCount = 0;
+
+  async function fillMore() {
+    if (eof) return false;
+    const { value, done } = await reader.read();
+    if (done) {
+      eof = true;
+      return false;
+    }
+    if (value && value.byteLength > 0) {
+      buf = concatBytes(buf, value);
+    }
+    return true;
+  }
+
+  async function ensureBytes(minLen) {
+    while (buf.byteLength < minLen && !eof) {
+      await fillMore();
+    }
+    return buf.byteLength >= minLen;
+  }
+
+  try {
+    // 1. Find initial `--boundary`
+    let startIdx = -1;
+    while (true) {
+      startIdx = indexOfBytes(buf, dashBoundary, 0);
+      if (startIdx >= 0) break;
+      if (buf.byteLength > maxHeaderBytes + dashBoundary.byteLength) {
+        buf = buf.subarray(buf.byteLength - dashBoundary.byteLength);
+      }
+      if (!(await fillMore())) {
+        throw new TautDefect("InvalidMultipart", "Missing initial multipart boundary");
+      }
+    }
+    buf = buf.subarray(startIdx + dashBoundary.byteLength);
+
+    // 2. Iterate parts
+    while (true) {
+      if (!(await ensureBytes(2))) {
+        throw new TautDefect("InvalidMultipart", "Truncated multipart boundary");
+      }
+      // Closing `--`
+      if (buf[0] === 45 && buf[1] === 45) {
+        return;
+      }
+      if (buf[0] === 13 && buf[1] === 10) {
+        buf = buf.subarray(2);
+      } else {
+        throw new TautDefect("InvalidMultipart", "Expected CRLF after multipart boundary");
+      }
+
+      // Read part headers until `\r\n\r\n`
+      let hdrEnd = -1;
+      while (true) {
+        hdrEnd = indexOfBytes(buf, headerDelim, 0);
+        if (hdrEnd >= 0) break;
+        if (buf.byteLength > maxHeaderBytes) {
+          throw new TautDefect("PayloadTooLarge", "Multipart part headers exceed maxHeaderBytes");
+        }
+        if (!(await fillMore())) {
+          throw new TautDefect("InvalidMultipart", "Unterminated multipart headers");
+        }
+      }
+      const headerStr = TD.decode(buf.subarray(0, hdrEnd));
+      buf = buf.subarray(hdrEnd + 4);
+      const meta = parsePartHeaders(headerStr);
+
+      if (meta.isFile) {
+        fileCount += 1;
+        if (fileCount > maxFiles) {
+          throw new TautDefect("TooManyFiles", `Multipart file count exceeded maxFiles (${maxFiles})`);
+        }
+      } else {
+        fieldCount += 1;
+        if (fieldCount > maxFields) {
+          throw new TautDefect("PayloadTooLarge", `Multipart field count exceeded maxFields (${maxFields})`);
+        }
+      }
+
+      const partLimit = meta.isFile ? maxFileBytes : maxFieldBytes;
+      let partBytesRead = 0;
+      let partDone = false;
+
+      async function nextPartChunk() {
+        if (partDone) return null;
+        while (true) {
+          const bIdx = indexOfBytes(buf, crlfBoundary, 0);
+          if (bIdx >= 0) {
+            const piece = bIdx > 0 ? buf.slice(0, bIdx) : null;
+            // Advance past `\r\n--boundary`, leaving `--` or `\r\n` at buf[0..2]
+            buf = buf.subarray(bIdx + crlfBoundary.byteLength);
+            partDone = true;
+            if (piece) {
+              partBytesRead += piece.byteLength;
+              if (partBytesRead > partLimit) {
+                throw new TautDefect("PayloadTooLarge", `Multipart part '${meta.name}' exceeded byte limit (${partLimit})`);
+              }
+              return piece;
+            }
+            return null;
+          }
+
+          if (buf.byteLength > keepTail) {
+            const safeLen = buf.byteLength - keepTail;
+            const piece = buf.slice(0, safeLen);
+            buf = buf.subarray(safeLen);
+            partBytesRead += piece.byteLength;
+            if (partBytesRead > partLimit) {
+              throw new TautDefect("PayloadTooLarge", `Multipart part '${meta.name}' exceeded byte limit (${partLimit})`);
+            }
+            return piece;
+          }
+
+          if (!(await fillMore())) {
+            throw new TautDefect("InvalidMultipart", "Unexpected EOF inside multipart body");
+          }
+        }
+      }
+
+      const stream = new ReadableStream({
+        async pull(controller) {
+          try {
+            const chunk = await nextPartChunk();
+            if (chunk === null) {
+              controller.close();
+            } else {
+              controller.enqueue(chunk);
+            }
+          } catch (err) {
+            controller.error(err);
+          }
+        },
+      });
+
+      let consumed = false;
+      const part = {
+        ...meta,
+        stream,
+        async bytes() {
+          consumed = true;
+          const r = stream.getReader();
+          const chunks = [];
+          let len = 0;
+          try {
+            while (true) {
+              const { value, done } = await r.read();
+              if (done) break;
+              if (value && value.byteLength > 0) {
+                chunks.push(value);
+                len += value.byteLength;
+              }
+            }
+          } finally {
+            r.releaseLock();
+          }
+          const out = new Uint8Array(len);
+          let off = 0;
+          for (const c of chunks) {
+            out.set(c, off);
+            off += c.byteLength;
+          }
+          return out;
+        },
+        async text() {
+          const b = await part.bytes();
+          return TD_FATAL.decode(b);
+        },
+      };
+
+      yield part;
+
+      // If caller did not finish reading `part.stream`, drain remaining bytes before next part
+      if (!partDone) {
+        if (!consumed && !stream.locked) {
+          const r = stream.getReader();
+          try {
+            while (true) {
+              const { done } = await r.read();
+              if (done) break;
+            }
+          } finally {
+            r.releaseLock();
+          }
+        } else {
+          while (!partDone) {
+            await nextPartChunk();
+          }
+        }
+      }
+    }
+  } finally {
+    try {
+      await reader.cancel();
+    } catch {
+      // ignore
+    }
+    try {
+      reader.releaseLock();
+    } catch {
+      // ignore
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Fetch-Standard HTTP Handler Factory
+// ---------------------------------------------------------------------------
+
+/**
+ * Creates a Fetch-standard `(req: Request) => Promise<Response>` handler
+ * implementing SPEC v3.4 §C.4 and RFC-0001 §8.3.
+ */
+export function createHttpHandler({
+  routes = [],
+  authVerifiers = {},
+  allowedOrigin = null,
+  maxBodyBytes = DEFAULT_MAX_BODY_BYTES,
+  keepAliveMs = DEFAULT_KEEP_ALIVE_MS,
+  onDefect = null,
+} = {}) {
+  const compiled = routes.map(compileRoute);
+
+  // SPEC §C.2: fail closed at setup if any route references a non-public auth policy without a verifier.
+  for (const cr of compiled) {
+    const policy = cr.route.auth ?? cr.route.authPolicy ?? "public";
+    if (policy && policy !== "public") {
+      if (!authVerifiers || typeof authVerifiers[policy] !== "function") {
+        throw new Error(`MissingAuthVerifier: route ${cr.method} ${cr.path} requires auth verifier '${policy}'`);
+      }
+    }
+  }
+
+  return async function tautHttpHandler(req) {
+    const traceId = genUuid();
+    let activeRoute = null;
+
+    try {
+      const method = String(req.method || "GET").toUpperCase();
+      let url;
+      try {
+        url = new URL(req.url, "http://localhost");
+      } catch {
+        return jsonResponse(400, { error: "BadRequest", message: "Invalid URL" });
+      }
+
+      const { matches, invalidEncoding } = matchRoute(compiled, url.pathname);
+      if (invalidEncoding) {
+        return jsonResponse(400, { error: "BadRequest", message: "Malformed percent-encoding in path" });
+      }
+      if (matches.length === 0) {
+        return jsonResponse(404, { error: "NotFound", message: "Not Found" });
+      }
+
+      // Compute allowed methods across routes matching this path
+      const allowedSet = new Set();
+      for (const m of matches) {
+        allowedSet.add(m.compiled.method);
+        if (m.compiled.method === "GET") allowedSet.add("HEAD");
+      }
+      allowedSet.add("OPTIONS");
+      const allowHeader = Array.from(allowedSet).sort().join(", ");
+
+      if (method === "OPTIONS") {
+        const hdrs = { allow: allowHeader };
+        const origin = req.headers.get("origin");
+        if (origin && normalizeAllowedOrigins(allowedOrigin).has(canonicalOrigin(origin) || "")) {
+          hdrs["vary"] = "Origin";
+        }
+        return new Response(null, { status: 204, headers: hdrs });
+      }
+
+      let matched = matches.find((m) => m.compiled.method === method);
+      let isImplicitHead = false;
+      if (!matched && method === "HEAD") {
+        matched = matches.find((m) => m.compiled.method === "GET" && !(m.compiled.route.sse || m.compiled.route.isStream));
+        if (matched) isImplicitHead = true;
+      }
+
+      if (!matched) {
+        return jsonResponse(
+          405,
+          { error: "MethodNotAllowed", message: `Method ${method} Not Allowed` },
+          { allow: allowHeader },
+        );
+      }
+
+      const route = matched.compiled.route;
+      activeRoute = route;
+      const isSse = Boolean(route.sse || route.isStream);
+      const policy = route.auth ?? route.authPolicy ?? "public";
+      const scope = createRequestScope(req.signal ?? null);
+
+      try {
+        // 1. Strict Fail-Closed CSRF on cookie-authenticated unsafe methods
+        const csrf = checkCsrf(req, {
+          allowedOrigin,
+          cookieAuth: route.cookieAuth,
+        });
+        if (!csrf.ok) {
+          await scope.close(true);
+          return jsonResponse(403, {
+            error: "Forbidden",
+            code: "CsrfRejected",
+            reason: csrf.reason,
+          });
+        }
+
+        // 2. Auth verifier (executes BEFORE committing SSE 200 headers!)
+        let principal = null;
+        if (policy && policy !== "public") {
+          const verifier = authVerifiers[policy];
+          let authRes;
+          try {
+            authRes = await verifier(req, scope);
+          } catch (err) {
+            if (err && err._tautFail) {
+              const st = resolveErrorStatus(route, err.error ?? "Unauthorized", 401);
+              await scope.close(true);
+              return jsonResponse(st, { error: err.error ?? "Unauthorized" });
+            }
+            throw err;
+          }
+          if (authRes && authRes._tautFail) {
+            const st = resolveErrorStatus(route, authRes.error ?? "Unauthorized", 401);
+            await scope.close(true);
+            return jsonResponse(st, { error: authRes.error ?? "Unauthorized" });
+          }
+          if (authRes === null || authRes === undefined || authRes === false) {
+            const st = resolveErrorStatus(route, "Unauthorized", 401);
+            await scope.close(true);
+            return jsonResponse(st, { error: "Unauthorized" });
+          }
+          if (typeof authRes === "object" && "ok" in authRes) {
+            if (authRes.ok !== true) {
+              const errVal = authRes.error ?? "Unauthorized";
+              const st = resolveErrorStatus(route, errVal, 401);
+              await scope.close(true);
+              return jsonResponse(st, { error: errVal });
+            }
+            principal = "principal" in authRes ? authRes.principal : authRes.value;
+          } else {
+            principal = authRes;
+          }
+        }
+
+        // 3. Validate path & query parameters (executes BEFORE committing SSE 200 headers!)
+        let params = matched.params;
+        if (route.decodeParams) {
+          const decP = runDecoder(route.decodeParams, params);
+          if (!decP.ok) {
+            await scope.close(true);
+            return jsonResponse(422, {
+              error: "DecodeError",
+              issues: decP.issues,
+              errors: decP.issues,
+            });
+          }
+          params = decP.value;
+        }
+
+        let query = parseQueryObject(url);
+        if (route.decodeQuery) {
+          const decQ = runDecoder(route.decodeQuery, query);
+          if (!decQ.ok) {
+            await scope.close(true);
+            return jsonResponse(422, {
+              error: "DecodeError",
+              issues: decQ.issues,
+              errors: decQ.issues,
+            });
+          }
+          query = decQ.value;
+        }
+
+        // 4. Content-Type (415), streaming bounded body (413), and bounded JSON + schema decode (422)
+        let body = undefined;
+        const bodyDecoder = route.decodeBody || route.bodySchema || null;
+        const routeMaxBody = route.maxBodyBytes ?? maxBodyBytes;
+        const canHaveBody = method === "POST" || method === "PUT" || method === "PATCH" || method === "DELETE";
+
+        if (canHaveBody) {
+          const ctHeader = req.headers.get("content-type") || "";
+          const mediaType = parseMediaType(ctHeader);
+          const isMultipart = mediaType === "multipart/form-data";
+
+          if (route.allowMultipart && isMultipart) {
+            // Streaming multipart: handler consumes `parseMultipartStream(req, ...)` directly
+            body = undefined;
+          } else {
+            const hasContentLength = Number(req.headers.get("content-length") || "0") > 0;
+            const hasTransferEncoding = Boolean(req.headers.get("transfer-encoding"));
+            const expectsBody = Boolean(bodyDecoder) || hasContentLength || hasTransferEncoding || (ctHeader !== "");
+
+            if (expectsBody) {
+              const allowedCts = Array.isArray(route.contentTypes) ? route.contentTypes.map((c) => c.toLowerCase()) : null;
+              const ctOk = allowedCts
+                ? allowedCts.includes(mediaType)
+                : isJsonMediaType(mediaType);
+
+              if (!ctOk) {
+                await scope.close(true);
+                return jsonResponse(415, {
+                  error: "UnsupportedMediaType",
+                  message: mediaType
+                    ? `Unsupported Content-Type '${mediaType}'`
+                    : "Missing Content-Type header",
+                });
+              }
+
+              const readRes = await readBoundedBody(req, routeMaxBody);
+              if (!readRes.ok) {
+                await scope.close(true);
+                return jsonResponse(413, {
+                  error: "PayloadTooLarge",
+                  message: `Request body exceeds limit of ${routeMaxBody} bytes`,
+                });
+              }
+
+              if (readRes.bytes.byteLength === 0) {
+                if (bodyDecoder) {
+                  await scope.close(true);
+                  const issues = [{ path: [], kind: "EmptyBody", message: "Request body is required" }];
+                  return jsonResponse(422, { error: "DecodeError", issues, errors: issues });
+                }
+                body = undefined;
+              } else if (isJsonMediaType(mediaType)) {
+                let parsed;
+                try {
+                  parsed = parseBoundedJson(readRes.bytes, { maxBytes: routeMaxBody });
+                } catch (err) {
+                  await scope.close(true);
+                  if (err && err.tag === "PayloadTooLarge") {
+                    return jsonResponse(413, {
+                      error: "PayloadTooLarge",
+                      message: err.message,
+                    });
+                  }
+                  const issues = [
+                    {
+                      path: [],
+                      kind: String(err?.tag || "InvalidJson"),
+                      message: String(err?.message || "Invalid JSON body"),
+                    },
+                  ];
+                  return jsonResponse(422, { error: "DecodeError", issues, errors: issues });
+                }
+
+                if (bodyDecoder) {
+                  const decB = runDecoder(bodyDecoder, parsed);
+                  if (!decB.ok) {
+                    await scope.close(true);
+                    return jsonResponse(422, {
+                      error: "DecodeError",
+                      issues: decB.issues,
+                      errors: decB.issues,
+                    });
+                  }
+                  body = decB.value;
+                } else {
+                  body = parsed;
+                }
+              } else {
+                body = readRes.bytes;
+              }
+            }
+          }
+        }
+
+        // 5. Execute route handler (for SSE, initial lookup/validation runs BEFORE 200 headers!)
+        const ctx = {
+          req,
+          url,
+          params,
+          query,
+          body,
+          principal,
+          signal: scope.signal,
+          scope,
+          headers: req.headers,
+          cookies: parseCookies(req.headers.get("cookie") || ""),
+          traceId,
+        };
+
+        let result;
+        try {
+          result = await route.handler(ctx);
+        } catch (err) {
+          if (err && err._tautFail) {
+            const errPayload = err.error ?? err.message;
+            const st = resolveErrorStatus(route, errPayload, 400);
+            const encErr = runEncoder(route.encodeError, errPayload);
+            await scope.close(true);
+            return jsonResponse(st, { error: encErr }, null, isImplicitHead);
+          }
+          throw err;
+        }
+
+        if (result instanceof Response) {
+          if (!isSse) await scope.close(false);
+          if (isImplicitHead) {
+            return new Response(null, { status: result.status, headers: result.headers });
+          }
+          return result;
+        }
+
+        if (result && result._tautFail) {
+          const errPayload = result.error ?? result.message;
+          const st = resolveErrorStatus(route, errPayload, 400);
+          const encErr = runEncoder(route.encodeError, errPayload);
+          await scope.close(true);
+          return jsonResponse(st, { error: encErr }, null, isImplicitHead);
+        }
+
+        if (
+          result &&
+          typeof result === "object" &&
+          result.ok === false &&
+          Object.prototype.hasOwnProperty.call(result, "error")
+        ) {
+          const st = result.status ?? resolveErrorStatus(route, result.error, 400);
+          const encErr = runEncoder(route.encodeError, result.error);
+          await scope.close(true);
+          return jsonResponse(st, { error: encErr }, null, isImplicitHead);
+        }
+
+        if (isSse) {
+          // Scope ownership transfers to the SSE ReadableStream lifecycle!
+          return createSseResponse(result, {
+            scope,
+            instanceId: result?.instanceId ?? null,
+            keepAliveMs: route.keepAliveMs ?? keepAliveMs,
+            encodeEvent: route.encodeEvent ?? null,
+            encodeError: route.encodeError ?? null,
+            onDefect,
+            req,
+            route,
+          });
+        }
+
+        await scope.close(false);
+
+        const okStatus = Number((route.status || route.statusMap || {}).ok ?? 200);
+        if (okStatus === 204) {
+          return new Response(null, { status: 204 });
+        }
+        const encoded = runEncoder(route.encodeResponse, result);
+        return jsonResponse(okStatus, encoded, null, isImplicitHead);
+      } catch (err) {
+        await scope.close(true);
+        throw err;
+      }
+    } catch (err) {
+      // Opaque 500 with traceId — NEVER leak stack traces or internal details!
+      try {
+        onDefect?.({ traceId, error: err, req, route: activeRoute });
+      } catch {
+        // ignore defect callback error
+      }
+      return jsonResponse(
+        500,
+        { error: "InternalError", traceId },
+        { "x-taut-trace-id": traceId },
+      );
+    }
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Portable `serveHttp` (Bun `Bun.serve` + Node `node:http` Fetch Adapter)
+// ---------------------------------------------------------------------------
+
+/**
+ * Starts a portable HTTP/SSE server for any Web Fetch `(req: Request) => Promise<Response>`
+ * handler on Bun (`Bun.serve`) or Node (`node:http`).
+ * On Cloudflare Workers / Durable Objects, invoke `handler(req)` directly.
+ */
+export async function serveHttp(handler, {
+  port = 0,
+  hostname = "127.0.0.1",
+  signal = null,
+} = {}) {
+  if (typeof handler !== "function") {
+    throw new TypeError("serveHttp expects a Fetch handler function");
+  }
+
+  // Bun native path
+  if (typeof globalThis.Bun?.serve === "function") {
+    const server = globalThis.Bun.serve({
+      port,
+      hostname,
+      idleTimeout: 0,
+      fetch: handler,
+    });
+    let closed = false;
+    const close = async () => {
+      if (closed) return;
+      closed = true;
+      server.stop(true);
+    };
+    if (signal) {
+      if (signal.aborted) {
+        await close();
+      } else {
+        signal.addEventListener("abort", () => {
+          void close();
+        }, { once: true });
+      }
+    }
+    return {
+      port: server.port,
+      hostname: server.hostname || hostname,
+      url: `http://${hostname}:${server.port}`,
+      close,
+    };
+  }
+
+  // Node `node:http` Fetch adapter (dynamically imported so Cloudflare Workers never loads `node:http`)
+  const httpMod = await import("node:http");
+  const server = httpMod.createServer((nodeReq, nodeRes) => {
+    void (async () => {
+      const ac = new AbortController();
+      const triggerAbort = () => {
+        if (!ac.signal.aborted) ac.abort(new Error("ClientDisconnected"));
+      };
+      nodeReq.on("aborted", triggerAbort);
+      nodeRes.on("close", () => {
+        if (!nodeRes.writableEnded) triggerAbort();
+      });
+
+      const method = (nodeReq.method || "GET").toUpperCase();
+      const headers = new Headers();
+      for (const [k, v] of Object.entries(nodeReq.headers)) {
+        if (v === undefined) continue;
+        if (Array.isArray(v)) {
+          for (const item of v) headers.append(k, item);
+        } else {
+          headers.set(k, v);
+        }
+      }
+
+      const addr = server.address();
+      const boundPort = addr && typeof addr === "object" ? addr.port : port;
+      const hostHeader = nodeReq.headers.host || `${hostname}:${boundPort}`;
+      const fullUrl = `http://${hostHeader}${nodeReq.url || "/"}`;
+
+      const hasBody = method !== "GET" && method !== "HEAD";
+      let reqBody = undefined;
+      if (hasBody) {
+        reqBody = new ReadableStream({
+          start(controller) {
+            let ended = false;
+            nodeReq.on("data", (chunk) => {
+              if (ended) return;
+              controller.enqueue(chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk));
+            });
+            nodeReq.on("end", () => {
+              if (ended) return;
+              ended = true;
+              try {
+                controller.close();
+              } catch {}
+            });
+            nodeReq.on("error", (err) => {
+              if (ended) return;
+              ended = true;
+              try {
+                controller.error(err);
+              } catch {}
+            });
+            nodeReq.on("aborted", () => {
+              if (ended) return;
+              ended = true;
+              try {
+                controller.error(new Error("RequestAborted"));
+              } catch {}
+            });
+          },
+          cancel() {
+            nodeReq.resume();
+          },
+        });
+      }
+
+      const init = {
+        method,
+        headers,
+        signal: ac.signal,
+      };
+      if (reqBody !== undefined) {
+        init.body = reqBody;
+        init.duplex = "half";
+      }
+
+      let webRes;
+      try {
+        const webReq = new Request(fullUrl, init);
+        webRes = await handler(webReq);
+      } catch {
+        if (!nodeRes.headersSent) {
+          const tid = genUuid();
+          nodeRes.writeHead(500, {
+            "content-type": "application/json; charset=utf-8",
+            "x-taut-trace-id": tid,
+          });
+          nodeRes.end(JSON.stringify({ error: "InternalError", traceId: tid }));
+        } else {
+          nodeRes.end();
+        }
+        return;
+      }
+
+      if (nodeRes.destroyed) {
+        try {
+          await webRes.body?.cancel?.("ClientDisconnected");
+        } catch {}
+        return;
+      }
+
+      // Copy response headers preserving multi-value Set-Cookie
+      const setCookies = typeof webRes.headers.getSetCookie === "function"
+        ? webRes.headers.getSetCookie()
+        : [];
+      webRes.headers.forEach((v, k) => {
+        if (k.toLowerCase() === "set-cookie") return;
+        nodeRes.setHeader(k, v);
+      });
+      if (setCookies.length > 0) {
+        nodeRes.setHeader("set-cookie", setCookies);
+      }
+      nodeRes.statusCode = webRes.status;
+
+      const isEventStream = (webRes.headers.get("content-type") || "").toLowerCase().includes("text/event-stream");
+      if (isEventStream && typeof nodeRes.flushHeaders === "function") {
+        nodeRes.flushHeaders();
+      }
+
+      if (!webRes.body || method === "HEAD" || webRes.status === 204) {
+        nodeRes.end();
+        return;
+      }
+
+      const reader = webRes.body.getReader();
+      const onCloseCancel = () => {
+        if (!nodeRes.writableEnded) {
+          void reader.cancel("ClientDisconnected").catch(() => {});
+        }
+      };
+      nodeRes.on("close", onCloseCancel);
+
+      try {
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          if (nodeRes.destroyed || nodeRes.writableEnded) {
+            await reader.cancel("ClientDisconnected").catch(() => {});
+            break;
+          }
+          if (value && value.byteLength > 0) {
+            const ok = nodeRes.write(value);
+            if (!ok) {
+              await new Promise((resolve) => {
+                const onDrain = () => {
+                  nodeRes.off("close", onDrain);
+                  resolve();
+                };
+                nodeRes.once("drain", onDrain);
+                nodeRes.once("close", onDrain);
+              });
+            }
+          }
+        }
+      } catch {
+        // stream aborted or closed
+      } finally {
+        nodeRes.off("close", onCloseCancel);
+        try {
+          reader.releaseLock();
+        } catch {}
+        if (!nodeRes.writableEnded) {
+          nodeRes.end();
+        }
+      }
+    })();
+  });
+
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(port, hostname, () => {
+      server.off("error", reject);
+      resolve();
+    });
+  });
+
+  const addr = server.address();
+  const actualPort = addr && typeof addr === "object" ? addr.port : port;
+  let closed = false;
+  const close = async () => {
+    if (closed) return;
+    closed = true;
+    server.closeIdleConnections?.();
+    server.closeAllConnections?.();
+    await new Promise((resolve) => {
+      server.close(() => resolve());
+    });
+  };
+
+  if (signal) {
+    if (signal.aborted) {
+      await close();
+    } else {
+      signal.addEventListener("abort", () => {
+        void close();
+      }, { once: true });
+    }
+  }
+
+  return {
+    port: actualPort,
+    hostname,
+    url: `http://${hostname}:${actualPort}`,
+    close,
+  };
+}

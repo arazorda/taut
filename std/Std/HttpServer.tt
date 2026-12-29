@@ -1,0 +1,132 @@
+-- Taut Standard Library — Std.HttpServer (Gate 2, SPEC v3.4 §C.4 & RFC-0001 §8.3)
+-- Fetch-standard HTTP/SSE server configuration, RFC 9110 error taxonomy,
+-- strict fail-closed CSRF evaluation, SSE frame helpers, and streaming
+-- multipart limits for `realm server` modules.
+module Std.HttpServer
+level L1
+realm server
+
+import Core.Option
+import Core.Text
+
+pub domain StatusCode = Int in 100..=599
+
+pub type CsrfVerdict =
+  | Allowed
+  | RejectedOriginMismatch
+  | RejectedOriginNull
+  | RejectedMissingOrigin
+  | RejectedNoAllowedOrigin
+
+pub type SseFrame =
+  | Meta { instance_id: Text }
+  | Event { id: Text, data: Text }
+  | KeepAlive
+  | StreamError(Text)
+  | StreamDefect { trace_id: Text }
+
+pub type ServerError =
+  | NotFound
+  | MethodNotAllowed { allow: Text }
+  | PayloadTooLarge
+  | UnsupportedMediaType
+  | UnprocessableEntity(Text)
+  | ForbiddenCsrf(CsrfVerdict)
+  | Unauthorized
+  | InternalDefect { trace_id: Text }
+
+pub struct ServerConfig {
+  hostname: Text,
+  port: Int,
+  allowed_origin: Text,
+  max_body_bytes: Int,
+  keep_alive_ms: Int,
+}
+  invariant self.port >= 0 && self.port <= 65535 && self.max_body_bytes >= 1 && self.keep_alive_ms >= 0
+
+pub struct MultipartLimits {
+  max_file_bytes: Int,
+  max_files: Int,
+  max_field_bytes: Int,
+}
+  invariant self.max_file_bytes >= 1 && self.max_files >= 1 && self.max_field_bytes >= 1
+
+-- Default Fetch server configuration (`127.0.0.1`, ephemeral port `0`,
+-- `1 MiB` bounded body cap, `25s` SSE keep-alive interval).
+pub fn default_config(
+  allowed_origin: Text,
+) -> ServerConfig
+= ServerConfig { hostname: "127.0.0.1", port: 0, allowed_origin: allowed_origin, max_body_bytes: 1_048_576, keep_alive_ms: 25_000 }
+
+-- Default streaming multipart upload limits (`10 MiB` per file, `16` files,
+-- `256 KiB` per non-file field).
+pub fn default_multipart_limits() -> MultipartLimits
+= MultipartLimits { max_file_bytes: 10_485_760, max_files: 16, max_field_bytes: 262_144 }
+
+-- True iff `method` is an unsafe state-mutating HTTP method subject to
+-- fail-closed CSRF checks when cookie-authenticated.
+pub fn is_unsafe_method(
+  _ method: Text,
+) -> Bool
+= method == "POST" || method == "PUT" || method == "PATCH" || method == "DELETE"
+
+-- Pure fail-closed CSRF evaluator matching `SPEC_V3_4_DRAFT.md` §C.4:
+-- rejects cookie-authenticated unsafe methods whenever `Origin` is `"null"`,
+-- mismatches `allowed_origin`, or is absent without `Sec-Fetch-Site: same-origin`.
+pub fn check_csrf(
+  method: Text,
+  has_cookie: Bool,
+  origin: Core.Option.Option(Text),
+  sec_fetch_site: Core.Option.Option(Text),
+  allowed_origin: Text,
+) -> CsrfVerdict
+= if !is_unsafe_method(method) || !has_cookie {
+  CsrfVerdict.Allowed
+} else if Text.is_empty(allowed_origin) {
+  CsrfVerdict.RejectedNoAllowedOrigin
+} else {
+  match origin {
+    Core.Option.Option.Some(orig) => if orig == "null" || Text.is_empty(orig) {
+      CsrfVerdict.RejectedOriginNull
+    } else if orig == allowed_origin {
+      CsrfVerdict.Allowed
+    } else {
+      CsrfVerdict.RejectedOriginMismatch
+    },
+    Core.Option.Option.None => match sec_fetch_site {
+      Core.Option.Option.Some(site) => if site == "same-origin" {
+        CsrfVerdict.Allowed
+      } else {
+        CsrfVerdict.RejectedMissingOrigin
+      },
+      Core.Option.Option.None => CsrfVerdict.RejectedMissingOrigin,
+    },
+  }
+}
+
+-- Maps a `ServerError` to its canonical RFC 9110 HTTP status code.
+pub fn status_code_of(
+  _ err: ServerError,
+) -> Int
+= match err {
+  ServerError.NotFound => 404,
+  ServerError.MethodNotAllowed { .. } => 405,
+  ServerError.PayloadTooLarge => 413,
+  ServerError.UnsupportedMediaType => 415,
+  ServerError.UnprocessableEntity(_msg) => 422,
+  ServerError.ForbiddenCsrf(CsrfVerdict.Allowed | CsrfVerdict.RejectedOriginMismatch | CsrfVerdict.RejectedOriginNull | CsrfVerdict.RejectedMissingOrigin | CsrfVerdict.RejectedNoAllowedOrigin) => 403,
+  ServerError.Unauthorized => 401,
+  ServerError.InternalDefect { .. } => 500,
+}
+
+-- Formats a typed `SseFrame` into canonical SSE wire framing (`SPEC_V3_4_DRAFT.md` §C.4).
+pub fn format_sse_frame(
+  _ frame: SseFrame,
+) -> Text
+= match frame {
+  SseFrame.Meta { instance_id } => "event: taut_meta\ndata: {\"instanceId\":\"" ++ instance_id ++ "\"}\n\n",
+  SseFrame.Event { id, data } => "id: " ++ id ++ "\ndata: " ++ data ++ "\n\n",
+  SseFrame.KeepAlive => ": keep-alive\n\n",
+  SseFrame.StreamError(payload) => "event: taut_error\ndata: " ++ payload ++ "\n\n",
+  SseFrame.StreamDefect { trace_id } => "event: taut_defect\ndata: {\"traceId\":\"" ++ trace_id ++ "\"}\n\n",
+}
