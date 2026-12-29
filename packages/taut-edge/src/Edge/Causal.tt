@@ -1,0 +1,193 @@
+-- Taut Optional Ecosystem Package — Edge.Causal
+-- Pure L3, realm shared abstract causal read-after-write position and outcome model
+-- (RFC-0001 §5.2 #4). Never compares raw sequence tokens across mismatched
+-- `(source_id, restart_epoch)` lineages — Z3-proved in `is_same_lineage`,
+-- `satisfies_pos`, and `resolve_read`.
+module Edge.Causal
+level L3
+realm shared
+
+import Core.Text
+
+pub struct CommittedPos {
+  source_id: Text,
+  restart_epoch: Int,
+  seq: Int,
+}
+  invariant !Text.is_empty(self.source_id) && self.restart_epoch >= 0 && self.seq >= 0
+
+pub type ReadOutcome(a) =
+  | Fresh(a)
+  | Unavailable
+  | TimedOut
+
+pub type ReadStatus =
+  | FreshStatus
+  | UnavailableStatus
+  | TimedOutStatus
+
+-- Constructs a validated `CommittedPos` bound to `(source_id, restart_epoch)`.
+@complete
+pub fn committed_pos(
+  source_id: Text,
+  restart_epoch: Int,
+  seq: Int,
+) -> CommittedPos
+  requires !Text.is_empty(source_id) && restart_epoch >= 0 && seq >= 0
+  ensures match outcome {
+    Ok(p) => p.source_id == source_id && p.restart_epoch == restart_epoch && p.seq == seq,
+    Fail(_) => false,
+  }
+= CommittedPos { source_id: source_id, restart_epoch: restart_epoch, seq: seq }
+
+-- True iff two committed positions belong to the exact same `(source_id, restart_epoch)` lineage.
+@complete
+@commutative
+pub fn is_same_lineage(
+  _ a: CommittedPos,
+  _ b: CommittedPos,
+) -> Bool
+  ensures match outcome {
+    Ok(same) => same == (a.source_id == b.source_id && a.restart_epoch == b.restart_epoch),
+    Fail(_) => false,
+  }
+= a.source_id == b.source_id && a.restart_epoch == b.restart_epoch
+
+-- True iff `observed` causally satisfies `required`:
+-- MUST match both `source_id` and `restart_epoch` AND have `observed.seq >= required.seq`.
+@complete
+pub fn satisfies_pos(
+  observed: CommittedPos,
+  required: CommittedPos,
+) -> Bool
+  ensures match outcome {
+    Ok(ok) => ok == (observed.source_id == required.source_id && observed.restart_epoch == required.restart_epoch && observed.seq >= required.seq),
+    Fail(_) => false,
+  }
+= is_same_lineage(observed, required) && observed.seq >= required.seq
+
+-- Resolves a causal read against `(observed, required, elapsed_ms, deadline_ms)`:
+--   - Mismatched `(source_id, restart_epoch)` ALWAYS returns `Unavailable` (NEVER `Fresh`!)
+--   - Same lineage with `observed.seq >= required.seq` returns `Fresh(value)`
+--   - Same lineage behind `required.seq` at/past `deadline_ms` returns `TimedOut`
+--   - Otherwise returns `Unavailable` (still lagging before deadline).
+pub fn resolve_read(
+  observed: CommittedPos,
+  required: CommittedPos,
+  value: a,
+  elapsed_ms: Int,
+  deadline_ms: Int,
+) -> ReadOutcome(a)
+  requires elapsed_ms >= 0 && deadline_ms >= 0
+  ensures match outcome {
+    Ok(res) => if observed.source_id != required.source_id || observed.restart_epoch != required.restart_epoch {
+      match res {
+        ReadOutcome.Unavailable => true,
+        ReadOutcome.Fresh(_) | ReadOutcome.TimedOut => false,
+      }
+    } else if observed.seq >= required.seq {
+      match res {
+        ReadOutcome.Fresh(_) => true,
+        ReadOutcome.Unavailable | ReadOutcome.TimedOut => false,
+      }
+    } else if elapsed_ms >= deadline_ms {
+      match res {
+        ReadOutcome.TimedOut => true,
+        ReadOutcome.Fresh(_) | ReadOutcome.Unavailable => false,
+      }
+    } else {
+      match res {
+        ReadOutcome.Unavailable => true,
+        ReadOutcome.Fresh(_) | ReadOutcome.TimedOut => false,
+      }
+    },
+    Fail(_) => false,
+  }
+= if !is_same_lineage(observed, required) {
+  ReadOutcome.Unavailable
+} else if observed.seq >= required.seq {
+  ReadOutcome.Fresh(value)
+} else if elapsed_ms >= deadline_ms {
+  ReadOutcome.TimedOut
+} else {
+  ReadOutcome.Unavailable
+}
+
+-- Monomorphic causal read status classifier (`FreshStatus | UnavailableStatus | TimedOutStatus`),
+-- Z3-proved never to report `FreshStatus` across mismatched `(source_id, restart_epoch)`.
+@complete
+pub fn resolve_status(
+  observed: CommittedPos,
+  required: CommittedPos,
+  elapsed_ms: Int,
+  deadline_ms: Int,
+) -> ReadStatus
+  requires elapsed_ms >= 0 && deadline_ms >= 0
+  ensures match outcome {
+    Ok(st) => if observed.source_id != required.source_id || observed.restart_epoch != required.restart_epoch {
+      st == ReadStatus.UnavailableStatus
+    } else if observed.seq >= required.seq {
+      st == ReadStatus.FreshStatus
+    } else if elapsed_ms >= deadline_ms {
+      st == ReadStatus.TimedOutStatus
+    } else {
+      st == ReadStatus.UnavailableStatus
+    },
+    Fail(_) => false,
+  }
+= if !is_same_lineage(observed, required) {
+  ReadStatus.UnavailableStatus
+} else if observed.seq >= required.seq {
+  ReadStatus.FreshStatus
+} else if elapsed_ms >= deadline_ms {
+  ReadStatus.TimedOutStatus
+} else {
+  ReadStatus.UnavailableStatus
+}
+
+-- Monotonically advances `pos.seq` within the same `(source_id, restart_epoch)` lineage.
+@complete
+pub fn advance_pos(
+  _ pos: CommittedPos,
+  next_seq: Int,
+) -> CommittedPos
+  requires next_seq >= pos.seq
+  ensures match outcome {
+    Ok(next) => next.source_id == pos.source_id && next.restart_epoch == pos.restart_epoch && next.seq == next_seq && next.seq >= pos.seq,
+    Fail(_) => false,
+  }
+= CommittedPos { source_id: pos.source_id, restart_epoch: pos.restart_epoch, seq: next_seq }
+
+-- True iff a `ReadOutcome(a)` is `Fresh(_)`.
+@complete
+pub fn is_fresh(
+  _ res: ReadOutcome(a),
+) -> Bool
+  ensures match outcome {
+    Ok(b) => match res {
+      ReadOutcome.Fresh(_) => b == true,
+      ReadOutcome.Unavailable | ReadOutcome.TimedOut => b == false,
+    },
+    Fail(_) => false,
+  }
+= match res {
+  ReadOutcome.Fresh(_) => true,
+  ReadOutcome.Unavailable | ReadOutcome.TimedOut => false,
+}
+
+-- True iff a `ReadOutcome(a)` is `TimedOut`.
+@complete
+pub fn is_timed_out(
+  _ res: ReadOutcome(a),
+) -> Bool
+  ensures match outcome {
+    Ok(b) => match res {
+      ReadOutcome.TimedOut => b == true,
+      ReadOutcome.Fresh(_) | ReadOutcome.Unavailable => b == false,
+    },
+    Fail(_) => false,
+  }
+= match res {
+  ReadOutcome.TimedOut => true,
+  ReadOutcome.Fresh(_) | ReadOutcome.Unavailable => false,
+}

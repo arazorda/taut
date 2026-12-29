@@ -1,0 +1,126 @@
+-- Taut Optional Ecosystem Package — Local.Tabs
+-- Pure L3, realm shared multi-tab leader-deduplication state machine.
+-- Treats `navigator.locks` strictly as a deduplication optimization that MUST
+-- release cleanly on `pagehide` to preserve bfcache, degrading gracefully when
+-- multiple tabs are simultaneously active (RFC-0001 §6.4).
+module Local.Tabs
+level L3
+realm shared
+
+import Core.Text
+
+pub type TabRole =
+  | Leader
+  | Follower
+  | SoloFallback
+
+pub type TabEvent =
+  | LockAcquired
+  | LockReleasedForBfcache
+  | PeerAnnounced
+  | PeerClosed
+  | LockUnavailable
+
+pub struct TabCoordState {
+  tab_id: Text,
+  role: TabRole,
+  active_peers: Int,
+  bfcache_safe: Bool,
+}
+  invariant !Text.is_empty(self.tab_id) && 1 <= self.active_peers && self.active_peers <= 1000 && match self.role {
+    TabRole.Leader => self.bfcache_safe == false,
+    TabRole.Follower => self.bfcache_safe == true,
+    TabRole.SoloFallback => self.bfcache_safe == true,
+  }
+
+-- Initializes a bfcache-safe tab coordinator in `Follower` role.
+@complete
+pub fn init(
+  tab_id: Text,
+) -> TabCoordState
+  requires !Text.is_empty(tab_id)
+  ensures match outcome {
+    Ok(s) => s.tab_id == tab_id && s.role == TabRole.Follower && s.active_peers == 1 && s.bfcache_safe == true,
+    Fail(_) => false,
+  }
+= TabCoordState { tab_id: tab_id, role: TabRole.Follower, active_peers: 1, bfcache_safe: true }
+
+-- Pure state transitions for multi-tab coordination.
+-- Z3 proves that `LockReleasedForBfcache` ALWAYS drops `Leader` and restores `bfcache_safe == true`.
+@complete
+pub fn transition(
+  _ state: TabCoordState,
+  _ ev: TabEvent,
+) -> TabCoordState
+  ensures match outcome {
+    Ok(next) => next.tab_id == state.tab_id && match ev {
+      TabEvent.LockAcquired => next.role == TabRole.Leader && next.active_peers == state.active_peers && next.bfcache_safe == false,
+      TabEvent.LockReleasedForBfcache => next.role == TabRole.Follower && next.active_peers == state.active_peers && next.bfcache_safe == true,
+      TabEvent.PeerAnnounced => next.role == state.role && next.bfcache_safe == state.bfcache_safe && next.active_peers == if state.active_peers < 1000 {
+        state.active_peers + 1
+      } else {
+        1000
+      },
+      TabEvent.PeerClosed => next.role == state.role && next.bfcache_safe == state.bfcache_safe && next.active_peers == if state.active_peers > 1 {
+        state.active_peers - 1
+      } else {
+        1
+      },
+      TabEvent.LockUnavailable => next.role == TabRole.SoloFallback && next.active_peers == state.active_peers && next.bfcache_safe == true,
+    },
+    Fail(_) => false,
+  }
+= match ev {
+  TabEvent.LockAcquired => TabCoordState { tab_id: state.tab_id, role: TabRole.Leader, active_peers: state.active_peers, bfcache_safe: false },
+  TabEvent.LockReleasedForBfcache => TabCoordState { tab_id: state.tab_id, role: TabRole.Follower, active_peers: state.active_peers, bfcache_safe: true },
+  TabEvent.PeerAnnounced => {
+    let next_peers = if state.active_peers < 1000 {
+      state.active_peers + 1
+    } else {
+      1000
+    }
+    TabCoordState { tab_id: state.tab_id, role: state.role, active_peers: next_peers, bfcache_safe: state.bfcache_safe }
+  },
+  TabEvent.PeerClosed => {
+    let next_peers = if state.active_peers > 1 {
+      state.active_peers - 1
+    } else {
+      1
+    }
+    TabCoordState { tab_id: state.tab_id, role: state.role, active_peers: next_peers, bfcache_safe: state.bfcache_safe }
+  },
+  TabEvent.LockUnavailable => TabCoordState { tab_id: state.tab_id, role: TabRole.SoloFallback, active_peers: state.active_peers, bfcache_safe: true },
+}
+
+-- True iff the tab holds no `navigator.locks` lock and is eligible for browser bfcache.
+@complete
+pub fn is_bfcache_safe(
+  _ state: TabCoordState,
+) -> Bool
+  ensures match outcome {
+    Ok(safe) => safe == state.bfcache_safe && match state.role {
+      TabRole.Leader => safe == false,
+      TabRole.Follower | TabRole.SoloFallback => safe == true,
+    },
+    Fail(_) => false,
+  }
+= state.bfcache_safe
+
+-- True iff this tab should execute background sync (Leader or graceful SoloFallback).
+@complete
+pub fn should_run_sync(
+  _ state: TabCoordState,
+) -> Bool
+  ensures match outcome {
+    Ok(run) => match state.role {
+      TabRole.Leader => run == true,
+      TabRole.SoloFallback => run == true,
+      TabRole.Follower => run == false,
+    },
+    Fail(_) => false,
+  }
+= match state.role {
+  TabRole.Leader => true,
+  TabRole.SoloFallback => true,
+  TabRole.Follower => false,
+}

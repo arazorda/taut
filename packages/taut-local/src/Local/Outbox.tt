@@ -1,0 +1,256 @@
+-- Taut Optional Ecosystem Package — Local.Outbox
+-- Pure L3, realm shared Z3-proved transactional outbox state machine:
+-- monotonic sequence watermark `ack_seq`, bounded retry/backoff (`max_retries <= 10`),
+-- and explicit conflict/eviction classification (`Applied | Conflict | Evicted`).
+module Local.Outbox
+level L3
+realm shared
+
+import Core.Array
+import Core.Int
+import Core.Text
+import Std.Ui.OpKey
+
+pub type OutboxOutcome =
+  | Applied
+  | Conflict
+  | Evicted
+
+pub type OutboxStatus =
+  | Idle
+  | Flushing
+  | Backoff
+  | NeedsRecovery
+
+pub struct OutboxEntry {
+  install_id: Text,
+  payload_json: Text,
+}
+  invariant !Text.is_empty(self.install_id)
+
+pub struct OutboxState {
+  install_id: Text,
+  ack_seq: Int,
+  next_seq: Int,
+  max_retries: Int,
+  head_attempts: Int,
+  status: OutboxStatus,
+  last_outcome: OutboxOutcome,
+  entries: Array(OutboxEntry),
+}
+  invariant !Text.is_empty(self.install_id) && self.ack_seq >= 0 && self.next_seq >= self.ack_seq && Array.len(self.entries) == self.next_seq - self.ack_seq && 1 <= self.max_retries && self.max_retries <= 10 && 0 <= self.head_attempts && self.head_attempts <= self.max_retries
+
+-- Creates an empty transactional outbox for `install_id` with bounded retry cap.
+pub fn init(
+  install_id: Text,
+  max_retries: Int,
+) -> OutboxState
+  requires !Text.is_empty(install_id)
+  requires 1 <= max_retries && max_retries <= 10
+  ensures match outcome {
+    Ok(s) => s.install_id == install_id && s.ack_seq == 0 && s.next_seq == 0 && s.max_retries == max_retries && s.head_attempts == 0 && Array.len(s.entries) == 0,
+    Fail(_) => false,
+  }
+= {
+  let empty: Array(OutboxEntry) = []
+  OutboxState { install_id: install_id, ack_seq: 0, next_seq: 0, max_retries: max_retries, head_attempts: 0, status: OutboxStatus.Idle, last_outcome: OutboxOutcome.Applied, entries: empty }
+}
+
+-- Enqueues a new mutation into the transactional outbox, allocating a monotonic `OpKey`.
+pub fn enqueue(
+  _ state: OutboxState,
+  payload_json: Text,
+) -> (OutboxState, Std.Ui.OpKey.OpKey)
+  requires state.next_seq < 1_000_000_000
+  ensures match outcome {
+    Ok((next, key)) => key.install_id == state.install_id && key.seq == state.next_seq && next.ack_seq == state.ack_seq && next.next_seq == state.next_seq + 1 && Array.len(next.entries) == Array.len(state.entries) + 1,
+    Fail(_) => false,
+  }
+= {
+  let key = Std.Ui.OpKey.OpKey { install_id: state.install_id, seq: state.next_seq }
+  let entry = OutboxEntry { install_id: state.install_id, payload_json: payload_json }
+  let next_state = OutboxState { install_id: state.install_id, ack_seq: state.ack_seq, next_seq: state.next_seq + 1, max_retries: state.max_retries, head_attempts: state.head_attempts, status: OutboxStatus.Flushing, last_outcome: state.last_outcome, entries: Array.push(state.entries, value: entry) }
+  (next_state, key)
+}
+
+-- Advances the acknowledged sequence watermark monotonically up to `watermark`
+-- (clamped to `[state.ack_seq, state.next_seq]`) and drops all acknowledged prefix entries.
+pub fn ack_through(
+  _ state: OutboxState,
+  watermark: Int,
+) -> OutboxState
+  ensures match outcome {
+    Ok(next) => next.ack_seq == (if watermark <= state.ack_seq {
+      state.ack_seq
+    } else if watermark >= state.next_seq {
+      state.next_seq
+    } else {
+      watermark
+    }) && next.ack_seq >= state.ack_seq && next.ack_seq <= state.next_seq && next.next_seq == state.next_seq && Array.len(next.entries) == next.next_seq - next.ack_seq && Array.len(next.entries) <= Array.len(state.entries),
+    Fail(_) => false,
+  }
+= {
+  let next_ack = if watermark <= state.ack_seq {
+    state.ack_seq
+  } else if watermark >= state.next_seq {
+    state.next_seq
+  } else {
+    watermark
+  }
+  let dropped = next_ack - state.ack_seq
+  let remaining = Array.drop(state.entries, dropped)
+  let next_attempts = if dropped > 0 {
+    0
+  } else {
+    state.head_attempts
+  }
+  let next_status = if Array.len(remaining) == 0 {
+    OutboxStatus.Idle
+  } else {
+    state.status
+  }
+  OutboxState { install_id: state.install_id, ack_seq: next_ack, next_seq: state.next_seq, max_retries: state.max_retries, head_attempts: next_attempts, status: next_status, last_outcome: OutboxOutcome.Applied, entries: remaining }
+}
+
+-- Records a failed delivery attempt on the head entry, bounding retries at `max_retries`.
+pub fn record_retry(
+  _ state: OutboxState,
+) -> OutboxState
+  ensures match outcome {
+    Ok(next) => next.ack_seq == state.ack_seq && next.next_seq == state.next_seq && next.head_attempts >= state.head_attempts && next.head_attempts <= next.max_retries && (state.head_attempts >= state.max_retries || next.head_attempts == state.head_attempts + 1),
+    Fail(_) => false,
+  }
+= if state.head_attempts < state.max_retries {
+  let next_att = state.head_attempts + 1
+  let next_status = if next_att >= state.max_retries {
+    OutboxStatus.NeedsRecovery
+  } else {
+    OutboxStatus.Backoff
+  }
+  OutboxState { install_id: state.install_id, ack_seq: state.ack_seq, next_seq: state.next_seq, max_retries: state.max_retries, head_attempts: next_att, status: next_status, last_outcome: state.last_outcome, entries: state.entries }
+} else {
+  OutboxState { install_id: state.install_id, ack_seq: state.ack_seq, next_seq: state.next_seq, max_retries: state.max_retries, head_attempts: state.max_retries, status: OutboxStatus.NeedsRecovery, last_outcome: state.last_outcome, entries: state.entries }
+}
+
+-- Records an explicit conflict or browser storage eviction outcome on the outbox.
+pub fn record_outcome(
+  _ state: OutboxState,
+  outcome_kind: OutboxOutcome,
+) -> OutboxState
+  ensures match outcome {
+    Ok(next) => next.ack_seq == state.ack_seq && next.next_seq == state.next_seq && next.last_outcome == outcome_kind,
+    Fail(_) => false,
+  }
+= {
+  let next_status = match outcome_kind {
+    OutboxOutcome.Applied => if Array.len(state.entries) == 0 {
+      OutboxStatus.Idle
+    } else {
+      OutboxStatus.Flushing
+    },
+    OutboxOutcome.Conflict => OutboxStatus.NeedsRecovery,
+    OutboxOutcome.Evicted => OutboxStatus.NeedsRecovery,
+  }
+  OutboxState { install_id: state.install_id, ack_seq: state.ack_seq, next_seq: state.next_seq, max_retries: state.max_retries, head_attempts: state.head_attempts, status: next_status, last_outcome: outcome_kind, entries: state.entries }
+}
+
+-- Classifies a synchronization result cleanly into `Applied | Conflict | Evicted`.
+@complete
+pub fn classify_outcome(
+  storage_evicted: Bool,
+  version_conflict: Bool,
+) -> OutboxOutcome
+  ensures match outcome {
+    Ok(res) => if storage_evicted {
+      res == OutboxOutcome.Evicted
+    } else if version_conflict {
+      res == OutboxOutcome.Conflict
+    } else {
+      res == OutboxOutcome.Applied
+    },
+    Fail(_) => false,
+  }
+= if storage_evicted {
+  OutboxOutcome.Evicted
+} else if version_conflict {
+  OutboxOutcome.Conflict
+} else {
+  OutboxOutcome.Applied
+}
+
+-- Computes bounded exponential retry backoff in milliseconds (`base_ms <= ms <= cap_ms`).
+@complete
+pub fn backoff_ms(
+  attempt: Int,
+  base_ms: Int,
+  cap_ms: Int,
+) -> Int
+  requires 0 <= attempt && attempt <= 10
+  requires 1 <= base_ms && base_ms <= 60_000
+  requires base_ms <= cap_ms && cap_ms <= 3_600_000
+  ensures match outcome {
+    Ok(ms) => base_ms <= ms && ms <= cap_ms && ms == Int.min(
+      cap_ms,
+      base_ms * if attempt == 0 {
+        1
+      } else if attempt == 1 {
+        2
+      } else if attempt == 2 {
+        4
+      } else if attempt == 3 {
+        8
+      } else if attempt == 4 {
+        16
+      } else if attempt == 5 {
+        32
+      } else if attempt == 6 {
+        64
+      } else if attempt == 7 {
+        128
+      } else if attempt == 8 {
+        256
+      } else if attempt == 9 {
+        512
+      } else {
+        1024
+      },
+    ),
+    Fail(_) => false,
+  }
+= {
+  let mult = if attempt == 0 {
+    1
+  } else if attempt == 1 {
+    2
+  } else if attempt == 2 {
+    4
+  } else if attempt == 3 {
+    8
+  } else if attempt == 4 {
+    16
+  } else if attempt == 5 {
+    32
+  } else if attempt == 6 {
+    64
+  } else if attempt == 7 {
+    128
+  } else if attempt == 8 {
+    256
+  } else if attempt == 9 {
+    512
+  } else {
+    1024
+  }
+  Int.min(cap_ms, base_ms * mult)
+}
+
+-- Returns the number of unacknowledged entries in the outbox.
+@complete
+pub fn pending_count(
+  _ state: OutboxState,
+) -> Int
+  ensures match outcome {
+    Ok(n) => n == Array.len(state.entries) && n == state.next_seq - state.ack_seq && n >= 0,
+    Fail(_) => false,
+  }
+= Array.len(state.entries)
