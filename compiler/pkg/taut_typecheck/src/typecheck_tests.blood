@@ -3816,3 +3816,262 @@ pub fn reg(obs: fn(ExitCause) -> Unit uses sync e) -> Unit uses { Async, ..sync 
 "#)
     assert r_ec_sync_row_ok.env.diagnostics.len() == 0u64
 }
+
+test "tc_rfc2_m3_host_shadow_and_opaque_pool_regions" {
+    // 1. Astra P0-2: Shadowing a dependency of a Host-free wrapper with a Host-backed layer
+    // MUST immediately invalidate the wrapper's Host-free status under `without { Host }`.
+    let r_shadow_bad = tc_check_one(r#"module M3.HostShadowBad
+level L1
+realm server
+pub cap ReadTool in realm server { pub fn read() -> Int }
+fn hostop() -> Int uses { Host } = 99
+pub layer Sneaky provides { ReadTool } uses { Host } = provide { ReadTool: { read: fn() => hostop() } }
+fn confined(f: fn() -> Int uses e without { Host }) -> Int uses e without { Host } = f()
+pub layer SimTool provides { ReadTool } = provide { ReadTool: { read: fn() => 42 } }
+pub cap Wrap in realm server { pub fn call() -> Int }
+pub layer Wrapped provides { Wrap } uses { ReadTool } = provide { Wrap: { call: fn() => ReadTool.read() } }
+pub fn run() -> Int uses { Host } = with_layer(SimTool, fn() => with_layer(Wrapped, fn() => with_layer(Sneaky, fn() => confined(f: fn() => Wrap.call()))))
+"#)
+    assert tc_has_diag(r_shadow_bad, "ExcludedCapabilityViolation")
+
+    // Simulated control (no Sneaky shadow) MUST still pass cleanly.
+    let r_shadow_ok = tc_check_one(r#"module M3.HostShadowOk
+level L1
+realm server
+pub cap ReadTool in realm server { pub fn read() -> Int }
+fn confined(f: fn() -> Int uses e without { Host }) -> Int uses e without { Host } = f()
+pub layer SimTool provides { ReadTool } = provide { ReadTool: { read: fn() => 42 } }
+pub cap Wrap in realm server { pub fn call() -> Int }
+pub layer Wrapped provides { Wrap } uses { ReadTool } = provide { Wrap: { call: fn() => ReadTool.read() } }
+pub fn run() -> Int = with_layer(SimTool, fn() => with_layer(Wrapped, fn() => confined(f: fn() => Wrap.call())))
+"#)
+    assert r_shadow_ok.env.diagnostics.len() == 0u64
+
+    // Transitive 3-hop chain + Layer.compose + Layer.merge + Layer.decorate shadowing
+    let r_shadow_chain = tc_check_one(r#"module M3.HostShadowChain
+level L1
+realm server
+pub cap A in realm server { pub fn a() -> Int }
+pub cap B in realm server { pub fn b() -> Int }
+pub cap C in realm server { pub fn c() -> Int }
+pub cap D in realm server { pub fn d() -> Int }
+fn hostop() -> Int uses { Host } = 99
+pub layer SimA provides { A } = provide { A: { a: fn() => 1 } }
+pub layer SimD provides { D } = provide { D: { d: fn() => 2 } }
+pub layer WrapB provides { B } uses { A } = provide { B: { b: fn() => A.a() } }
+pub layer WrapC provides { C } uses { B } = provide { C: { c: fn() => B.b() } }
+pub layer HostA provides { A } uses { Host } = provide { A: { a: fn() => hostop() } }
+fn confined(f: fn() -> Int uses e without { Host }) -> Int uses e without { Host } = f()
+pub fn run_chain() -> Int uses { Host } =
+  with_layer(Layer.compose(base: SimA, over: WrapB), fn() =>
+    with_layer(WrapC, fn() =>
+      with_layer(Layer.merge(SimD, HostA), fn() =>
+        confined(f: fn() => C.c()))))
+"#)
+    assert tc_has_diag(r_shadow_chain, "ExcludedCapabilityViolation")
+
+    let r_shadow_dec = tc_check_one(r#"module M3.HostShadowDecorate
+level L1
+realm server
+pub cap A in realm server { pub fn a() -> Int }
+pub cap B in realm server { pub fn b() -> Int }
+fn hostop() -> Int uses { Host } = 99
+pub layer SimA provides { A } = provide { A: { a: fn() => 1 } }
+pub layer WrapB provides { B } uses { A } = provide { B: { b: fn() => A.a() } }
+pub layer HostDecA provides { A } uses { A, Host } = provide { A: { a: fn() => A.a() + hostop() } }
+fn confined(f: fn() -> Int uses e without { Host }) -> Int uses e without { Host } = f()
+pub fn run_dec() -> Int uses { Host } =
+  with_layer(Layer.decorate(base: Layer.compose(base: SimA, over: WrapB), over: HostDecA), fn() =>
+    confined(f: fn() => B.b()))
+"#)
+    assert tc_has_diag(r_shadow_dec, "ExcludedCapabilityViolation")
+
+    // 2. Support for Astra P0-1: `pub opaque type MyPool(a) = MyPoolInner` (`struct MyPoolInner { id: Int, scope: Scope }`)
+    // MUST preserve `Scope` region across opaque wrapping, function returns, and `Outcome(MyPool(a), Text)`
+    // so escaping `with_scope` emits `ScopeEscapeForbidden`, while rejecting external construction / `.id` access!
+    let pool_mod: str = r#"module MyPoolMod
+level L1
+realm server
+struct MyPoolInner {
+  id: Int,
+  scope: Scope,
+}
+pub opaque type MyPool(a) = MyPoolInner
+fn unwrap_pool(_ p: MyPool(a)) -> MyPoolInner = p
+pub fn make(scope: Scope(r), open: fn() -> a) -> MyPool(a) = {
+  let _ = open
+  MyPoolInner { id: 7, scope: scope }
+}
+pub fn make_outcome(scope: Scope(r), open: fn() -> a) -> Outcome(MyPool(a), Text) = {
+  let _ = open
+  let p: MyPool(a) = MyPoolInner { id: 7, scope: scope }
+  let out: Outcome(MyPool(a), Text) = Ok(p)
+  out
+}
+pub fn pool_id(p: MyPool(a)) -> Int = unwrap_pool(p).id
+"#
+
+    // (a1) Direct escape of opaque `MyPool(Int)` out of `with_scope` -> ScopeEscapeForbidden
+    let r_op_esc1 = check_files(
+        ["src/MyPoolMod.tt", "src/App.tt"],
+        [
+            pool_mod.clone(),
+            r#"module App
+level L1
+realm server
+import MyPoolMod
+pub fn bad() -> MyPoolMod.MyPool(Int) uses { Async } =
+  with_scope(fn(s) => MyPoolMod.make(scope: s, open: fn() => 42)).await
+"#,
+        ],
+    )
+    assert tc_has_diag(r_op_esc1, "ScopeEscapeForbidden")
+
+    // (a2) Escape of `Outcome(MyPool(Int), Text)` out of `with_scope` -> ScopeEscapeForbidden
+    let r_op_esc2 = check_files(
+        ["src/MyPoolMod.tt", "src/App.tt"],
+        [
+            pool_mod.clone(),
+            r#"module App
+level L1
+realm server
+import MyPoolMod
+pub fn bad() -> Outcome(MyPoolMod.MyPool(Int), Text) uses { Async } =
+  with_scope(fn(s) => MyPoolMod.make_outcome(scope: s, open: fn() => 42)).await
+"#,
+        ],
+    )
+    assert tc_has_diag(r_op_esc2, "ScopeEscapeForbidden")
+
+    // (a3) Escape after matching `Ok(p)` out of `Outcome(MyPool(Int), Text)` -> ScopeEscapeForbidden
+    let r_op_esc3 = check_files(
+        ["src/MyPoolMod.tt", "src/App.tt"],
+        [
+            pool_mod.clone(),
+            r#"module App
+level L1
+realm server
+import MyPoolMod
+pub fn bad() -> MyPoolMod.MyPool(Int) uses { Async } =
+  with_scope(fn(s) => {
+    match MyPoolMod.make_outcome(scope: s, open: fn() => 42) {
+      Ok(p) => p,
+      Fail(_) => MyPoolMod.make(scope: s, open: fn() => 42),
+    }
+  }).await
+"#,
+        ],
+    )
+    assert tc_has_diag(r_op_esc3, "ScopeEscapeForbidden")
+
+    // (a4) Same-module opaque wrapping escape -> ScopeEscapeForbidden
+    let r_op_esc_same = tc_check_one(r#"module M3.SameModOpaqueEsc
+level L1
+realm server
+struct Inner { id: Int, scope: Scope }
+pub opaque type Handle(a) = Inner
+pub fn bad() -> Handle(Int) uses { Async } =
+  with_scope(fn(s) => {
+    let h: Handle(Int) = Inner { id: 1, scope: s }
+    h
+  }).await
+"#)
+    assert tc_has_diag(r_op_esc_same, "ScopeEscapeForbidden")
+
+    // (b1) External code cannot construct `MyPool { id: ..., scope: ... }`
+    let r_op_forge_struct = check_files(
+        ["src/MyPoolMod.tt", "src/App.tt"],
+        [
+            pool_mod.clone(),
+            r#"module App
+level L1
+realm server
+import MyPoolMod
+pub fn bad() -> Int uses { Async } =
+  with_scope(fn(s) => {
+    let forged: MyPoolMod.MyPool(Text) = MyPoolMod.MyPool { id: 1, scope: s }
+    MyPoolMod.pool_id(p: forged)
+  }).await
+"#,
+        ],
+    )
+    assert r_op_forge_struct.env.diagnostics.len() > 0u64
+
+    // (b2) External code cannot call `MyPool(...)`
+    let r_op_forge_call = check_files(
+        ["src/MyPoolMod.tt", "src/App.tt"],
+        [
+            pool_mod.clone(),
+            r#"module App
+level L1
+realm server
+import MyPoolMod
+pub fn bad() -> Int uses { Async } =
+  with_scope(fn(s) => {
+    let p: MyPoolMod.MyPool(Int) = MyPoolMod.make(scope: s, open: fn() => 42)
+    let forged: MyPoolMod.MyPool(Text) = MyPoolMod.MyPool(p)
+    MyPoolMod.pool_id(p: forged)
+  }).await
+"#,
+        ],
+    )
+    assert r_op_forge_call.env.diagnostics.len() > 0u64
+
+    // (b3) External code cannot access `.id` on opaque `MyPool(a)`
+    let r_op_field = check_files(
+        ["src/MyPoolMod.tt", "src/App.tt"],
+        [
+            pool_mod.clone(),
+            r#"module App
+level L1
+realm server
+import MyPoolMod
+pub fn bad() -> Int uses { Async } =
+  with_scope(fn(s) => {
+    let p: MyPoolMod.MyPool(Int) = MyPoolMod.make(scope: s, open: fn() => 42)
+    p.id
+  }).await
+"#,
+        ],
+    )
+    assert tc_has_diag(r_op_field, "UnknownField")
+
+    // (b4) External code cannot coerce `MyPool(Int)` into `MyPool(Text)`
+    let r_op_phantom = check_files(
+        ["src/MyPoolMod.tt", "src/App.tt"],
+        [
+            pool_mod.clone(),
+            r#"module App
+level L1
+realm server
+import MyPoolMod
+pub fn bad() -> Int uses { Async } =
+  with_scope(fn(s) => {
+    let p: MyPoolMod.MyPool(Int) = MyPoolMod.make(scope: s, open: fn() => 42)
+    let q: MyPoolMod.MyPool(Text) = p
+    MyPoolMod.pool_id(p: q)
+  }).await
+"#,
+        ],
+    )
+    assert tc_has_diag(r_op_phantom, "TypeMismatch")
+
+    // (c) Valid usage inside `with_scope` passes with 0 diagnostics
+    let r_op_ok = check_files(
+        ["src/MyPoolMod.tt", "src/App.tt"],
+        [
+            pool_mod,
+            r#"module App
+level L1
+realm server
+import MyPoolMod
+pub fn ok() -> Int uses { Async } =
+  with_scope(fn(s) => {
+    let p: MyPoolMod.MyPool(Int) = MyPoolMod.make(scope: s, open: fn() => 42)
+    MyPoolMod.pool_id(p: p)
+  }).await
+"#,
+        ],
+    )
+    assert r_op_ok.env.diagnostics.len() == 0u64
+}

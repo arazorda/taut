@@ -53,7 +53,7 @@ import {
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { gzipSync } from "node:zlib";
 import { CdpBrowser, startTestServer } from "./helpers/browser_cdp.ts";
 
@@ -1502,6 +1502,84 @@ window.__app4 = { mounted, store, canvasLog, unbindDrag, loaded, initialOutbox: 
       const c4 = JSON.parse(q4.stdout.trim()) as CostJson;
       check(c4.ok && c4.summary.react_bytes === 0, `App4 cost query must report 0 B React`);
       check(c4.runtimes.some((r) => r.name === "_taut_dom.mjs" && r.included), `App4 cost query must include _taut_dom.mjs`);
+    }
+
+    // =========================================================================
+    // M3 P0-5 REGRESSION: `--spa --opt` compaction MUST preserve JS-like text
+    // inside user string literals (e.g. `"L const _unused1=x; R"`, `",false)"`,
+    // `";let a;let b;}"`) identically to plain `--spa`!
+    // =========================================================================
+    {
+      const litDir = join(root, "spa_literal_preservation");
+      const plainOut = join(litDir, "plain");
+      const optOut = join(litDir, "opt");
+      const wantA = "L const _unused1=x; R";
+      const wantB = "let a;let b; return false; f(1,false); const _ffOut=1; ;}";
+      writeFiles(litDir, {
+        "taut.toml": `[package]\nname = "spa_lit"\nversion = "0.1.0"\n`,
+        "src/LitSpa/App.tt": `module LitSpa.App
+level L1
+realm client
+
+pub struct State {
+  a: Text,
+  b: Text,
+}
+
+fn init_state() -> (State, Array(Never)) =
+  (State { a: "${wantA}", b: "${wantB}" }, [])
+
+fn on_ui(s: State, _m: Never) -> (State, Array(Never)) = (s, [])
+fn on_server(s: State, _m: Never) -> (State, Array(Never)) = (s, [])
+
+machine LitMach {
+  state: State,
+  ui_msg: Never,
+  server_msg: Never,
+  cmd: Never,
+  init: init_state,
+  on_ui: on_ui,
+  on_server: on_server,
+}
+
+view lit_view(s: State) -> View(Never) content { Flow, Phrasing } = {
+  div(id: "lit-root") {
+    span(id: "lit-a") { text(s.a) }
+    span(id: "lit-b") { text(s.b) }
+  }
+}
+
+fn on_def(_e: Text) -> Never = unreachable
+
+pub export app LitApp {
+  machine: LitMach,
+  view: lit_view,
+  on_defect: on_def,
+}
+`,
+      });
+      const bPlain = runBin(bin, ["build", "--spa", "--no-sourcemap", "--out", plainOut], litDir);
+      const bOpt = runBin(bin, ["build", "--spa", "--opt", "--no-sourcemap", "--out", optOut], litDir);
+      check(bPlain.status === 0, `M3 P0-5 plain SPA build failed: ${bPlain.stdout}\n${bPlain.stderr}`);
+      check(bOpt.status === 0, `M3 P0-5 --spa --opt build failed: ${bOpt.stdout}\n${bOpt.stderr}`);
+      if (bPlain.status === 0 && bOpt.status === 0) {
+        const plainApp = await import(pathToFileURL(join(plainOut, "app.mjs")).href);
+        const optApp = await import(pathToFileURL(join(optOut, "app.mjs")).href);
+        const cPlain = plainApp.appSpec.createController();
+        const cOpt = optApp.appSpec.createController();
+        const sPlain = cPlain.getState ? cPlain.getState() : cPlain.getSnapshot();
+        const sOpt = cOpt.getState ? cOpt.getState() : cOpt.getSnapshot();
+        cPlain.destroy();
+        cOpt.destroy();
+        check(
+          sPlain.a === wantA && sOpt.a === wantA,
+          `M3 P0-5 literal A mismatch: plain=${JSON.stringify(sPlain.a)} opt=${JSON.stringify(sOpt.a)}`,
+        );
+        check(
+          sPlain.b === wantB && sOpt.b === wantB,
+          `M3 P0-5 literal B mismatch: plain=${JSON.stringify(sPlain.b)} opt=${JSON.stringify(sOpt.b)}`,
+        );
+      }
     }
   } finally {
     await browser.close();

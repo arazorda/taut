@@ -553,9 +553,15 @@ fn ts_update_brace_depth(line: view str, cur_depth: i32) -> i32 {
     let in_sq: bool = false
     let in_dq: bool = false
     let in_tpl: bool = false
+    let in_bc: bool = false
     let esc: bool = false
     while i < n {
         let c: u8 = b[i]
+        if in_bc {
+            if c == 42u8 && i + 1u64 < n && b[i + 1u64] == 47u8 { in_bc = false; i = i + 2u64 }
+            else { i = i + 1u64 }
+            continue
+        }
         if esc { esc = false; i = i + 1u64; continue }
         if in_sq {
             if c == 92u8 { esc = true } else if c == 39u8 { in_sq = false }
@@ -573,6 +579,7 @@ fn ts_update_brace_depth(line: view str, cur_depth: i32) -> i32 {
             continue
         }
         if c == 47u8 && i + 1u64 < n && b[i + 1u64] == 47u8 { break }
+        if c == 47u8 && i + 1u64 < n && b[i + 1u64] == 42u8 { in_bc = true; i = i + 2u64; continue }
         if c == 39u8 { in_sq = true }
         else if c == 34u8 { in_dq = true }
         else if c == 96u8 { in_tpl = true }
@@ -612,31 +619,89 @@ fn ts_compact_array_schema_combinator(txt: view str) -> str {
     let repl: view str = "(_es=>Object.freeze({_tautSchema:\"Array(\"+_es._tautSchema+\")\",_mode:\"wire\",_decode(r,bg,pt){let b=_scMkBudget(bg),p=_scMkPath(pt),e=[],F=(k,m,q=p)=>{_scPushErr(e,\"Taut.Boundary.\"+k,m,q,!1);return _scFail(e)};try{if(p.length>=32)return F(\"DepthLimitExceeded\",\"Maximum nesting depth (32) exceeded\");if(++b.nodes>250000)return F(\"NodeLimitExceeded\",\"Maximum node count (250000) exceeded\");if(!Array.isArray(r))return F(\"TypeMismatch\",\"Expected Array\");let n=r.length;if(typeof n!=\"number\"||!Number.isSafeInteger(n)||n<0||n>1000000)return F(\"ArrayLimitExceeded\",\"Array length exceeds 1000000 limit\");let o=[];for(let i=0;i<n;i++){let q=p.concat([\"\"+i]);if(++b.nodes>250000)return F(\"NodeLimitExceeded\",\"Maximum node count (250000) exceeded\",q);if(!Object.hasOwn(r,i)){_scPushErr(e,\"Taut.Boundary.SparseArray\",\"Sparse array hole at index \"+i,q,!1);continue}let x=_es._decode(r[i],b,q);x.ok?o.push(x.value):e.push(...x.errors)}return e.length?_scFail(e):_scOk(Object.freeze(o))}catch{return F(\"TypeMismatch\",\"Hostile or unreadable input value\")}},_encode(v,pt){let p=_scMkPath(pt);if(!Array.isArray(v))throw _scEncFail(\"Taut.Boundary.TypeMismatch\",\"Expected Array\",p);return Object.freeze(v.map((x,i)=>_es._encode(x,p.concat([\"\"+i]))))}}))"
     let out = std.bytes.Bytes.with_capacity(txt.len())
     let b: [u8] = txt
+    let nb: [u8] = needle
     let n: u64 = b.len()
-    let pos: u64 = 0u64
-    while pos < n {
-        let rest: view str = txt[pos..n]
-        let h_opt: Option<u64> = try { Option.Some(rest.find(needle)?) } catch { std.NotFound { .. } => Option.None }
-        match h_opt {
-            Option.Some(rel) => {
-                let start_i: u64 = pos + rel
-                out.push_str(txt[pos..start_i])
-                // Match outer `(` of `((_es) => ...)` using paren depth
-                let j: u64 = start_i + 1u64
-                let dp: i32 = 1i32
-                while j < n && dp > 0i32 {
-                    if b[j] == 40u8 { dp = dp + 1i32 }
-                    else if b[j] == 41u8 { dp = dp - 1i32 }
-                    j = j + 1u64
-                }
-                out.push_str(repl)
-                pos = j
-            },
-            Option.None => {
-                out.push_str(rest)
-                break
-            },
+    let i: u64 = 0u64
+    let prev_sig: u8 = 0u8
+    let prev_word_re: bool = false
+    let tpl_depths: Vec<i32> = Vec.new()
+    while i < n {
+        let c: u8 = b[i]
+        if c == 47u8 && i + 1u64 < n && b[i + 1u64] == 47u8 {
+            let e: u64 = ts_skip_line_comment(b, i)
+            out.push_bytes(b[i..e]); i = e; continue
         }
+        if c == 47u8 && i + 1u64 < n && b[i + 1u64] == 42u8 {
+            let e: u64 = ts_skip_block_comment(b, i)
+            out.push_bytes(b[i..e]); i = e; continue
+        }
+        if c == 39u8 || c == 34u8 {
+            let e: u64 = ts_skip_quoted(b, i, c)
+            out.push_bytes(b[i..e]); i = e; prev_sig = c; prev_word_re = false; continue
+        }
+        if c == 96u8 {
+            out.push_byte(c)
+            let (e, interp): (u64, bool) = ts_skip_tpl_seg(b, i + 1u64)
+            out.push_bytes(b[(i + 1u64)..e])
+            if interp { tpl_depths.push(0i32); prev_sig = 123u8 } else { prev_sig = 96u8 }
+            prev_word_re = false; i = e; continue
+        }
+        if c == 47u8 && ts_prev_allows_regex(prev_sig, prev_word_re) {
+            let e: u64 = ts_skip_regex(b, i)
+            out.push_bytes(b[i..e]); i = e; prev_sig = 47u8; prev_word_re = false; continue
+        }
+        if c == 40u8 && ts_starts_with_at(b, i, nb) {
+            let j: u64 = i + 1u64
+            let dp: i32 = 1i32
+            while j < n && dp > 0i32 {
+                let cj: u8 = b[j]
+                if cj == 39u8 || cj == 34u8 { j = ts_skip_quoted(b, j, cj); continue }
+                if cj == 96u8 {
+                    let (ej, _): (u64, bool) = ts_skip_tpl_seg(b, j + 1u64)
+                    j = ej; continue
+                }
+                if cj == 47u8 && j + 1u64 < n && b[j + 1u64] == 47u8 { j = ts_skip_line_comment(b, j); continue }
+                if cj == 47u8 && j + 1u64 < n && b[j + 1u64] == 42u8 { j = ts_skip_block_comment(b, j); continue }
+                if cj == 40u8 { dp = dp + 1i32 }
+                else if cj == 41u8 { dp = dp - 1i32 }
+                j = j + 1u64
+            }
+            out.push_str(repl)
+            i = j
+            prev_sig = 41u8
+            prev_word_re = false
+            continue
+        }
+        if c == 123u8 && tpl_depths.len() > 0u64 {
+            let top: u64 = tpl_depths.len() - 1u64
+            tpl_depths[top] = tpl_depths[top] + 1i32
+        } else if c == 125u8 && tpl_depths.len() > 0u64 {
+            let top: u64 = tpl_depths.len() - 1u64
+            if tpl_depths[top] > 0i32 {
+                tpl_depths[top] = tpl_depths[top] - 1i32
+            } else {
+                let _ = try { tpl_depths.pop()? } catch { _ => 0i32 }
+                out.push_byte(c)
+                let (e, interp): (u64, bool) = ts_skip_tpl_seg(b, i + 1u64)
+                out.push_bytes(b[(i + 1u64)..e])
+                if interp { tpl_depths.push(0i32); prev_sig = 123u8 } else { prev_sig = 96u8 }
+                prev_word_re = false; i = e; continue
+            }
+        }
+        if ts_is_ident_start(c) {
+            let s: u64 = i
+            i = i + 1u64
+            while i < n && ts_is_ident_char(b[i]) { i = i + 1u64 }
+            let tok: view str = txt[s..i]
+            out.push_str(tok)
+            prev_sig = b[i - 1u64]
+            prev_word_re = ts_word_allows_regex(tok)
+            continue
+        }
+        out.push_byte(c)
+        if !ts_is_ws(c) { prev_sig = c; prev_word_re = false }
+        else if c == 10u8 { prev_sig = 10u8; prev_word_re = false }
+        i = i + 1u64
     }
     try { std.bytes.Bytes.into_str(move out)? } catch { _ => txt.to_owned() }
 }
@@ -646,32 +711,88 @@ fn ts_strip_dead_decode_json_methods(txt: view str) -> str {
     if !txt.contains("_decodeJson(") { return txt.to_owned() }
     let out = std.bytes.Bytes.with_capacity(txt.len())
     let b: [u8] = txt
-    let n: u64 = b.len()
-    let pos: u64 = 0u64
     let needle: view str = "_decodeJson(rawJson, budget, path) {"
-    while pos < n {
-        let rest: view str = txt[pos..n]
-        let hit_opt: Option<u64> = try { Option.Some(rest.find(needle)?) } catch { std.NotFound { .. } => Option.None }
-        match hit_opt {
-            Option.Some(rel) => {
-                let abs_hit: u64 = pos + rel
-                out.push_str(txt[pos..abs_hit])
-                // Advance past matching '}' and optional trailing ','
-                let j: u64 = abs_hit + needle.len()
-                let d: i32 = 1i32
-                while j < n && d > 0i32 {
-                    if b[j] == 123u8 { d = d + 1i32 }
-                    else if b[j] == 125u8 { d = d - 1i32 }
-                    j = j + 1u64
-                }
-                if j < n && b[j] == 44u8 { j = j + 1u64 }
-                pos = j
-            },
-            Option.None => {
-                out.push_str(rest)
-                break
-            },
+    let nb: [u8] = needle
+    let n: u64 = b.len()
+    let i: u64 = 0u64
+    let prev_sig: u8 = 0u8
+    let prev_word_re: bool = false
+    let tpl_depths: Vec<i32> = Vec.new()
+    while i < n {
+        let c: u8 = b[i]
+        if c == 47u8 && i + 1u64 < n && b[i + 1u64] == 47u8 {
+            let e: u64 = ts_skip_line_comment(b, i)
+            out.push_bytes(b[i..e]); i = e; continue
         }
+        if c == 47u8 && i + 1u64 < n && b[i + 1u64] == 42u8 {
+            let e: u64 = ts_skip_block_comment(b, i)
+            out.push_bytes(b[i..e]); i = e; continue
+        }
+        if c == 39u8 || c == 34u8 {
+            let e: u64 = ts_skip_quoted(b, i, c)
+            out.push_bytes(b[i..e]); i = e; prev_sig = c; prev_word_re = false; continue
+        }
+        if c == 96u8 {
+            out.push_byte(c)
+            let (e, interp): (u64, bool) = ts_skip_tpl_seg(b, i + 1u64)
+            out.push_bytes(b[(i + 1u64)..e])
+            if interp { tpl_depths.push(0i32); prev_sig = 123u8 } else { prev_sig = 96u8 }
+            prev_word_re = false; i = e; continue
+        }
+        if c == 47u8 && ts_prev_allows_regex(prev_sig, prev_word_re) {
+            let e: u64 = ts_skip_regex(b, i)
+            out.push_bytes(b[i..e]); i = e; prev_sig = 47u8; prev_word_re = false; continue
+        }
+        if c == 95u8 && ts_starts_with_at(b, i, nb) && (i == 0u64 || !ts_is_ident_char(b[i - 1u64])) {
+            let j: u64 = i + nb.len()
+            let d: i32 = 1i32
+            while j < n && d > 0i32 {
+                let cj: u8 = b[j]
+                if cj == 39u8 || cj == 34u8 { j = ts_skip_quoted(b, j, cj); continue }
+                if cj == 96u8 {
+                    let (ej, _): (u64, bool) = ts_skip_tpl_seg(b, j + 1u64)
+                    j = ej; continue
+                }
+                if cj == 47u8 && j + 1u64 < n && b[j + 1u64] == 47u8 { j = ts_skip_line_comment(b, j); continue }
+                if cj == 47u8 && j + 1u64 < n && b[j + 1u64] == 42u8 { j = ts_skip_block_comment(b, j); continue }
+                if cj == 123u8 { d = d + 1i32 }
+                else if cj == 125u8 { d = d - 1i32 }
+                j = j + 1u64
+            }
+            if j < n && b[j] == 44u8 { j = j + 1u64 }
+            i = j
+            continue
+        }
+        if c == 123u8 && tpl_depths.len() > 0u64 {
+            let top: u64 = tpl_depths.len() - 1u64
+            tpl_depths[top] = tpl_depths[top] + 1i32
+        } else if c == 125u8 && tpl_depths.len() > 0u64 {
+            let top: u64 = tpl_depths.len() - 1u64
+            if tpl_depths[top] > 0i32 {
+                tpl_depths[top] = tpl_depths[top] - 1i32
+            } else {
+                let _ = try { tpl_depths.pop()? } catch { _ => 0i32 }
+                out.push_byte(c)
+                let (e, interp): (u64, bool) = ts_skip_tpl_seg(b, i + 1u64)
+                out.push_bytes(b[(i + 1u64)..e])
+                if interp { tpl_depths.push(0i32); prev_sig = 123u8 } else { prev_sig = 96u8 }
+                prev_word_re = false; i = e; continue
+            }
+        }
+        if ts_is_ident_start(c) {
+            let s: u64 = i
+            i = i + 1u64
+            while i < n && ts_is_ident_char(b[i]) { i = i + 1u64 }
+            let tok: view str = txt[s..i]
+            out.push_str(tok)
+            prev_sig = b[i - 1u64]
+            prev_word_re = ts_word_allows_regex(tok)
+            continue
+        }
+        out.push_byte(c)
+        if !ts_is_ws(c) { prev_sig = c; prev_word_re = false }
+        else if c == 10u8 { prev_sig = 10u8; prev_word_re = false }
+        i = i + 1u64
     }
     try { std.bytes.Bytes.into_str(move out)? } catch { _ => txt.to_owned() }
 }
@@ -685,23 +806,51 @@ fn ts_shorten_sc_dec_params(src: view str) -> str {
     let n: u64 = b.len()
     let out = std.bytes.Bytes.with_capacity(n)
     let i: u64 = 0u64
-    let in_sq: bool = false
-    let in_dq: bool = false
-    let esc: bool = false
     let prev_dot: bool = false
+    let prev_sig: u8 = 0u8
+    let prev_word_re: bool = false
+    let tpl_depths: Vec<i32> = Vec.new()
     while i < n {
         let c: u8 = b[i]
-        if esc { out.push_byte(c); esc = false; i = i + 1u64; continue }
-        if in_sq {
-            out.push_byte(c); if c == 92u8 { esc = true } else if c == 39u8 { in_sq = false }
-            i = i + 1u64; continue
+        if c == 47u8 && i + 1u64 < n && b[i + 1u64] == 47u8 {
+            let e: u64 = ts_skip_line_comment(b, i)
+            out.push_bytes(b[i..e]); i = e; continue
         }
-        if in_dq {
-            out.push_byte(c); if c == 92u8 { esc = true } else if c == 34u8 { in_dq = false }
-            i = i + 1u64; continue
+        if c == 47u8 && i + 1u64 < n && b[i + 1u64] == 42u8 {
+            let e: u64 = ts_skip_block_comment(b, i)
+            out.push_bytes(b[i..e]); i = e; continue
         }
-        if c == 39u8 { in_sq = true; prev_dot = false; out.push_byte(c); i = i + 1u64; continue }
-        if c == 34u8 { in_dq = true; prev_dot = false; out.push_byte(c); i = i + 1u64; continue }
+        if c == 39u8 || c == 34u8 {
+            let e: u64 = ts_skip_quoted(b, i, c)
+            out.push_bytes(b[i..e]); prev_dot = false; prev_sig = c; prev_word_re = false; i = e; continue
+        }
+        if c == 96u8 {
+            out.push_byte(c)
+            let (e, interp): (u64, bool) = ts_skip_tpl_seg(b, i + 1u64)
+            out.push_bytes(b[(i + 1u64)..e])
+            if interp { tpl_depths.push(0i32); prev_sig = 123u8 } else { prev_sig = 96u8 }
+            prev_dot = false; prev_word_re = false; i = e; continue
+        }
+        if c == 47u8 && ts_prev_allows_regex(prev_sig, prev_word_re) {
+            let e: u64 = ts_skip_regex(b, i)
+            out.push_bytes(b[i..e]); prev_dot = false; prev_sig = 47u8; prev_word_re = false; i = e; continue
+        }
+        if c == 123u8 && tpl_depths.len() > 0u64 {
+            let top: u64 = tpl_depths.len() - 1u64
+            tpl_depths[top] = tpl_depths[top] + 1i32
+        } else if c == 125u8 && tpl_depths.len() > 0u64 {
+            let top: u64 = tpl_depths.len() - 1u64
+            if tpl_depths[top] > 0i32 {
+                tpl_depths[top] = tpl_depths[top] - 1i32
+            } else {
+                let _ = try { tpl_depths.pop()? } catch { _ => 0i32 }
+                out.push_byte(c)
+                let (e, interp): (u64, bool) = ts_skip_tpl_seg(b, i + 1u64)
+                out.push_bytes(b[(i + 1u64)..e])
+                if interp { tpl_depths.push(0i32); prev_sig = 123u8 } else { prev_sig = 96u8 }
+                prev_dot = false; prev_word_re = false; i = e; continue
+            }
+        }
         if ts_is_ident_start(c) {
             let s: u64 = i
             i = i + 1u64
@@ -722,10 +871,14 @@ fn ts_shorten_sc_dec_params(src: view str) -> str {
                 out.push_str(tok)
             }
             prev_dot = false
+            prev_sig = b[i - 1u64]
+            prev_word_re = ts_word_allows_regex(tok)
             continue
         }
         if c == 46u8 { prev_dot = true }
         else if !ts_is_ws(c) { prev_dot = false }
+        if !ts_is_ws(c) { prev_sig = c; prev_word_re = false }
+        else if c == 10u8 { prev_sig = 10u8; prev_word_re = false }
         out.push_byte(c)
         i = i + 1u64
     }
@@ -771,10 +924,10 @@ fn ts_try_wrap_sc_desc(src: view str) -> Option<str> {
 @inline(never)
 fn ts_compact_sc_desc(txt: view str) -> str {
     let s: str = ts_strip_dead_decode_json_methods(txt)
-    let out: str = ts_replace_all(s, "_decode(raw, budget, path) {\n    const _b = _scMkBudget(budget);\n    const _p = _scMkPath(path);\n    const _errs = [];\n    let _v = undefined;\n    try {\n      _v = ", "_decode(r,bg,pt){let b=_scMkBudget(bg),p=_scMkPath(pt),e=[],v;try{v=")
-    out = ts_replace_all(out, "(raw, _p.length, _b, _p, false, _errs);\n    } catch {\n      _scPushErr(_errs, \"Taut.Boundary.TypeMismatch\", \"Hostile or unreadable input value\", _p, false);\n      return _scFail(_errs);\n    }\n    return _errs.length > 0 ? _scFail(_errs) : _scOk(_v);\n  },", "(r,p.length,b,p,!1,e)}catch{_scPushErr(e,\"Taut.Boundary.TypeMismatch\",\"Hostile or unreadable input value\",p,!1);return _scFail(e)}return e.length?_scFail(e):_scOk(v)},")
-    out = ts_replace_all(out, "_encode(val, path) {\n    const _p = _scMkPath(path);\n    return ", "_encode(v,pt){return ")
-    out = ts_replace_all(out, "(val, _p);\n  },", "(v,_scMkPath(pt))}")
+    let (out, _): (str, u64) = ts_replace_code(s, "_decode(raw, budget, path) {\n    const _b = _scMkBudget(budget);\n    const _p = _scMkPath(path);\n    const _errs = [];\n    let _v = undefined;\n    try {\n      _v = ", "_decode(r,bg,pt){let b=_scMkBudget(bg),p=_scMkPath(pt),e=[],v;try{v=", false)
+    let (out, _): (str, u64) = ts_replace_code(out, "(raw, _p.length, _b, _p, false, _errs);\n    } catch {\n      _scPushErr(_errs, \"Taut.Boundary.TypeMismatch\", \"Hostile or unreadable input value\", _p, false);\n      return _scFail(_errs);\n    }\n    return _errs.length > 0 ? _scFail(_errs) : _scOk(_v);\n  },", "(r,p.length,b,p,!1,e)}catch{_scPushErr(e,\"Taut.Boundary.TypeMismatch\",\"Hostile or unreadable input value\",p,!1);return _scFail(e)}return e.length?_scFail(e):_scOk(v)},", false)
+    let (out, _): (str, u64) = ts_replace_code(out, "_encode(val, path) {\n    const _p = _scMkPath(path);\n    return ", "_encode(v,pt){return ", false)
+    let (out, _): (str, u64) = ts_replace_code(out, "(val, _p);\n  },", "(v,_scMkPath(pt))}", false)
     out
 }
 
@@ -885,8 +1038,9 @@ fn ts_parse_internal_module(mod_name: view str, raw: view str) -> ParsedInternal
         let mut_s: str = if dnm.starts_with("_app$") {
             ts_strip_app_vnode_ref(orig_s)
         } else if dnm.starts_with("_mk$") && !orig_s.contains("_checkStruct$") {
-            let s1: str = ts_replace_all(orig_s, "const self = new ", "return new ")
-            ts_replace_all(s1, "return self;\n", "")
+            let (s1, _): (str, u64) = ts_replace_code(orig_s, "const self = new ", "return new ", false)
+            let (s2, _): (str, u64) = ts_replace_code(s1, "return self;\n", "", false)
+            s2
         } else if dnm == "_scMkBudget" {
             "function _scMkBudget(b){return b&&typeof b==\"object\"?b:{nodes:0,bytes:0}}\n"
         } else if dnm == "_scMkPath" {
@@ -1799,28 +1953,307 @@ pub fn spa_dedup_freeze_proto(raw_bytes: [u8]) -> std.bytes.Bytes {
     res
 }
 
+fn ts_starts_with_at(b: [u8], pos: u64, needle: [u8]) -> bool {
+    let nlen: u64 = needle.len()
+    if pos + nlen > b.len() { return false }
+    let i: u64 = 0u64
+    while i < nlen {
+        if b[pos + i] != needle[i] { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+fn ts_word_allows_regex(tok: view str) -> bool {
+    tok == "return" || tok == "case" || tok == "throw" || tok == "typeof"
+        || tok == "void" || tok == "delete" || tok == "in" || tok == "of"
+        || tok == "instanceof" || tok == "new" || tok == "yield" || tok == "await"
+        || tok == "else" || tok == "do"
+}
+
+fn ts_prev_allows_regex(prev_sig: u8, prev_word_re: bool) -> bool {
+    prev_word_re
+        || prev_sig == 0u8 || prev_sig == 61u8 || prev_sig == 40u8 || prev_sig == 44u8
+        || prev_sig == 58u8 || prev_sig == 63u8 || prev_sig == 33u8 || prev_sig == 38u8
+        || prev_sig == 124u8 || prev_sig == 123u8 || prev_sig == 59u8 || prev_sig == 91u8
+        || prev_sig == 126u8 || prev_sig == 94u8 || prev_sig == 43u8 || prev_sig == 45u8
+        || prev_sig == 42u8 || prev_sig == 37u8 || prev_sig == 60u8 || prev_sig == 62u8
+        || prev_sig == 10u8
+}
+
+fn ts_is_stmt_boundary(prev_sig: u8) -> bool {
+    prev_sig == 0u8 || prev_sig == 59u8 || prev_sig == 123u8 || prev_sig == 125u8 || prev_sig == 10u8
+}
+
 @inline(never)
-fn ts_replace_all(hay: view str, needle: view str, repl: view str) -> str {
-    if needle.len() == 0u64 || !hay.contains(needle) { return hay.to_owned() }
-    let out = std.bytes.Bytes.with_capacity(hay.len())
-    let pos: u64 = 0u64
-    let n: u64 = hay.len()
-    while pos < n {
-        let rem: view str = hay[pos..n]
-        let h_opt: Option<u64> = try { Option.Some(rem.find(needle)?) } catch { std.NotFound { .. } => Option.None }
-        match h_opt {
-            Option.Some(rel) => {
-                out.push_str(hay[pos..(pos + rel)])
-                out.push_str(repl)
-                pos = pos + rel + needle.len()
-            },
-            Option.None => {
-                out.push_str(rem)
-                break
-            },
+fn ts_skip_quoted(b: [u8], start: u64, quote: u8) -> u64 {
+    let n: u64 = b.len()
+    let i: u64 = start + 1u64
+    while i < n {
+        let c: u8 = b[i]
+        if c == 92u8 {
+            i = if i + 2u64 <= n { i + 2u64 } else { n }
+        } else if c == quote {
+            return i + 1u64
+        } else {
+            i = i + 1u64
         }
     }
-    try { std.bytes.Bytes.into_str(move out)? } catch { _ => hay.to_owned() }
+    n
+}
+
+@inline(never)
+fn ts_skip_line_comment(b: [u8], start: u64) -> u64 {
+    let n: u64 = b.len()
+    let i: u64 = start + 2u64
+    while i < n && b[i] != 10u8 { i = i + 1u64 }
+    i
+}
+
+@inline(never)
+fn ts_skip_block_comment(b: [u8], start: u64) -> u64 {
+    let n: u64 = b.len()
+    let i: u64 = start + 2u64
+    while i + 1u64 < n && !(b[i] == 42u8 && b[i + 1u64] == 47u8) { i = i + 1u64 }
+    if i + 1u64 < n { i + 2u64 } else { n }
+}
+
+@inline(never)
+fn ts_skip_regex(b: [u8], start: u64) -> u64 {
+    let n: u64 = b.len()
+    let i: u64 = start + 1u64
+    let in_cc: bool = false
+    while i < n {
+        let c: u8 = b[i]
+        if c == 92u8 {
+            i = if i + 2u64 <= n { i + 2u64 } else { n }
+        } else if c == 91u8 {
+            in_cc = true
+            i = i + 1u64
+        } else if c == 93u8 {
+            in_cc = false
+            i = i + 1u64
+        } else if c == 47u8 && !in_cc {
+            i = i + 1u64
+            while i < n && ((b[i] >= 97u8 && b[i] <= 122u8) || (b[i] >= 65u8 && b[i] <= 90u8)) {
+                i = i + 1u64
+            }
+            return i
+        } else {
+            i = i + 1u64
+        }
+    }
+    n
+}
+
+/// Scans template literal raw text starting at `start` (right after opening `` ` `` or closing `}`).
+/// Returns `(next_pos, entered_interpolation)`.
+@inline(never)
+fn ts_skip_tpl_seg(b: [u8], start: u64) -> (u64, bool) {
+    let n: u64 = b.len()
+    let i: u64 = start
+    while i < n {
+        let c: u8 = b[i]
+        if c == 92u8 {
+            i = if i + 2u64 <= n { i + 2u64 } else { n }
+        } else if c == 96u8 {
+            return (i + 1u64, false)
+        } else if c == 36u8 && i + 1u64 < n && b[i + 1u64] == 123u8 {
+            return (i + 2u64, true)
+        } else {
+            i = i + 1u64
+        }
+    }
+    (n, false)
+}
+
+fn ts_next_non_ws(b: [u8], pos: u64) -> u8 {
+    let i: u64 = pos
+    while i < b.len() && ts_is_ws(b[i]) { i = i + 1u64 }
+    if i < b.len() { b[i] } else { 0u8 }
+}
+
+/// Lexer/token-aware JS code replacement: NEVER matches inside `'...'`, `"..."`,
+/// template literal text (outside `${...}`), `//...`, `/*...*/`, or `/.../`.
+/// When `allow_str_start` is true, allows matching at the opening `"` of a JS string
+/// literal token in expression position (never object property keys or import specifiers).
+@inline(never)
+fn ts_replace_code(hay: view str, needle: view str, repl: view str, allow_str_start: bool) -> (str, u64) {
+    if needle.len() == 0u64 || !hay.contains(needle) {
+        return (hay.to_owned(), 0u64)
+    }
+    let b: [u8] = hay
+    let nb: [u8] = needle
+    let rb: [u8] = repl
+    let n: u64 = b.len()
+    let nlen: u64 = nb.len()
+    let n_first: u8 = nb[0u64]
+    let n_last: u8 = nb[nlen - 1u64]
+    let check_left_word: bool = ts_is_ident_char(n_first)
+    let check_right_word: bool = ts_is_ident_char(n_last)
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    let cnt: u64 = 0u64
+    let prev_sig: u8 = 0u8
+    let prev_word_re: bool = false
+    let prev_word_imp: bool = false
+    let tpl_depths: Vec<i32> = Vec.new()
+    while i < n {
+        let c: u8 = b[i]
+        // Comments
+        if c == 47u8 && i + 1u64 < n && b[i + 1u64] == 47u8 {
+            let e: u64 = ts_skip_line_comment(b, i)
+            out.push_bytes(b[i..e]); i = e; continue
+        }
+        if c == 47u8 && i + 1u64 < n && b[i + 1u64] == 42u8 {
+            let e: u64 = ts_skip_block_comment(b, i)
+            out.push_bytes(b[i..e]); i = e; continue
+        }
+        // Quoted strings
+        if c == 39u8 || c == 34u8 {
+            if allow_str_start && c == 34u8 && n_first == 34u8 && !prev_word_imp && ts_starts_with_at(b, i, nb) {
+                let end_q: u64 = ts_skip_quoted(b, i, 34u8)
+                let after_ws: u8 = ts_next_non_ws(b, end_q)
+                if after_ws != 58u8 {
+                    let full_lit: bool = nlen >= 2u64 && n_last == 34u8 && (i + nlen == end_q)
+                    if full_lit {
+                        out.push_str(repl)
+                        cnt = cnt + 1u64
+                        i = end_q
+                        prev_sig = if rb.len() > 0u64 { rb[rb.len() - 1u64] } else { prev_sig }
+                        prev_word_re = false
+                        prev_word_imp = false
+                        continue
+                    } else if i + nlen <= end_q {
+                        // Prefix match on opening of a double-quoted string (e.g. `"Taut.Boundary.` -> `_$$B+"`)
+                        out.push_str(repl)
+                        out.push_bytes(b[(i + nlen)..end_q])
+                        cnt = cnt + 1u64
+                        i = end_q
+                        prev_sig = 34u8
+                        prev_word_re = false
+                        prev_word_imp = false
+                        continue
+                    }
+                }
+            }
+            let e: u64 = ts_skip_quoted(b, i, c)
+            out.push_bytes(b[i..e])
+            i = e
+            prev_sig = c
+            prev_word_re = false
+            prev_word_imp = false
+            continue
+        }
+        // Template literals
+        if c == 96u8 {
+            out.push_byte(c)
+            let (e, interp): (u64, bool) = ts_skip_tpl_seg(b, i + 1u64)
+            out.push_bytes(b[(i + 1u64)..e])
+            if interp { tpl_depths.push(0i32); prev_sig = 123u8 } else { prev_sig = 96u8 }
+            prev_word_re = false
+            prev_word_imp = false
+            i = e
+            continue
+        }
+        // Regex literals
+        if c == 47u8 && ts_prev_allows_regex(prev_sig, prev_word_re) {
+            let e: u64 = ts_skip_regex(b, i)
+            out.push_bytes(b[i..e])
+            i = e
+            prev_sig = 47u8
+            prev_word_re = false
+            prev_word_imp = false
+            continue
+        }
+        // Code-position match attempt
+        if !allow_str_start && c == n_first && ts_starts_with_at(b, i, nb) {
+            let left_ok: bool = !check_left_word || i == 0u64 || (!ts_is_ident_char(b[i - 1u64]) && b[i - 1u64] != 46u8)
+            let right_ok: bool = !check_right_word || (i + nlen == n) || !ts_is_ident_char(b[i + nlen])
+            if left_ok && right_ok {
+                // Keep tpl_depths accurate if needle contains braces inside `${...}`
+                if tpl_depths.len() > 0u64 {
+                    let ti: u64 = 0u64
+                    while ti < nlen {
+                        if nb[ti] == 123u8 {
+                            let top: u64 = tpl_depths.len() - 1u64
+                            tpl_depths[top] = tpl_depths[top] + 1i32
+                        } else if nb[ti] == 125u8 {
+                            let top: u64 = tpl_depths.len() - 1u64
+                            if tpl_depths[top] > 0i32 { tpl_depths[top] = tpl_depths[top] - 1i32 }
+                        }
+                        ti = ti + 1u64
+                    }
+                }
+                out.push_str(repl)
+                cnt = cnt + 1u64
+                i = i + nlen
+                let ri: u64 = rb.len()
+                while ri > 0u64 && ts_is_ws(rb[ri - 1u64]) { ri = ri - 1u64 }
+                if ri > 0u64 { prev_sig = rb[ri - 1u64] }
+                prev_word_re = false
+                prev_word_imp = false
+                continue
+            }
+        }
+        // Template interpolation brace tracking
+        if c == 123u8 && tpl_depths.len() > 0u64 {
+            let top: u64 = tpl_depths.len() - 1u64
+            tpl_depths[top] = tpl_depths[top] + 1i32
+        } else if c == 125u8 && tpl_depths.len() > 0u64 {
+            let top: u64 = tpl_depths.len() - 1u64
+            if tpl_depths[top] > 0i32 {
+                tpl_depths[top] = tpl_depths[top] - 1i32
+            } else {
+                let _ = try { tpl_depths.pop()? } catch { _ => 0i32 }
+                out.push_byte(c)
+                let (e, interp): (u64, bool) = ts_skip_tpl_seg(b, i + 1u64)
+                out.push_bytes(b[(i + 1u64)..e])
+                if interp { tpl_depths.push(0i32); prev_sig = 123u8 } else { prev_sig = 96u8 }
+                prev_word_re = false
+                prev_word_imp = false
+                i = e
+                continue
+            }
+        }
+        if ts_is_ident_start(c) {
+            let s: u64 = i
+            i = i + 1u64
+            while i < n && ts_is_ident_char(b[i]) { i = i + 1u64 }
+            let tok: view str = hay[s..i]
+            out.push_str(tok)
+            prev_sig = b[i - 1u64]
+            prev_word_re = ts_word_allows_regex(tok)
+            prev_word_imp = tok == "import" || tok == "from"
+            continue
+        }
+        out.push_byte(c)
+        if !ts_is_ws(c) {
+            prev_sig = c
+            prev_word_re = false
+            prev_word_imp = false
+        } else if c == 10u8 {
+            prev_sig = 10u8
+            prev_word_re = false
+            prev_word_imp = false
+        }
+        i = i + 1u64
+    }
+    let res: str = try { std.bytes.Bytes.into_str(move out)? } catch { _ => hay.to_owned() }
+    (res, cnt)
+}
+
+@inline(never)
+fn ts_replace_code_s(hay: view str, needle: view str, repl: view str) -> str {
+    let (res, _): (str, u64) = ts_replace_code(hay, needle, repl, false)
+    res
+}
+
+@inline(never)
+fn ts_count_code_occ(hay: view str, needle: view str, allow_str_start: bool) -> u64 {
+    if needle.len() == 0u64 || !hay.contains(needle) { return 0u64 }
+    let (_, cnt): (str, u64) = ts_replace_code(hay, needle, needle, allow_str_start)
+    cnt
 }
 
 /// Drops unused `_p1_*` prototype bindings inside `_p1_init()` for `--spa --opt --no-sourcemap`.
@@ -1837,11 +2270,11 @@ pub fn spa_prune_p1_init(raw_bytes: [u8]) -> std.bytes.Bytes {
     if !raw.contains("new _Fail") {
         let filt_body: view str = "function _p1_arrFilter(xs, f) { if (!_p1_inited) _p1_init(); const out = []; for (let i = 0, n = xs.length; i < n; i++) { const r = f(xs[i]); if (_p1_isFail(r)) return r; if (r) _p1_arrPush(out, xs[i]); } return out; }"
         if raw.contains(filt_body) {
-            raw = ts_replace_all(raw, filt_body, "function _p1_arrFilter(a,f){return a.filter(f)}")
+            raw = ts_replace_code_s(raw, filt_body, "function _p1_arrFilter(a,f){return a.filter(f)}")
         }
         let tc_body: view str = "function _p1_textContains(s, needle) { if (!_p1_inited) _p1_init(); return _p1_strIndexOf(s, needle, 0) >= 0; }"
         if raw.contains(tc_body) {
-            raw = ts_replace_all(raw, tc_body, "function _p1_textContains(s,n){return s.includes(n)}")
+            raw = ts_replace_code_s(raw, tc_body, "function _p1_textContains(s,n){return s.includes(n)}")
         }
     }
     let init_needle: view str = "function _p1_init() { if (_p1_inited) return; _p1_inited = true; const _c = Function.prototype.call; "
@@ -1875,7 +2308,7 @@ pub fn spa_prune_p1_init(raw_bytes: [u8]) -> std.bytes.Bytes {
     // If `_p1_isFail(` is never called outside its own definition, drop its definition too!
     let is_fail_def: view str = "function _p1_isFail(v) { return v !== null && typeof v === \"object\" && _p1_getProto(v) === _p1_failProto; }\n"
     let rest_after: str = if rest_after0.contains(is_fail_def) {
-        let stripped: str = ts_replace_all(rest_after0, is_fail_def, "")
+        let stripped: str = ts_replace_code_s(rest_after0, is_fail_def, "")
         if !stripped.contains("_p1_isFail") && !rest_before.contains("_p1_isFail") {
             stripped
         } else {
@@ -1910,7 +2343,7 @@ pub fn spa_prune_p1_init(raw_bytes: [u8]) -> std.bytes.Bytes {
         }
     }
     if kept_vars.len() == 0u64 {
-        let cleaned_after: str = ts_replace_all(rest_after, "_p1_init();\n", "")
+        let cleaned_after: str = ts_replace_code_s(rest_after, "_p1_init();\n", "")
         if !cleaned_after.contains("_p1_init") && !cleaned_after.contains("_p1_inited")
             && !rest_before.contains("_p1_init") && !rest_before.contains("_p1_inited")
         {
@@ -2308,106 +2741,376 @@ pub fn spa_treeshake_async_mjs(
     out
 }
 
-@inline(never)
-fn ts_count_occ(hay: view str, needle: view str) -> u64 {
-    let cnt: u64 = 0u64
-    let p: u64 = 0u64
-    while p < hay.len() {
-        let rem: view str = hay[p..hay.len()]
-        let h_opt: Option<u64> = try { Option.Some(rem.find(needle)?) } catch { std.NotFound { .. } => Option.None }
-        match h_opt {
-            Option.Some(rel) => { cnt = cnt + 1u64; p = p + rel + needle.len() },
-            Option.None => break,
-        }
-    }
-    cnt
-}
-
+/// Lexer-aware consecutive bare `let` declaration merger:
+/// merges `;let _x;let _y;` -> `;let _x,_y;` and `{let _x;let _y;` -> `{let _x,_y;`
+/// strictly in JS code (never inside strings, templates, comments, or regex literals).
 @inline(never)
 fn ts_merge_consecutive_lets(s: view str) -> str {
-    // Merges `;let _x;let _y;` -> `;let _x,_y;` and `{let _x;let _y;` -> `{let _x,_y;`
     if !s.contains(";let ") { return s.to_owned() }
-    let cur: str = s.to_owned()
-    let pass: u64 = 0u64
-    while pass < 16u64 {
-        let out = std.bytes.Bytes.with_capacity(cur.len())
-        let b: [u8] = cur
-        let n: u64 = b.len()
-        let pos: u64 = 0u64
-        let changed: bool = false
-        while pos < n {
-            // Look for `let <ident>;let `
-            let rem: view str = cur[pos..n]
-            let h_opt: Option<u64> = try { Option.Some(rem.find(";let ")?) } catch { std.NotFound { .. } => Option.None }
-            match h_opt {
-                Option.Some(rel) => {
-                    let semi: u64 = pos + rel
-                    // Walk back to start of previous statement to verify it's a bare `let <idents>`
-                    let k: u64 = semi
-                    while k > pos && b[k - 1u64] != 59u8 && b[k - 1u64] != 123u8 && b[k - 1u64] != 10u8 {
-                        k = k - 1u64
-                    }
-                    let prev_stmt: view str = cur[k..semi]
-                    if prev_stmt.starts_with("let ") && !prev_stmt.contains("=") && !prev_stmt.contains("(") && !prev_stmt.contains("[") {
-                        out.push_str(cur[pos..semi])
-                        out.push_byte(44u8) // ','
-                        pos = semi + 5u64 // skip `;let `
-                        changed = true
-                    } else {
-                        out.push_str(cur[pos..(semi + 5u64)])
-                        pos = semi + 5u64
-                    }
-                },
-                Option.None => {
-                    out.push_str(rem)
-                    break
-                },
+    let b: [u8] = s
+    let n: u64 = b.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    let prev_sig: u8 = 0u8
+    let prev_word_re: bool = false
+    let in_bare_let: bool = false
+    let tpl_depths: Vec<i32> = Vec.new()
+    let let_nb: [u8] = "let "
+    let semi_let_nb: [u8] = ";let "
+    while i < n {
+        let c: u8 = b[i]
+        if c == 47u8 && i + 1u64 < n && b[i + 1u64] == 47u8 {
+            let e: u64 = ts_skip_line_comment(b, i)
+            out.push_bytes(b[i..e]); i = e; continue
+        }
+        if c == 47u8 && i + 1u64 < n && b[i + 1u64] == 42u8 {
+            let e: u64 = ts_skip_block_comment(b, i)
+            out.push_bytes(b[i..e]); i = e; continue
+        }
+        if c == 39u8 || c == 34u8 {
+            let e: u64 = ts_skip_quoted(b, i, c)
+            out.push_bytes(b[i..e]); i = e; prev_sig = c; prev_word_re = false; in_bare_let = false; continue
+        }
+        if c == 96u8 {
+            out.push_byte(c)
+            let (e, interp): (u64, bool) = ts_skip_tpl_seg(b, i + 1u64)
+            out.push_bytes(b[(i + 1u64)..e])
+            if interp { tpl_depths.push(0i32); prev_sig = 123u8 } else { prev_sig = 96u8 }
+            prev_word_re = false; in_bare_let = false; i = e; continue
+        }
+        if c == 47u8 && ts_prev_allows_regex(prev_sig, prev_word_re) {
+            let e: u64 = ts_skip_regex(b, i)
+            out.push_bytes(b[i..e]); i = e; prev_sig = 47u8; prev_word_re = false; in_bare_let = false; continue
+        }
+        // Merge `;let <ident>` into `,<ident>` when immediately preceded by a bare `let <idents>` stmt
+        if in_bare_let && c == 59u8 && ts_starts_with_at(b, i, semi_let_nb) {
+            let next_i: u64 = i + 5u64
+            if next_i < n && ts_is_ident_start(b[next_i]) {
+                out.push_byte(44u8)
+                i = next_i
+                prev_sig = 44u8
+                prev_word_re = false
+                continue
             }
         }
-        cur = try { std.bytes.Bytes.into_str(move out)? } catch { _ => cur }
-        if !changed { break }
-        pass = pass + 1u64
+        if c == 123u8 && tpl_depths.len() > 0u64 {
+            let top: u64 = tpl_depths.len() - 1u64
+            tpl_depths[top] = tpl_depths[top] + 1i32
+        } else if c == 125u8 && tpl_depths.len() > 0u64 {
+            let top: u64 = tpl_depths.len() - 1u64
+            if tpl_depths[top] > 0i32 {
+                tpl_depths[top] = tpl_depths[top] - 1i32
+            } else {
+                let _ = try { tpl_depths.pop()? } catch { _ => 0i32 }
+                out.push_byte(c)
+                let (e, interp): (u64, bool) = ts_skip_tpl_seg(b, i + 1u64)
+                out.push_bytes(b[(i + 1u64)..e])
+                if interp { tpl_depths.push(0i32); prev_sig = 123u8 } else { prev_sig = 96u8 }
+                prev_word_re = false; in_bare_let = false; i = e; continue
+            }
+        }
+        // Detect start of bare `let <ident>` at a statement boundary
+        if ts_is_stmt_boundary(prev_sig) && c == 108u8 && ts_starts_with_at(b, i, let_nb) {
+            out.push_bytes(b[i..(i + 4u64)])
+            i = i + 4u64
+            prev_sig = 116u8
+            prev_word_re = false
+            in_bare_let = true
+            continue
+        }
+        if ts_is_ident_start(c) {
+            let st: u64 = i
+            i = i + 1u64
+            while i < n && ts_is_ident_char(b[i]) { i = i + 1u64 }
+            let tok: view str = s[st..i]
+            out.push_str(tok)
+            prev_sig = b[i - 1u64]
+            prev_word_re = ts_word_allows_regex(tok)
+            continue
+        }
+        if in_bare_let && c != 44u8 && !ts_is_ws(c) {
+            in_bare_let = false
+        }
+        out.push_byte(c)
+        if !ts_is_ws(c) { prev_sig = c; prev_word_re = false }
+        else if c == 10u8 { prev_sig = 10u8; prev_word_re = false; in_bare_let = false }
+        i = i + 1u64
     }
-    cur
+    try { std.bytes.Bytes.into_str(move out)? } catch { _ => s.to_owned() }
 }
 
+/// Lexer/token-aware dead unused-binding stripper (`const _unused<digits>=<ident>;`).
+/// Skips `'...'`, `"..."`, template literals (with `${...}` nesting), `//...`, `/*...*/`,
+/// and `/.../` regexes, and ONLY strips at true JS statement boundaries.
 @inline(never)
 fn ts_strip_dead_unused_bindings(src: view str) -> str {
-    if !src.contains("const _unused") { return src.to_owned() }
+    if !src.contains("const _unused") && !src.contains("let _unused") { return src.to_owned() }
     let b: [u8] = src
     let n: u64 = b.len()
     let out = std.bytes.Bytes.with_capacity(n)
-    let pos: u64 = 0u64
-    let needle: view str = "const _unused"
-    while pos < n {
-        let rem: view str = src[pos..n]
-        let h_opt: Option<u64> = try { Option.Some(rem.find(needle)?) } catch { std.NotFound { .. } => Option.None }
-        match h_opt {
-            Option.Some(rel) => {
-                let abs_p: u64 = pos + rel
-                let j: u64 = abs_p + needle.len()
+    let i: u64 = 0u64
+    let prev_sig: u8 = 0u8
+    let prev_word_re: bool = false
+    let tpl_depths: Vec<i32> = Vec.new()
+    let needle_c: [u8] = "const _unused"
+    let needle_l: [u8] = "let _unused"
+    while i < n {
+        let c: u8 = b[i]
+        if c == 47u8 && i + 1u64 < n && b[i + 1u64] == 47u8 {
+            let e: u64 = ts_skip_line_comment(b, i)
+            out.push_bytes(b[i..e]); i = e; continue
+        }
+        if c == 47u8 && i + 1u64 < n && b[i + 1u64] == 42u8 {
+            let e: u64 = ts_skip_block_comment(b, i)
+            out.push_bytes(b[i..e]); i = e; continue
+        }
+        if c == 39u8 || c == 34u8 {
+            let e: u64 = ts_skip_quoted(b, i, c)
+            out.push_bytes(b[i..e]); i = e; prev_sig = c; prev_word_re = false; continue
+        }
+        if c == 96u8 {
+            out.push_byte(c)
+            let (e, interp): (u64, bool) = ts_skip_tpl_seg(b, i + 1u64)
+            out.push_bytes(b[(i + 1u64)..e])
+            if interp { tpl_depths.push(0i32); prev_sig = 123u8 } else { prev_sig = 96u8 }
+            prev_word_re = false; i = e; continue
+        }
+        if c == 47u8 && ts_prev_allows_regex(prev_sig, prev_word_re) {
+            let e: u64 = ts_skip_regex(b, i)
+            out.push_bytes(b[i..e]); i = e; prev_sig = 47u8; prev_word_re = false; continue
+        }
+        // Only strip `const _unused<digits>=<ident>;` / `let _unused<digits>=<ident>;` at true statement boundaries!
+        if ts_is_stmt_boundary(prev_sig) {
+            let match_len: u64 = if c == 99u8 && ts_starts_with_at(b, i, needle_c) {
+                needle_c.len()
+            } else if c == 108u8 && ts_starts_with_at(b, i, needle_l) {
+                needle_l.len()
+            } else {
+                0u64
+            }
+            if match_len > 0u64 {
+                let j: u64 = i + match_len
                 while j < n && b[j] >= 48u8 && b[j] <= 57u8 { j = j + 1u64 }
-                if j < n && b[j] == 61u8 {
-                    let rhs_s: u64 = j + 1u64
-                    let k: u64 = rhs_s
+                while j < n && (b[j] == 32u8 || b[j] == 9u8) { j = j + 1u64 }
+                if j < n && b[j] == 61u8 && !(j + 1u64 < n && b[j + 1u64] == 61u8) {
+                    let k: u64 = j + 1u64
+                    while k < n && (b[k] == 32u8 || b[k] == 9u8) { k = k + 1u64 }
                     if k < n && ts_is_ident_start(b[k]) {
                         k = k + 1u64
                         while k < n && ts_is_ident_char(b[k]) { k = k + 1u64 }
+                        while k < n && (b[k] == 32u8 || b[k] == 9u8) { k = k + 1u64 }
                         if k < n && b[k] == 59u8 {
-                            out.push_str(src[pos..abs_p])
-                            pos = k + 1u64
+                            i = k + 1u64
                             continue
                         }
                     }
                 }
-                out.push_str(src[pos..(abs_p + needle.len())])
-                pos = abs_p + needle.len()
-            },
-            Option.None => {
-                out.push_str(rem)
-                break
-            },
+            }
         }
+        if c == 123u8 && tpl_depths.len() > 0u64 {
+            let top: u64 = tpl_depths.len() - 1u64
+            tpl_depths[top] = tpl_depths[top] + 1i32
+        } else if c == 125u8 && tpl_depths.len() > 0u64 {
+            let top: u64 = tpl_depths.len() - 1u64
+            if tpl_depths[top] > 0i32 {
+                tpl_depths[top] = tpl_depths[top] - 1i32
+            } else {
+                let _ = try { tpl_depths.pop()? } catch { _ => 0i32 }
+                out.push_byte(c)
+                let (e, interp): (u64, bool) = ts_skip_tpl_seg(b, i + 1u64)
+                out.push_bytes(b[(i + 1u64)..e])
+                if interp { tpl_depths.push(0i32); prev_sig = 123u8 } else { prev_sig = 96u8 }
+                prev_word_re = false; i = e; continue
+            }
+        }
+        if ts_is_ident_start(c) {
+            let st: u64 = i
+            i = i + 1u64
+            while i < n && ts_is_ident_char(b[i]) { i = i + 1u64 }
+            let tok: view str = src[st..i]
+            out.push_str(tok)
+            prev_sig = b[i - 1u64]
+            prev_word_re = ts_word_allows_regex(tok)
+            continue
+        }
+        out.push_byte(c)
+        if !ts_is_ws(c) { prev_sig = c; prev_word_re = false }
+        else if c == 10u8 { prev_sig = 10u8; prev_word_re = false }
+        i = i + 1u64
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch { _ => src.to_owned() }
+}
+
+/// Lexer-aware pass folding `"Missing required field '"+"<ident>"+"'"` -> `"Missing required field '<ident>'"`.
+@inline(never)
+fn ts_fold_missing_field_msg(src: view str) -> str {
+    let pfx: view str = "\"Missing required field '\"+\""
+    if !src.contains(pfx) { return src.to_owned() }
+    let b: [u8] = src
+    let pb: [u8] = pfx
+    let sfx: [u8] = "\"+\"'\""
+    let n: u64 = b.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    let prev_sig: u8 = 0u8
+    let prev_word_re: bool = false
+    let tpl_depths: Vec<i32> = Vec.new()
+    while i < n {
+        let c: u8 = b[i]
+        if c == 47u8 && i + 1u64 < n && b[i + 1u64] == 47u8 {
+            let e: u64 = ts_skip_line_comment(b, i)
+            out.push_bytes(b[i..e]); i = e; continue
+        }
+        if c == 47u8 && i + 1u64 < n && b[i + 1u64] == 42u8 {
+            let e: u64 = ts_skip_block_comment(b, i)
+            out.push_bytes(b[i..e]); i = e; continue
+        }
+        if c == 34u8 && ts_starts_with_at(b, i, pb) {
+            let nm_s: u64 = i + pb.len()
+            let nm_e: u64 = nm_s
+            while nm_e < n && b[nm_e] != 34u8 && b[nm_e] != 92u8 && b[nm_e] != 10u8 { nm_e = nm_e + 1u64 }
+            if nm_e > nm_s && ts_starts_with_at(b, nm_e, sfx) {
+                out.push_str("\"Missing required field '")
+                out.push_bytes(b[nm_s..nm_e])
+                out.push_str("'\"")
+                i = nm_e + sfx.len()
+                prev_sig = 34u8
+                prev_word_re = false
+                continue
+            }
+        }
+        if c == 39u8 || c == 34u8 {
+            let e: u64 = ts_skip_quoted(b, i, c)
+            out.push_bytes(b[i..e]); i = e; prev_sig = c; prev_word_re = false; continue
+        }
+        if c == 96u8 {
+            out.push_byte(c)
+            let (e, interp): (u64, bool) = ts_skip_tpl_seg(b, i + 1u64)
+            out.push_bytes(b[(i + 1u64)..e])
+            if interp { tpl_depths.push(0i32); prev_sig = 123u8 } else { prev_sig = 96u8 }
+            prev_word_re = false; i = e; continue
+        }
+        if c == 47u8 && ts_prev_allows_regex(prev_sig, prev_word_re) {
+            let e: u64 = ts_skip_regex(b, i)
+            out.push_bytes(b[i..e]); i = e; prev_sig = 47u8; prev_word_re = false; continue
+        }
+        if c == 123u8 && tpl_depths.len() > 0u64 {
+            let top: u64 = tpl_depths.len() - 1u64
+            tpl_depths[top] = tpl_depths[top] + 1i32
+        } else if c == 125u8 && tpl_depths.len() > 0u64 {
+            let top: u64 = tpl_depths.len() - 1u64
+            if tpl_depths[top] > 0i32 {
+                tpl_depths[top] = tpl_depths[top] - 1i32
+            } else {
+                let _ = try { tpl_depths.pop()? } catch { _ => 0i32 }
+                out.push_byte(c)
+                let (e, interp): (u64, bool) = ts_skip_tpl_seg(b, i + 1u64)
+                out.push_bytes(b[(i + 1u64)..e])
+                if interp { tpl_depths.push(0i32); prev_sig = 123u8 } else { prev_sig = 96u8 }
+                prev_word_re = false; i = e; continue
+            }
+        }
+        if ts_is_ident_start(c) {
+            let st: u64 = i
+            i = i + 1u64
+            while i < n && ts_is_ident_char(b[i]) { i = i + 1u64 }
+            let tok: view str = src[st..i]
+            out.push_str(tok)
+            prev_sig = b[i - 1u64]
+            prev_word_re = ts_word_allows_regex(tok)
+            continue
+        }
+        out.push_byte(c)
+        if !ts_is_ws(c) { prev_sig = c; prev_word_re = false }
+        else if c == 10u8 { prev_sig = 10u8; prev_word_re = false }
+        i = i + 1u64
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch { _ => src.to_owned() }
+}
+
+/// Lexer-aware pass shortening `let <ident>=undefined;` -> `let <ident>;` at statement boundaries.
+@inline(never)
+fn ts_strip_let_init_undef(src: view str) -> str {
+    if !src.contains("=undefined;") { return src.to_owned() }
+    let b: [u8] = src
+    let n: u64 = b.len()
+    let let_nb: [u8] = "let "
+    let eq_undef: [u8] = "=undefined;"
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    let prev_sig: u8 = 0u8
+    let prev_word_re: bool = false
+    let tpl_depths: Vec<i32> = Vec.new()
+    while i < n {
+        let c: u8 = b[i]
+        if c == 47u8 && i + 1u64 < n && b[i + 1u64] == 47u8 {
+            let e: u64 = ts_skip_line_comment(b, i)
+            out.push_bytes(b[i..e]); i = e; continue
+        }
+        if c == 47u8 && i + 1u64 < n && b[i + 1u64] == 42u8 {
+            let e: u64 = ts_skip_block_comment(b, i)
+            out.push_bytes(b[i..e]); i = e; continue
+        }
+        if c == 39u8 || c == 34u8 {
+            let e: u64 = ts_skip_quoted(b, i, c)
+            out.push_bytes(b[i..e]); i = e; prev_sig = c; prev_word_re = false; continue
+        }
+        if c == 96u8 {
+            out.push_byte(c)
+            let (e, interp): (u64, bool) = ts_skip_tpl_seg(b, i + 1u64)
+            out.push_bytes(b[(i + 1u64)..e])
+            if interp { tpl_depths.push(0i32); prev_sig = 123u8 } else { prev_sig = 96u8 }
+            prev_word_re = false; i = e; continue
+        }
+        if c == 47u8 && ts_prev_allows_regex(prev_sig, prev_word_re) {
+            let e: u64 = ts_skip_regex(b, i)
+            out.push_bytes(b[i..e]); i = e; prev_sig = 47u8; prev_word_re = false; continue
+        }
+        if ts_is_stmt_boundary(prev_sig) && c == 108u8 && ts_starts_with_at(b, i, let_nb) {
+            let id_s: u64 = i + 4u64
+            if id_s < n && ts_is_ident_start(b[id_s]) {
+                let id_e: u64 = id_s + 1u64
+                while id_e < n && ts_is_ident_char(b[id_e]) { id_e = id_e + 1u64 }
+                if ts_starts_with_at(b, id_e, eq_undef) {
+                    out.push_bytes(b[i..id_e])
+                    out.push_byte(59u8)
+                    i = id_e + eq_undef.len()
+                    prev_sig = 59u8
+                    prev_word_re = false
+                    continue
+                }
+            }
+        }
+        if c == 123u8 && tpl_depths.len() > 0u64 {
+            let top: u64 = tpl_depths.len() - 1u64
+            tpl_depths[top] = tpl_depths[top] + 1i32
+        } else if c == 125u8 && tpl_depths.len() > 0u64 {
+            let top: u64 = tpl_depths.len() - 1u64
+            if tpl_depths[top] > 0i32 {
+                tpl_depths[top] = tpl_depths[top] - 1i32
+            } else {
+                let _ = try { tpl_depths.pop()? } catch { _ => 0i32 }
+                out.push_byte(c)
+                let (e, interp): (u64, bool) = ts_skip_tpl_seg(b, i + 1u64)
+                out.push_bytes(b[(i + 1u64)..e])
+                if interp { tpl_depths.push(0i32); prev_sig = 123u8 } else { prev_sig = 96u8 }
+                prev_word_re = false; i = e; continue
+            }
+        }
+        if ts_is_ident_start(c) {
+            let st: u64 = i
+            i = i + 1u64
+            while i < n && ts_is_ident_char(b[i]) { i = i + 1u64 }
+            let tok: view str = src[st..i]
+            out.push_str(tok)
+            prev_sig = b[i - 1u64]
+            prev_word_re = ts_word_allows_regex(tok)
+            continue
+        }
+        out.push_byte(c)
+        if !ts_is_ws(c) { prev_sig = c; prev_word_re = false }
+        else if c == 10u8 { prev_sig = 10u8; prev_word_re = false }
+        i = i + 1u64
     }
     try { std.bytes.Bytes.into_str(move out)? } catch { _ => src.to_owned() }
 }
@@ -2420,141 +3123,187 @@ pub fn spa_strip_semi_before_rbrace(raw_bytes: [u8]) -> std.bytes.Bytes {
     let n: u64 = b.len()
     let out = std.bytes.Bytes.with_capacity(n)
     let i: u64 = 0u64
-    let in_sq: bool = false
-    let in_dq: bool = false
-    let in_tpl: bool = false
-    let esc: bool = false
+    let prev_sig: u8 = 0u8
+    let prev_word_re: bool = false
+    let tpl_depths: Vec<i32> = Vec.new()
     while i < n {
         let c: u8 = b[i]
-        if esc { out.push_byte(c); esc = false; i = i + 1u64; continue }
-        if in_sq {
-            out.push_byte(c); if c == 92u8 { esc = true } else if c == 39u8 { in_sq = false }
-            i = i + 1u64; continue
+        if c == 47u8 && i + 1u64 < n && b[i + 1u64] == 47u8 {
+            let e: u64 = ts_skip_line_comment(b, i)
+            out.push_bytes(b[i..e]); i = e; continue
         }
-        if in_dq {
-            out.push_byte(c); if c == 92u8 { esc = true } else if c == 34u8 { in_dq = false }
-            i = i + 1u64; continue
+        if c == 47u8 && i + 1u64 < n && b[i + 1u64] == 42u8 {
+            let e: u64 = ts_skip_block_comment(b, i)
+            out.push_bytes(b[i..e]); i = e; continue
         }
-        if in_tpl {
-            out.push_byte(c); if c == 92u8 { esc = true } else if c == 96u8 { in_tpl = false }
-            i = i + 1u64; continue
+        if c == 39u8 || c == 34u8 {
+            let e: u64 = ts_skip_quoted(b, i, c)
+            out.push_bytes(b[i..e]); i = e; prev_sig = c; prev_word_re = false; continue
         }
-        if c == 39u8 { in_sq = true; out.push_byte(c); i = i + 1u64; continue }
-        if c == 34u8 { in_dq = true; out.push_byte(c); i = i + 1u64; continue }
-        if c == 96u8 { in_tpl = true; out.push_byte(c); i = i + 1u64; continue }
+        if c == 96u8 {
+            out.push_byte(c)
+            let (e, interp): (u64, bool) = ts_skip_tpl_seg(b, i + 1u64)
+            out.push_bytes(b[(i + 1u64)..e])
+            if interp { tpl_depths.push(0i32); prev_sig = 123u8 } else { prev_sig = 96u8 }
+            prev_word_re = false; i = e; continue
+        }
+        if c == 47u8 && ts_prev_allows_regex(prev_sig, prev_word_re) {
+            let e: u64 = ts_skip_regex(b, i)
+            out.push_bytes(b[i..e]); i = e; prev_sig = 47u8; prev_word_re = false; continue
+        }
         if c == 59u8 && i + 1u64 < n && b[i + 1u64] == 125u8 {
+            let can_strip: bool = tpl_depths.len() == 0u64 || tpl_depths[tpl_depths.len() - 1u64] > 0i32
+            if can_strip {
+                i = i + 1u64
+                continue
+            }
+        }
+        if c == 123u8 && tpl_depths.len() > 0u64 {
+            let top: u64 = tpl_depths.len() - 1u64
+            tpl_depths[top] = tpl_depths[top] + 1i32
+        } else if c == 125u8 && tpl_depths.len() > 0u64 {
+            let top: u64 = tpl_depths.len() - 1u64
+            if tpl_depths[top] > 0i32 {
+                tpl_depths[top] = tpl_depths[top] - 1i32
+            } else {
+                let _ = try { tpl_depths.pop()? } catch { _ => 0i32 }
+                out.push_byte(c)
+                let (e, interp): (u64, bool) = ts_skip_tpl_seg(b, i + 1u64)
+                out.push_bytes(b[(i + 1u64)..e])
+                if interp { tpl_depths.push(0i32); prev_sig = 123u8 } else { prev_sig = 96u8 }
+                prev_word_re = false; i = e; continue
+            }
+        }
+        if ts_is_ident_start(c) {
+            let st: u64 = i
             i = i + 1u64
+            while i < n && ts_is_ident_char(b[i]) { i = i + 1u64 }
+            let tok: view str = raw[st..i]
+            out.push_str(tok)
+            prev_sig = b[i - 1u64]
+            prev_word_re = ts_word_allows_regex(tok)
             continue
         }
         out.push_byte(c)
+        if !ts_is_ws(c) { prev_sig = c; prev_word_re = false }
+        else if c == 10u8 { prev_sig = 10u8; prev_word_re = false }
         i = i + 1u64
     }
     out
 }
 
 /// Replaces repeated verbose boundary guard strings/checks with tiny local helpers
-/// in `--spa --opt --no-sourcemap` (100% identical runtime checks & error payloads).
+/// in `--spa --opt --no-sourcemap` (100% lexer/token-aware; preserves all strings,
+/// templates, comments, and regex literals verbatim).
 @inline(never)
 pub fn spa_compact_boundary_checks(raw_bytes: [u8]) -> std.bytes.Bytes {
     let raw: str = ts_slice_to_str(raw_bytes)
     let s: str = ts_merge_consecutive_lets(raw)
     s = ts_strip_dead_unused_bindings(s)
-    s = ts_replace_all(s, "return undefined;", "return;")
-    s = ts_replace_all(s, "=undefined;", ";")
-    s = ts_replace_all(s, "===undefined", "===void 0")
-    s = ts_replace_all(s, "!==undefined", "!==void 0")
-    s = ts_replace_all(s, "&&true&&", "&&")
-    s = ts_replace_all(s, "&&true&&", "&&")
-    s = ts_replace_all(s, "&&true)", ")")
-    s = ts_replace_all(s, "&&true)", ")")
-    s = ts_replace_all(s, "\"Missing required field '\"+\"", "\"Missing required field '")
-    s = ts_replace_all(s, "\"+\"'\"", "'\"")
-    s = ts_replace_all(s, "((_ctx&&typeof _ctx.withCaps===\"function\")?_ctx.withCaps(_lv):Object.freeze({caps:Object.freeze({...(_ctx?_ctx.caps:undefined),..._lv})}))", "(_ctx?.withCaps?_ctx.withCaps(_lv):Object.freeze({caps:Object.freeze({..._ctx?.caps,..._lv})}))")
-    s = ts_replace_all(s, ",false)", ",!1)")
-    s = ts_replace_all(s, ",true)", ",!0)")
-    s = ts_replace_all(s, "return false;", "return !1;")
-    s = ts_replace_all(s, "return true;", "return !0;")
-    s = ts_replace_all(s, "if(_lv&&_lv._tautFail)return _lv;", "if(_lv?._tautFail)return _lv;")
-    s = ts_replace_all(s, "if(val===null||typeof val!==\"object\")", "if(!val||typeof val!=\"object\")")
-    s = ts_replace_all(s, "typeof _ctx!==\"undefined\"", "typeof _ctx!=\"undefined\"")
-    s = ts_replace_all(s, "typeof _iv===\"function\"", "typeof _iv==\"function\"")
-    s = ts_replace_all(s, "const _ffOut=", "return ")
-    s = ts_replace_all(s, ";return _ffOut;}", ";}")
-    s = ts_replace_all(s, "const _st=Object.freeze(new ", "return Object.freeze(new ")
-    s = ts_replace_all(s, ";return _st;}", ";}")
-    s = ts_replace_all(s, "{const ", "{let ")
-    s = ts_replace_all(s, ";const ", ";let ")
-    s = ts_replace_all(s, "\nconst ", "\nlet ")
-    s = ts_replace_all(s, "let _ks=Object.keys(raw);for(let _ki=0;_ki<_ks.length;_ki++){let _ek=_ks[_ki];", "for(let _ek of Object.keys(raw)){")
-    s = ts_replace_all(s, "let _ks=Object.keys(r);for(let _ki=0;_ki<_ks.length;_ki++){let _ek=_ks[_ki];", "for(let _ek of Object.keys(r)){")
-    s = ts_replace_all(s, ">250000)", ">25e4)")
-    s = ts_replace_all(s, ">1000000)", ">1e6)")
-    s = ts_replace_all(s, "typeof ", "typeof ")
-    s = ts_replace_all(s, "const _t0=", "let _t0=")
-    s = ts_replace_all(s, "const _t1=", "let _t1=")
-    s = ts_replace_all(s, "const _t2=", "let _t2=")
-    s = ts_replace_all(s, "const _t3=", "let _t3=")
-    s = ts_replace_all(s, "const _t4=", "let _t4=")
-    s = ts_replace_all(s, "const _t5=", "let _t5=")
-    s = ts_replace_all(s, "const _t6=", "let _t6=")
-    s = ts_replace_all(s, "const _t7=", "let _t7=")
-    s = ts_replace_all(s, "const _t8=", "let _t8=")
-    s = ts_replace_all(s, "const _t9=", "let _t9=")
+    s = ts_strip_let_init_undef(s)
+    s = ts_replace_code_s(s, "return undefined;", "return;")
+    s = ts_replace_code_s(s, "===undefined", "===void 0")
+    s = ts_replace_code_s(s, "!==undefined", "!==void 0")
+    s = ts_replace_code_s(s, "&&true&&", "&&")
+    s = ts_replace_code_s(s, "&&true&&", "&&")
+    s = ts_replace_code_s(s, "&&true)", ")")
+    s = ts_replace_code_s(s, "&&true)", ")")
+    s = ts_fold_missing_field_msg(s)
+    s = ts_replace_code_s(s, "((_ctx&&typeof _ctx.withCaps===\"function\")?_ctx.withCaps(_lv):Object.freeze({caps:Object.freeze({...(_ctx?_ctx.caps:undefined),..._lv})}))", "(_ctx?.withCaps?_ctx.withCaps(_lv):Object.freeze({caps:Object.freeze({..._ctx?.caps,..._lv})}))")
+    s = ts_replace_code_s(s, ",false)", ",!1)")
+    s = ts_replace_code_s(s, ",true)", ",!0)")
+    s = ts_replace_code_s(s, "return false;", "return !1;")
+    s = ts_replace_code_s(s, "return true;", "return !0;")
+    s = ts_replace_code_s(s, "if(_lv&&_lv._tautFail)return _lv;", "if(_lv?._tautFail)return _lv;")
+    s = ts_replace_code_s(s, "if(val===null||typeof val!==\"object\")", "if(!val||typeof val!=\"object\")")
+    s = ts_replace_code_s(s, "typeof _ctx!==\"undefined\"", "typeof _ctx!=\"undefined\"")
+    s = ts_replace_code_s(s, "typeof _iv===\"function\"", "typeof _iv==\"function\"")
+    let n_ff_a: u64 = ts_count_code_occ(s, "const _ffOut=", false)
+    if n_ff_a > 0u64 && n_ff_a == ts_count_code_occ(s, ";return _ffOut;}", false) {
+        s = ts_replace_code_s(s, "const _ffOut=", "return ")
+        s = ts_replace_code_s(s, ";return _ffOut;}", ";}")
+    }
+    let n_st_a: u64 = ts_count_code_occ(s, "const _st=Object.freeze(new ", false)
+    if n_st_a > 0u64 && n_st_a == ts_count_code_occ(s, ";return _st;}", false) {
+        s = ts_replace_code_s(s, "const _st=Object.freeze(new ", "return Object.freeze(new ")
+        s = ts_replace_code_s(s, ";return _st;}", ";}")
+    }
+    s = ts_replace_code_s(s, "{const ", "{let ")
+    s = ts_replace_code_s(s, ";const ", ";let ")
+    s = ts_replace_code_s(s, "\nconst ", "\nlet ")
+    s = ts_replace_code_s(s, "let _ks=Object.keys(raw);for(let _ki=0;_ki<_ks.length;_ki++){let _ek=_ks[_ki];", "for(let _ek of Object.keys(raw)){")
+    s = ts_replace_code_s(s, "let _ks=Object.keys(r);for(let _ki=0;_ki<_ks.length;_ki++){let _ek=_ks[_ki];", "for(let _ek of Object.keys(r)){")
+    s = ts_replace_code_s(s, ">250000)", ">25e4)")
+    s = ts_replace_code_s(s, ">1000000)", ">1e6)")
+    s = ts_replace_code_s(s, "const _t0=", "let _t0=")
+    s = ts_replace_code_s(s, "const _t1=", "let _t1=")
+    s = ts_replace_code_s(s, "const _t2=", "let _t2=")
+    s = ts_replace_code_s(s, "const _t3=", "let _t3=")
+    s = ts_replace_code_s(s, "const _t4=", "let _t4=")
+    s = ts_replace_code_s(s, "const _t5=", "let _t5=")
+    s = ts_replace_code_s(s, "const _t6=", "let _t6=")
+    s = ts_replace_code_s(s, "const _t7=", "let _t7=")
+    s = ts_replace_code_s(s, "const _t8=", "let _t8=")
+    s = ts_replace_code_s(s, "const _t9=", "let _t9=")
 
     // Strip unreachable VNode fallback branch in `mount<App>` for Direct Block-DOM `--spa --opt --no-sourcemap`
     let vnode_fb: view str = "c.start();const u=c.subscribe(()=>{e&&typeof e==\"object\"&&(e.__tautVNode=c.render())});e&&typeof e==\"object\"&&(e.__tautVNode=c.render());return Object.freeze({controller:c,unmount(){u();c.destroy()}});"
     if s.contains(vnode_fb) {
-        s = ts_replace_all(s, vnode_fb, "return Object.freeze({controller:c,unmount(){c.destroy()}});")
+        s = ts_replace_code_s(s, vnode_fb, "return Object.freeze({controller:c,unmount(){c.destroy()}});")
     }
 
     let helpers = std.bytes.Bytes.new()
     let pfx: view str = "\"Taut.Boundary."
-    let has_b: bool = ts_count_occ(s, pfx) >= 4u64
+    let has_b: bool = ts_count_code_occ(s, pfx, true) >= 4u64
     if has_b {
-        s = ts_replace_all(s, pfx, "_$$B+\"")
+        let (s_b, _): (str, u64) = ts_replace_code(s, pfx, "_$$B+\"", true)
+        s = s_b
         helpers.push_str("const _$$B=\"Taut.Boundary.\";")
     }
 
     // Factor repeated `Object.freeze(` / `Object.hasOwn(` when heavily repeated
-    if ts_count_occ(s, "Object.freeze(") >= 6u64 {
-        s = ts_replace_all(s, "Object.freeze(", "_$$Z(")
+    if ts_count_code_occ(s, "Object.freeze(", false) >= 6u64 {
+        s = ts_replace_code_s(s, "Object.freeze(", "_$$Z(")
         helpers.push_str("const _$$Z=Object.freeze;")
     }
-    if ts_count_occ(s, "Object.hasOwn(") >= 5u64 {
-        s = ts_replace_all(s, "Object.hasOwn(", "_$$H(")
+    if ts_count_code_occ(s, "Object.hasOwn(", false) >= 5u64 {
+        s = ts_replace_code_s(s, "Object.hasOwn(", "_$$H(")
         helpers.push_str("const _$$H=Object.hasOwn;")
     }
-    if ts_count_occ(s, "\"Maximum node count (250000) exceeded\"") >= 2u64 {
-        s = ts_replace_all(s, "\"Maximum node count (250000) exceeded\"", "_$$M")
+    if ts_count_code_occ(s, "\"Maximum node count (250000) exceeded\"", true) >= 2u64 {
+        let (s_m, _): (str, u64) = ts_replace_code(s, "\"Maximum node count (250000) exceeded\"", "_$$M", true)
+        s = s_m
         helpers.push_str("const _$$M=\"Maximum node count (250000) exceeded\";")
     }
-    if ts_count_occ(s, "\"Hostile or unreadable input value\"") >= 2u64 {
-        s = ts_replace_all(s, "\"Hostile or unreadable input value\"", "_$$U")
+    if ts_count_code_occ(s, "\"Hostile or unreadable input value\"", true) >= 2u64 {
+        let (s_u, _): (str, u64) = ts_replace_code(s, "\"Hostile or unreadable input value\"", "_$$U", true)
+        s = s_u
         helpers.push_str("const _$$U=\"Hostile or unreadable input value\";")
     }
-    if ts_count_occ(s, "\"Maximum nesting depth (32) exceeded\"") >= 2u64 {
-        s = ts_replace_all(s, "\"Maximum nesting depth (32) exceeded\"", "_$$D")
+    if ts_count_code_occ(s, "\"Maximum nesting depth (32) exceeded\"", true) >= 2u64 {
+        let (s_d, _): (str, u64) = ts_replace_code(s, "\"Maximum nesting depth (32) exceeded\"", "_$$D", true)
+        s = s_d
         helpers.push_str("const _$$D=\"Maximum nesting depth (32) exceeded\";")
     }
-    if ts_count_occ(s, "(_ctx?.withCaps?_ctx.withCaps(_lv):_$$Z({caps:_$$Z({..._ctx?.caps,..._lv})}))") >= 2u64 {
-        s = ts_replace_all(s, "(_ctx?.withCaps?_ctx.withCaps(_lv):_$$Z({caps:_$$Z({..._ctx?.caps,..._lv})}))", "(_$$W(_ctx,_lv))")
+    if ts_count_code_occ(s, "(_ctx?.withCaps?_ctx.withCaps(_lv):_$$Z({caps:_$$Z({..._ctx?.caps,..._lv})}))", false) >= 2u64 {
+        s = ts_replace_code_s(s, "(_ctx?.withCaps?_ctx.withCaps(_lv):_$$Z({caps:_$$Z({..._ctx?.caps,..._lv})}))", "(_$$W(_ctx,_lv))")
         helpers.push_str("const _$$W=(c,l)=>c?.withCaps?c.withCaps(l):_$$Z({caps:_$$Z({...c?.caps,...l})});")
     }
-    if ts_count_occ(s, "(_ctx?.withCaps?_ctx.withCaps(_lv):Object.freeze({caps:Object.freeze({..._ctx?.caps,..._lv})}))") >= 2u64 {
-        s = ts_replace_all(s, "(_ctx?.withCaps?_ctx.withCaps(_lv):Object.freeze({caps:Object.freeze({..._ctx?.caps,..._lv})}))", "(_$$W(_ctx,_lv))")
+    if ts_count_code_occ(s, "(_ctx?.withCaps?_ctx.withCaps(_lv):Object.freeze({caps:Object.freeze({..._ctx?.caps,..._lv})}))", false) >= 2u64 {
+        s = ts_replace_code_s(s, "(_ctx?.withCaps?_ctx.withCaps(_lv):Object.freeze({caps:Object.freeze({..._ctx?.caps,..._lv})}))", "(_$$W(_ctx,_lv))")
         helpers.push_str("const _$$W=(c,l)=>c?.withCaps?c.withCaps(l):Object.freeze({caps:Object.freeze({...c?.caps,...l})});")
     }
-    s = ts_replace_all(s, "patch(_scr){},", "")
-    s = ts_replace_all(s, "const _b=", "let _b=")
-    s = ts_replace_all(s, "const _p=", "let _p=")
-    s = ts_replace_all(s, "const _errs=", "let _errs=")
-    s = ts_replace_all(s, "const _ks=", "let _ks=")
-    s = ts_replace_all(s, "const _ek=", "let _ek=")
-    s = ts_replace_all(s, "const _n0=", "let _n0=")
-    s = ts_replace_all(s, "const _r0=", "let _r0=")
-    s = ts_replace_all(s, "const _r1=", "let _r1=")
-    s = ts_replace_all(s, "===false", "===!1")
-    s = ts_replace_all(s, "===true", "===!0")
+    s = ts_replace_code_s(s, "patch(_scr){},", "")
+    s = ts_replace_code_s(s, "const _b=", "let _b=")
+    s = ts_replace_code_s(s, "const _p=", "let _p=")
+    s = ts_replace_code_s(s, "const _errs=", "let _errs=")
+    s = ts_replace_code_s(s, "const _ks=", "let _ks=")
+    s = ts_replace_code_s(s, "const _ek=", "let _ek=")
+    s = ts_replace_code_s(s, "const _n0=", "let _n0=")
+    s = ts_replace_code_s(s, "const _r0=", "let _r0=")
+    s = ts_replace_code_s(s, "const _r1=", "let _r1=")
+    s = ts_replace_code_s(s, "===false", "===!1")
+    s = ts_replace_code_s(s, "===true", "===!0")
 
     // Factor repeated depth/node cap checks in public facades (when >= 2 occurrences)
     let cap_d: view str = if has_b {
@@ -2567,14 +3316,14 @@ pub fn spa_compact_boundary_checks(raw_bytes: [u8]) -> std.bytes.Bytes {
     } else {
         "if(b!==null&&++b.nodes>250000)return _bfCap(\"Taut.Boundary.NodeLimitExceeded\",\"Maximum node count (250000) exceeded\","
     }
-    if ts_count_occ(s, cap_d) >= 2u64 {
+    if ts_count_code_occ(s, cap_d, false) >= 2u64 {
         let d_k: view str = if has_b { "_$$B+\"DepthLimitExceeded\"" } else { "\"Taut.Boundary.DepthLimitExceeded\"" }
-        s = ts_replace_all(s, cap_d, "if(d>=32)return _$$D(")
-        helpers.push_str("const _$$D=(l,s)=>_bfCap(${d_k},\"Maximum nesting depth (32) exceeded\",l,s);")
+        s = ts_replace_code_s(s, cap_d, "if(d>=32)return _$$DC(")
+        helpers.push_str("const _$$DC=(l,s)=>_bfCap(${d_k},\"Maximum nesting depth (32) exceeded\",l,s);")
     }
-    if ts_count_occ(s, cap_n) >= 2u64 {
+    if ts_count_code_occ(s, cap_n, false) >= 2u64 {
         let n_k: view str = if has_b { "_$$B+\"NodeLimitExceeded\"" } else { "\"Taut.Boundary.NodeLimitExceeded\"" }
-        s = ts_replace_all(s, cap_n, "if(b!==null&&++b.nodes>250000)return _$$N(")
+        s = ts_replace_code_s(s, cap_n, "if(b!==null&&++b.nodes>250000)return _$$N(")
         helpers.push_str("const _$$N=(l,s)=>_bfCap(${n_k},\"Maximum node count (250000) exceeded\",l,s);")
     }
 
@@ -2588,11 +3337,15 @@ pub fn spa_compact_boundary_checks(raw_bytes: [u8]) -> std.bytes.Bytes {
     while ins_pos < bb.len() {
         let rem: view str = s[ins_pos..bb.len()]
         if rem.starts_with("import ") || rem.starts_with("import{") || rem.starts_with("import*") {
-            let semi_opt: Option<u64> = try { Option.Some(rem.find(";")?) } catch { std.NotFound { .. } => Option.None }
-            match semi_opt {
-                Option.Some(sp) => { ins_pos = ins_pos + sp + 1u64 },
-                Option.None => break,
+            let k_imp: u64 = ins_pos
+            let found_semi: bool = false
+            while k_imp < bb.len() {
+                let ck: u8 = bb[k_imp]
+                if ck == 39u8 || ck == 34u8 { k_imp = ts_skip_quoted(bb, k_imp, ck); continue }
+                if ck == 59u8 { ins_pos = k_imp + 1u64; found_semi = true; break }
+                k_imp = k_imp + 1u64
             }
+            if !found_semi { break }
         } else {
             break
         }
@@ -2619,46 +3372,11 @@ pub fn spa_minify_js(raw_bytes: [u8]) -> std.bytes.Bytes {
     let i: u64 = 0u64
     let last_out: u8 = 0u8
     let prev_sig: u8 = 59u8
-    let in_sq: bool = false
-    let in_dq: bool = false
-    let in_tpl: bool = false
-    let in_re: bool = false
-    let in_cc: bool = false
-    let esc: bool = false
+    let prev_word_re: bool = false
+    let tpl_depths: Vec<i32> = Vec.new()
 
     while i < n {
         let c: u8 = b[i]
-        if esc {
-            out.push_byte(c)
-            last_out = c
-            esc = false
-            i = i + 1u64
-            continue
-        }
-        if in_sq {
-            out.push_byte(c); last_out = c
-            if c == 92u8 { esc = true } else if c == 39u8 { in_sq = false; prev_sig = 39u8 }
-            i = i + 1u64; continue
-        }
-        if in_dq {
-            out.push_byte(c); last_out = c
-            if c == 92u8 { esc = true } else if c == 34u8 { in_dq = false; prev_sig = 34u8 }
-            i = i + 1u64; continue
-        }
-        if in_tpl {
-            out.push_byte(c); last_out = c
-            if c == 92u8 { esc = true } else if c == 96u8 { in_tpl = false; prev_sig = 96u8 }
-            i = i + 1u64; continue
-        }
-        if in_re {
-            out.push_byte(c); last_out = c
-            if c == 92u8 { esc = true }
-            else if c == 91u8 { in_cc = true }
-            else if c == 93u8 { in_cc = false }
-            else if c == 47u8 && !in_cc { in_re = false; prev_sig = 47u8 }
-            i = i + 1u64; continue
-        }
-
         // Line comment
         if c == 47u8 && i + 1u64 < n && b[i + 1u64] == 47u8 {
             if i + 2u64 < n && b[i + 2u64] == 35u8 {
@@ -2666,18 +3384,46 @@ pub fn spa_minify_js(raw_bytes: [u8]) -> std.bytes.Bytes {
                 while i < n && b[i] != 10u8 { out.push_byte(b[i]); i = i + 1u64 }
                 if i < n { out.push_byte(10u8); last_out = 10u8; i = i + 1u64 }
             } else {
-                while i < n && b[i] != 10u8 { i = i + 1u64 }
+                i = ts_skip_line_comment(b, i)
             }
             continue
         }
         // Block comment
         if c == 47u8 && i + 1u64 < n && b[i + 1u64] == 42u8 {
-            i = i + 2u64
-            while i + 1u64 < n && !(b[i] == 42u8 && b[i + 1u64] == 47u8) { i = i + 1u64 }
-            if i + 1u64 < n { i = i + 2u64 }
+            i = ts_skip_block_comment(b, i)
             continue
         }
-
+        // Quoted strings
+        if c == 39u8 || c == 34u8 {
+            let e: u64 = ts_skip_quoted(b, i, c)
+            out.push_bytes(b[i..e])
+            last_out = b[e - 1u64]
+            prev_sig = c
+            prev_word_re = false
+            i = e
+            continue
+        }
+        // Template literals (preserving raw text verbatim, minifying `${...}` expressions safely)
+        if c == 96u8 {
+            out.push_byte(c)
+            let (e, interp): (u64, bool) = ts_skip_tpl_seg(b, i + 1u64)
+            out.push_bytes(b[(i + 1u64)..e])
+            last_out = b[e - 1u64]
+            if interp { tpl_depths.push(0i32); prev_sig = 123u8 } else { prev_sig = 96u8 }
+            prev_word_re = false
+            i = e
+            continue
+        }
+        // Regex literal
+        if c == 47u8 && ts_prev_allows_regex(prev_sig, prev_word_re) {
+            let e: u64 = ts_skip_regex(b, i)
+            out.push_bytes(b[i..e])
+            last_out = b[e - 1u64]
+            prev_sig = 47u8
+            prev_word_re = false
+            i = e
+            continue
+        }
         // Whitespace collapsing
         if ts_is_ws(c) {
             let saw_nl: bool = false
@@ -2700,17 +3446,42 @@ pub fn spa_minify_js(raw_bytes: [u8]) -> std.bytes.Bytes {
             }
             continue
         }
-
-        if c == 39u8 { in_sq = true; out.push_byte(c); last_out = c; i = i + 1u64; continue }
-        if c == 34u8 { in_dq = true; out.push_byte(c); last_out = c; i = i + 1u64; continue }
-        if c == 96u8 { in_tpl = true; out.push_byte(c); last_out = c; i = i + 1u64; continue }
-        if c == 47u8 && (prev_sig == 61u8 || prev_sig == 40u8 || prev_sig == 44u8 || prev_sig == 58u8 || prev_sig == 63u8 || prev_sig == 33u8 || prev_sig == 38u8 || prev_sig == 124u8 || prev_sig == 123u8 || prev_sig == 59u8 || prev_sig == 91u8) {
-            in_re = true; in_cc = false; out.push_byte(c); last_out = c; i = i + 1u64; continue
+        // Template `${...}` brace tracking
+        if c == 123u8 && tpl_depths.len() > 0u64 {
+            let top: u64 = tpl_depths.len() - 1u64
+            tpl_depths[top] = tpl_depths[top] + 1i32
+        } else if c == 125u8 && tpl_depths.len() > 0u64 {
+            let top: u64 = tpl_depths.len() - 1u64
+            if tpl_depths[top] > 0i32 {
+                tpl_depths[top] = tpl_depths[top] - 1i32
+            } else {
+                let _ = try { tpl_depths.pop()? } catch { _ => 0i32 }
+                out.push_byte(c)
+                let (e, interp): (u64, bool) = ts_skip_tpl_seg(b, i + 1u64)
+                out.push_bytes(b[(i + 1u64)..e])
+                last_out = b[e - 1u64]
+                if interp { tpl_depths.push(0i32); prev_sig = 123u8 } else { prev_sig = 96u8 }
+                prev_word_re = false
+                i = e
+                continue
+            }
+        }
+        if ts_is_ident_start(c) {
+            let st: u64 = i
+            i = i + 1u64
+            while i < n && ts_is_ident_char(b[i]) { i = i + 1u64 }
+            let tok: view str = raw[st..i]
+            out.push_str(tok)
+            last_out = b[i - 1u64]
+            prev_sig = last_out
+            prev_word_re = ts_word_allows_regex(tok)
+            continue
         }
 
         out.push_byte(c)
         last_out = c
         prev_sig = c
+        prev_word_re = false
         i = i + 1u64
     }
     out
@@ -2789,28 +3560,50 @@ fn ts_rewrite_buf_idents(raw: view str, map: view std.Map<str, str>) -> std.byte
     let n: u64 = b.len()
     let out = std.bytes.Bytes.with_capacity(n)
     let i: u64 = 0u64
-    let in_sq: bool = false
-    let in_dq: bool = false
-    let in_tpl: bool = false
-    let esc: bool = false
+    let prev_sig: u8 = 0u8
+    let prev_word_re: bool = false
+    let tpl_depths: Vec<i32> = Vec.new()
     while i < n {
         let c: u8 = b[i]
-        if esc { out.push_byte(c); esc = false; i = i + 1u64; continue }
-        if in_sq {
-            out.push_byte(c); if c == 92u8 { esc = true } else if c == 39u8 { in_sq = false }
-            i = i + 1u64; continue
+        if c == 47u8 && i + 1u64 < n && b[i + 1u64] == 47u8 {
+            let e: u64 = ts_skip_line_comment(b, i)
+            out.push_bytes(b[i..e]); i = e; continue
         }
-        if in_dq {
-            out.push_byte(c); if c == 92u8 { esc = true } else if c == 34u8 { in_dq = false }
-            i = i + 1u64; continue
+        if c == 47u8 && i + 1u64 < n && b[i + 1u64] == 42u8 {
+            let e: u64 = ts_skip_block_comment(b, i)
+            out.push_bytes(b[i..e]); i = e; continue
         }
-        if in_tpl {
-            out.push_byte(c); if c == 92u8 { esc = true } else if c == 96u8 { in_tpl = false }
-            i = i + 1u64; continue
+        if c == 39u8 || c == 34u8 {
+            let e: u64 = ts_skip_quoted(b, i, c)
+            out.push_bytes(b[i..e]); i = e; prev_sig = c; prev_word_re = false; continue
         }
-        if c == 39u8 { in_sq = true; out.push_byte(c); i = i + 1u64; continue }
-        if c == 34u8 { in_dq = true; out.push_byte(c); i = i + 1u64; continue }
-        if c == 96u8 { in_tpl = true; out.push_byte(c); i = i + 1u64; continue }
+        if c == 96u8 {
+            out.push_byte(c)
+            let (e, interp): (u64, bool) = ts_skip_tpl_seg(b, i + 1u64)
+            out.push_bytes(b[(i + 1u64)..e])
+            if interp { tpl_depths.push(0i32); prev_sig = 123u8 } else { prev_sig = 96u8 }
+            prev_word_re = false; i = e; continue
+        }
+        if c == 47u8 && ts_prev_allows_regex(prev_sig, prev_word_re) {
+            let e: u64 = ts_skip_regex(b, i)
+            out.push_bytes(b[i..e]); i = e; prev_sig = 47u8; prev_word_re = false; continue
+        }
+        if c == 123u8 && tpl_depths.len() > 0u64 {
+            let top: u64 = tpl_depths.len() - 1u64
+            tpl_depths[top] = tpl_depths[top] + 1i32
+        } else if c == 125u8 && tpl_depths.len() > 0u64 {
+            let top: u64 = tpl_depths.len() - 1u64
+            if tpl_depths[top] > 0i32 {
+                tpl_depths[top] = tpl_depths[top] - 1i32
+            } else {
+                let _ = try { tpl_depths.pop()? } catch { _ => 0i32 }
+                out.push_byte(c)
+                let (e, interp): (u64, bool) = ts_skip_tpl_seg(b, i + 1u64)
+                out.push_bytes(b[(i + 1u64)..e])
+                if interp { tpl_depths.push(0i32); prev_sig = 123u8 } else { prev_sig = 96u8 }
+                prev_word_re = false; i = e; continue
+            }
+        }
         if ts_is_ident_start(c) {
             let s: u64 = i
             i = i + 1u64
@@ -2820,9 +3613,13 @@ fn ts_rewrite_buf_idents(raw: view str, map: view std.Map<str, str>) -> std.byte
                 Option.Some(short_nm) => out.push_str(short_nm),
                 Option.None => out.push_str(tok),
             }
+            prev_sig = b[i - 1u64]
+            prev_word_re = ts_word_allows_regex(tok)
             continue
         }
         out.push_byte(c)
+        if !ts_is_ws(c) { prev_sig = c; prev_word_re = false }
+        else if c == 10u8 { prev_sig = 10u8; prev_word_re = false }
         i = i + 1u64
     }
     out
@@ -2841,19 +3638,36 @@ pub fn spa_mangle_internal_syms(bufs: view Vec<std.bytes.Bytes>) -> Vec<std.byte
         let b: [u8] = raw
         let n: u64 = b.len()
         let i: u64 = 0u64
-        let in_sq: bool = false
-        let in_dq: bool = false
-        let in_tpl: bool = false
-        let esc: bool = false
+        let prev_sig: u8 = 0u8
+        let prev_word_re: bool = false
+        let tpl_depths: Vec<i32> = Vec.new()
         while i < n {
             let c: u8 = b[i]
-            if esc { esc = false; i = i + 1u64; continue }
-            if in_sq { if c == 92u8 { esc = true } else if c == 39u8 { in_sq = false }; i = i + 1u64; continue }
-            if in_dq { if c == 92u8 { esc = true } else if c == 34u8 { in_dq = false }; i = i + 1u64; continue }
-            if in_tpl { if c == 92u8 { esc = true } else if c == 96u8 { in_tpl = false }; i = i + 1u64; continue }
-            if c == 39u8 { in_sq = true; i = i + 1u64; continue }
-            if c == 34u8 { in_dq = true; i = i + 1u64; continue }
-            if c == 96u8 { in_tpl = true; i = i + 1u64; continue }
+            if c == 47u8 && i + 1u64 < n && b[i + 1u64] == 47u8 { i = ts_skip_line_comment(b, i); continue }
+            if c == 47u8 && i + 1u64 < n && b[i + 1u64] == 42u8 { i = ts_skip_block_comment(b, i); continue }
+            if c == 39u8 || c == 34u8 { i = ts_skip_quoted(b, i, c); prev_sig = c; prev_word_re = false; continue }
+            if c == 96u8 {
+                let (e, interp): (u64, bool) = ts_skip_tpl_seg(b, i + 1u64)
+                if interp { tpl_depths.push(0i32); prev_sig = 123u8 } else { prev_sig = 96u8 }
+                prev_word_re = false; i = e; continue
+            }
+            if c == 47u8 && ts_prev_allows_regex(prev_sig, prev_word_re) {
+                i = ts_skip_regex(b, i); prev_sig = 47u8; prev_word_re = false; continue
+            }
+            if c == 123u8 && tpl_depths.len() > 0u64 {
+                let top: u64 = tpl_depths.len() - 1u64
+                tpl_depths[top] = tpl_depths[top] + 1i32
+            } else if c == 125u8 && tpl_depths.len() > 0u64 {
+                let top: u64 = tpl_depths.len() - 1u64
+                if tpl_depths[top] > 0i32 {
+                    tpl_depths[top] = tpl_depths[top] - 1i32
+                } else {
+                    let _ = try { tpl_depths.pop()? } catch { _ => 0i32 }
+                    let (e, interp): (u64, bool) = ts_skip_tpl_seg(b, i + 1u64)
+                    if interp { tpl_depths.push(0i32); prev_sig = 123u8 } else { prev_sig = 96u8 }
+                    prev_word_re = false; i = e; continue
+                }
+            }
             if ts_is_ident_start(c) {
                 let s: u64 = i
                 i = i + 1u64
@@ -2868,8 +3682,12 @@ pub fn spa_mangle_internal_syms(bufs: view Vec<std.bytes.Bytes>) -> Vec<std.byte
                         },
                     }
                 }
+                prev_sig = b[i - 1u64]
+                prev_word_re = ts_word_allows_regex(tok)
                 continue
             }
+            if !ts_is_ws(c) { prev_sig = c; prev_word_re = false }
+            else if c == 10u8 { prev_sig = 10u8; prev_word_re = false }
             i = i + 1u64
         }
         bi = bi + 1u64

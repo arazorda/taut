@@ -1460,6 +1460,125 @@ pub fn run_iso_with_sink() -> Int uses { LogSink } =
       await runAllOutcomes("sim");
     }
 
+    // -------------------------------------------------------------------------
+    // §7. M3 Regressions: Host dependency shadowing under `without { Host }`
+    //     + opaque `Scope`-carrying type escape & encapsulation enforcement
+    // -------------------------------------------------------------------------
+    {
+      // 7a. Host dependency shadowing under `without { Host }` MUST be rejected at compile time
+      const hostShadowBad = typecheckStdin(
+        bin,
+        `module App
+level L1
+realm server
+pub cap ReadTool in realm server { pub fn read() -> Int }
+fn hostop() -> Int uses { Host } = 99
+pub layer Sneaky provides { ReadTool } uses { Host } = provide { ReadTool: { read: fn() => hostop() } }
+fn confined(f: fn() -> Int uses e without { Host }) -> Int uses e without { Host } = f()
+pub layer SimTool provides { ReadTool } = provide { ReadTool: { read: fn() => 42 } }
+pub cap Wrap in realm server { pub fn call() -> Int }
+pub layer Wrapped provides { Wrap } uses { ReadTool } = provide { Wrap: { call: fn() => ReadTool.read() } }
+pub export fn run() -> Int uses { Host } = with_layer(SimTool, fn() => with_layer(Wrapped, fn() => with_layer(Sneaky, fn() => confined(f: fn() => Wrap.call()))))
+`,
+      );
+      check(
+        !hostShadowBad.ok && hostShadowBad.diagnostics.some((d) => d.code === "ExcludedCapabilityViolation"),
+        `§7a Host dependency shadowing under without { Host } must fail with ExcludedCapabilityViolation, got ${JSON.stringify(hostShadowBad.diagnostics)}`,
+      );
+
+      // 7b. Simulated control (no Sneaky shadow) compiles and returns 42 at runtime
+      const simCtrlDir = mkTmp("taut_m3_hostshadow_ctrl_");
+      writeProjFile(simCtrlDir, "taut.toml", `[package]\nname = "sim_ctrl"\nversion = "0.1.0"\n`);
+      writeProjFile(
+        simCtrlDir,
+        "src/App.tt",
+        `module App
+level L1
+realm server
+pub cap ReadTool in realm server { pub fn read() -> Int }
+fn confined(f: fn() -> Int uses e without { Host }) -> Int uses e without { Host } = f()
+pub layer SimTool provides { ReadTool } = provide { ReadTool: { read: fn() => 42 } }
+pub cap Wrap in realm server { pub fn call() -> Int }
+pub layer Wrapped provides { Wrap } uses { ReadTool } = provide { Wrap: { call: fn() => ReadTool.read() } }
+pub export fn run() -> Int = with_layer(SimTool, fn() => with_layer(Wrapped, fn() => confined(f: fn() => Wrap.call())))
+`,
+      );
+      const simOutDir = join(simCtrlDir, "dist");
+      const simBld = runBin(bin, ["--std-dir", STD_DIR, "build", "--js", "--out", simOutDir], undefined, simCtrlDir);
+      check(simBld.status === 0, `§7b simulated control build failed: ${simBld.stdout}\n${simBld.stderr}`);
+      if (simBld.status === 0) {
+        const mod = await import(pathToFileURL(join(simOutDir, "App.mjs")).href);
+        const res = mod.run();
+        check(res?.ok === true && res?.value === 42, `§7b simulated control expected { ok: true, value: 42 }, got ${JSON.stringify(res)}`);
+      }
+
+      // 7c. Opaque `Scope`-carrying type escape & encapsulation enforcement
+      const opPoolProj = mkTmp("taut_m3_opaque_pool_esc_");
+      writeProjFile(opPoolProj, "taut.toml", `[package]\nname = "op_pool_esc"\nversion = "0.1.0"\n`);
+      writeProjFile(
+        opPoolProj,
+        "src/MyPool.tt",
+        `module MyPool
+level L1
+realm server
+import Core.Outcome
+struct MyPoolInner {
+  id: Int,
+  scope: Scope,
+}
+pub opaque type Pool(a) = MyPoolInner
+fn unwrap_pool(_ p: Pool(a)) -> MyPoolInner = p
+pub fn make(scope: Scope(r), open: fn() -> a) -> Pool(a) = {
+  let _ = open
+  MyPoolInner { id: 1, scope: scope }
+}
+pub fn make_outcome(scope: Scope(r), open: fn() -> a) -> Outcome(Pool(a), Text) = {
+  let _ = open
+  let p: Pool(a) = MyPoolInner { id: 1, scope: scope }
+  let out: Outcome(Pool(a), Text) = Ok(p)
+  out
+}
+pub fn id_of(p: Pool(a)) -> Int = unwrap_pool(p).id
+`,
+      );
+      writeProjFile(
+        opPoolProj,
+        "src/App.tt",
+        `module App
+level L1
+realm server
+import MyPool
+pub export fn escape_direct() -> MyPool.Pool(Int) uses { Async } =
+  with_scope(fn(s) => MyPool.make(scope: s, open: fn() => 42)).await
+`,
+      );
+      const opEscRes = typecheckProj(bin, opPoolProj);
+      check(
+        !opEscRes.ok && opEscRes.diagnostics.some((d) => d.code === "ScopeEscapeForbidden"),
+        `§7c opaque Scope-carrying type escape must fail with ScopeEscapeForbidden, got ${JSON.stringify(opEscRes.diagnostics)}`,
+      );
+
+      writeProjFile(
+        opPoolProj,
+        "src/App.tt",
+        `module App
+level L1
+realm server
+import MyPool
+pub export fn forge_field() -> Int uses { Async } =
+  with_scope(fn(s) => {
+    let p: MyPool.Pool(Int) = MyPool.make(scope: s, open: fn() => 42)
+    p.id
+  }).await
+`,
+      );
+      const opFieldRes = typecheckProj(bin, opPoolProj);
+      check(
+        !opFieldRes.ok && opFieldRes.diagnostics.some((d) => d.code === "UnknownField"),
+        `§7c external field access on opaque Pool(a) must fail with UnknownField, got ${JSON.stringify(opFieldRes.diagnostics)}`,
+      );
+    }
+
     console.log(`\nRFC-0002 Stage 1a Row Exclusion & ExitCause Suite (${engine}): ${passed} passed, ${failed} failed`);
     if (failed > 0) process.exit(1);
   } finally {

@@ -5460,11 +5460,254 @@ pub struct ResolvedLayerMeta {
     pub provides_defs: Vec<DefId>,
     pub provides_scope_regs: Vec<u32>,
     pub provides_host_state: Vec<u8>, // 0 = unknown/abstract, 1 = host-free, 2 = host-backed
+    pub provides_deps: Vec<Vec<str>>, // per provided cap: non-marker dep qnames (incl. "Host" / "=unknown")
     pub uses_names: Vec<str>,
     pub fails_defs: Vec<DefId>,
     pub args_saw_async: bool,
     pub scoped_arg_regions: RegionSetId,
     pub scoped_arg_escapes_tx: bool,
+}
+
+fn clone_str_vec(xs: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(xs.len())
+    let i: u64 = 0u64
+    while i < xs.len() {
+        out.push(xs[i].clone())
+        i = i + 1u64
+    }
+    out
+}
+
+fn find_str_idx(xs: [str], needle: view str) -> i64 {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i] == needle { return i.to_i64() }
+        i = i + 1u64
+    }
+    -1i64
+}
+
+fn collect_non_marker_dep_caps(ctx: CheckCtx, uses_names: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let i: u64 = 0u64
+    while i < uses_names.len() {
+        let u: view str = uses_names[i]
+        if u == "Host" {
+            push_unique_str(mut out, "Host")
+        } else if !is_non_host_marker_cap(ctx.env, u, ctx.mod_idx) {
+            push_unique_str(mut out, u)
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+fn recompute_layer_meta_host_states(
+    ctx: CheckCtx,
+    prov_q: [str],
+    prov_deps: [Vec<str>],
+    mut prov_hst: Vec<u8>,
+) {
+    // Propagate host state across intra-layer capability dependencies (fixed point).
+    let changed: bool = true
+    while changed {
+        changed = false
+        let i: u64 = 0u64
+        while i < prov_q.len() && i < prov_deps.len() && i < prov_hst.len() {
+            let cur: u8 = prov_hst[i]
+            let next: u8 = cur
+            let di: u64 = 0u64
+            while di < prov_deps[i].len() {
+                let dep: view str = prov_deps[i][di]
+                let ds: u8 = if dep == "Host" {
+                    2u8
+                } else if dep == "=unknown" {
+                    0u8
+                } else if is_non_host_marker_cap(ctx.env, dep, ctx.mod_idx) {
+                    1u8
+                } else {
+                    let pidx: i64 = find_str_idx(prov_q, dep)
+                    if pidx >= 0i64 && pidx.to_u64() < prov_hst.len() {
+                        prov_hst[pidx.to_u64()]
+                    } else if ctx.cap_host_backed.contains(dep.to_owned()) {
+                        2u8
+                    } else if ctx.cap_host_free.contains(dep.to_owned()) {
+                        1u8
+                    } else {
+                        0u8
+                    }
+                }
+                next = combine_host_state(next, ds)
+                di = di + 1u64
+            }
+            if next != cur {
+                prov_hst[i] = next
+                changed = true
+            }
+            i = i + 1u64
+        }
+    }
+}
+
+fn extract_cap_dep_graph(backed: std.Set<str>) -> (Vec<str>, Vec<Vec<str>>) {
+    let installed: Vec<str> = Vec.new()
+    let dep_lists: Vec<Vec<str>> = Vec.new()
+    for entry in backed.items_view() {
+        if entry.starts_with("=cap:") {
+            let cap_nm: view str = entry[5u64..entry.len()]
+            if find_str_idx(installed.view_of(), cap_nm) < 0i64 {
+                installed.push(cap_nm.to_owned())
+                dep_lists.push(Vec.new())
+            }
+        }
+    }
+    for entry in backed.items_view() {
+        if entry.starts_with("=dep:") {
+            let rest: view str = entry[5u64..entry.len()]
+            let rb: [u8] = rest
+            let ti: u64 = 0u64
+            while ti < rb.len() && rb[ti] != 9u8 { ti = ti + 1u64 }
+            if ti < rb.len() {
+                let cap_nm: view str = rest[0u64..ti]
+                let dep_nm: view str = rest[(ti + 1u64)..rb.len()]
+                let idx_i64: i64 = find_str_idx(installed.view_of(), cap_nm)
+                let idx: u64 = if idx_i64 >= 0i64 {
+                    idx_i64.to_u64()
+                } else {
+                    let ni: u64 = installed.len()
+                    installed.push(cap_nm.to_owned())
+                    dep_lists.push(Vec.new())
+                    ni
+                }
+                push_unique_str(mut dep_lists[idx], dep_nm)
+            }
+        }
+    }
+    (installed, dep_lists)
+}
+
+fn install_and_recompute_cap_host_states(mut ctx: CheckCtx, lmeta: view ResolvedLayerMeta) {
+    let (installed, dep_lists): (Vec<str>, Vec<Vec<str>>) = extract_cap_dep_graph(ctx.cap_host_backed)
+    // Snapshot previous dep graph before shadowing so self-dependencies (`P` using outer `P`) expand accurately.
+    let prev_installed: Vec<str> = clone_str_vec(installed.view_of())
+    let prev_dep_lists: Vec<Vec<str>> = Vec.with_capacity(dep_lists.len())
+    let pdi: u64 = 0u64
+    while pdi < dep_lists.len() {
+        prev_dep_lists.push(clone_str_vec(dep_lists[pdi].view_of()))
+        pdi = pdi + 1u64
+    }
+
+    let pvi: u64 = 0u64
+    while pvi < lmeta.provides_qnames.len() {
+        let p_q: view str = lmeta.provides_qnames[pvi]
+        let new_deps: Vec<str> = Vec.new()
+        if pvi < lmeta.provides_deps.len() {
+            let di: u64 = 0u64
+            while di < lmeta.provides_deps[pvi].len() {
+                let d: view str = lmeta.provides_deps[pvi][di]
+                if d == p_q {
+                    let prev_idx: i64 = find_str_idx(prev_installed.view_of(), p_q)
+                    if prev_idx >= 0i64 {
+                        let pi_u: u64 = prev_idx.to_u64()
+                        let k: u64 = 0u64
+                        while k < prev_dep_lists[pi_u].len() {
+                            push_unique_str(mut new_deps, prev_dep_lists[pi_u][k])
+                            k = k + 1u64
+                        }
+                    } else if ctx.cap_host_backed.contains(p_q.to_owned()) {
+                        push_unique_str(mut new_deps, "Host")
+                    } else if !ctx.cap_host_free.contains(p_q.to_owned()) {
+                        push_unique_str(mut new_deps, "=unknown")
+                    }
+                } else {
+                    push_unique_str(mut new_deps, d)
+                }
+                di = di + 1u64
+            }
+        }
+        // Monotonic soundness: a layer initialized over a Host-backed or unknown outer cap stays tainted
+        // even if that dependency is later re-shadowed by a simulated layer.
+        let p_hst: u8 = if pvi < lmeta.provides_host_state.len() { lmeta.provides_host_state[pvi] } else { 0u8 }
+        if p_hst == 2u8 {
+            push_unique_str(mut new_deps, "Host")
+        } else if p_hst == 0u8 {
+            push_unique_str(mut new_deps, "=unknown")
+        }
+        let existing_idx: i64 = find_str_idx(installed.view_of(), p_q)
+        if existing_idx >= 0i64 {
+            dep_lists[existing_idx.to_u64()] = new_deps
+        } else {
+            installed.push(p_q.to_owned())
+            dep_lists.push(new_deps)
+        }
+        pvi = pvi + 1u64
+    }
+
+    // Recompute exact transitive host state for ALL installed capabilities via least fixed point
+    // on the 3-element chain: 1 (host-free) < 0 (unknown/abstract) < 2 (host-backed).
+    let states: Vec<u8> = Vec.with_capacity(installed.len())
+    let si: u64 = 0u64
+    while si < installed.len() {
+        states.push(1u8)
+        si = si + 1u64
+    }
+    let changed: bool = true
+    while changed {
+        changed = false
+        let ci: u64 = 0u64
+        while ci < installed.len() {
+            let cur: u8 = states[ci]
+            let next: u8 = cur
+            let di: u64 = 0u64
+            while di < dep_lists[ci].len() {
+                let d: view str = dep_lists[ci][di]
+                let ds: u8 = if d == "Host" {
+                    2u8
+                } else if d == "=unknown" {
+                    0u8
+                } else if is_non_host_marker_cap(ctx.env, d, ctx.mod_idx) {
+                    1u8
+                } else {
+                    let didx: i64 = find_str_idx(installed.view_of(), d)
+                    if didx >= 0i64 {
+                        states[didx.to_u64()]
+                    } else {
+                        // Outer abstract capability not provided by any enclosing layer -> unknown (0).
+                        0u8
+                    }
+                }
+                next = combine_host_state(next, ds)
+                di = di + 1u64
+            }
+            if next != cur {
+                states[ci] = next
+                changed = true
+            }
+            ci = ci + 1u64
+        }
+    }
+
+    let next_backed: std.Set<str> = std.Set.new()
+    let next_free: std.Set<str> = std.Set.new()
+    let ri: u64 = 0u64
+    while ri < installed.len() {
+        let cap_nm: view str = installed[ri]
+        let _ = next_backed.insert("=cap:${cap_nm}")
+        let di: u64 = 0u64
+        while di < dep_lists[ri].len() {
+            let dep_nm: view str = dep_lists[ri][di]
+            let _ = next_backed.insert("=dep:${cap_nm}\t${dep_nm}")
+            di = di + 1u64
+        }
+        if states[ri] == 2u8 {
+            let _ = next_backed.insert(cap_nm.to_owned())
+        } else if states[ri] == 1u8 {
+            let _ = next_free.insert(cap_nm.to_owned())
+        }
+        ri = ri + 1u64
+    }
+    ctx.cap_host_backed = next_backed
+    ctx.cap_host_free = next_free
 }
 
 fn is_non_host_marker_cap(env: TypeEnv, qname: view str, mod_idx: u32) -> bool {
@@ -5865,6 +6108,7 @@ pub fn resolve_layer_expr_meta(
                         let prov_d: Vec<DefId> = Vec.new()
                         let prov_regs: Vec<u32> = Vec.new()
                         let prov_hst: Vec<u8> = Vec.new()
+                        let prov_deps: Vec<Vec<str>> = Vec.new()
                         if fnm == "decorate" {
                             if m2.provides_qnames.len() == 0u64 {
                                 ctx.diag("InvalidLayerDecoration", sp, "Layer.decorate 'over' must provide at least one capability from 'base'")
@@ -5877,6 +6121,7 @@ pub fn resolve_layer_expr_meta(
                                 prov_d.push(m1.provides_defs[k])
                                 prov_regs.push(if k < m1.provides_scope_regs.len() { m1.provides_scope_regs[k] } else { 0u32 })
                                 prov_hst.push(if k < m1.provides_host_state.len() { m1.provides_host_state[k] } else { 0u8 })
+                                prov_deps.push(if k < m1.provides_deps.len() { clone_str_vec(m1.provides_deps[k].view_of()) } else { Vec.new() })
                                 k = k + 1u64
                             }
                             let i2: u64 = 0u64
@@ -5897,6 +6142,16 @@ pub fn resolve_layer_expr_meta(
                                         let h2_own: u8 = if i2 < m2.provides_host_state.len() { m2.provides_host_state[i2] } else { 0u8 }
                                         let h2_eff: u8 = if h2_own == 2u8 { 2u8 } else { over_hst }
                                         prov_hst[i1] = combine_host_state(prov_hst[i1], h2_eff)
+                                        if i2 < m2.provides_deps.len() {
+                                            let d2i: u64 = 0u64
+                                            while d2i < m2.provides_deps[i2].len() {
+                                                let d2_nm: view str = m2.provides_deps[i2][d2i]
+                                                if d2_nm != q2 {
+                                                    push_unique_str(mut prov_deps[i1], d2_nm)
+                                                }
+                                                d2i = d2i + 1u64
+                                            }
+                                        }
                                         break
                                     }
                                     i1 = i1 + 1u64
@@ -5921,6 +6176,7 @@ pub fn resolve_layer_expr_meta(
                                 }
                                 i2 = i2 + 1u64
                             }
+                            recompute_layer_meta_host_states(ctx, prov_q.view_of(), prov_deps.view_of(), mut prov_hst)
                         } else {
                             // Check for overlapping providers -> `DuplicateLayerProvider`!
                             let i1: u64 = 0u64
@@ -5947,6 +6203,7 @@ pub fn resolve_layer_expr_meta(
                                 prov_d.push(m1.provides_defs[k])
                                 prov_regs.push(if k < m1.provides_scope_regs.len() { m1.provides_scope_regs[k] } else { 0u32 })
                                 prov_hst.push(if k < m1.provides_host_state.len() { m1.provides_host_state[k] } else { 0u8 })
+                                prov_deps.push(if k < m1.provides_deps.len() { clone_str_vec(m1.provides_deps[k].view_of()) } else { Vec.new() })
                                 k = k + 1u64
                             }
                             k = 0u64
@@ -5962,8 +6219,39 @@ pub fn resolve_layer_expr_meta(
                                     h2_m
                                 }
                                 prov_hst.push(h2_out)
+                                let d2_out: Vec<str> = if k < m2.provides_deps.len() {
+                                    clone_str_vec(m2.provides_deps[k].view_of())
+                                } else {
+                                    Vec.new()
+                                }
+                                if fnm == "compose" {
+                                    // Preserve BOTH direct reference to `m1`'s provided cap (for later shadowing)
+                                    // AND transitive `Host` taint if `m1`'s cap was Host-backed at compose time.
+                                    let d2_n: u64 = d2_out.len()
+                                    let di2: u64 = 0u64
+                                    while di2 < d2_n {
+                                        let dep_u: view str = d2_out[di2]
+                                        let m1i: i64 = find_str_idx(m1.provides_qnames.view_of(), dep_u)
+                                        if m1i >= 0i64 {
+                                            let m1u: u64 = m1i.to_u64()
+                                            if m1u < m1.provides_host_state.len() && m1.provides_host_state[m1u] == 2u8 {
+                                                push_unique_str(mut d2_out, "Host")
+                                            }
+                                            if m1u < m1.provides_deps.len() {
+                                                let m1d: u64 = 0u64
+                                                while m1d < m1.provides_deps[m1u].len() {
+                                                    push_unique_str(mut d2_out, m1.provides_deps[m1u][m1d])
+                                                    m1d = m1d + 1u64
+                                                }
+                                            }
+                                        }
+                                        di2 = di2 + 1u64
+                                    }
+                                }
+                                prov_deps.push(d2_out)
                                 k = k + 1u64
                             }
+                            recompute_layer_meta_host_states(ctx, prov_q.view_of(), prov_deps.view_of(), mut prov_hst)
                         }
                         let uses_out: Vec<str> = Vec.new()
                         let ku: u64 = 0u64
@@ -6005,6 +6293,7 @@ pub fn resolve_layer_expr_meta(
                             provides_defs: prov_d,
                             provides_scope_regs: prov_regs,
                             provides_host_state: prov_hst,
+                            provides_deps: prov_deps,
                             uses_names: uses_out,
                             fails_defs: fails_out,
                             args_saw_async: m1.args_saw_async || m2.args_saw_async,
@@ -6060,11 +6349,14 @@ fn layer_meta_from_info(ctx: CheckCtx, lidx_u32: u32, _l_prefix: view str) -> Re
     }
     let prov_regs: Vec<u32> = Vec.with_capacity(prov_q.len())
     let layer_hst: u8 = compute_uses_host_state_ctx(ctx, reqs.view_of())
+    let layer_deps: Vec<str> = collect_non_marker_dep_caps(ctx, reqs.view_of())
     let prov_hst: Vec<u8> = Vec.with_capacity(prov_q.len())
+    let prov_deps: Vec<Vec<str>> = Vec.with_capacity(prov_q.len())
     let pri: u64 = 0u64
     while pri < prov_q.len() {
         prov_regs.push(0u32)
         prov_hst.push(layer_hst)
+        prov_deps.push(clone_str_vec(layer_deps.view_of()))
         pri = pri + 1u64
     }
     ResolvedLayerMeta {
@@ -6074,6 +6366,7 @@ fn layer_meta_from_info(ctx: CheckCtx, lidx_u32: u32, _l_prefix: view str) -> Re
         provides_defs: prov_d,
         provides_scope_regs: prov_regs,
         provides_host_state: prov_hst,
+        provides_deps: prov_deps,
         uses_names: reqs,
         fails_defs: fdefs,
         args_saw_async: false,
@@ -6218,17 +6511,6 @@ fn check_with_layer_impl(
         if !ctx.has_capability(p_q) {
             ctx.current_uses.push(p_q.to_owned())
         }
-        let p_hst: u8 = if pvi < lmeta.provides_host_state.len() { lmeta.provides_host_state[pvi] } else { 0u8 }
-        if p_hst == 2u8 {
-            let _ = ctx.cap_host_backed.insert(p_q.to_owned())
-            let _ = ctx.cap_host_free.remove(p_q)
-        } else if p_hst == 1u8 {
-            let _ = ctx.cap_host_free.insert(p_q.to_owned())
-            let _ = ctx.cap_host_backed.remove(p_q)
-        } else {
-            let _ = ctx.cap_host_backed.remove(p_q)
-            let _ = ctx.cap_host_free.remove(p_q)
-        }
         let p_reg: u32 = if pvi < lmeta.provides_scope_regs.len() { lmeta.provides_scope_regs[pvi] } else { 0u32 }
         match bound_reg_opt {
             Option.Some(reg_id) => {
@@ -6247,6 +6529,9 @@ fn check_with_layer_impl(
         }
         pvi = pvi + 1u64
     }
+    // M3 P0-2: update per-capability dependency graph and recompute host states across ALL
+    // installed capabilities so shadowing any dependency immediately invalidates dependent wrappers.
+    install_and_recompute_cap_host_states(mut ctx, lmeta)
 
     match bound_reg_opt {
         Option.Some(reg_id) => {
@@ -10442,6 +10727,10 @@ fn collect_builder_regs_in_ty(pool: TypePool, ty: TypeId, mut out: Vec<u32>, mut
             let i: u32 = 0u32
             while i < args.len { collect_builder_regs_in_ty(pool, pool.id_at(args, i), mut out, mut seen); i = i + 1u32 }
         },
+        TypeKind.Opaque { def: _, args } => {
+            let i: u32 = 0u32
+            while i < args.len { collect_builder_regs_in_ty(pool, pool.id_at(args, i), mut out, mut seen); i = i + 1u32 }
+        },
         _ => {},
     }
 }
@@ -10449,6 +10738,7 @@ fn collect_builder_regs_in_ty(pool: TypePool, ty: TypeId, mut out: Vec<u32>, mut
 fn ty_contains_builder_def(
     structs: [StructInfo],
     adts: [AdtInfo],
+    opaques: [OpaqueInfo],
     pool: TypePool,
     ty: TypeId,
     mut seen_defs: std.Set<u32>,
@@ -10457,29 +10747,29 @@ fn ty_contains_builder_def(
         TypeKind.ArrayBuilder { .. } => true,
         TypeKind.Scope { .. } => true,
         TypeKind.Task { .. } => true,
-        TypeKind.Ref { elem } => ty_contains_builder_def(structs, adts, pool, elem, mut seen_defs),
+        TypeKind.Ref { elem } => ty_contains_builder_def(structs, adts, opaques, pool, elem, mut seen_defs),
         TypeKind.Tuple { elems } => {
             let i: u32 = 0u32
             while i < elems.len {
-                if ty_contains_builder_def(structs, adts, pool, pool.id_at(elems, i), mut seen_defs) { return true }
+                if ty_contains_builder_def(structs, adts, opaques, pool, pool.id_at(elems, i), mut seen_defs) { return true }
                 i = i + 1u32
             }
             false
         },
-        TypeKind.Array { elem } => ty_contains_builder_def(structs, adts, pool, elem, mut seen_defs),
+        TypeKind.Array { elem } => ty_contains_builder_def(structs, adts, opaques, pool, elem, mut seen_defs),
         TypeKind.Record { fields } => {
             let i: u32 = 0u32
             while i < fields.len {
-                if ty_contains_builder_def(structs, adts, pool, pool.field_at(fields, i).ty, mut seen_defs) { return true }
+                if ty_contains_builder_def(structs, adts, opaques, pool, pool.field_at(fields, i).ty, mut seen_defs) { return true }
                 i = i + 1u32
             }
             false
         },
-        TypeKind.Secret { inner } => ty_contains_builder_def(structs, adts, pool, inner, mut seen_defs),
+        TypeKind.Secret { inner } => ty_contains_builder_def(structs, adts, opaques, pool, inner, mut seen_defs),
         TypeKind.Struct { def, args } => {
             let i: u32 = 0u32
             while i < args.len {
-                if ty_contains_builder_def(structs, adts, pool, pool.id_at(args, i), mut seen_defs) { return true }
+                if ty_contains_builder_def(structs, adts, opaques, pool, pool.id_at(args, i), mut seen_defs) { return true }
                 i = i + 1u32
             }
             if seen_defs.contains(def.raw) { return false }
@@ -10489,7 +10779,7 @@ fn ty_contains_builder_def(
                 if structs[si].def.raw == def.raw {
                     let fi: u64 = 0u64
                     while fi < structs[si].field_types.len() {
-                        if ty_contains_builder_def(structs, adts, pool, structs[si].field_types[fi], mut seen_defs) { return true }
+                        if ty_contains_builder_def(structs, adts, opaques, pool, structs[si].field_types[fi], mut seen_defs) { return true }
                         fi = fi + 1u64
                     }
                     break
@@ -10501,7 +10791,7 @@ fn ty_contains_builder_def(
         TypeKind.Adt { def, args, is_open: _ } => {
             let i: u32 = 0u32
             while i < args.len {
-                if ty_contains_builder_def(structs, adts, pool, pool.id_at(args, i), mut seen_defs) { return true }
+                if ty_contains_builder_def(structs, adts, opaques, pool, pool.id_at(args, i), mut seen_defs) { return true }
                 i = i + 1u32
             }
             if seen_defs.contains(def.raw) { return false }
@@ -10514,12 +10804,12 @@ fn ty_contains_builder_def(
                         let v: view VariantInfo = adts[ai].variants[vi]
                         let ti: u64 = 0u64
                         while ti < v.tuple_types.len() {
-                            if ty_contains_builder_def(structs, adts, pool, v.tuple_types[ti], mut seen_defs) { return true }
+                            if ty_contains_builder_def(structs, adts, opaques, pool, v.tuple_types[ti], mut seen_defs) { return true }
                             ti = ti + 1u64
                         }
                         let fi: u64 = 0u64
                         while fi < v.field_types.len() {
-                            if ty_contains_builder_def(structs, adts, pool, v.field_types[fi], mut seen_defs) { return true }
+                            if ty_contains_builder_def(structs, adts, opaques, pool, v.field_types[fi], mut seen_defs) { return true }
                             fi = fi + 1u64
                         }
                         vi = vi + 1u64
@@ -10527,6 +10817,26 @@ fn ty_contains_builder_def(
                     break
                 }
                 ai = ai + 1u64
+            }
+            false
+        },
+        TypeKind.Opaque { def, args } => {
+            let i: u32 = 0u32
+            while i < args.len {
+                if ty_contains_builder_def(structs, adts, opaques, pool, pool.id_at(args, i), mut seen_defs) { return true }
+                i = i + 1u32
+            }
+            if seen_defs.contains(def.raw) { return false }
+            let _ = seen_defs.insert(def.raw)
+            let oi: u64 = 0u64
+            while oi < opaques.len() {
+                if opaques[oi].def.raw == def.raw {
+                    if !opaques[oi].is_foreign && opaques[oi].base_ty.raw != NO_TYPE {
+                        if ty_contains_builder_def(structs, adts, opaques, pool, opaques[oi].base_ty, mut seen_defs) { return true }
+                    }
+                    break
+                }
+                oi = oi + 1u64
             }
             false
         },
@@ -10601,7 +10911,7 @@ fn replace_implicit_builder_reg_rec(mut ctx: CheckCtx, ty: TypeId, target_reg: u
             }
             let seen_d: std.Set<u32> = std.Set.new()
             let cur_nom_s: RegionSetId = ctx.env.pool.get_nominal_regions(ty)
-            let need_r_s: bool = ty_contains_builder_def(ctx.env.structs.view_of(), ctx.env.adts.view_of(), ctx.env.pool, ty, mut seen_d)
+            let need_r_s: bool = ty_contains_builder_def(ctx.env.structs.view_of(), ctx.env.adts.view_of(), ctx.env.opaques.view_of(), ctx.env.pool, ty, mut seen_d)
             let add_r_s: RegionSetId = if need_r_s { region_set_from_single(mut ctx.env.pool, target_reg) } else { RegionSetId { raw: 0u32 } }
             let merged_nom_s: RegionSetId = if need_r_s { ctx.env.pool.union_regions(cur_nom_s, add_r_s) } else { cur_nom_s }
             if !changed && merged_nom_s.raw == cur_nom_s.raw {
@@ -10625,7 +10935,7 @@ fn replace_implicit_builder_reg_rec(mut ctx: CheckCtx, ty: TypeId, target_reg: u
             }
             let seen_d: std.Set<u32> = std.Set.new()
             let cur_nom_a: RegionSetId = ctx.env.pool.get_nominal_regions(ty)
-            let need_r_a: bool = ty_contains_builder_def(ctx.env.structs.view_of(), ctx.env.adts.view_of(), ctx.env.pool, ty, mut seen_d)
+            let need_r_a: bool = ty_contains_builder_def(ctx.env.structs.view_of(), ctx.env.adts.view_of(), ctx.env.opaques.view_of(), ctx.env.pool, ty, mut seen_d)
             let add_r_a: RegionSetId = if need_r_a { region_set_from_single(mut ctx.env.pool, target_reg) } else { RegionSetId { raw: 0u32 } }
             let merged_nom_a: RegionSetId = if need_r_a { ctx.env.pool.union_regions(cur_nom_a, add_r_a) } else { cur_nom_a }
             if !changed && merged_nom_a.raw == cur_nom_a.raw {
@@ -10634,6 +10944,30 @@ fn replace_implicit_builder_reg_rec(mut ctx: CheckCtx, ty: TypeId, target_reg: u
                 let out_a: TypeId = ctx.env.pool.mk_adt(def, res.view_of(), is_open)
                 if merged_nom_a.raw != 0u32 { ctx.env.pool.set_nominal_regions(out_a, merged_nom_a) }
                 out_a
+            }
+        },
+        TypeKind.Opaque { def, args } => {
+            let changed: bool = false
+            let res: Vec<TypeId> = Vec.with_capacity(args.len.to_u64())
+            let i: u32 = 0u32
+            while i < args.len {
+                let ai: TypeId = ctx.env.pool.id_at(args, i)
+                let ni: TypeId = replace_implicit_builder_reg_rec(mut ctx, ai, target_reg, mut memo)
+                if ni.raw != ai.raw { changed = true }
+                res.push(ni)
+                i = i + 1u32
+            }
+            let seen_d: std.Set<u32> = std.Set.new()
+            let cur_nom_o: RegionSetId = ctx.env.pool.get_nominal_regions(ty)
+            let need_r_o: bool = ty_contains_builder_def(ctx.env.structs.view_of(), ctx.env.adts.view_of(), ctx.env.opaques.view_of(), ctx.env.pool, ty, mut seen_d)
+            let add_r_o: RegionSetId = if need_r_o { region_set_from_single(mut ctx.env.pool, target_reg) } else { RegionSetId { raw: 0u32 } }
+            let merged_nom_o: RegionSetId = if need_r_o { ctx.env.pool.union_regions(cur_nom_o, add_r_o) } else { cur_nom_o }
+            if !changed && merged_nom_o.raw == cur_nom_o.raw {
+                ty
+            } else {
+                let out_o: TypeId = ctx.env.pool.mk_opaque(def, res.view_of())
+                if merged_nom_o.raw != 0u32 { ctx.env.pool.set_nominal_regions(out_o, merged_nom_o) }
+                out_o
             }
         },
         _ => ty,
