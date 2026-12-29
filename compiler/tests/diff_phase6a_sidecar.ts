@@ -193,7 +193,7 @@ function main(): void {
     const bmCheck = runCmd(process.execPath, [BUILD_MANIFEST_SCRIPT, "--check"]);
     check(bmCheck.status === 0, `§1 build_manifest.ts --check failed on ${engine}: ${bmCheck.stdout}\n${bmCheck.stderr}`);
 
-    // Verify every file in `std/manifest.json` (13 Core/*.tt + 41 Std/**/*.tt + 44 runtime/* = 98 files)
+    // Verify every file in `std/manifest.json` (14 Core/*.tt + 41 Std/**/*.tt + 44 runtime/* = 99 files)
     const manifest = JSON.parse(manifestBytes.toString("utf8")) as {
       format_version: number;
       taut_spec_version: string;
@@ -201,7 +201,7 @@ function main(): void {
       runtime_units?: Array<{ id: string; path: string; specifier: string; is_sim: boolean; deps: string[]; exports: string[] }>;
     };
     check(manifest.format_version === 1, `§1 unexpected manifest format_version: ${manifest.format_version}`);
-    check(manifest.files.length === 98, `§1 expected 98 files in manifest.json, got ${manifest.files.length}`);
+    check(manifest.files.length === 99, `§1 expected 99 files in manifest.json, got ${manifest.files.length}`);
     check(
       Array.isArray(manifest.runtime_units) && manifest.runtime_units.length === 25,
       `§1 expected 25 runtime_units in manifest.json, got ${manifest.runtime_units?.length}`,
@@ -256,7 +256,7 @@ function main(): void {
     for (const rp of expectedRuntimePaths) {
       check(manifestPathSet.has(rp), `§1 manifest.json missing externalized runtime '${rp}'`);
     }
-    for (const sp of ["Core/Map.tt", "Core/Set.tt", "Core/Time.tt", "Core/Bytes.tt", "Std/Sql.tt", "Std/Stream.tt", "Std/Clock.tt", "Std/Trace.tt", "Std/Http.tt", "Std/HttpServer.tt", "Std/Host/Client.tt", "Std/Host/ClientHttp.tt", "Std/Host/Server.tt", "Std/Host/ServerHttp.tt", "Std/Ui/OpKey.tt", "Std/Ui/Pending.tt", "Std/Ui/Resource.tt", "Std/Ui/Router.tt", "Std/Ui/Form.tt", "Std/Ui/Gesture.tt", "Std/Ui/Surface.tt", "Std/Ui/Storage.tt", "Std/Ui/Sim.tt", "Std/Ui/VirtualList.tt", "Std/Ui/Ssr.tt"]) {
+    for (const sp of ["Core/Map.tt", "Core/Set.tt", "Core/Time.tt", "Core/Bytes.tt", "Core/WrapInt32.tt", "Std/Sql.tt", "Std/Stream.tt", "Std/Clock.tt", "Std/Trace.tt", "Std/Http.tt", "Std/HttpServer.tt", "Std/Host/Client.tt", "Std/Host/ClientHttp.tt", "Std/Host/Server.tt", "Std/Host/ServerHttp.tt", "Std/Ui/OpKey.tt", "Std/Ui/Pending.tt", "Std/Ui/Resource.tt", "Std/Ui/Router.tt", "Std/Ui/Form.tt", "Std/Ui/Gesture.tt", "Std/Ui/Surface.tt", "Std/Ui/Storage.tt", "Std/Ui/Sim.tt", "Std/Ui/VirtualList.tt", "Std/Ui/Ssr.tt"]) {
       check(manifestPathSet.has(sp), `§1 manifest.json missing std module '${sp}'`);
     }
     let prevPath = "";
@@ -270,7 +270,7 @@ function main(): void {
       check(fbytes.byteLength === entry.bytes, `§1 byte length mismatch for ${entry.path}`);
       check(sha256Hex(fbytes) === entry.sha256, `§1 sha256 mismatch for ${entry.path}`);
     }
-    console.log(`  [§1] spec --json registry (113 builtins incl. Scope.on_exit/on_exit_cause) & 98-file pinned std_sha256 (${engine}): OK`);
+    console.log(`  [§1] spec --json registry (122 builtins incl. Scope.on_exit/on_exit_cause & WrapInt32) & 99-file pinned std_sha256 (${engine}): OK`);
 
     // -------------------------------------------------------------------------
     // §2. LSP dot-completion wired directly to `taut_core.intrinsics`

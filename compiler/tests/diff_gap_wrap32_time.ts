@@ -625,6 +625,249 @@ pub export fn check_pair(y1: Int, m1: Int, d1: Int, y2: Int, m2: Int, d2: Int) -
       console.log(`  [§4] Core.Time.lemma_days_from_civil_monotone bare Z3 Proved (${pureFns.length} pure fns + 5 cross-mod callers, ${engine}): OK`);
     }
 
+    // -------------------------------------------------------------------------
+    // §5. Post-Merge Integrated L3 Z3 Verification:
+    //     5a. Real `Core.WrapInt32` (`from_int,to_int,xor,and,or,not,shl,shr,ushr,MIN,MAX`)
+    //         32-bit FNV-1a step + bitwise identities (100% bare Proved) + Refuted false ensures
+    //     5b. Cross-module L3 caller using `use_lemma(Core.Time.lemma_days_from_civil_monotone, ...)`
+    //         directly against PINNED `Core.Time` (bare Proved, NOT Unknown, 0 unverifiedDeps)
+    // -------------------------------------------------------------------------
+    {
+      // 5a. Positive L3 Core.WrapInt32 Z3 proofs (no --allow-unpinned-std!)
+      const w32L3Proj = mkTmp("taut_gap_w32_l3_");
+      writeProjFile(w32L3Proj, "taut.toml", `[package]\nname = "w32_l3_verify"\nversion = "0.1.0"\n`);
+      writeProjFile(
+        w32L3Proj,
+        "src/App/WrapL3.tt",
+        `module App.WrapL3
+level L3
+realm shared
+import Core.WrapInt32
+
+pub export fn fnv1a_step(acc: WrapInt32, cp: Int) -> WrapInt32
+  uses {}
+  ensures match outcome {
+    Ok(r) => r == WrapInt32.xor(acc, WrapInt32.from_int(cp)) * WrapInt32.from_int(16777619),
+    Fail(_) => false,
+  }
+= WrapInt32.xor(acc, WrapInt32.from_int(cp)) * WrapInt32.from_int(16777619)
+
+pub export fn fnv1a_step_a() -> Int
+  uses {}
+  ensures match outcome {
+    Ok(r) => r == -468965076,
+    Fail(_) => false,
+  }
+= WrapInt32.to_int(fnv1a_step(acc: WrapInt32.from_int(2166136261), cp: 97))
+
+pub export fn to_int_in_min_max(x: WrapInt32) -> Int
+  uses {}
+  ensures match outcome {
+    Ok(r) => r >= WrapInt32.to_int(WrapInt32.MIN) && r <= WrapInt32.to_int(WrapInt32.MAX),
+    Fail(_) => false,
+  }
+= WrapInt32.to_int(x)
+
+pub export fn bitwise_identities(a: WrapInt32, b: WrapInt32) -> Bool
+  uses {}
+  ensures match outcome {
+    Ok(ok) => ok == true,
+    Fail(_) => false,
+  }
+= {
+  let neg1: WrapInt32 = -1
+  let xor_zero = WrapInt32.xor(a, a) == WrapInt32.from_int(0)
+  let de_morgan = WrapInt32.not(WrapInt32.and(a, b)) == WrapInt32.or(WrapInt32.not(a), WrapInt32.not(b))
+  let shl_mask = WrapInt32.shl(WrapInt32.from_int(1), 33) == WrapInt32.from_int(2)
+  let ushr_min = WrapInt32.to_int(WrapInt32.ushr(WrapInt32.MIN, 31)) == 1
+  let shr_min = WrapInt32.to_int(WrapInt32.shr(WrapInt32.MIN, 31)) == -1
+  let bounds = WrapInt32.to_int(WrapInt32.MIN) == -2147483648 && WrapInt32.to_int(WrapInt32.MAX) == 2147483647 && WrapInt32.to_int(neg1) == -1
+  xor_zero && de_morgan && shl_mask && ushr_min && shr_min && bounds
+}
+`,
+      );
+      const vW32 = runCmd(bin, ["--std-dir", STD_DIR, "verify", "--ci", "--no-cache", "--json", w32L3Proj]);
+      check(vW32.status === 0, `§5a WrapL3 verify --ci failed: ${vW32.stdout}\n${vW32.stderr}`);
+      const vW32Json = JSON.parse(vW32.stdout.trim()) as {
+        allProved: boolean;
+        zombieZ3?: number;
+        modules: Array<{
+          module: string;
+          functions: Array<{
+            fnName: string;
+            status: string;
+            unverifiedDeps?: string[];
+            vcs: Array<{ passed: boolean }>;
+          }>;
+        }>;
+      };
+      check(vW32Json.allProved === true, `§5a WrapL3 allProved must be true`);
+      check((vW32Json.zombieZ3 ?? 0) === 0, `§5a expected zombieZ3=0, got ${vW32Json.zombieZ3}`);
+      const w32Mod = vW32Json.modules.find((m) => m.module === "App.WrapL3");
+      check(w32Mod !== undefined && w32Mod.functions.length === 4, `§5a expected 4 functions in App.WrapL3`);
+      for (const f of w32Mod?.functions ?? []) {
+        check(f.status === "Proved", `§5a App.WrapL3.${f.fnName} must be bare Proved (0 ProvedModulo/Unknown), got ${f.status}`);
+        check((f.unverifiedDeps ?? []).length === 0, `§5a App.WrapL3.${f.fnName} expected 0 unverifiedDeps, got ${JSON.stringify(f.unverifiedDeps)}`);
+        check(f.vcs.every((v) => v.passed), `§5a App.WrapL3.${f.fnName} has failed VC`);
+      }
+
+      // 5a-neg. Refutes false WrapInt32 postconditions (incl. MIN/negative-literal soundness checks)
+      const w32BadProj = mkTmp("taut_gap_w32_l3_bad_");
+      writeProjFile(w32BadProj, "taut.toml", `[package]\nname = "w32_l3_bad"\nversion = "0.1.0"\n`);
+      writeProjFile(
+        w32BadProj,
+        "src/App/WrapBad.tt",
+        `module App.WrapBad
+level L3
+realm shared
+import Core.WrapInt32
+
+pub export fn bad_ushr_eq_shr(x: WrapInt32) -> Bool
+  uses {}
+  ensures match outcome {
+    Ok(ok) => ok == true,
+    Fail(_) => false,
+  }
+= WrapInt32.ushr(x, 1) == WrapInt32.shr(x, 1)
+
+pub export fn bad_fnv_const() -> Int
+  uses {}
+  ensures match outcome {
+    Ok(r) => r == 0,
+    Fail(_) => false,
+  }
+= WrapInt32.to_int(WrapInt32.xor(WrapInt32.from_int(2166136261), WrapInt32.from_int(97)) * WrapInt32.from_int(16777619))
+
+pub export fn bad_min_is_zero() -> Bool
+  uses {}
+  ensures match outcome {
+    Ok(ok) => ok == true,
+    Fail(_) => false,
+  }
+= WrapInt32.to_int(WrapInt32.MIN) == 0
+
+pub export fn bad_neg_lit_is_zero() -> Bool
+  uses {}
+  ensures match outcome {
+    Ok(ok) => ok == true,
+    Fail(_) => false,
+  }
+= {
+  let x: WrapInt32 = -1
+  WrapInt32.to_int(x) == 0
+}
+`,
+      );
+      const vW32Bad = runCmd(bin, ["--std-dir", STD_DIR, "verify", "--ci", "--no-cache", "--json", w32BadProj]);
+      check(vW32Bad.status !== 0, `§5a-neg false WrapInt32 postcondition must fail verify --ci`);
+      const vW32BadJson = JSON.parse(vW32Bad.stdout.trim()) as {
+        allProved: boolean;
+        modules: Array<{ module: string; functions: Array<{ fnName: string; status: string }> }>;
+      };
+      check(vW32BadJson.allProved === false, `§5a-neg allProved must be false`);
+      const badMod = vW32BadJson.modules.find((m) => m.module === "App.WrapBad");
+      for (const fnName of ["bad_ushr_eq_shr", "bad_fnv_const", "bad_min_is_zero", "bad_neg_lit_is_zero"]) {
+        const f = badMod?.functions.find((x) => x.fnName === fnName);
+        check(f?.status === "Refuted", `§5a-neg App.WrapBad.${fnName} must be Refuted, got ${f?.status}`);
+      }
+
+      // 5b. Cross-module L3 caller using `use_lemma(Core.Time.lemma_days_from_civil_monotone, ...)`
+      //     directly against pinned `Core.Time` (must be bare Proved with unverifiedDeps: [])!
+      const pinnedTimeProj = mkTmp("taut_gap_pinned_time_");
+      writeProjFile(pinnedTimeProj, "taut.toml", `[package]\nname = "pinned_time_caller"\nversion = "0.1.0"\n`);
+      writeProjFile(
+        pinnedTimeProj,
+        "src/App/PinnedTimeOrder.tt",
+        `module App.PinnedTimeOrder
+level L3
+realm shared
+import Core.Time
+
+pub export fn pinned_strict_lt(
+  y1: Int,
+  m1: Int,
+  d1: Int,
+  y2: Int,
+  m2: Int,
+  d2: Int,
+) -> Bool
+  uses {}
+  requires y1 >= 0 && y1 <= 9999 && m1 >= 1 && m1 <= 12 && d1 >= 1 && d1 <= Core.Time.days_in_month(year: y1, month: m1)
+  requires y2 >= 0 && y2 <= 9999 && m2 >= 1 && m2 <= 12 && d2 >= 1 && d2 <= Core.Time.days_in_month(year: y2, month: m2)
+  requires Core.Time.civil_date_lt(y1: y1, m1: m1, d1: d1, y2: y2, m2: m2, d2: d2)
+  ensures match outcome {
+    Ok(r) => r == true,
+    Fail(_) => false,
+  }
+= {
+  use_lemma(Core.Time.lemma_days_from_civil_monotone, y1: y1, m1: m1, d1: d1, y2: y2, m2: m2, d2: d2)
+  Core.Time.days_from_civil(year: y1, month: m1, day: d1) < Core.Time.days_from_civil(year: y2, month: m2, day: d2)
+}
+
+pub export fn pinned_le(
+  y1: Int,
+  m1: Int,
+  d1: Int,
+  y2: Int,
+  m2: Int,
+  d2: Int,
+) -> Bool
+  uses {}
+  requires y1 >= 0 && y1 <= 9999 && m1 >= 1 && m1 <= 12 && d1 >= 1 && d1 <= Core.Time.days_in_month(year: y1, month: m1)
+  requires y2 >= 0 && y2 <= 9999 && m2 >= 1 && m2 <= 12 && d2 >= 1 && d2 <= Core.Time.days_in_month(year: y2, month: m2)
+  requires Core.Time.civil_date_le(y1: y1, m1: m1, d1: d1, y2: y2, m2: m2, d2: d2)
+  ensures match outcome {
+    Ok(r) => r == true,
+    Fail(_) => false,
+  }
+= {
+  use_lemma(Core.Time.lemma_days_from_civil_monotone(y1: y1, m1: m1, d1: d1, y2: y2, m2: m2, d2: d2))
+  Core.Time.days_from_civil(year: y1, month: m1, day: d1) <= Core.Time.days_from_civil(year: y2, month: m2, day: d2)
+}
+
+pub export fn pinned_next_day(y: Int, m: Int, d: Int) -> Bool
+  uses {}
+  requires y >= 0 && y <= 9999 && m >= 1 && m <= 12 && d >= 1 && d < Core.Time.days_in_month(year: y, month: m)
+  ensures match outcome {
+    Ok(r) => r == true,
+    Fail(_) => false,
+  }
+= {
+  use_lemma(Core.Time.lemma_days_from_civil_monotone(y1: y, m1: m, d1: d, y2: y, m2: m, d2: d + 1))
+  Core.Time.days_from_civil(year: y, month: m, day: d) < Core.Time.days_from_civil(year: y, month: m, day: d + 1)
+}
+`,
+      );
+      const vPinned = runCmd(bin, ["--std-dir", STD_DIR, "verify", "--ci", "--no-cache", "--json", pinnedTimeProj]);
+      check(vPinned.status === 0, `§5b PinnedTimeOrder verify --ci failed: ${vPinned.stdout}\n${vPinned.stderr}`);
+      const vPinnedJson = JSON.parse(vPinned.stdout.trim()) as {
+        allProved: boolean;
+        zombieZ3?: number;
+        modules: Array<{
+          module: string;
+          functions: Array<{
+            fnName: string;
+            status: string;
+            unverifiedDeps?: string[];
+            vcs: Array<{ passed: boolean }>;
+          }>;
+        }>;
+      };
+      check(vPinnedJson.allProved === true, `§5b PinnedTimeOrder allProved must be true`);
+      check((vPinnedJson.zombieZ3 ?? 0) === 0, `§5b expected zombieZ3=0, got ${vPinnedJson.zombieZ3}`);
+      const pMod = vPinnedJson.modules.find((m) => m.module === "App.PinnedTimeOrder");
+      check(pMod !== undefined && pMod.functions.length === 3, `§5b expected 3 functions in App.PinnedTimeOrder`);
+      for (const f of pMod?.functions ?? []) {
+        check(f.status === "Proved", `§5b App.PinnedTimeOrder.${f.fnName} must be bare Proved (NOT Unknown), got ${f.status}`);
+        check(
+          Array.isArray(f.unverifiedDeps) ? f.unverifiedDeps.length === 0 : true,
+          `§5b App.PinnedTimeOrder.${f.fnName} expected unverifiedDeps: [], got ${JSON.stringify(f.unverifiedDeps)}`,
+        );
+        check(f.vcs.every((v) => v.passed), `§5b App.PinnedTimeOrder.${f.fnName} has failed VC`);
+      }
+      console.log(`  [§5] Post-merge integrated L3 Core.WrapInt32 (Proved + Refuted) & pinned Core.Time use_lemma (Proved, 0 unverifiedDeps, ${engine}): OK`);
+    }
+
     const z3After = countChildZ3Procs();
     const zombieZ3 = Math.max(0, z3After - z3Before);
     check(zombieZ3 === 0, `Expected zombieZ3=0, found ${zombieZ3}`);
