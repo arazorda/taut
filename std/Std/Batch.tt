@@ -1,0 +1,183 @@
+-- Taut Standard Library — Std.Batch (RFC-0002 Stage 5)
+-- Region-scoped, macrotask-flushed request deduplication & micro-batching
+-- (Effect-TS `RequestResolver` parity, `0 B` when unused).
+--
+-- Semantics:
+--   - Bound to `Scope(r)`: `tautc check` statically prevents escaping `with_scope`.
+--   - Macrotask-flushed (`setTimeout` live / `SimClock` virtual timer in `--sim`);
+--     never starves the microtask queue.
+--   - Deduplicates identical keys within a batch window (N concurrent callers
+--     for key `k` trigger 1 resolver entry and all receive the resolved result).
+--   - Splits distinct keys into chunks of at most `max_batch_size`.
+--   - Preserves per-caller cancellation: cancelling 1 caller does NOT abort a
+--     batch while another caller still waits; cancelling ALL callers of a batch
+--     aborts that batch deterministically.
+--   - Closing or aborting `scope` cleans up timers, listeners, and in-flight
+--     batches deterministically (`0` leaks).
+module Std.Batch
+level L1
+realm shared
+
+import Core.Array
+import Core.Option
+import Core.Outcome
+
+pub struct BatchConfig {
+  max_batch_size: Int,
+  flush_delay_ms: Int,
+}
+
+pub type BatchError(e) =
+  | ResolverError(e)
+  | Closed
+  | Cancelled
+  | InvalidConfig
+  | ResultLengthMismatch
+  | ResolverDefect(Text)
+
+pub struct BatchStats {
+  batch_calls: Int,
+  total_requests: Int,
+  deduplicated_requests: Int,
+  cancelled_requests: Int,
+  aborted_batches: Int,
+  pending_keys: Int,
+  in_flight_batches: Int,
+}
+
+-- Region-bound batcher handle carrying `scope: Scope` so `tautc check`
+-- statically prevents escaping its enclosing `with_scope`.
+pub struct Batcher(k, v, e) {
+  id: Int,
+  scope: Scope,
+}
+
+struct RawBatchResult(v, e) {
+  s: Int,
+  i: Outcome(v, e),
+  m: Text,
+}
+
+foreign npm "../_taut_batch.mjs" as BatchRt
+
+foreign fn BatchRt.mk(
+  scope: Scope,
+  max_batch_size: Int,
+  flush_delay_ms: Int,
+  resolve_batch: fn(Array(k)) -> Array(Outcome(v, e)) uses { Async },
+) -> Int
+  access read
+  idempotent true
+
+foreign fn BatchRt.req(
+  id: Int,
+  key: k,
+) -> RawBatchResult(v, e)
+  uses { Async }
+  via Promise
+  cancel AbortSignal
+  access read
+  idempotent true
+
+foreign fn BatchRt.cls(
+  id: Int,
+) -> Unit
+  access read
+  idempotent true
+
+foreign fn BatchRt.closed(
+  id: Int,
+) -> Bool
+  access read
+  idempotent true
+
+foreign fn BatchRt.stats(
+  id: Int,
+) -> Array(Int)
+  access read
+  idempotent true
+
+pub fn default_config() -> BatchConfig
+= BatchConfig { max_batch_size: 64, flush_delay_ms: 0 }
+
+-- Creates a region-scoped macrotask-flushed batcher bound to `scope`.
+-- Fails with `BatchError.InvalidConfig` when `max_batch_size < 1` or `flush_delay_ms < 0`.
+pub fn make(
+  scope: Scope(r),
+  config: BatchConfig,
+  resolve_batch: fn(Array(k)) -> Array(Outcome(v, e)) uses { Async },
+) -> Outcome(Batcher(k, v, e), BatchError(e))
+= if config.max_batch_size < 1 || config.flush_delay_ms < 0 {
+  Fail(BatchError.InvalidConfig)
+} else {
+  let bid = BatchRt.mk(scope: scope, max_batch_size: config.max_batch_size, flush_delay_ms: config.flush_delay_ms, resolve_batch: resolve_batch)
+  if bid == 0 {
+    Fail(BatchError.InvalidConfig)
+  } else {
+    Scope.on_exit(scope, fn() => BatchRt.cls(id: bid))
+    Ok(Batcher { id: bid, scope: scope })
+  }
+}
+
+-- Submits a single keyed request into the current macrotask batch window.
+-- Concurrent callers with equal keys are deduplicated into one resolver entry.
+pub fn request(
+  batcher: Batcher(k, v, e),
+  key: k,
+) -> Outcome(v, BatchError(e))
+  uses { Async }
+= {
+  let raw = BatchRt.req(id: batcher.id, key: key).await
+  if raw.s == 0 {
+    match raw.i {
+      Ok(v) => Ok(v),
+      Fail(err) => Fail(BatchError.ResolverError(err)),
+    }
+  } else if raw.s == 1 {
+    Fail(BatchError.Closed)
+  } else if raw.s == 2 {
+    Fail(BatchError.ResultLengthMismatch)
+  } else if raw.s == 3 {
+    Fail(BatchError.Cancelled)
+  } else {
+    Fail(BatchError.ResolverDefect(raw.m))
+  }
+}
+
+-- Submits multiple keys concurrently within the same batch window.
+pub fn request_many(
+  batcher: Batcher(k, v, e),
+  keys: Array(k),
+) -> Array(Outcome(v, BatchError(e)))
+  uses { Async }
+= {
+  let n = Array.len(keys)
+  let conc = if n < 1 {
+    1
+  } else {
+    n
+  }
+  Array.map_par_async(keys, conc, fn(k) => request(batcher: batcher, key: k).await).await
+}
+
+pub fn close(
+  batcher: Batcher(k, v, e),
+) -> Unit
+= BatchRt.cls(id: batcher.id)
+
+pub fn is_closed(
+  batcher: Batcher(k, v, e),
+) -> Bool
+= BatchRt.closed(id: batcher.id)
+
+pub fn stats(
+  batcher: Batcher(k, v, e),
+) -> BatchStats
+= {
+  let xs = BatchRt.stats(id: batcher.id)
+  if Array.len(xs) < 7 {
+    BatchStats { batch_calls: 0, total_requests: 0, deduplicated_requests: 0, cancelled_requests: 0, aborted_batches: 0, pending_keys: 0, in_flight_batches: 0 }
+  } else {
+    BatchStats { batch_calls: xs[0], total_requests: xs[1], deduplicated_requests: xs[2], cancelled_requests: xs[3], aborted_batches: xs[4], pending_keys: xs[5], in_flight_batches: xs[6] }
+  }
+}

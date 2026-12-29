@@ -1,0 +1,316 @@
+-- Taut Tier-2 First-Party Package — TautCron.Clause (RFC-0002 Stage 5)
+-- Pure L3, realm shared cron clause parser and 60-slot bitmap applier
+-- (100% bare `Proved` Z3 VCs, 0 `ProvedModulo`, 0 `assume`, 0 npm deps).
+module TautCron.Clause
+level L3
+realm shared
+
+import Core.Array
+import Core.Outcome
+
+pub error CronError =
+  | EmptyExpression
+  | WrongFieldCount
+  | EmptyField
+  | InvalidCharacter
+  | NumberOutOfRange
+  | InvalidRange
+  | InvalidStep
+  | InvalidList
+
+pub struct CronClause {
+  lo: Int,
+  hi: Int,
+  step: Int,
+}
+  invariant self.lo >= 0 && self.lo <= self.hi && self.hi <= 59 && self.step >= 1 && self.step <= 59
+
+pub struct ParsedItem {
+  err_code: Int,
+  first: CronClause,
+  has_second: Bool,
+  second: CronClause,
+}
+  invariant self.err_code >= 0 && self.err_code <= 8
+
+pub fn default_clause() -> CronClause
+  ensures match outcome {
+    Ok(c) => c.lo == 0 && c.hi == 0 && c.step == 1,
+    Fail(_) => false,
+  }
+= CronClause { lo: 0, hi: 0, step: 1 }
+
+@complete
+pub fn code_to_cron_error(
+  _ code: Int,
+) -> CronError
+  requires code >= 1 && code <= 8
+  ensures match outcome {
+    Ok(e) => if code == 1 {
+      e == CronError.EmptyExpression
+    } else if code == 2 {
+      e == CronError.WrongFieldCount
+    } else if code == 3 {
+      e == CronError.EmptyField
+    } else if code == 4 {
+      e == CronError.InvalidCharacter
+    } else if code == 5 {
+      e == CronError.NumberOutOfRange
+    } else if code == 6 {
+      e == CronError.InvalidRange
+    } else if code == 7 {
+      e == CronError.InvalidStep
+    } else {
+      e == CronError.InvalidList
+    },
+    Fail(_) => false,
+  }
+= if code == 1 {
+  CronError.EmptyExpression
+} else if code == 2 {
+  CronError.WrongFieldCount
+} else if code == 3 {
+  CronError.EmptyField
+} else if code == 4 {
+  CronError.InvalidCharacter
+} else if code == 5 {
+  CronError.NumberOutOfRange
+} else if code == 6 {
+  CronError.InvalidRange
+} else if code == 7 {
+  CronError.InvalidStep
+} else {
+  CronError.InvalidList
+}
+
+fn item_err(
+  _ code: Int,
+) -> ParsedItem
+  requires code >= 1 && code <= 8
+  ensures match outcome {
+    Ok(r) => r.err_code == code,
+    Fail(_) => false,
+  }
+= {
+  let d = default_clause()
+  ParsedItem { err_code: code, first: d, has_second: false, second: d }
+}
+
+pub fn empty_allowed() -> Array(Bool)
+  ensures match outcome {
+    Ok(xs) => Array.len(xs) == 60,
+    Fail(_) => false,
+  }
+= [false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false]
+
+pub fn clause_matches(
+  c: CronClause,
+  v: Int,
+) -> Bool
+  requires v >= 0 && v <= 59
+  ensures match outcome {
+    Ok(b) => !b || (v >= c.lo && v <= c.hi),
+    Fail(_) => false,
+  }
+= v >= c.lo && v <= c.hi && (v - c.lo) % c.step == 0
+
+pub fn apply_clause(
+  allowed: Array(Bool),
+  c: CronClause,
+) -> Array(Bool)
+  requires Array.len(allowed) == 60
+  ensures match outcome {
+    Ok(xs) => Array.len(xs) == 60,
+    Fail(_) => false,
+  }
+= {
+  let empty_out: Array(Bool) = []
+  let folded = Array.fold(
+    allowed,
+    init: (0, empty_out),
+    invariant (i, acc) => acc.0 == i && Array.len(acc.1) == i && i <= 60,
+    step: fn(acc, prev) => {
+      let idx = acc.0
+      let hit = if idx >= 0 && idx <= 59 {
+        prev || clause_matches(c: c, v: idx)
+      } else {
+        prev
+      }
+      (idx + 1, Array.push(acc.1, value: hit))
+    },
+  )
+  folded.1
+}
+
+fn parse_uint_scalars(
+  xs: Array(Int),
+) -> Int
+  ensures match outcome {
+    Ok(v) => v >= -1 && v <= 9999,
+    Fail(_) => false,
+  }
+= if Array.len(xs) == 0 || Array.len(xs) > 4 {
+  -1
+} else {
+  let res = Array.fold(
+    xs,
+    init: (true, 0),
+    invariant (_, acc) => acc.1 >= 0 && acc.1 <= 9999,
+    step: fn(acc, cp) => if !acc.0 || cp < 48 || cp > 57 {
+      (false, 0)
+    } else {
+      let d = cp - 48
+      let next = acc.1 * 10 + d
+      if next > 9999 {
+        (false, 0)
+      } else {
+        (true, next)
+      }
+    },
+  )
+  if res.0 && res.1 >= 0 && res.1 <= 9999 {
+    res.1
+  } else {
+    -1
+  }
+}
+
+pub fn split_on_char(
+  xs: Array(Int),
+  sep: Int,
+) -> (Array(Array(Int)), Int)
+  requires Array.len(xs) <= 1024
+  ensures match outcome {
+    Ok(r) => Array.len(r.0) >= 1 && Array.len(r.0) <= 65 && r.1 >= 0 && r.1 <= 1024,
+    Fail(_) => false,
+  }
+= {
+  let empty_parts: Array(Array(Int)) = []
+  let empty_cur: Array(Int) = []
+  let folded = Array.fold(
+    xs,
+    init: (empty_parts, empty_cur, 0),
+    invariant (i, acc) => Array.len(acc.0) <= 64 && Array.len(acc.1) <= i && acc.2 >= 0 && acc.2 <= i && i <= 1024,
+    step: fn(acc, cp) => if cp == sep {
+      let next_empty: Array(Int) = []
+      if Array.len(acc.0) >= 64 {
+        (acc.0, next_empty, acc.2 + 1)
+      } else {
+        (Array.push(acc.0, value: acc.1), next_empty, acc.2 + 1)
+      }
+    } else {
+      (acc.0, Array.push(acc.1, value: cp), acc.2)
+    },
+  )
+  (Array.push(folded.0, value: folded.1), folded.2)
+}
+
+pub fn parse_item_clauses(
+  item: Array(Int),
+  min_val: Int,
+  max_val: Int,
+  allow_dow7: Bool,
+) -> ParsedItem
+  requires Array.len(item) <= 1024
+  requires min_val >= 0 && min_val <= max_val && max_val <= 59
+  ensures match outcome {
+    Ok(r) => r.err_code >= 0 && r.err_code <= 8,
+    Fail(_) => false,
+  }
+= if Array.len(item) == 0 {
+  item_err(8)
+} else {
+  let (slash_parts, slash_cnt) = split_on_char(xs: item, sep: 47)
+  if slash_cnt > 1 || Array.len(slash_parts) < 1 {
+    item_err(7)
+  } else {
+    let base = Array.get(slash_parts, 0)
+    let has_step = slash_cnt == 1
+    let step = if has_step {
+      if Array.len(slash_parts) < 2 {
+        -1
+      } else {
+        parse_uint_scalars(xs: Array.get(slash_parts, 1))
+      }
+    } else {
+      1
+    }
+    if Array.len(base) == 0 || Array.len(base) > 1024 {
+      item_err(4)
+    } else if has_step && (step < 1 || step > 59) {
+      item_err(7)
+    } else if Array.len(base) == 1 && Array.get(base, 0) == 42 {
+      let c = CronClause { lo: min_val, hi: max_val, step: step }
+      ParsedItem { err_code: 0, first: c, has_second: false, second: c }
+    } else {
+      let (dash_parts, dash_cnt) = split_on_char(xs: base, sep: 45)
+      if dash_cnt > 1 {
+        item_err(6)
+      } else if dash_cnt == 1 {
+        if Array.len(dash_parts) < 2 {
+          item_err(6)
+        } else {
+          let raw_lo = parse_uint_scalars(xs: Array.get(dash_parts, 0))
+          let raw_hi = parse_uint_scalars(xs: Array.get(dash_parts, 1))
+          let max_allowed = if allow_dow7 {
+            7
+          } else {
+            max_val
+          }
+          if raw_lo < 0 || raw_hi < 0 {
+            item_err(4)
+          } else if raw_lo < min_val || raw_lo > max_allowed || raw_hi < min_val || raw_hi > max_allowed {
+            item_err(5)
+          } else if raw_lo > raw_hi {
+            item_err(6)
+          } else if allow_dow7 && raw_lo == 7 && raw_hi == 7 {
+            let c = CronClause { lo: 0, hi: 0, step: step }
+            ParsedItem { err_code: 0, first: c, has_second: false, second: c }
+          } else if allow_dow7 && raw_hi == 7 {
+            let main_c = CronClause { lo: raw_lo, hi: 6, step: step }
+            let sun_c = CronClause { lo: 0, hi: 0, step: 1 }
+            if (7 - raw_lo) % step == 0 {
+              ParsedItem { err_code: 0, first: main_c, has_second: true, second: sun_c }
+            } else {
+              ParsedItem { err_code: 0, first: main_c, has_second: false, second: main_c }
+            }
+          } else if raw_lo <= max_val && raw_hi <= max_val {
+            let c = CronClause { lo: raw_lo, hi: raw_hi, step: step }
+            ParsedItem { err_code: 0, first: c, has_second: false, second: c }
+          } else {
+            item_err(5)
+          }
+        }
+      } else {
+        let raw_v = parse_uint_scalars(xs: base)
+        let max_allowed = if allow_dow7 {
+          7
+        } else {
+          max_val
+        }
+        if raw_v < 0 {
+          item_err(4)
+        } else if raw_v < min_val || raw_v > max_allowed {
+          item_err(5)
+        } else {
+          let norm_v = if allow_dow7 && raw_v == 7 {
+            0
+          } else {
+            raw_v
+          }
+          if norm_v < min_val || norm_v > max_val {
+            item_err(5)
+          } else {
+            let hi_v = if has_step {
+              max_val
+            } else {
+              norm_v
+            }
+            let c = CronClause { lo: norm_v, hi: hi_v, step: step }
+            ParsedItem { err_code: 0, first: c, has_second: false, second: c }
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,256 @@
+-- Taut Tier-2 First-Party Package — TautCron.Runner (RFC-0002 Stage 5)
+-- Capability-scoped leader-leased cron runner (`realm shared`).
+-- Delegates 100% of lease acquisition, renewal, fencing, and at-most-once tick
+-- claiming to Z3-proved `TautCron.Lease` and tick computation to Z3-proved
+-- `TautCron.Expr`. Works identically under live runtime and deterministic
+-- `SimClock` (`--sim`) so 2 competing nodes fire each tick at most once.
+module TautCron.Runner
+level L1
+realm shared
+
+import Core.Array
+import Core.Option
+import Core.Outcome
+import Core.Text
+import Core.Time
+import Std.Clock
+import TautCron.Expr
+import TautCron.Lease
+
+pub struct FiredTick {
+  node_id: Text,
+  job_id: Text,
+  tick_ms: Int,
+  fencing_token: Int,
+}
+
+pub struct RunnerConfig {
+  job_id: Text,
+  node_id: Text,
+  lease_ttl_ms: Int,
+  poll_interval_ms: Int,
+  max_scan_minutes: Int,
+}
+
+foreign npm "../taut_cron.mjs" as CronRt
+
+@pure_foreign
+foreign fn CronRt.store_create() -> Int
+  access read
+  idempotent true
+
+@pure_foreign
+foreign fn CronRt.store_get_lease(
+  store_id: Int,
+  job_id: Text,
+  default_lease: TautCron.Lease.CronLease,
+) -> TautCron.Lease.CronLease
+  access read
+  idempotent true
+
+@pure_foreign
+foreign fn CronRt.store_set_lease(
+  store_id: Int,
+  job_id: Text,
+  lease: TautCron.Lease.CronLease,
+) -> Unit
+  access read
+  idempotent true
+
+@pure_foreign
+foreign fn CronRt.store_record_fire(
+  store_id: Int,
+  tick: FiredTick,
+) -> Unit
+  access read
+  idempotent true
+
+@pure_foreign
+foreign fn CronRt.store_get_fires(
+  store_id: Int,
+  job_id: Text,
+) -> Array(FiredTick)
+  access read
+  idempotent true
+
+@pure_foreign
+foreign fn CronRt.store_destroy(
+  store_id: Int,
+) -> Unit
+  access read
+  idempotent true
+
+pub cap LeaseStore in realm shared {
+  pub fn read_lease(
+    job_id: Text,
+  ) -> TautCron.Lease.CronLease
+  pub fn write_lease(
+    job_id: Text,
+    lease: TautCron.Lease.CronLease,
+  ) -> Unit
+  pub fn record_fire(
+    tick: FiredTick,
+  ) -> Unit
+  pub fn fired_ticks(
+    job_id: Text,
+  ) -> Array(FiredTick)
+}
+
+-- Shared in-memory lease store scoped to `Scope(r)`.
+-- All fibers spawned inside `with_scoped_layer(InMemoryLeaseStore, ...)` share
+-- the exact same atomic lease state and clean up deterministically on scope exit.
+pub layer InMemoryLeaseStore(scope: Scope(r)) provides { LeaseStore } = {
+  let sid = CronRt.store_create()
+  Scope.on_exit(scope, fn() => CronRt.store_destroy(store_id: sid))
+  provide {
+    LeaseStore: {
+      read_lease: fn(job_id) => {
+        let safe_id = if Text.is_empty(job_id) {
+          "default"
+        } else {
+          job_id
+        }
+        CronRt.store_get_lease(store_id: sid, job_id: safe_id, default_lease: TautCron.Lease.empty_lease(job_id: safe_id))
+      },
+      write_lease: fn(job_id, lease) => CronRt.store_set_lease(store_id: sid, job_id: job_id, lease: lease),
+      record_fire: fn(tick) => CronRt.store_record_fire(store_id: sid, tick: tick),
+      fired_ticks: fn(job_id) => CronRt.store_get_fires(store_id: sid, job_id: job_id),
+    },
+  }
+}
+
+-- Performs a single atomic lease acquire/renew + due-tick claim check at `now_ms`.
+-- Returns `Some(FiredTick)` iff this node holds the active lease and atomically
+-- claimed `scheduled_tick_ms`; returns `None` if another node holds the lease or
+-- the tick was already claimed.
+pub fn try_execute_due_tick(
+  cfg: RunnerConfig,
+  scheduled_tick_ms: Int,
+  now_ms: Int,
+  current_token: Int,
+) -> (Int, Core.Option.Option(FiredTick))
+  uses { LeaseStore }
+= if Text.is_empty(cfg.job_id) || Text.is_empty(cfg.node_id) || now_ms < 0 || now_ms > 252000000000000 || scheduled_tick_ms < 0 || cfg.lease_ttl_ms < 1 || cfg.lease_ttl_ms > 86400000 {
+  (current_token, Core.Option.Option.None)
+} else {
+  let cur = LeaseStore.read_lease(job_id: cfg.job_id)
+  let (lease_after_auth, active_tok) = if current_token > 0 && TautCron.Lease.is_lease_holder(lease: cur, node_id: cfg.node_id, now_ms: now_ms) && cur.fencing_token == current_token {
+    match TautCron.Lease.renew_lease(lease: cur, node_id: cfg.node_id, token: current_token, now_ms: now_ms, ttl_ms: cfg.lease_ttl_ms) {
+      TautCron.Lease.LeaseRenewOutcome.Renewed { lease: nl } => {
+        LeaseStore.write_lease(job_id: cfg.job_id, lease: nl)
+        (nl, current_token)
+      },
+      TautCron.Lease.LeaseRenewOutcome.LeaseLost { lease: nl } => (nl, 0),
+    }
+  } else if cur.fencing_token <= 9007199254740990 {
+    match TautCron.Lease.acquire_lease(lease: cur, node_id: cfg.node_id, now_ms: now_ms, ttl_ms: cfg.lease_ttl_ms) {
+      TautCron.Lease.LeaseAcquireOutcome.Acquired { lease: nl, token: tok } => {
+        LeaseStore.write_lease(job_id: cfg.job_id, lease: nl)
+        (nl, tok)
+      },
+      TautCron.Lease.LeaseAcquireOutcome.HeldByOther { lease: nl, .. } => (nl, 0),
+    }
+  } else {
+    (cur, 0)
+  }
+  if active_tok <= 0 || now_ms < scheduled_tick_ms {
+    (active_tok, Core.Option.Option.None)
+  } else {
+    match TautCron.Lease.try_claim_tick(lease: lease_after_auth, node_id: cfg.node_id, token: active_tok, tick_ms: scheduled_tick_ms, now_ms: now_ms) {
+      TautCron.Lease.TickClaimOutcome.Claimed { lease: nl, token: tok, tick_ms: tm } => {
+        LeaseStore.write_lease(job_id: cfg.job_id, lease: nl)
+        let fired = FiredTick { node_id: cfg.node_id, job_id: cfg.job_id, tick_ms: tm, fencing_token: tok }
+        LeaseStore.record_fire(tick: fired)
+        (tok, Core.Option.Option.Some(fired))
+      },
+      TautCron.Lease.TickClaimOutcome.AlreadyFired { .. } => (active_tok, Core.Option.Option.None),
+      TautCron.Lease.TickClaimOutcome.NotLeader { .. } => (0, Core.Option.Option.None),
+    }
+  }
+}
+
+fn run_node_loop(
+  cfg: RunnerConfig,
+  expr: TautCron.Expr.CronExpr,
+  start_ms: Int,
+  until_ms: Int,
+  token: Int,
+  on_fire: fn(FiredTick) -> Unit uses { Async },
+  steps_left: Int,
+) -> Unit
+  uses { Std.Clock.Clock, LeaseStore, Async }
+= if steps_left <= 0 {
+  ()
+} else {
+  let now_ms = Core.Time.instant_to_ms(t: Std.Clock.Clock.now())
+  if now_ms > until_ms {
+    ()
+  } else {
+    let base_ms = if start_ms < 0 {
+      0
+    } else if start_ms > 252000000000000 {
+      252000000000000
+    } else {
+      start_ms
+    }
+    let scan_mins = if cfg.max_scan_minutes < 1 {
+      1
+    } else if cfg.max_scan_minutes > 5270400 {
+      5270400
+    } else {
+      cfg.max_scan_minutes
+    }
+    match TautCron.Expr.next_tick_epoch_ms(expr: expr, after_ms: base_ms, max_scan_minutes: scan_mins) {
+      Core.Option.Option.None => (),
+      Core.Option.Option.Some(next_ms) => if next_ms > until_ms {
+        ()
+      } else if now_ms < next_ms {
+        let wait_raw = next_ms - now_ms
+        let step_wait = if cfg.poll_interval_ms > 0 && wait_raw > cfg.poll_interval_ms {
+          cfg.poll_interval_ms
+        } else {
+          wait_raw
+        }
+        Scope.sleep(step_wait).await
+        let now2 = Core.Time.instant_to_ms(t: Std.Clock.Clock.now())
+        let (tok2, fired_opt) = try_execute_due_tick(cfg: cfg, scheduled_tick_ms: next_ms, now_ms: now2, current_token: token)
+        match fired_opt {
+          Core.Option.Option.Some(ft) => {
+            on_fire(ft).await
+            run_node_loop(cfg: cfg, expr: expr, start_ms: next_ms, until_ms: until_ms, token: tok2, on_fire: on_fire, steps_left: steps_left - 1).await
+          },
+          Core.Option.Option.None => {
+            let next_start = if now2 >= next_ms {
+              next_ms
+            } else {
+              start_ms
+            }
+            run_node_loop(cfg: cfg, expr: expr, start_ms: next_start, until_ms: until_ms, token: tok2, on_fire: on_fire, steps_left: steps_left - 1).await
+          },
+        }
+      } else {
+        let (tok2, fired_opt) = try_execute_due_tick(cfg: cfg, scheduled_tick_ms: next_ms, now_ms: now_ms, current_token: token)
+        match fired_opt {
+          Core.Option.Option.Some(ft) => on_fire(ft).await,
+          Core.Option.Option.None => (),
+        }
+        run_node_loop(cfg: cfg, expr: expr, start_ms: next_ms, until_ms: until_ms, token: tok2, on_fire: on_fire, steps_left: steps_left - 1).await
+      },
+    }
+  }
+}
+
+-- Runs a leader-leased cron node from current `Clock.now()` until `until_ms`.
+-- Releases its lease cleanly if it still holds it at completion.
+pub fn run_node_until(
+  cfg: RunnerConfig,
+  expr: TautCron.Expr.CronExpr,
+  until_ms: Int,
+  max_steps: Int,
+  on_fire: fn(FiredTick) -> Unit uses { Async },
+) -> Unit
+  uses { Std.Clock.Clock, LeaseStore, Async }
+= {
+  let start_ms = Core.Time.instant_to_ms(t: Std.Clock.Clock.now())
+  run_node_loop(cfg: cfg, expr: expr, start_ms: start_ms, until_ms: until_ms, token: 0, on_fire: on_fire, steps_left: max_steps).await
+}

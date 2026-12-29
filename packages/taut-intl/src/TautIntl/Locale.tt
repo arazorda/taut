@@ -1,0 +1,314 @@
+-- Taut Tier-2 First-Party Package — TautIntl.Locale (RFC-0002 Stage 5)
+-- Pure L3, realm shared structural validators for BCP-47 `Locale` tags,
+-- explicit IANA `TimeZone` identifiers, ISO-4217 `CurrencyCode`s, and
+-- deterministic CLDR plural rules (100% bare `Proved` Z3 VCs, 0 `ProvedModulo`).
+module TautIntl.Locale
+level L3
+realm shared
+
+import Core.Array
+
+pub type PluralCategory =
+  | Zero
+  | One
+  | Two
+  | Few
+  | Many
+  | Other
+
+@complete
+fn is_upper(
+  _ cp: Int,
+) -> Bool
+  ensures match outcome {
+    Ok(b) => b == (cp >= 65 && cp <= 90),
+    Fail(_) => false,
+  }
+= cp >= 65 && cp <= 90
+
+@complete
+fn is_alpha(
+  _ cp: Int,
+) -> Bool
+  ensures match outcome {
+    Ok(b) => b == ((cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122)),
+    Fail(_) => false,
+  }
+= (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122)
+
+@complete
+fn is_alnum(
+  _ cp: Int,
+) -> Bool
+  ensures match outcome {
+    Ok(b) => b == ((cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122) || (cp >= 48 && cp <= 57)),
+    Fail(_) => false,
+  }
+= (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122) || (cp >= 48 && cp <= 57)
+
+-- Validates a BCP-47 locale tag over Unicode scalars (e.g. `en`, `en-US`, `zh-Hans-CN`).
+-- Enforces:
+--   - length 2..35
+--   - primary language subtag: 2..3 ASCII letters
+--   - subsequent `-`-separated subtags: 1..8 ASCII alphanumerics (no empty subtags)
+pub fn is_valid_locale_scalars(
+  cps: Array(Int),
+) -> Bool
+  ensures match outcome {
+    Ok(ok) => !ok || (Array.len(cps) >= 2 && Array.len(cps) <= 35),
+    Fail(_) => false,
+  }
+= if Array.len(cps) < 2 || Array.len(cps) > 35 {
+  false
+} else {
+  -- state: (ok, subtag_idx, cur_len)
+  let folded = Array.fold(
+    cps,
+    init: (true, 0, 0),
+    invariant (_, acc) => acc.1 >= 0 && acc.1 <= 64 && acc.2 >= 0 && acc.2 <= 64,
+    step: fn(acc, cp) => if !acc.0 {
+      acc
+    } else if cp == 45 {
+      if acc.1 == 0 {
+        if acc.2 < 2 || acc.2 > 3 {
+          (false, 0, 0)
+        } else {
+          (true, 1, 0)
+        }
+      } else if acc.2 < 1 || acc.2 > 8 || acc.1 >= 10 {
+        (false, 0, 0)
+      } else {
+        (true, acc.1 + 1, 0)
+      }
+    } else if acc.1 == 0 {
+      if !is_alpha(cp) || acc.2 >= 3 {
+        (false, 0, 0)
+      } else {
+        (true, 0, acc.2 + 1)
+      }
+    } else if !is_alnum(cp) || acc.2 >= 8 {
+      (false, 0, 0)
+    } else {
+      (true, acc.1, acc.2 + 1)
+    },
+  )
+  if !folded.0 {
+    false
+  } else if folded.1 == 0 {
+    folded.2 >= 2 && folded.2 <= 3
+  } else {
+    folded.2 >= 1 && folded.2 <= 8
+  }
+}
+
+-- Validates an explicit IANA timezone identifier (e.g. `UTC`, `America/New_York`, `Etc/GMT+5`).
+-- Rejects empty strings, leading/trailing `/`, empty segments, `..`, and non-IANA chars.
+pub fn is_valid_timezone_scalars(
+  cps: Array(Int),
+) -> Bool
+  ensures match outcome {
+    Ok(ok) => !ok || (Array.len(cps) >= 2 && Array.len(cps) <= 64),
+    Fail(_) => false,
+  }
+= if Array.len(cps) < 2 || Array.len(cps) > 64 {
+  false
+} else {
+  -- state: (ok, seg_count, seg_len)
+  let folded = Array.fold(
+    cps,
+    init: (true, 0, 0),
+    invariant (_, acc) => acc.1 >= 0 && acc.1 <= 64 && acc.2 >= 0 && acc.2 <= 64,
+    step: fn(acc, cp) => if !acc.0 {
+      acc
+    } else if cp == 47 {
+      if acc.2 < 1 || acc.1 >= 3 {
+        (false, 0, 0)
+      } else {
+        (true, acc.1 + 1, 0)
+      }
+    } else if is_alnum(cp) || cp == 95 || cp == 45 || cp == 43 {
+      if acc.2 >= 32 {
+        (false, 0, 0)
+      } else {
+        (true, acc.1, acc.2 + 1)
+      }
+    } else {
+      (false, 0, 0)
+    },
+  )
+  folded.0 && folded.2 >= 1
+}
+
+-- Validates an ISO-4217 3-letter uppercase currency code (e.g. `USD`, `EUR`, `JPY`).
+@complete
+pub fn is_valid_currency_scalars(
+  cps: Array(Int),
+) -> Bool
+  ensures match outcome {
+    Ok(ok) => ok == (Array.len(cps) == 3 && is_upper(Array.get(cps, 0)) && is_upper(Array.get(cps, 1)) && is_upper(Array.get(cps, 2))),
+    Fail(_) => false,
+  }
+= Array.len(cps) == 3 && is_upper(Array.get(cps, 0)) && is_upper(Array.get(cps, 1)) && is_upper(Array.get(cps, 2))
+
+-- Pure L3 CLDR cardinal plural classifier for common language families:
+--   lang_family:
+--     0 = Germanic/English (`en`, `de`, `es`, `it`): n == 1 -> One, else Other
+--     1 = French (`fr`): n == 0 || n == 1 -> One, else Other
+--     2 = East Asian (`ja`, `zh`, `ko`): always Other
+--     3 = Slavic/Polish (`pl`): n == 1 -> One; 2..4 (not 12..14) -> Few; else Many
+--     4 = Arabic (`ar`): 0 -> Zero, 1 -> One, 2 -> Two, 3..10 -> Few, 11..99 -> Many, else Other
+@complete
+pub fn select_cardinal_plural(
+  lang_family: Int,
+  n: Int,
+) -> PluralCategory
+  requires lang_family >= 0 && lang_family <= 4
+  requires n >= -9007199254740990 && n <= 9007199254740990
+  ensures match outcome {
+    Ok(cat) => if lang_family == 2 {
+      cat == PluralCategory.Other
+    } else if lang_family == 0 {
+      if (if n < 0 {
+        -n
+      } else {
+        n
+      }) == 1 {
+        cat == PluralCategory.One
+      } else {
+        cat == PluralCategory.Other
+      }
+    } else if lang_family == 1 {
+      if (if n < 0 {
+        -n
+      } else {
+        n
+      }) <= 1 {
+        cat == PluralCategory.One
+      } else {
+        cat == PluralCategory.Other
+      }
+    } else if lang_family == 3 {
+      let a = if n < 0 {
+        -n
+      } else {
+        n
+      }
+      if a == 1 {
+        cat == PluralCategory.One
+      } else if a % 10 >= 2 && a % 10 <= 4 && (a % 100 < 12 || a % 100 > 14) {
+        cat == PluralCategory.Few
+      } else {
+        cat == PluralCategory.Many
+      }
+    } else {
+      let a = if n < 0 {
+        -n
+      } else {
+        n
+      }
+      if a == 0 {
+        cat == PluralCategory.Zero
+      } else if a == 1 {
+        cat == PluralCategory.One
+      } else if a == 2 {
+        cat == PluralCategory.Two
+      } else if a % 100 >= 3 && a % 100 <= 10 {
+        cat == PluralCategory.Few
+      } else if a % 100 >= 11 && a % 100 <= 99 {
+        cat == PluralCategory.Many
+      } else {
+        cat == PluralCategory.Other
+      }
+    },
+    Fail(_) => false,
+  }
+= {
+  let a = if n < 0 {
+    -n
+  } else {
+    n
+  }
+  if lang_family == 2 {
+    PluralCategory.Other
+  } else if lang_family == 0 {
+    if a == 1 {
+      PluralCategory.One
+    } else {
+      PluralCategory.Other
+    }
+  } else if lang_family == 1 {
+    if a <= 1 {
+      PluralCategory.One
+    } else {
+      PluralCategory.Other
+    }
+  } else if lang_family == 3 {
+    if a == 1 {
+      PluralCategory.One
+    } else if a % 10 >= 2 && a % 10 <= 4 && (a % 100 < 12 || a % 100 > 14) {
+      PluralCategory.Few
+    } else {
+      PluralCategory.Many
+    }
+  } else {
+    if a == 0 {
+      PluralCategory.Zero
+    } else if a == 1 {
+      PluralCategory.One
+    } else if a == 2 {
+      PluralCategory.Two
+    } else if a % 100 >= 3 && a % 100 <= 10 {
+      PluralCategory.Few
+    } else if a % 100 >= 11 && a % 100 <= 99 {
+      PluralCategory.Many
+    } else {
+      PluralCategory.Other
+    }
+  }
+}
+
+-- Pure L3 English ordinal plural classifier (`1st -> One`, `2nd -> Two`, `3rd -> Few`, else `Other`).
+@complete
+pub fn select_en_ordinal_plural(
+  n: Int,
+) -> PluralCategory
+  requires n >= -9007199254740990 && n <= 9007199254740990
+  ensures match outcome {
+    Ok(cat) => {
+      let a = if n < 0 {
+        -n
+      } else {
+        n
+      }
+      let m10 = a % 10
+      let m100 = a % 100
+      if m10 == 1 && m100 != 11 {
+        cat == PluralCategory.One
+      } else if m10 == 2 && m100 != 12 {
+        cat == PluralCategory.Two
+      } else if m10 == 3 && m100 != 13 {
+        cat == PluralCategory.Few
+      } else {
+        cat == PluralCategory.Other
+      }
+    },
+    Fail(_) => false,
+  }
+= {
+  let a = if n < 0 {
+    -n
+  } else {
+    n
+  }
+  let m10 = a % 10
+  let m100 = a % 100
+  if m10 == 1 && m100 != 11 {
+    PluralCategory.One
+  } else if m10 == 2 && m100 != 12 {
+    PluralCategory.Two
+  } else if m10 == 3 && m100 != 13 {
+    PluralCategory.Few
+  } else {
+    PluralCategory.Other
+  }
+}
