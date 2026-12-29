@@ -1,0 +1,929 @@
+namespace taut_core
+
+// Gate 0 Wave B Track 3 (RFC-0001 P0-6 & §7.1) — Single Closed Declarative HTML5 & SVG Registry.
+//
+// Canonical single source of truth shared across:
+// - `taut_typecheck` (`check_view.blood`): content-model, parser-mode, attribute/sink, event, a11y checks.
+// - `taut_js` (`emit_view.blood`): element recognition, SVG `createElementNS` metadata, DOM attr names, event ctor refs.
+// - `taut_audit` (`witness.blood`): view witness table extraction (`tautc audit --witnesses`).
+
+/// Finite HTML5 content-model bitset flags (1-to-1 with `taut_typecheck.VIEW_CONTENT_*`).
+pub const HTML_CONTENT_EMPTY: u16 = 0u16
+pub const HTML_CONTENT_FLOW: u16 = 1u16
+pub const HTML_CONTENT_PHRASING: u16 = 2u16
+pub const HTML_CONTENT_INTERACTIVE: u16 = 4u16
+pub const HTML_CONTENT_FORM: u16 = 8u16
+pub const HTML_CONTENT_LABEL: u16 = 16u16
+pub const HTML_CONTENT_LIST_ITEM: u16 = 32u16
+pub const HTML_CONTENT_HEADING: u16 = 64u16
+pub const HTML_CONTENT_SECTIONING: u16 = 128u16
+pub const HTML_CONTENT_EMBEDDED: u16 = 256u16
+pub const HTML_CONTENT_TABLE_ROW: u16 = 512u16
+pub const HTML_CONTENT_TABLE_CELL: u16 = 1024u16
+pub const HTML_CONTENT_TABLE_SECTION: u16 = 2048u16
+pub const HTML_CONTENT_UNRESTRICTED_FLOW: u16 = 479u16
+pub const HTML_CONTENT_ALL: u16 = 4095u16
+
+/// Namespace / HTML5 parser mode for each closed element.
+@derive(Copy, Eq, Show)
+pub enum ElemMode {
+    Html,
+    Rcdata,
+    Void,
+    Svg,
+}
+
+/// Structural parent-child content model enforcing HTML5 parser-repair & SVG invariants.
+@derive(Copy, Eq, Show)
+pub enum ChildModel {
+    Any,
+    Flow,
+    Phrasing,
+    Transparent,
+    Void,
+    RcdataTextOnly,
+    List,
+    DescriptionList,
+    Table,
+    ColGroup,
+    TableRowGroup,
+    TableRow,
+    Select,
+    OptGroup,
+    Details,
+    Fieldset,
+    Picture,
+    Media,
+    SvgContainer,
+    SvgLeaf,
+}
+
+/// Restricts specialized child elements to their valid HTML5/SVG container slots.
+@derive(Copy, Eq, Show)
+pub enum ElemSlot {
+    Normal,
+    TableCaption,
+    ColGroup,
+    Col,
+    Option,
+    OptGroup,
+    Summary,
+    Legend,
+    Source,
+    SvgRoot,
+    SvgChild,
+    SvgTitle,
+}
+
+/// Typed attribute sink classes enforced at compile time.
+@derive(Copy, Eq, Show)
+pub enum AttrSink {
+    Text,
+    StaticText,
+    Url,
+    ClassList,
+    Bool,
+    Int,
+    Number,
+    ButtonKind,
+    ImgAlt,
+    FormMethod,
+    CommandTargetId,
+    CommandName,
+    PopoverMode,
+    PopoverAction,
+    ClosedBy,
+    AriaLive,
+    StyleVars,
+    Event,
+    TextOrBool,
+    TextOrNumber,
+}
+
+/// Typed event handler payload classification.
+@derive(Copy, Eq, Show)
+pub enum EventPayloadKind {
+    Unit,
+    Text,
+    Bool,
+    Pointer,
+}
+
+/// Allowed DOM element target category for an event attribute.
+@derive(Copy, Eq, Show)
+pub enum EventTargetKind {
+    InteractiveOnly,
+    FormOnly,
+    FormControlOnly,
+    CheckableOnly,
+    DialogOnly,
+    AnyElement,
+}
+
+@derive(Copy, Eq, Show)
+pub struct HtmlElemSpec {
+    pub mode: ElemMode,
+    pub emits: u16,
+    pub permits: u16,
+    pub forbids: u16,
+    pub child_model: ChildModel,
+    pub slot: ElemSlot,
+    pub is_void: bool,
+    pub is_interactive: bool,
+    pub is_transparent: bool,
+    pub is_form: bool,
+    pub is_form_control: bool,
+    pub is_witness_interactive: bool,
+}
+
+@derive(Copy, Eq, Show)
+pub struct HtmlEventSpec {
+    pub payload: EventPayloadKind,
+    pub target: EventTargetKind,
+}
+
+/// Zero-allocation exact token membership test against a `|`-delimited table `"|a|b|c|"`.
+@inline(never)
+fn in_pipe_list(needle: view str, table: view str) -> bool {
+    let nlen: u64 = needle.len()
+    let tlen: u64 = table.len()
+    if nlen == 0u64 || tlen < nlen + 2u64 {
+        return false
+    }
+    let j: u64 = 0u64
+    while j < nlen {
+        if needle.byte(j) == 124u8 { return false }
+        j = j + 1u64
+    }
+    let i: u64 = 0u64
+    while i < tlen {
+        if table.byte(i) == 124u8 {
+            let start: u64 = i + 1u64
+            let end: u64 = start + nlen
+            if end < tlen && table.byte(end) == 124u8 {
+                let k: u64 = 0u64
+                let eq: bool = true
+                while k < nlen {
+                    if table.byte(start + k) != needle.byte(k) {
+                        eq = false
+                        break
+                    }
+                    k = k + 1u64
+                }
+                if eq { return true }
+            }
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+/// Zero-allocation lookup in a `"|k1=v1|k2=v2|"` table returning a `view str` slice of `table`.
+@inline(never)
+fn map_pipe_pair(key: view str, pairs: view str) -> Option<view str> {
+    let klen: u64 = key.len()
+    let plen: u64 = pairs.len()
+    if klen == 0u64 || plen < klen + 3u64 {
+        return Option.None
+    }
+    let j: u64 = 0u64
+    while j < klen {
+        let b: u8 = key.byte(j)
+        if b == 124u8 || b == 61u8 { return Option.None }
+        j = j + 1u64
+    }
+    let i: u64 = 0u64
+    while i < plen {
+        if pairs.byte(i) == 124u8 {
+            let start: u64 = i + 1u64
+            let eq_pos: u64 = start + klen
+            if eq_pos < plen && pairs.byte(eq_pos) == 61u8 {
+                let k: u64 = 0u64
+                let eq: bool = true
+                while k < klen {
+                    if pairs.byte(start + k) != key.byte(k) {
+                        eq = false
+                        break
+                    }
+                    k = k + 1u64
+                }
+                if eq {
+                    let vs: u64 = eq_pos + 1u64
+                    let ve: u64 = vs
+                    while ve < plen && pairs.byte(ve) != 124u8 {
+                        ve = ve + 1u64
+                    }
+                    return Option.Some(pairs[vs..ve])
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    Option.None
+}
+
+fn mk_elem(
+    mode: ElemMode,
+    emits: u16,
+    permits: u16,
+    forbids: u16,
+    child_model: ChildModel,
+    slot: ElemSlot,
+    is_interactive: bool,
+    is_form: bool,
+    is_form_control: bool,
+    is_witness_interactive: bool,
+) -> HtmlElemSpec {
+    HtmlElemSpec {
+        mode,
+        emits,
+        permits,
+        forbids,
+        child_model,
+        slot,
+        is_void: mode == ElemMode.Void,
+        is_interactive,
+        is_transparent: child_model == ChildModel.Transparent,
+        is_form,
+        is_form_control,
+        is_witness_interactive,
+    }
+}
+
+/// Looks up an element in the closed HTML5 + SVG registry.
+@inline(never)
+pub fn lookup_html_elem(name: view str) -> Option<HtmlElemSpec> {
+    let flow: u16 = HTML_CONTENT_FLOW
+    let phr: u16 = HTML_CONTENT_PHRASING
+    let inter: u16 = HTML_CONTENT_INTERACTIVE
+    let form_b: u16 = HTML_CONTENT_FORM
+    let lbl: u16 = HTML_CONTENT_LABEL
+    let li_b: u16 = HTML_CONTENT_LIST_ITEM
+    let hdg: u16 = HTML_CONTENT_HEADING
+    let sec: u16 = HTML_CONTENT_SECTIONING
+    let emb: u16 = HTML_CONTENT_EMBEDDED
+    let tr_b: u16 = HTML_CONTENT_TABLE_ROW
+    let tc_b: u16 = HTML_CONTENT_TABLE_CELL
+    let tsec_b: u16 = HTML_CONTENT_TABLE_SECTION
+    let flow_p: u16 = HTML_CONTENT_UNRESTRICTED_FLOW
+    let phr_p: u16 = phr | emb | inter | lbl
+
+    if in_pipe_list(name, "|div|figure|dd|") {
+        return Option.Some(mk_elem(ElemMode.Html, flow, flow_p, 0u16, ChildModel.Flow, ElemSlot.Normal, false, false, false, false))
+    }
+    if name == "dialog" {
+        return Option.Some(mk_elem(ElemMode.Html, flow, flow_p, 0u16, ChildModel.Flow, ElemSlot.Normal, false, false, false, true))
+    }
+    if name == "details" {
+        return Option.Some(mk_elem(ElemMode.Html, flow | inter, flow_p, 0u16, ChildModel.Details, ElemSlot.Normal, false, false, false, true))
+    }
+    if name == "summary" {
+        return Option.Some(mk_elem(ElemMode.Html, phr | inter, phr_p, 0u16, ChildModel.Phrasing, ElemSlot.Summary, true, false, false, true))
+    }
+    if name == "fieldset" {
+        return Option.Some(mk_elem(ElemMode.Html, flow, flow_p, 0u16, ChildModel.Fieldset, ElemSlot.Normal, false, false, false, false))
+    }
+    if name == "legend" {
+        return Option.Some(mk_elem(ElemMode.Html, phr, phr_p, 0u16, ChildModel.Phrasing, ElemSlot.Legend, false, false, false, false))
+    }
+    if in_pipe_list(name, "|section|article|header|footer|nav|main|aside|") {
+        return Option.Some(mk_elem(ElemMode.Html, flow | sec, flow_p, 0u16, ChildModel.Flow, ElemSlot.Normal, false, false, false, false))
+    }
+    if in_pipe_list(name, "|span|strong|em|code|small|time|progress|meter|") {
+        return Option.Some(mk_elem(ElemMode.Html, phr, phr_p, 0u16, ChildModel.Phrasing, ElemSlot.Normal, false, false, false, false))
+    }
+    if in_pipe_list(name, "|p|figcaption|dt|pre|") {
+        return Option.Some(mk_elem(ElemMode.Html, flow, phr_p, 0u16, ChildModel.Phrasing, ElemSlot.Normal, false, false, false, false))
+    }
+    if in_pipe_list(name, "|h1|h2|h3|h4|h5|h6|") {
+        return Option.Some(mk_elem(ElemMode.Html, flow | hdg, phr_p, 0u16, ChildModel.Phrasing, ElemSlot.Normal, false, false, false, false))
+    }
+    if name == "dl" {
+        return Option.Some(mk_elem(ElemMode.Html, flow, flow, 0u16, ChildModel.DescriptionList, ElemSlot.Normal, false, false, false, false))
+    }
+    if name == "ul" || name == "ol" {
+        return Option.Some(mk_elem(ElemMode.Html, flow, li_b, 0u16, ChildModel.List, ElemSlot.Normal, false, false, false, false))
+    }
+    if name == "li" {
+        return Option.Some(mk_elem(ElemMode.Html, li_b, flow_p, 0u16, ChildModel.Flow, ElemSlot.Normal, false, false, false, false))
+    }
+    if name == "a" {
+        return Option.Some(mk_elem(ElemMode.Html, phr | inter, flow_p & (HTML_CONTENT_ALL ^ inter), inter, ChildModel.Transparent, ElemSlot.Normal, true, false, false, true))
+    }
+    if name == "button" {
+        return Option.Some(mk_elem(ElemMode.Html, phr | inter, phr_p & (HTML_CONTENT_ALL ^ inter), inter, ChildModel.Phrasing, ElemSlot.Normal, true, false, false, true))
+    }
+    if name == "form" {
+        return Option.Some(mk_elem(ElemMode.Html, flow | form_b, flow_p & (HTML_CONTENT_ALL ^ form_b), form_b, ChildModel.Flow, ElemSlot.Normal, false, true, false, true))
+    }
+    if name == "label" {
+        return Option.Some(mk_elem(ElemMode.Html, phr | lbl, phr_p & (HTML_CONTENT_ALL ^ lbl), lbl, ChildModel.Phrasing, ElemSlot.Normal, false, false, false, false))
+    }
+    if name == "input" {
+        return Option.Some(mk_elem(ElemMode.Void, phr | inter, 0u16, 0u16, ChildModel.Void, ElemSlot.Normal, true, false, true, true))
+    }
+    if name == "textarea" {
+        return Option.Some(mk_elem(ElemMode.Rcdata, phr | inter, phr, 0u16, ChildModel.RcdataTextOnly, ElemSlot.Normal, true, false, true, true))
+    }
+    if name == "select" {
+        return Option.Some(mk_elem(ElemMode.Html, phr | inter, 0u16, 0u16, ChildModel.Select, ElemSlot.Normal, true, false, true, true))
+    }
+    if name == "optgroup" {
+        return Option.Some(mk_elem(ElemMode.Html, 0u16, 0u16, 0u16, ChildModel.OptGroup, ElemSlot.OptGroup, false, false, false, false))
+    }
+    if name == "option" {
+        return Option.Some(mk_elem(ElemMode.Rcdata, 0u16, phr, 0u16, ChildModel.RcdataTextOnly, ElemSlot.Option, false, false, false, false))
+    }
+    if name == "img" {
+        return Option.Some(mk_elem(ElemMode.Void, phr | emb, 0u16, 0u16, ChildModel.Void, ElemSlot.Normal, false, false, false, false))
+    }
+    if name == "br" {
+        return Option.Some(mk_elem(ElemMode.Void, phr, 0u16, 0u16, ChildModel.Void, ElemSlot.Normal, false, false, false, false))
+    }
+    if name == "hr" {
+        return Option.Some(mk_elem(ElemMode.Void, flow, 0u16, 0u16, ChildModel.Void, ElemSlot.Normal, false, false, false, false))
+    }
+    if name == "picture" {
+        return Option.Some(mk_elem(ElemMode.Html, phr | emb, phr | emb, 0u16, ChildModel.Picture, ElemSlot.Normal, false, false, false, false))
+    }
+    if name == "source" {
+        return Option.Some(mk_elem(ElemMode.Void, 0u16, 0u16, 0u16, ChildModel.Void, ElemSlot.Source, false, false, false, false))
+    }
+    if name == "video" || name == "audio" {
+        return Option.Some(mk_elem(ElemMode.Html, phr | emb, flow_p, 0u16, ChildModel.Media, ElemSlot.Normal, false, false, false, false))
+    }
+    if name == "canvas" {
+        return Option.Some(mk_elem(ElemMode.Html, phr | emb, flow_p, 0u16, ChildModel.Transparent, ElemSlot.Normal, false, false, false, false))
+    }
+    // Tables (P0-6: `table` forbids direct `tr` to prevent HTML5 parser implicit-<tbody> repair!)
+    if name == "table" {
+        return Option.Some(mk_elem(ElemMode.Html, flow, tsec_b, 0u16, ChildModel.Table, ElemSlot.Normal, false, false, false, false))
+    }
+    if name == "caption" {
+        return Option.Some(mk_elem(ElemMode.Html, tsec_b, flow_p, 0u16, ChildModel.Flow, ElemSlot.TableCaption, false, false, false, false))
+    }
+    if name == "colgroup" {
+        return Option.Some(mk_elem(ElemMode.Html, tsec_b, 0u16, 0u16, ChildModel.ColGroup, ElemSlot.ColGroup, false, false, false, false))
+    }
+    if name == "col" {
+        return Option.Some(mk_elem(ElemMode.Void, 0u16, 0u16, 0u16, ChildModel.Void, ElemSlot.Col, false, false, false, false))
+    }
+    if in_pipe_list(name, "|thead|tbody|tfoot|") {
+        return Option.Some(mk_elem(ElemMode.Html, tsec_b, tr_b, 0u16, ChildModel.TableRowGroup, ElemSlot.Normal, false, false, false, false))
+    }
+    if name == "tr" {
+        return Option.Some(mk_elem(ElemMode.Html, tr_b, tc_b, 0u16, ChildModel.TableRow, ElemSlot.Normal, false, false, false, false))
+    }
+    if name == "th" || name == "td" {
+        return Option.Some(mk_elem(ElemMode.Html, tc_b, flow_p, 0u16, ChildModel.Flow, ElemSlot.Normal, false, false, false, false))
+    }
+    // Closed SVG subset (requires `createElementNS("http://www.w3.org/2000/svg", ...)`)
+    if name == "svg" {
+        return Option.Some(mk_elem(ElemMode.Svg, phr | emb, 0u16, 0u16, ChildModel.SvgContainer, ElemSlot.SvgRoot, false, false, false, false))
+    }
+    if name == "g" {
+        return Option.Some(mk_elem(ElemMode.Svg, emb, 0u16, 0u16, ChildModel.SvgContainer, ElemSlot.SvgChild, false, false, false, false))
+    }
+    if in_pipe_list(name, "|path|rect|circle|line|polyline|polygon|") {
+        return Option.Some(mk_elem(ElemMode.Svg, emb, 0u16, 0u16, ChildModel.SvgLeaf, ElemSlot.SvgChild, false, false, false, false))
+    }
+    if name == "text" {
+        return Option.Some(mk_elem(ElemMode.Svg, emb, phr, 0u16, ChildModel.RcdataTextOnly, ElemSlot.SvgChild, false, false, false, false))
+    }
+    if name == "title" {
+        return Option.Some(mk_elem(ElemMode.Svg, emb, phr, 0u16, ChildModel.RcdataTextOnly, ElemSlot.SvgTitle, false, false, false, false))
+    }
+    Option.None
+}
+
+pub fn is_html_or_svg_elem(name: view str) -> bool {
+    match lookup_html_elem(name) {
+        Option.Some(_) => true,
+        Option.None => false,
+    }
+}
+
+pub fn html_elem_is_svg(name: view str) -> bool {
+    match lookup_html_elem(name) {
+        Option.Some(s) => s.mode == ElemMode.Svg,
+        Option.None => false,
+    }
+}
+
+pub fn html_elem_is_witness_interactive(name: view str) -> bool {
+    match lookup_html_elem(name) {
+        Option.Some(s) => s.is_witness_interactive,
+        Option.None => false,
+    }
+}
+
+/// Explicitly banned HTML/SVG elements (XSS, CSP, or SMIL attack surface).
+@inline(never)
+pub fn banned_html_elem_reason(name: view str) -> Option<view str> {
+    if name == "script" {
+        return Option.Some("Element '<script>' is forbidden in views (XSS / CSP violation)")
+    }
+    if name == "style" {
+        return Option.Some("Element '<style>' is forbidden in views (use ClassList instead of raw CSS)")
+    }
+    if name == "foreignObject" || name == "foreignobject" {
+        return Option.Some("SVG element '<foreignObject>' is forbidden in views (HTML-in-SVG XSS vector)")
+    }
+    if in_pipe_list(name, "|animate|animateTransform|animatetransform|animateMotion|animatemotion|") {
+        return Option.Some("SMIL animation elements are forbidden in SVG views")
+    }
+    if in_pipe_list(name, "|iframe|object|embed|base|meta|link|") {
+        return Option.Some("Unsafe embedded/document-head element is forbidden in views")
+    }
+    Option.None
+}
+
+/// Checks whether `child_name` / `child_spec` is structurally allowed inside `parent_model`.
+pub fn child_model_permits_elem(parent_model: ChildModel, child_name: view str, child_spec: HtmlElemSpec) -> bool {
+    match parent_model {
+        ChildModel.Any => true,
+        ChildModel.Void => false,
+        ChildModel.RcdataTextOnly => false,
+        ChildModel.Select => child_spec.slot == ElemSlot.Option || child_spec.slot == ElemSlot.OptGroup || child_name == "hr",
+        ChildModel.OptGroup => child_spec.slot == ElemSlot.Option || child_name == "hr",
+        ChildModel.Table => child_spec.slot == ElemSlot.TableCaption || child_spec.slot == ElemSlot.ColGroup || child_spec.emits == HTML_CONTENT_TABLE_SECTION,
+        ChildModel.ColGroup => child_spec.slot == ElemSlot.Col,
+        ChildModel.TableRowGroup => child_spec.emits == HTML_CONTENT_TABLE_ROW,
+        ChildModel.TableRow => child_spec.emits == HTML_CONTENT_TABLE_CELL,
+        ChildModel.List => child_spec.emits == HTML_CONTENT_LIST_ITEM,
+        ChildModel.DescriptionList => in_pipe_list(child_name, "|dt|dd|div|"),
+        ChildModel.Picture => child_spec.slot == ElemSlot.Source || child_name == "img",
+        ChildModel.Media => child_spec.slot == ElemSlot.Source || child_spec.slot == ElemSlot.Normal || child_spec.slot == ElemSlot.SvgRoot,
+        ChildModel.Details => child_spec.slot == ElemSlot.Summary || child_spec.slot == ElemSlot.Normal || child_spec.slot == ElemSlot.SvgRoot,
+        ChildModel.Fieldset => child_spec.slot == ElemSlot.Legend || child_spec.slot == ElemSlot.Normal || child_spec.slot == ElemSlot.SvgRoot,
+        ChildModel.SvgContainer => child_spec.mode == ElemMode.Svg,
+        ChildModel.SvgLeaf => child_spec.slot == ElemSlot.SvgTitle,
+        ChildModel.Flow => child_spec.slot == ElemSlot.Normal || child_spec.slot == ElemSlot.SvgRoot,
+        ChildModel.Phrasing => child_spec.slot == ElemSlot.Normal || child_spec.slot == ElemSlot.SvgRoot,
+        ChildModel.Transparent => child_spec.slot == ElemSlot.Normal || child_spec.slot == ElemSlot.SvgRoot,
+    }
+}
+
+/// Checks whether a text node (`"..."` or `text(...)`) is allowed inside `parent_model`.
+pub fn child_model_permits_text(parent_model: ChildModel, permits: u16) -> bool {
+    match parent_model {
+        ChildModel.RcdataTextOnly => true,
+        ChildModel.Void => false,
+        ChildModel.List => false,
+        ChildModel.DescriptionList => false,
+        ChildModel.Table => false,
+        ChildModel.ColGroup => false,
+        ChildModel.TableRowGroup => false,
+        ChildModel.TableRow => false,
+        ChildModel.Select => false,
+        ChildModel.OptGroup => false,
+        ChildModel.Picture => false,
+        ChildModel.SvgContainer => false,
+        ChildModel.SvgLeaf => false,
+        _ => (HTML_CONTENT_PHRASING & permits) != 0u16,
+    }
+}
+
+/// Checks whether a general `View(M)` value expression is permitted directly in `parent_model`.
+pub fn child_model_permits_view_value(parent_model: ChildModel) -> bool {
+    match parent_model {
+        ChildModel.Void => false,
+        ChildModel.RcdataTextOnly => false,
+        ChildModel.Select => false,
+        ChildModel.OptGroup => false,
+        ChildModel.ColGroup => false,
+        ChildModel.Picture => false,
+        ChildModel.SvgContainer => false,
+        ChildModel.SvgLeaf => false,
+        _ => true,
+    }
+}
+
+/// Returns true if `attr_lower` is an explicitly forbidden raw-HTML / XSS / external-SVG sink.
+@inline(never)
+pub fn is_raw_html_xss_attr(elem_name: view str, attr_lower: view str, is_svg: bool) -> bool {
+    if in_pipe_list(
+        attr_lower,
+        "|dangerously_set_inner_html|dangerouslysetinnerhtml|inner_html|innerhtml|outer_html|outerhtml|src_doc|srcdoc|form_action|formaction|srcset|xlink_href|xlink:href|xlinkhref|style|",
+    ) {
+        return true
+    }
+    if is_svg && attr_lower == "href" { return true }
+    if attr_lower == "action" && elem_name != "form" { return true }
+    false
+}
+
+/// Looks up a typed built-in event attribute (lowercase normalized).
+@inline(never)
+pub fn lookup_html_event(attr_lower: view str) -> Option<HtmlEventSpec> {
+    if attr_lower == "on_click" || attr_lower == "on_press" {
+        return Option.Some(HtmlEventSpec { payload: EventPayloadKind.Unit, target: EventTargetKind.InteractiveOnly })
+    }
+    if attr_lower == "on_submit" {
+        return Option.Some(HtmlEventSpec { payload: EventPayloadKind.Unit, target: EventTargetKind.FormOnly })
+    }
+    if attr_lower == "on_change" || attr_lower == "on_input" {
+        return Option.Some(HtmlEventSpec { payload: EventPayloadKind.Text, target: EventTargetKind.FormControlOnly })
+    }
+    if attr_lower == "on_checked_change" {
+        return Option.Some(HtmlEventSpec { payload: EventPayloadKind.Bool, target: EventTargetKind.CheckableOnly })
+    }
+    if in_pipe_list(attr_lower, "|on_key_down|on_keydown|on_key_up|on_keyup|") {
+        return Option.Some(HtmlEventSpec { payload: EventPayloadKind.Text, target: EventTargetKind.AnyElement })
+    }
+    if in_pipe_list(attr_lower, "|on_focus|on_blur|on_toggle|") {
+        return Option.Some(HtmlEventSpec { payload: EventPayloadKind.Unit, target: EventTargetKind.AnyElement })
+    }
+    if attr_lower == "on_close" || attr_lower == "on_cancel" {
+        return Option.Some(HtmlEventSpec { payload: EventPayloadKind.Unit, target: EventTargetKind.DialogOnly })
+    }
+    if in_pipe_list(attr_lower, "|on_pointer_down|on_pointer_move|on_pointer_up|on_pointer_cancel|") {
+        return Option.Some(HtmlEventSpec { payload: EventPayloadKind.Pointer, target: EventTargetKind.AnyElement })
+    }
+    Option.None
+}
+
+pub fn is_html_event_attr(attr_name: view str) -> bool {
+    match lookup_html_event(attr_name) {
+        Option.Some(_) => true,
+        Option.None => false,
+    }
+}
+
+/// Returns true if the event carries a 1-arg payload (eligible for 1-arg ADT ctor ref wrapping in JS).
+pub fn html_event_has_payload(attr_name: view str) -> bool {
+    match lookup_html_event(attr_name) {
+        Option.Some(ev) => ev.payload == EventPayloadKind.Text || ev.payload == EventPayloadKind.Bool,
+        Option.None => false,
+    }
+}
+
+/// Validates a `data_*` custom attribute name (`data_` + non-empty `[a-z0-9_-]+`).
+pub fn is_valid_data_attr(attr_lower: view str) -> bool {
+    if !attr_lower.starts_with("data_") || attr_lower.len() <= 5u64 {
+        return false
+    }
+    let i: u64 = 5u64
+    while i < attr_lower.len() {
+        let b: u8 = attr_lower.byte(i)
+        let ok: bool = (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 45u8
+        if !ok { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+/// Validates a closed WAI-ARIA attribute name (rejects typos like `aria_labl`).
+@inline(never)
+fn lookup_aria_attr(attr_lower: view str) -> Option<AttrSink> {
+    if attr_lower == "aria_live" {
+        return Option.Some(AttrSink.AriaLive)
+    }
+    if in_pipe_list(
+        attr_lower,
+        "|aria_hidden|aria_expanded|aria_selected|aria_disabled|aria_modal|aria_busy|aria_required|aria_readonly|aria_atomic|aria_multiline|aria_multiselectable|aria_pressed|aria_checked|aria_invalid|aria_haspopup|",
+    ) {
+        return Option.Some(AttrSink.TextOrBool)
+    }
+    if in_pipe_list(
+        attr_lower,
+        "|aria_colcount|aria_colindex|aria_colspan|aria_rowcount|aria_rowindex|aria_rowspan|aria_level|aria_posinset|aria_setsize|aria_valuemin|aria_valuemax|aria_valuenow|",
+    ) {
+        return Option.Some(AttrSink.TextOrNumber)
+    }
+    if in_pipe_list(
+        attr_lower,
+        "|aria_label|aria_labelledby|aria_describedby|aria_details|aria_controls|aria_current|aria_relevant|aria_owns|aria_activedescendant|aria_errormessage|aria_placeholder|aria_roledescription|aria_keyshortcuts|aria_sort|aria_orientation|aria_autocomplete|aria_valuetext|aria_flowto|aria_braillelabel|aria_brailleroledescription|",
+    ) {
+        return Option.Some(AttrSink.Text)
+    }
+    Option.None
+}
+
+/// Looks up a typed attribute for `elem_name` (lowercase normalized `attr_lower`).
+/// Returns `Option.None` for unknown/typoed attributes (e.g. `clas: "x"`).
+@inline(never)
+pub fn lookup_html_attr(elem_name: view str, attr_lower: view str, is_svg: bool) -> Option<AttrSink> {
+    if is_valid_data_attr(attr_lower) {
+        return Option.Some(AttrSink.TextOrNumber)
+    }
+    if attr_lower.starts_with("aria_") {
+        return lookup_aria_attr(attr_lower)
+    }
+    if attr_lower == "id" || attr_lower == "role" { return Option.Some(AttrSink.Text) }
+    if attr_lower == "class" || attr_lower == "classname" { return Option.Some(AttrSink.ClassList) }
+    if attr_lower == "tabindex" || attr_lower == "tab_index" { return Option.Some(AttrSink.Int) }
+    if attr_lower == "style_vars" { return Option.Some(AttrSink.StyleVars) }
+
+    if is_svg {
+        if elem_name == "title" {
+            return if attr_lower == "lang" { Option.Some(AttrSink.Text) } else { Option.None }
+        }
+        if in_pipe_list(attr_lower, "|fill|stroke|stroke_linecap|stroke_linejoin|fill_rule|clip_rule|transform|") {
+            return Option.Some(AttrSink.Text)
+        }
+        if in_pipe_list(attr_lower, "|stroke_width|fill_opacity|stroke_opacity|opacity|") {
+            return Option.Some(AttrSink.TextOrNumber)
+        }
+        if attr_lower == "focusable" { return Option.Some(AttrSink.TextOrBool) }
+        if elem_name == "svg" {
+            if in_pipe_list(attr_lower, "|viewbox|view_box|xmlns|preserveaspectratio|preserve_aspect_ratio|") {
+                return Option.Some(AttrSink.Text)
+            }
+            if in_pipe_list(attr_lower, "|width|height|x|y|") { return Option.Some(AttrSink.TextOrNumber) }
+            return Option.None
+        }
+        if elem_name == "path" {
+            if attr_lower == "d" { return Option.Some(AttrSink.Text) }
+            if attr_lower == "pathlength" || attr_lower == "path_length" { return Option.Some(AttrSink.Number) }
+            return Option.None
+        }
+        if elem_name == "rect" {
+            return if in_pipe_list(attr_lower, "|x|y|width|height|rx|ry|") { Option.Some(AttrSink.TextOrNumber) } else { Option.None }
+        }
+        if elem_name == "circle" {
+            return if in_pipe_list(attr_lower, "|cx|cy|r|") { Option.Some(AttrSink.TextOrNumber) } else { Option.None }
+        }
+        if elem_name == "line" {
+            return if in_pipe_list(attr_lower, "|x1|y1|x2|y2|") { Option.Some(AttrSink.TextOrNumber) } else { Option.None }
+        }
+        if elem_name == "polyline" || elem_name == "polygon" {
+            return if attr_lower == "points" { Option.Some(AttrSink.Text) } else { Option.None }
+        }
+        if elem_name == "text" {
+            if in_pipe_list(attr_lower, "|x|y|dx|dy|font_size|letter_spacing|") { return Option.Some(AttrSink.TextOrNumber) }
+            if in_pipe_list(attr_lower, "|text_anchor|dominant_baseline|font_weight|font_family|") { return Option.Some(AttrSink.Text) }
+            return Option.None
+        }
+        return Option.None
+    }
+
+    // Global HTML attributes
+    if attr_lower == "title" { return Option.Some(AttrSink.TextOrNumber) }
+    if in_pipe_list(attr_lower, "|lang|dir|slot|inputmode|input_mode|enterkeyhint|enter_key_hint|translate|") {
+        return Option.Some(AttrSink.Text)
+    }
+    if attr_lower == "hidden" { return Option.Some(AttrSink.TextOrBool) }
+    if in_pipe_list(attr_lower, "|draggable|inert|autofocus|auto_focus|spellcheck|") { return Option.Some(AttrSink.Bool) }
+    if attr_lower == "popover" { return Option.Some(AttrSink.PopoverMode) }
+
+    // Per-element HTML attributes
+    if elem_name == "a" {
+        if attr_lower == "href" { return Option.Some(AttrSink.Url) }
+        if in_pipe_list(attr_lower, "|target|rel|hreflang|referrerpolicy|") { return Option.Some(AttrSink.Text) }
+        if attr_lower == "download" { return Option.Some(AttrSink.TextOrBool) }
+        return Option.None
+    }
+    if elem_name == "button" {
+        if attr_lower == "kind" { return Option.Some(AttrSink.ButtonKind) }
+        if attr_lower == "disabled" { return Option.Some(AttrSink.Bool) }
+        if in_pipe_list(attr_lower, "|name|value|form|") { return Option.Some(AttrSink.Text) }
+        if in_pipe_list(attr_lower, "|commandfor|command_for|popovertarget|popover_target|") { return Option.Some(AttrSink.CommandTargetId) }
+        if attr_lower == "command" { return Option.Some(AttrSink.CommandName) }
+        if attr_lower == "popovertargetaction" || attr_lower == "popover_target_action" { return Option.Some(AttrSink.PopoverAction) }
+        return Option.None
+    }
+    if elem_name == "form" {
+        if attr_lower == "action" { return Option.Some(AttrSink.Url) }
+        if attr_lower == "method" { return Option.Some(AttrSink.FormMethod) }
+        if in_pipe_list(attr_lower, "|name|enctype|autocomplete|target|rel|") { return Option.Some(AttrSink.Text) }
+        if attr_lower == "novalidate" || attr_lower == "no_validate" { return Option.Some(AttrSink.Bool) }
+        return Option.None
+    }
+    if elem_name == "label" {
+        return if in_pipe_list(attr_lower, "|html_for|htmlfor|form|") { Option.Some(AttrSink.Text) } else { Option.None }
+    }
+    if elem_name == "input" {
+        if in_pipe_list(attr_lower, "|kind|input_type|name|value|default_value|defaultvalue|placeholder|autocomplete|pattern|accept|capture|list|form|") {
+            return Option.Some(AttrSink.Text)
+        }
+        if in_pipe_list(attr_lower, "|disabled|readonly|read_only|required|checked|default_checked|defaultchecked|multiple|") {
+            return Option.Some(AttrSink.Bool)
+        }
+        if in_pipe_list(attr_lower, "|minlength|min_length|maxlength|max_length|size|") { return Option.Some(AttrSink.Int) }
+        if in_pipe_list(attr_lower, "|min|max|step|") { return Option.Some(AttrSink.TextOrNumber) }
+        if attr_lower == "popovertarget" || attr_lower == "popover_target" { return Option.Some(AttrSink.CommandTargetId) }
+        if attr_lower == "popovertargetaction" || attr_lower == "popover_target_action" { return Option.Some(AttrSink.PopoverAction) }
+        return Option.None
+    }
+    if elem_name == "textarea" {
+        if in_pipe_list(attr_lower, "|name|value|default_value|defaultvalue|placeholder|wrap|autocomplete|form|") { return Option.Some(AttrSink.Text) }
+        if in_pipe_list(attr_lower, "|disabled|readonly|read_only|required|") { return Option.Some(AttrSink.Bool) }
+        if in_pipe_list(attr_lower, "|rows|cols|minlength|min_length|maxlength|max_length|") { return Option.Some(AttrSink.Int) }
+        return Option.None
+    }
+    if elem_name == "select" {
+        if in_pipe_list(attr_lower, "|name|value|default_value|defaultvalue|autocomplete|form|") { return Option.Some(AttrSink.Text) }
+        if in_pipe_list(attr_lower, "|disabled|required|multiple|") { return Option.Some(AttrSink.Bool) }
+        if attr_lower == "size" { return Option.Some(AttrSink.Int) }
+        return Option.None
+    }
+    if elem_name == "option" {
+        if attr_lower == "value" || attr_lower == "label" { return Option.Some(AttrSink.Text) }
+        if attr_lower == "disabled" || attr_lower == "selected" { return Option.Some(AttrSink.Bool) }
+        return Option.None
+    }
+    if elem_name == "optgroup" {
+        if attr_lower == "label" { return Option.Some(AttrSink.Text) }
+        if attr_lower == "disabled" { return Option.Some(AttrSink.Bool) }
+        return Option.None
+    }
+    if elem_name == "fieldset" {
+        if attr_lower == "disabled" { return Option.Some(AttrSink.Bool) }
+        if attr_lower == "name" || attr_lower == "form" { return Option.Some(AttrSink.Text) }
+        return Option.None
+    }
+    if elem_name == "img" {
+        if attr_lower == "alt" { return Option.Some(AttrSink.ImgAlt) }
+        if attr_lower == "src" { return Option.Some(AttrSink.Url) }
+        if attr_lower == "width" || attr_lower == "height" { return Option.Some(AttrSink.Int) }
+        if in_pipe_list(attr_lower, "|loading|decoding|fetchpriority|crossorigin|referrerpolicy|sizes|") { return Option.Some(AttrSink.Text) }
+        return Option.None
+    }
+    if elem_name == "source" {
+        if attr_lower == "src" { return Option.Some(AttrSink.Url) }
+        if in_pipe_list(attr_lower, "|kind|mime_type|media|sizes|") { return Option.Some(AttrSink.Text) }
+        if attr_lower == "width" || attr_lower == "height" { return Option.Some(AttrSink.Int) }
+        return Option.None
+    }
+    if elem_name == "video" {
+        if attr_lower == "src" || attr_lower == "poster" { return Option.Some(AttrSink.Url) }
+        if attr_lower == "width" || attr_lower == "height" { return Option.Some(AttrSink.Int) }
+        if in_pipe_list(attr_lower, "|controls|autoplay|loop|muted|playsinline|plays_inline|") { return Option.Some(AttrSink.Bool) }
+        if attr_lower == "preload" || attr_lower == "crossorigin" { return Option.Some(AttrSink.Text) }
+        return Option.None
+    }
+    if elem_name == "audio" {
+        if attr_lower == "src" { return Option.Some(AttrSink.Url) }
+        if in_pipe_list(attr_lower, "|controls|autoplay|loop|muted|") { return Option.Some(AttrSink.Bool) }
+        if attr_lower == "preload" || attr_lower == "crossorigin" { return Option.Some(AttrSink.Text) }
+        return Option.None
+    }
+    if elem_name == "canvas" {
+        return if attr_lower == "width" || attr_lower == "height" { Option.Some(AttrSink.Int) } else { Option.None }
+    }
+    if elem_name == "dialog" {
+        if attr_lower == "open" { return Option.Some(AttrSink.Bool) }
+        if attr_lower == "closedby" || attr_lower == "closed_by" { return Option.Some(AttrSink.ClosedBy) }
+        return Option.None
+    }
+    if elem_name == "details" {
+        if attr_lower == "open" { return Option.Some(AttrSink.Bool) }
+        if attr_lower == "name" { return Option.Some(AttrSink.Text) }
+        return Option.None
+    }
+    if elem_name == "progress" {
+        return if attr_lower == "value" || attr_lower == "max" { Option.Some(AttrSink.Number) } else { Option.None }
+    }
+    if elem_name == "meter" {
+        return if in_pipe_list(attr_lower, "|value|min|max|low|high|optimum|") { Option.Some(AttrSink.Number) } else { Option.None }
+    }
+    if elem_name == "time" {
+        return if attr_lower == "datetime" || attr_lower == "date_time" { Option.Some(AttrSink.Text) } else { Option.None }
+    }
+    if elem_name == "ol" {
+        if attr_lower == "start" { return Option.Some(AttrSink.Int) }
+        if attr_lower == "reversed" { return Option.Some(AttrSink.Bool) }
+        if attr_lower == "kind" { return Option.Some(AttrSink.Text) }
+        return Option.None
+    }
+    if elem_name == "li" {
+        return if attr_lower == "value" { Option.Some(AttrSink.Int) } else { Option.None }
+    }
+    if elem_name == "th" {
+        if in_pipe_list(attr_lower, "|colspan|col_span|rowspan|row_span|") { return Option.Some(AttrSink.Int) }
+        if in_pipe_list(attr_lower, "|scope|abbr|headers|") { return Option.Some(AttrSink.Text) }
+        return Option.None
+    }
+    if elem_name == "td" {
+        if in_pipe_list(attr_lower, "|colspan|col_span|rowspan|row_span|") { return Option.Some(AttrSink.Int) }
+        if attr_lower == "headers" { return Option.Some(AttrSink.Text) }
+        return Option.None
+    }
+    if elem_name == "col" || elem_name == "colgroup" {
+        return if attr_lower == "span" { Option.Some(AttrSink.Int) } else { Option.None }
+    }
+    Option.None
+}
+
+/// Maps Taut snake_case / keyword-escaped attribute names to canonical HTML/SVG DOM attribute names.
+@inline(never)
+pub fn html_attr_dom_name(elem_name: view str, attr_name: view str) -> view str {
+    if elem_name == "label" && attr_name == "html_for" { return "htmlFor" }
+    if in_pipe_list(elem_name, "|input|source|ol|") && in_pipe_list(attr_name, "|kind|input_type|mime_type|") {
+        return "type"
+    }
+    match map_pipe_pair(
+        attr_name,
+        "|view_box=viewBox|preserve_aspect_ratio=preserveAspectRatio|path_length=pathLength|stroke_width=stroke-width|stroke_linecap=stroke-linecap|stroke_linejoin=stroke-linejoin|fill_opacity=fill-opacity|stroke_opacity=stroke-opacity|fill_rule=fill-rule|clip_rule=clip-rule|font_size=font-size|font_weight=font-weight|font_family=font-family|text_anchor=text-anchor|dominant_baseline=dominant-baseline|letter_spacing=letter-spacing|command_for=commandfor|popover_target=popovertarget|popover_target_action=popovertargetaction|closed_by=closedby|date_time=datetime|tab_index=tabindex|read_only=readonly|auto_focus=autofocus|no_validate=novalidate|plays_inline=playsinline|input_mode=inputmode|enter_key_hint=enterkeyhint|min_length=minlength|max_length=maxlength|col_span=colspan|row_span=rowspan|default_value=defaultValue|default_checked=defaultChecked|",
+    ) {
+        Option.Some(mapped) => mapped,
+        Option.None => attr_name,
+    }
+}
+
+pub fn is_valid_aria_live_val(v: view str) -> bool {
+    in_pipe_list(v, "|off|polite|assertive|")
+}
+
+pub fn is_valid_form_method_val(v: view str) -> bool {
+    in_pipe_list(v, "|GET|POST|get|post|DIALOG|dialog|")
+}
+
+pub fn is_valid_closedby_val(v: view str) -> bool {
+    in_pipe_list(v, "|any|closerequest|none|")
+}
+
+pub fn is_valid_popover_val(v: view str) -> bool {
+    v.len() == 0u64 || in_pipe_list(v, "|auto|manual|hint|")
+}
+
+pub fn is_valid_popover_action_val(v: view str) -> bool {
+    in_pipe_list(v, "|toggle|show|hide|")
+}
+
+pub fn is_valid_command_val(v: view str) -> bool {
+    in_pipe_list(v, "|show-modal|close|request-close|show-popover|hide-popover|toggle-popover|")
+        || (v.starts_with("--") && v.len() > 2u64)
+}
+
+fn must_elem(name: view str) -> HtmlElemSpec {
+    match lookup_html_elem(name) {
+        Option.Some(s) => s,
+        Option.None => {
+            assert false
+            mk_elem(ElemMode.Void, 0u16, 0u16, 0u16, ChildModel.Void, ElemSlot.Normal, false, false, false, false)
+        },
+    }
+}
+
+test "gate0 html_registry: closed HTML5 + SVG lookup, parser-repair child models, and typed sinks" {
+    // 1. table forbids direct tr, permits thead/tbody/tfoot/caption/colgroup
+    let tbl = must_elem("table")
+    let tr = must_elem("tr")
+    let tbody = must_elem("tbody")
+    let tfoot = must_elem("tfoot")
+    let caption = must_elem("caption")
+    let colgroup = must_elem("colgroup")
+    assert !child_model_permits_elem(tbl.child_model, "tr", tr)
+    assert child_model_permits_elem(tbl.child_model, "tbody", tbody)
+    assert child_model_permits_elem(tbl.child_model, "tfoot", tfoot)
+    assert child_model_permits_elem(tbl.child_model, "caption", caption)
+    assert child_model_permits_elem(tbl.child_model, "colgroup", colgroup)
+
+    // 2. textarea & option are RcdataTextOnly
+    let ta = must_elem("textarea")
+    let opt = must_elem("option")
+    let strong = must_elem("strong")
+    assert ta.mode == ElemMode.Rcdata && opt.mode == ElemMode.Rcdata
+    assert !child_model_permits_elem(ta.child_model, "strong", strong)
+    assert !child_model_permits_elem(opt.child_model, "strong", strong)
+    assert child_model_permits_text(ta.child_model, ta.permits)
+    assert child_model_permits_text(opt.child_model, opt.permits)
+
+    // 3. select permits option/optgroup/hr, forbids div
+    let sel = must_elem("select")
+    let og = must_elem("optgroup")
+    let hr = must_elem("hr")
+    let div = must_elem("div")
+    assert child_model_permits_elem(sel.child_model, "option", opt)
+    assert child_model_permits_elem(sel.child_model, "optgroup", og)
+    assert child_model_permits_elem(sel.child_model, "hr", hr)
+    assert !child_model_permits_elem(sel.child_model, "div", div)
+
+    // 4. SVG closed subset & bans
+    let svg = must_elem("svg")
+    let path = must_elem("path")
+    assert svg.mode == ElemMode.Svg && path.mode == ElemMode.Svg
+    assert child_model_permits_elem(svg.child_model, "path", path)
+    assert !child_model_permits_elem(svg.child_model, "div", div)
+    assert !(banned_html_elem_reason("foreignObject") is Option.None)
+    assert !(banned_html_elem_reason("script") is Option.None)
+    assert !(banned_html_elem_reason("style") is Option.None)
+    assert !(banned_html_elem_reason("animate") is Option.None)
+    assert is_raw_html_xss_attr("svg", "href", true)
+    assert is_raw_html_xss_attr("path", "xlink_href", true)
+
+    // 5. Typed attrs, DOM name mapping & typo rejection (incl. pipe injection guard)
+    assert lookup_html_attr("div", "clas", false) is Option.None
+    assert lookup_html_attr("div", "a|b", false) is Option.None
+    assert lookup_html_attr("form", "action", false) == Option.Some(AttrSink.Url)
+    assert lookup_html_attr("form", "method", false) == Option.Some(AttrSink.FormMethod)
+    assert lookup_html_attr("div", "aria_live", false) == Option.Some(AttrSink.AriaLive)
+    assert lookup_html_attr("button", "commandfor", false) == Option.Some(AttrSink.CommandTargetId)
+    assert lookup_html_attr("svg", "viewbox", true) == Option.Some(AttrSink.Text)
+    assert lookup_html_attr("div", "data_test_id", false) == Option.Some(AttrSink.TextOrNumber)
+    assert lookup_html_attr("div", "aria_labl", false) is Option.None
+    assert html_attr_dom_name("path", "stroke_width") == "stroke-width"
+    assert html_attr_dom_name("label", "html_for") == "htmlFor"
+    assert html_attr_dom_name("input", "kind") == "type"
+
+    // 6. Pointer & keyboard events
+    assert !(lookup_html_event("on_pointer_down") is Option.None)
+    assert !(lookup_html_event("on_pointer_move") is Option.None)
+    assert !(lookup_html_event("on_pointer_up") is Option.None)
+    assert !(lookup_html_event("on_pointer_cancel") is Option.None)
+    assert !(lookup_html_event("on_keydown") is Option.None)
+    assert !(lookup_html_event("on_keyup") is Option.None)
+    assert !(lookup_html_event("on_submit") is Option.None)
+}
