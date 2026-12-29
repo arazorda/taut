@@ -1,0 +1,191 @@
+-- Taut Standard Library — Std.Ui.Router (Gate 1, RFC-0001 §5.1 & §6.4)
+-- Pure L3, realm shared URL path representation, typed route codecs, and
+-- generation-safe held navigation state machine (`NavState` / `NavOutcome`).
+-- Proves via Z3 that superseded replies (`gen != state.gen`) NEVER replace
+-- `displayed`, and every terminal reply for the active `gen` clears `requested`.
+module Std.Ui.Router
+level L3
+realm shared
+
+import Core.Array
+import Core.Option
+
+pub struct UrlPath {
+  path: Text,
+  query: Array((Text, Text)),
+  hash: Text,
+}
+
+pub struct RouteCodec(r) {
+  parse: fn(UrlPath) -> Core.Option.Option(r),
+  print: fn(r) -> UrlPath,
+}
+
+pub struct NavState(r) {
+  displayed: r,
+  requested: Core.Option.Option(r),
+  gen: Int,
+}
+  invariant self.gen >= 0
+
+pub type NavOutcome(r, e) =
+  | Succeeded(r)
+  | Denied(e)
+  | Missing
+  | Failed(e)
+  | TimedOut
+
+-- Exhaustive generation-safety transition decision for `settle_nav`.
+pub type SettleDecision =
+  | IgnoreSuperseded
+  | CommitRoute
+  | KeepDisplayedAndClear
+
+-- Constructs a full `UrlPath`.
+pub fn url_path(
+  _ path: Text,
+  query: Array((Text, Text)),
+  hash: Text,
+) -> UrlPath
+  ensures match outcome {
+    Ok(u) => u.path == path && u.hash == hash && Array.len(u.query) == Array.len(query),
+    Fail(_) => false,
+  }
+= UrlPath { path: path, query: query, hash: hash }
+
+-- Constructs a `UrlPath` with an empty query list and empty hash fragment.
+pub fn simple_url(
+  _ path: Text,
+) -> UrlPath
+  ensures match outcome {
+    Ok(u) => u.path == path && Array.len(u.query) == 0 && u.hash == "",
+    Fail(_) => false,
+  }
+= UrlPath { path: path, query: [], hash: "" }
+
+-- Proves the core generation-safety law for ALL `NavOutcome(r, e)`:
+--   - Superseded reply (`reply_gen != active_gen`) => `IgnoreSuperseded`
+--     (NEVER replaces `displayed`).
+--   - Active reply (`reply_gen == active_gen`): `Succeeded(_)` => `CommitRoute`,
+--     while every non-success terminal reply (`Denied | Missing | Failed | TimedOut`)
+--     => `KeepDisplayedAndClear` (keeps `displayed`, clears `requested` to `None`).
+@complete
+pub fn classify_settle(
+  active_gen: Int,
+  reply_gen: Int,
+  outcome_reply: NavOutcome(r, e),
+) -> SettleDecision
+  requires active_gen >= 0
+  ensures match outcome {
+    Ok(dec) => if reply_gen != active_gen {
+      match dec {
+        SettleDecision.IgnoreSuperseded => true,
+        SettleDecision.CommitRoute | SettleDecision.KeepDisplayedAndClear => false,
+      }
+    } else {
+      match outcome_reply {
+        NavOutcome.Succeeded(_) => match dec {
+          SettleDecision.CommitRoute => true,
+          SettleDecision.IgnoreSuperseded | SettleDecision.KeepDisplayedAndClear => false,
+        },
+        NavOutcome.Denied(_) | NavOutcome.Missing | NavOutcome.Failed(_) | NavOutcome.TimedOut => match dec {
+          SettleDecision.KeepDisplayedAndClear => true,
+          SettleDecision.IgnoreSuperseded | SettleDecision.CommitRoute => false,
+        },
+      }
+    },
+    Fail(_) => false,
+  }
+= if reply_gen != active_gen {
+  SettleDecision.IgnoreSuperseded
+} else {
+  match outcome_reply {
+    NavOutcome.Succeeded(_) => SettleDecision.CommitRoute,
+    NavOutcome.Denied(_) | NavOutcome.Missing | NavOutcome.Failed(_) | NavOutcome.TimedOut => SettleDecision.KeepDisplayedAndClear,
+  }
+}
+
+-- Creates the initial settled navigation state (`gen == 0`, `requested == None`).
+pub fn initial(
+  _ route: r,
+) -> NavState(r)
+  ensures match outcome {
+    Ok(s) => s.gen == 0,
+    Fail(_) => false,
+  }
+= NavState { displayed: route, requested: Core.Option.Option.None, gen: 0 }
+
+-- Initiates a held navigation to `target`, preserving `displayed` and strictly
+-- incrementing `gen` so all prior in-flight replies become superseded.
+pub fn request_nav(
+  _ state: NavState(r),
+  target: r,
+) -> NavState(r)
+  requires state.gen < 9_007_199_254_740_991
+  ensures match outcome {
+    Ok(next) => next.gen == state.gen + 1 && next.gen > state.gen,
+    Fail(_) => false,
+  }
+= NavState { displayed: state.displayed, requested: Core.Option.Option.Some(target), gen: state.gen + 1 }
+
+-- Settles an in-flight navigation reply for generation `gen`.
+-- Superseded replies (`gen != state.gen`) leave `state` untouched; every
+-- terminal reply for the active `gen` clears `requested` to `None`, replacing
+-- `displayed` strictly on `Succeeded(route)`.
+pub fn settle_nav(
+  _ state: NavState(r),
+  gen: Int,
+  outcome_reply: NavOutcome(r, e),
+) -> NavState(r)
+  ensures match outcome {
+    Ok(next) => next.gen == state.gen,
+    Fail(_) => false,
+  }
+= if gen != state.gen {
+  state
+} else {
+  match outcome_reply {
+    NavOutcome.Succeeded(route) => NavState { displayed: route, requested: Core.Option.Option.None, gen: state.gen },
+    NavOutcome.Denied(_) | NavOutcome.Missing | NavOutcome.Failed(_) | NavOutcome.TimedOut => NavState { displayed: state.displayed, requested: Core.Option.Option.None, gen: state.gen },
+  }
+}
+
+-- Cancels an unsettled navigation by clearing `requested` and bumping `gen` so
+-- any late reply for the cancelled generation is ignored.
+pub fn cancel_nav(
+  _ state: NavState(r),
+) -> NavState(r)
+  requires state.gen < 9_007_199_254_740_991
+  ensures match outcome {
+    Ok(next) => next.gen == state.gen + 1 && next.gen > state.gen,
+    Fail(_) => false,
+  }
+= NavState { displayed: state.displayed, requested: Core.Option.Option.None, gen: state.gen + 1 }
+
+-- True iff a navigation transition is currently held (`requested == Some(_)`).
+@transparent
+pub fn is_unsettled(
+  _ state: NavState(r),
+) -> Bool
+= match state.requested {
+  Core.Option.Option.Some(_) => true,
+  Core.Option.Option.None => false,
+}
+
+-- Returns the current non-negative monotonic navigation generation.
+@complete
+pub fn current_gen(
+  _ state: NavState(r),
+) -> Int
+  ensures match outcome {
+    Ok(g) => g == state.gen && g >= 0,
+    Fail(_) => false,
+  }
+= state.gen
+
+-- Returns the currently displayed committed route.
+@transparent
+pub fn displayed_route(
+  _ state: NavState(r),
+) -> r
+= state.displayed

@@ -1,0 +1,215 @@
+-- Taut Standard Library — Std.Ui.Form (Gate 1, RFC-0001 §7.3)
+-- Pure L3, realm shared explicit Two-Discipline Form primitives:
+--   1. Draft Forms (`DraftField` with strictly monotonic `reset_rev`, `FieldError`, `FormResult`)
+--   2. Model Fields (`ModelField(a)` separating raw editing text from parsed domain values)
+--   3. `InputMode` helpers ensuring `Decimal53` inputs emit `inputMode="decimal"`
+--      and `type="text"` (NEVER `type="number"`).
+module Std.Ui.Form
+level L3
+realm shared
+
+import Core.Array
+import Core.Option
+
+-- Draft discipline: browser owns live editing buffer, IME, caret & autofill;
+-- explicit `reset` strictly increments `reset_rev` to push a fresh `initial` value.
+pub struct DraftField {
+  initial: Text,
+  reset_rev: Int,
+}
+  invariant self.reset_rev >= 0
+
+pub struct FieldError {
+  field: Text,
+  message: Text,
+}
+
+pub type FormResult(a) =
+  | Valid(a)
+  | Invalid(Array(FieldError))
+
+-- Model discipline: stores raw editing text separately from the parsed domain
+-- value so intermediate drafts (`"-"`, `"1."`, `""`) remain valid editing states.
+pub struct ModelField(a) {
+  raw: Text,
+  parsed: Core.Option.Option(a),
+  dirty: Bool,
+}
+
+-- Semantic browser input mode (`DecimalInput` pairs with `Decimal53` domains).
+pub type InputMode =
+  | DecimalInput
+  | TextInput
+  | EmailInput
+  | TelInput
+  | SearchInput
+
+-- Initializes a draft field at `reset_rev == 0`.
+@complete
+pub fn init_draft(
+  _ initial: Text,
+) -> DraftField
+  ensures match outcome {
+    Ok(f) => f.initial == initial && f.reset_rev == 0,
+    Fail(_) => false,
+  }
+= DraftField { initial: initial, reset_rev: 0 }
+
+-- Resets a draft field to `next_initial`, proving `reset_rev` strictly increases.
+@complete
+pub fn reset(
+  _ field: DraftField,
+  next_initial: Text,
+) -> DraftField
+  requires field.reset_rev < 9_007_199_254_740_991
+  ensures match outcome {
+    Ok(next) => next.initial == next_initial && next.reset_rev == field.reset_rev + 1 && next.reset_rev > field.reset_rev,
+    Fail(_) => false,
+  }
+= DraftField { initial: next_initial, reset_rev: field.reset_rev + 1 }
+
+-- True iff `res` is `FormResult.Valid(_)`.
+@complete
+pub fn is_valid(
+  _ res: FormResult(a),
+) -> Bool
+  ensures match outcome {
+    Ok(b) => match res {
+      FormResult.Valid(_) => b == true,
+      FormResult.Invalid(_) => b == false,
+    },
+    Fail(_) => false,
+  }
+= match res {
+  FormResult.Valid(_) => true,
+  FormResult.Invalid(_) => false,
+}
+
+-- Returns 0 for `Valid(_)` or the exact number of accumulated `FieldError`s.
+@complete
+pub fn error_count(
+  _ res: FormResult(a),
+) -> Int
+  ensures match outcome {
+    Ok(n) => match res {
+      FormResult.Valid(_) => n == 0,
+      FormResult.Invalid(errs) => n == Array.len(errs) && n >= 0,
+    },
+    Fail(_) => false,
+  }
+= match res {
+  FormResult.Valid(_) => 0,
+  FormResult.Invalid(errs) => Array.len(errs),
+}
+
+-- Initializes a clean (`dirty == false`) controlled `ModelField(a)`.
+pub fn init_model(
+  _ raw: Text,
+  parsed: Core.Option.Option(a),
+) -> ModelField(a)
+  ensures match outcome {
+    Ok(f) => f.raw == raw && f.dirty == false,
+    Fail(_) => false,
+  }
+= ModelField { raw: raw, parsed: parsed, dirty: false }
+
+-- Records an in-progress user edit on a `ModelField(a)`, keeping `raw` even
+-- when `parsed` is `None` (e.g. `"-"`, `"1."`, `""`) and marking `dirty = true`.
+pub fn edit_model(
+  _ field: ModelField(a),
+  raw: Text,
+  parsed: Core.Option.Option(a),
+) -> ModelField(a)
+  ensures match outcome {
+    Ok(next) => next.raw == raw && next.dirty == true,
+    Fail(_) => false,
+  }
+= {
+  let _ = field
+  ModelField { raw: raw, parsed: parsed, dirty: true }
+}
+
+-- Commits a validated domain `value` and canonical text representation onto a
+-- `ModelField(a)`, clearing `dirty` to `false`.
+pub fn commit_model(
+  _ field: ModelField(a),
+  canonical_raw: Text,
+  value: a,
+) -> ModelField(a)
+  ensures match outcome {
+    Ok(next) => next.raw == canonical_raw && next.dirty == false,
+    Fail(_) => false,
+  }
+= {
+  let _ = field
+  ModelField { raw: canonical_raw, parsed: Core.Option.Option.Some(value), dirty: false }
+}
+
+-- True iff the model field currently holds a parsed domain value.
+@transparent
+pub fn has_parsed(
+  _ field: ModelField(a),
+) -> Bool
+= match field.parsed {
+  Core.Option.Option.Some(_) => true,
+  Core.Option.Option.None => false,
+}
+
+-- True iff the model field has uncommitted local edits.
+@complete
+pub fn is_dirty(
+  _ field: ModelField(a),
+) -> Bool
+  ensures match outcome {
+    Ok(b) => b == field.dirty,
+    Fail(_) => false,
+  }
+= field.dirty
+
+-- Returns the HTML `inputMode` attribute string for `mode`.
+-- `DecimalInput` maps to `"decimal"` (for `Decimal53` domains).
+@complete
+pub fn input_mode_attr(
+  _ mode: InputMode,
+) -> Text
+  ensures match outcome {
+    Ok(s) => match mode {
+      InputMode.DecimalInput => s == "decimal",
+      InputMode.TextInput => s == "text",
+      InputMode.EmailInput => s == "email",
+      InputMode.TelInput => s == "tel",
+      InputMode.SearchInput => s == "search",
+    },
+    Fail(_) => false,
+  }
+= match mode {
+  InputMode.DecimalInput => "decimal",
+  InputMode.TextInput => "text",
+  InputMode.EmailInput => "email",
+  InputMode.TelInput => "tel",
+  InputMode.SearchInput => "search",
+}
+
+-- Returns the HTML `type` attribute string for `mode`.
+-- Explicitly guarantees `DecimalInput` emits `"text"` (NEVER `"number"`).
+@complete
+pub fn html_input_type(
+  _ mode: InputMode,
+) -> Text
+  ensures match outcome {
+    Ok(s) => s != "number" && match mode {
+      InputMode.DecimalInput => s == "text",
+      InputMode.TextInput => s == "text",
+      InputMode.EmailInput => s == "email",
+      InputMode.TelInput => s == "tel",
+      InputMode.SearchInput => s == "search",
+    },
+    Fail(_) => false,
+  }
+= match mode {
+  InputMode.DecimalInput => "text",
+  InputMode.TextInput => "text",
+  InputMode.EmailInput => "email",
+  InputMode.TelInput => "tel",
+  InputMode.SearchInput => "search",
+}

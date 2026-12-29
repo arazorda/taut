@@ -1,0 +1,306 @@
+-- Taut Standard Library — Std.Http (Gate 1, RFC-0001 §6.2 & Decision D4)
+-- Exhaustive, zero-rejected-Promise typed HTTP client usable from `realm shared`,
+-- `realm client`, and `realm server`. Distinguishes transport failure, timeout,
+-- mapped non-2xx application status errors, unexpected status codes, malformed
+-- JSON, and schema mismatches as one exhaustive `HttpError(e)` ADT.
+-- Provides deterministic in-memory `SimHttp` (`uses {}`); production `LiveHttp`
+-- (`uses { Host }`) lives in `Std.Host.ClientHttp.LiveHttp` and
+-- `Std.Host.ServerHttp.LiveHttp`.
+module Std.Http
+level L1
+realm shared
+
+import Core.Option
+import Core.Outcome
+import Core.Text
+import Std.Ui.OpKey
+
+pub type HttpMethod =
+  | Get
+  | Post
+  | Put
+  | Patch
+  | Delete
+
+-- Exhaustive typed HTTP failure ADT (RFC-0001 §6.2, Decision D4).
+-- Never surfaces an untyped rejected JS Promise.
+pub type HttpError(e) =
+  | Transport(Text)
+  | Timeout
+  | Status { code: Int, err: e }
+  | UnexpectedStatus(Int)
+  | MalformedJson(Text)
+  | SchemaMismatch(Text)
+
+pub struct HttpResponse {
+  status: Int,
+  headers: Array((Text, Text)),
+  body: Text,
+}
+
+-- Raw FFI request payload matching `std/runtime/_taut_http.mjs`.
+pub struct RawHttpRequest {
+  method: Text,
+  url: Text,
+  headers: Array((Text, Text)),
+  body: Text,
+  hasBody: Bool,
+  idempotencyKey: Text,
+  timeoutMs: Int,
+}
+
+-- Raw FFI response payload matching `std/runtime/_taut_http.mjs`.
+pub struct RawHttpResponse {
+  ok: Bool,
+  status: Int,
+  headerList: Array((Text, Text)),
+  bodyText: Text,
+  kind: Text,
+  message: Text,
+}
+
+struct RawDecodeCheck {
+  errCode: Int,
+  message: Text,
+}
+
+foreign npm "../_taut_http.mjs" as HttpRt
+
+foreign fn HttpRt.simHttpRequest(
+  req: RawHttpRequest,
+) -> RawHttpResponse
+  uses { Async }
+  via Promise
+  access read
+  idempotent true
+
+foreign fn HttpRt.httpDecodeJsonCheck(
+  schema: Schema(a, rd, re),
+  rawText: Text,
+) -> RawDecodeCheck
+  access read
+  idempotent true
+
+foreign fn HttpRt.httpDecodeJsonTake() -> a
+  access read
+  idempotent true
+
+foreign fn HttpRt.httpEncodeJson(
+  schema: Schema(a, rd, re),
+  value: a,
+) -> Text
+  access read
+  idempotent true
+
+pub cap HttpClient in realm shared {
+  pub fn request(
+    req: RawHttpRequest,
+  ) -> RawHttpResponse uses { Async }
+}
+
+fn sim_request_op(
+  req: RawHttpRequest,
+) -> RawHttpResponse
+  uses { Async }
+= HttpRt.simHttpRequest(req: req).await
+
+-- Deterministic in-memory simulation HTTP layer (`uses {}`).
+pub layer SimHttp provides { HttpClient } = provide { HttpClient: { request: sim_request_op } }
+
+fn method_name(
+  _ method: HttpMethod,
+) -> Text
+= match method {
+  HttpMethod.Get => "GET",
+  HttpMethod.Post => "POST",
+  HttpMethod.Put => "PUT",
+  HttpMethod.Patch => "PATCH",
+  HttpMethod.Delete => "DELETE",
+}
+
+fn format_op_key(
+  _ key: Core.Option.Option(Std.Ui.OpKey.OpKey),
+) -> Text
+= match key {
+  Core.Option.Option.None => "",
+  Core.Option.Option.Some(k) => k.install_id ++ ":" ++ Debug.show(k.seq),
+}
+
+fn build_raw_request(
+  method: HttpMethod,
+  url: Text,
+  headers: Array((Text, Text)),
+  body: Core.Option.Option(Text),
+  idempotency_key: Core.Option.Option(Std.Ui.OpKey.OpKey),
+  timeout_ms: Int,
+) -> RawHttpRequest
+= {
+  let (has_body, body_text) = match body {
+    Core.Option.Option.None => (false, ""),
+    Core.Option.Option.Some(b) => (true, b),
+  }
+  RawHttpRequest { method: method_name(method), url: url, headers: headers, body: body_text, hasBody: has_body, idempotencyKey: format_op_key(idempotency_key), timeoutMs: timeout_ms }
+}
+
+-- Encodes a typed value to a JSON string using its wire `<Type>.schema`.
+pub fn encode_json(
+  schema: Schema(a, rd, re),
+  value: a,
+) -> Text
+= HttpRt.httpEncodeJson(schema: schema, value: value)
+
+-- Decodes a JSON response string using `<Type>.schema`, distinguishing
+-- `HttpError.MalformedJson` from `HttpError.SchemaMismatch`.
+pub fn decode_json(
+  schema: Schema(a, rd, re),
+  raw: Text,
+) -> Outcome(a, HttpError(Never))
+= {
+  let chk = HttpRt.httpDecodeJsonCheck(schema: schema, rawText: raw)
+  if chk.errCode == 0 {
+    Ok(HttpRt.httpDecodeJsonTake())
+  } else if chk.errCode == 1 {
+    Fail(HttpError.MalformedJson(chk.message))
+  } else {
+    Fail(HttpError.SchemaMismatch(chk.message))
+  }
+}
+
+-- Executes an HTTP request and returns the raw status, headers, and body text
+-- (mapping network/timeout/abort failures into `HttpError.Transport`/`Timeout`).
+pub fn request_raw(
+  method: HttpMethod,
+  url: Text,
+  headers: Array((Text, Text)),
+  body: Core.Option.Option(Text),
+  idempotency_key: Core.Option.Option(Std.Ui.OpKey.OpKey),
+  timeout_ms: Int,
+) -> Outcome(HttpResponse, HttpError(Never))
+  uses { HttpClient, Async }
+= {
+  let req = build_raw_request(method: method, url: url, headers: headers, body: body, idempotency_key: idempotency_key, timeout_ms: timeout_ms)
+  let raw = HttpClient.request(req: req).await
+  if raw.ok {
+    Ok(HttpResponse { status: raw.status, headers: raw.headerList, body: raw.bodyText })
+  } else if raw.kind == "timeout" {
+    Fail(HttpError.Timeout)
+  } else if raw.kind == "aborted" {
+    let msg = if Text.is_empty(raw.message) {
+      "aborted"
+    } else {
+      raw.message
+    }
+    Fail(HttpError.Transport(msg))
+  } else {
+    Fail(HttpError.Transport(raw.message))
+  }
+}
+
+-- Executes an HTTP request and decodes 2xx JSON responses with `decode` while
+-- mapping non-2xx status codes via `status_err` into exhaustive `HttpError(e)`.
+pub fn request_json(
+  method: HttpMethod,
+  url: Text,
+  headers: Array((Text, Text)),
+  body: Core.Option.Option(Text),
+  idempotency_key: Core.Option.Option(Std.Ui.OpKey.OpKey),
+  timeout_ms: Int,
+  decode: Schema(a, rd, re),
+  status_err: fn(Int) -> Core.Option.Option(e),
+) -> Outcome(a, HttpError(e))
+  uses { HttpClient, Async }
+= {
+  let req = build_raw_request(method: method, url: url, headers: headers, body: body, idempotency_key: idempotency_key, timeout_ms: timeout_ms)
+  let raw = HttpClient.request(req: req).await
+  if !raw.ok {
+    if raw.kind == "timeout" {
+      Fail(HttpError.Timeout)
+    } else if raw.kind == "aborted" {
+      let msg = if Text.is_empty(raw.message) {
+        "aborted"
+      } else {
+        raw.message
+      }
+      Fail(HttpError.Transport(msg))
+    } else {
+      Fail(HttpError.Transport(raw.message))
+    }
+  } else if raw.status >= 200 && raw.status < 300 {
+    let chk = HttpRt.httpDecodeJsonCheck(schema: decode, rawText: raw.bodyText)
+    if chk.errCode == 0 {
+      Ok(HttpRt.httpDecodeJsonTake())
+    } else if chk.errCode == 1 {
+      Fail(HttpError.MalformedJson(chk.message))
+    } else {
+      Fail(HttpError.SchemaMismatch(chk.message))
+    }
+  } else {
+    match status_err(raw.status) {
+      Core.Option.Option.Some(app_err) => Fail(HttpError.Status { code: raw.status, err: app_err }),
+      Core.Option.Option.None => Fail(HttpError.UnexpectedStatus(raw.status)),
+    }
+  }
+}
+
+-- Typed HTTP `GET` request with exhaustive `HttpError(e)` outcome.
+pub fn get(
+  url: Text,
+  headers: Array((Text, Text)),
+  timeout_ms: Int,
+  decode: Schema(a, rd, re),
+  status_err: fn(Int) -> Core.Option.Option(e),
+) -> Outcome(a, HttpError(e))
+  uses { HttpClient, Async }
+= request_json(method: HttpMethod.Get, url: url, headers: headers, body: Core.Option.Option.None, idempotency_key: Core.Option.Option.None, timeout_ms: timeout_ms, decode: decode, status_err: status_err).await
+
+-- Typed HTTP `POST` request with optional JSON body and `OpKey` idempotency key.
+pub fn post(
+  url: Text,
+  headers: Array((Text, Text)),
+  body: Core.Option.Option(Text),
+  idempotency_key: Core.Option.Option(Std.Ui.OpKey.OpKey),
+  timeout_ms: Int,
+  decode: Schema(a, rd, re),
+  status_err: fn(Int) -> Core.Option.Option(e),
+) -> Outcome(a, HttpError(e))
+  uses { HttpClient, Async }
+= request_json(method: HttpMethod.Post, url: url, headers: headers, body: body, idempotency_key: idempotency_key, timeout_ms: timeout_ms, decode: decode, status_err: status_err).await
+
+-- Typed HTTP `PUT` request with optional JSON body and `OpKey` idempotency key.
+pub fn put(
+  url: Text,
+  headers: Array((Text, Text)),
+  body: Core.Option.Option(Text),
+  idempotency_key: Core.Option.Option(Std.Ui.OpKey.OpKey),
+  timeout_ms: Int,
+  decode: Schema(a, rd, re),
+  status_err: fn(Int) -> Core.Option.Option(e),
+) -> Outcome(a, HttpError(e))
+  uses { HttpClient, Async }
+= request_json(method: HttpMethod.Put, url: url, headers: headers, body: body, idempotency_key: idempotency_key, timeout_ms: timeout_ms, decode: decode, status_err: status_err).await
+
+-- Typed HTTP `PATCH` request with optional JSON body and `OpKey` idempotency key.
+pub fn patch(
+  url: Text,
+  headers: Array((Text, Text)),
+  body: Core.Option.Option(Text),
+  idempotency_key: Core.Option.Option(Std.Ui.OpKey.OpKey),
+  timeout_ms: Int,
+  decode: Schema(a, rd, re),
+  status_err: fn(Int) -> Core.Option.Option(e),
+) -> Outcome(a, HttpError(e))
+  uses { HttpClient, Async }
+= request_json(method: HttpMethod.Patch, url: url, headers: headers, body: body, idempotency_key: idempotency_key, timeout_ms: timeout_ms, decode: decode, status_err: status_err).await
+
+-- Typed HTTP `DELETE` request with optional JSON body and `OpKey` idempotency key.
+pub fn delete(
+  url: Text,
+  headers: Array((Text, Text)),
+  body: Core.Option.Option(Text),
+  idempotency_key: Core.Option.Option(Std.Ui.OpKey.OpKey),
+  timeout_ms: Int,
+  decode: Schema(a, rd, re),
+  status_err: fn(Int) -> Core.Option.Option(e),
+) -> Outcome(a, HttpError(e))
+  uses { HttpClient, Async }
+= request_json(method: HttpMethod.Delete, url: url, headers: headers, body: body, idempotency_key: idempotency_key, timeout_ms: timeout_ms, decode: decode, status_err: status_err).await
