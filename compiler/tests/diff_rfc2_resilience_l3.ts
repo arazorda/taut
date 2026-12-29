@@ -364,6 +364,27 @@ pub fn schedule_elapsed_phase_monotonic(
   }
 = VerifyRes.Schedule.next_phase_attempt(attempt: a1, left_budget: left_budget) < VerifyRes.Schedule.next_phase_attempt(attempt: a2, left_budget: left_budget)
 
+pub fn schedule_state_advances_monotonically(
+  elapsed_ms: Int,
+  jitter_permille: Int,
+) -> Bool
+  requires 0 <= elapsed_ms && elapsed_ms <= 1_000_000
+  requires 0 <= jitter_permille && jitter_permille <= 1000
+  ensures match outcome {
+    Ok(ok) => ok == true,
+    Fail(_) => false,
+  }
+= {
+  let s = VerifyRes.Schedule.and_then(
+    first: VerifyRes.Schedule.max_elapsed(max_ms: 10),
+    second: VerifyRes.Schedule.max_attempts(limit: 1),
+  )
+  let st0 = VerifyRes.Schedule.init_state(s)
+  let (st1, _) = VerifyRes.Schedule.step_state(s, state: st0, elapsed_ms: elapsed_ms, jitter_permille: jitter_permille)
+  let (st2, _) = VerifyRes.Schedule.step_state(s, state: st1, elapsed_ms: elapsed_ms, jitter_permille: jitter_permille)
+  st0.attempt == 0 && st1.attempt == 1 && st2.attempt == 2
+}
+
 pub fn stale_epoch_cannot_mutate_open_circuit(
   opened_at_ms: Int,
   cooldown_ms: Int,
@@ -646,6 +667,90 @@ export fn sched_mixed_elapsed_attempts_then_attempts(attempt: Int, elapsed_ms: I
   )
   let s = Std.Schedule.and_then(first: p1, second: Std.Schedule.max_attempts(limit: 2))
   Std.Schedule.delay_or(Std.Schedule.step(s, attempt: attempt, elapsed_ms: elapsed_ms, jitter_permille: 0), fallback_ms: -1)
+}
+
+-- Astra M3 P1-Schedule (schednest): left-associated nested AndThen after max_elapsed(0)
+-- MUST preserve every finite tail (Wait, Wait, Stop) and match right-associated nesting!
+export fn sched_nested_elapsed_zero_left(attempt: Int) -> Int
+  requires 0 <= attempt && attempt <= 1_000_000_000
+= {
+  let inner = Std.Schedule.and_then(
+    first: Std.Schedule.max_elapsed(max_ms: 0),
+    second: Std.Schedule.max_attempts(limit: 1),
+  )
+  let s = Std.Schedule.and_then(first: inner, second: Std.Schedule.max_attempts(limit: 1))
+  Std.Schedule.delay_or(Std.Schedule.step(s, attempt: attempt, elapsed_ms: 0, jitter_permille: 0), fallback_ms: -1)
+}
+
+export fn sched_nested_elapsed_zero_right(attempt: Int) -> Int
+  requires 0 <= attempt && attempt <= 1_000_000_000
+= {
+  let tail = Std.Schedule.and_then(
+    first: Std.Schedule.max_attempts(limit: 1),
+    second: Std.Schedule.max_attempts(limit: 1),
+  )
+  let s = Std.Schedule.and_then(first: Std.Schedule.max_elapsed(max_ms: 0), second: tail)
+  Std.Schedule.delay_or(Std.Schedule.step(s, attempt: attempt, elapsed_ms: 0, jitter_permille: 0), fallback_ms: -1)
+}
+
+-- Astra M3 P1-Schedule (schedplus + general non-uniform elapsed histories):
+-- Pure L3 stateful ScheduleState / step_state tracks exact phase-relative
+-- attempts when a positive-duration MaxElapsed phase waits 0, 1, 2, ... times!
+export fn sched_state_elapsed_then_one(e0: Int, e1: Int, e2: Int, e3: Int, max_ms: Int) -> (Int, Int, Int, Int)
+  requires 0 <= e0 && e0 <= 1_000_000
+  requires 0 <= e1 && e1 <= 1_000_000
+  requires 0 <= e2 && e2 <= 1_000_000
+  requires 0 <= e3 && e3 <= 1_000_000
+  requires 0 <= max_ms && max_ms <= 1_000_000
+= {
+  let s = Std.Schedule.and_then(
+    first: Std.Schedule.max_elapsed(max_ms: max_ms),
+    second: Std.Schedule.max_attempts(limit: 1),
+  )
+  let st0 = Std.Schedule.init_state(s)
+  let (st1, d0) = Std.Schedule.step_state(s, state: st0, elapsed_ms: e0, jitter_permille: 0)
+  let (st2, d1) = Std.Schedule.step_state(s, state: st1, elapsed_ms: e1, jitter_permille: 0)
+  let (st3, d2) = Std.Schedule.step_state(s, state: st2, elapsed_ms: e2, jitter_permille: 0)
+  let (_, d3) = Std.Schedule.step_state(s, state: st3, elapsed_ms: e3, jitter_permille: 0)
+  (
+    Std.Schedule.delay_or(d0, fallback_ms: -1),
+    Std.Schedule.delay_or(d1, fallback_ms: -1),
+    Std.Schedule.delay_or(d2, fallback_ms: -1),
+    Std.Schedule.delay_or(d3, fallback_ms: -1),
+  )
+}
+
+export fn sched_state_nested_elapsed_3phase() -> (Int, Int, Int, Int, Int, Int) = {
+  let inner = Std.Schedule.and_then(
+    first: Std.Schedule.max_elapsed(max_ms: 20),
+    second: Std.Schedule.max_attempts(limit: 2),
+  )
+  let s = Std.Schedule.and_then(first: inner, second: Std.Schedule.max_attempts(limit: 1))
+  let st0 = Std.Schedule.init_state(s)
+  let (st1, d0) = Std.Schedule.step_state(s, state: st0, elapsed_ms: 0, jitter_permille: 0)
+  let (st2, d1) = Std.Schedule.step_state(s, state: st1, elapsed_ms: 10, jitter_permille: 0)
+  let (st3, d2) = Std.Schedule.step_state(s, state: st2, elapsed_ms: 20, jitter_permille: 0)
+  let (st4, d3) = Std.Schedule.step_state(s, state: st3, elapsed_ms: 20, jitter_permille: 0)
+  let (st5, d4) = Std.Schedule.step_state(s, state: st4, elapsed_ms: 20, jitter_permille: 0)
+  let (_, d5) = Std.Schedule.step_state(s, state: st5, elapsed_ms: 20, jitter_permille: 0)
+  (
+    Std.Schedule.delay_or(d0, fallback_ms: -1),
+    Std.Schedule.delay_or(d1, fallback_ms: -1),
+    Std.Schedule.delay_or(d2, fallback_ms: -1),
+    Std.Schedule.delay_or(d3, fallback_ms: -1),
+    Std.Schedule.delay_or(d4, fallback_ms: -1),
+    Std.Schedule.delay_or(d5, fallback_ms: -1),
+  )
+}
+
+export fn sched_state_non_retryable_keeps_state() -> (Int, Int) = {
+  let s = Std.Schedule.and_then(
+    first: Std.Schedule.max_elapsed(max_ms: 10),
+    second: Std.Schedule.max_attempts(limit: 1),
+  )
+  let st0 = Std.Schedule.init_state(s)
+  let (st1, dec) = Std.Schedule.retry_decision_state(s, state: st0, elapsed_ms: 0, jitter_permille: 0, retryable: false)
+  (st1.attempt, Std.Schedule.delay_or(dec, fallback_ms: -1))
 }
 
 -- ---- CircuitBreaker wrappers ----
@@ -931,6 +1036,64 @@ export fn rl_is_evictable(last_ms: Int, debt_ticks: Int, evictable_at_ms: Int, n
         `§3a P1-ScheduleElapsedPhase mixed left phase revival check failed: ${JSON.stringify(elMixSeq)}`,
       );
 
+      // Astra M3 P1-Schedule (`schednest`): left- and right-associated nested AndThen
+      // after max_elapsed(0) MUST wait TWICE and stop on attempt >= 2!
+      const nestLeft = [0, 1, 2, 3, 1000].map((a) =>
+        unwrap(mod.sched_nested_elapsed_zero_left(a), `nest_l_${a}`),
+      );
+      const nestRight = [0, 1, 2, 3, 1000].map((a) =>
+        unwrap(mod.sched_nested_elapsed_zero_right(a), `nest_r_${a}`),
+      );
+      check(
+        JSON.stringify(nestLeft) === JSON.stringify([0, 0, -1, -1, -1]),
+        `§3a M3 schednest left-associated mismatch: ${JSON.stringify(nestLeft)}`,
+      );
+      check(
+        JSON.stringify(nestRight) === JSON.stringify([0, 0, -1, -1, -1]),
+        `§3a M3 schednest right-associated mismatch: ${JSON.stringify(nestRight)}`,
+      );
+
+      // Astra M3 P1-Schedule (`schedplus` + non-uniform elapsed histories) via stateful `step_state`:
+      // 1 wait before max_elapsed(10) expires -> [0, 0, -1, -1] (Wait, Wait, Stop, Stop)
+      const stPlus1 = unwrap<number[]>(mod.sched_state_elapsed_then_one(0, 10, 20, 30, 10), "st_plus1");
+      check(
+        JSON.stringify(stPlus1) === JSON.stringify([0, 0, -1, -1]),
+        `§3a M3 schedplus stateful (1 elapsed wait + 1 tail) mismatch: ${JSON.stringify(stPlus1)}`,
+      );
+      // 2 waits before max_elapsed(20) expires -> [0, 0, 0, -1]
+      const stPlus2 = unwrap<number[]>(mod.sched_state_elapsed_then_one(0, 10, 20, 30, 20), "st_plus2");
+      check(
+        JSON.stringify(stPlus2) === JSON.stringify([0, 0, 0, -1]),
+        `§3a M3 schedplus stateful (2 elapsed waits + 1 tail) mismatch: ${JSON.stringify(stPlus2)}`,
+      );
+      // Non-uniform histories hitting identical (attempt=2, elapsed=11):
+      // Trace A (0, 9, 11, 11) -> [0, 0, 0, -1]; Trace B (0, 10, 11, 11) -> [0, 0, -1, -1]
+      const stTraceA = unwrap<number[]>(mod.sched_state_elapsed_then_one(0, 9, 11, 11, 10), "st_trace_a");
+      const stTraceB = unwrap<number[]>(mod.sched_state_elapsed_then_one(0, 10, 11, 11, 10), "st_trace_b");
+      check(
+        JSON.stringify(stTraceA) === JSON.stringify([0, 0, 0, -1]) &&
+          JSON.stringify(stTraceB) === JSON.stringify([0, 0, -1, -1]),
+        `§3a M3 stateful non-uniform elapsed histories mismatch: A=${JSON.stringify(stTraceA)} B=${JSON.stringify(stTraceB)}`,
+      );
+      // Already expired at attempt 0 (elapsed=10 >= 10) -> [0, -1, -1, -1] (never double-waits!)
+      const stZeroWait = unwrap<number[]>(mod.sched_state_elapsed_then_one(10, 10, 10, 10, 10), "st_zero");
+      check(
+        JSON.stringify(stZeroWait) === JSON.stringify([0, -1, -1, -1]),
+        `§3a M3 stateful already-expired mismatch: ${JSON.stringify(stZeroWait)}`,
+      );
+      // Nested 3-phase: and_then(and_then(max_elapsed(20), max_attempts(2)), max_attempts(1))
+      // with elapsed=[0, 10, 20, 20, 20, 20] -> [0, 0, 0, 0, 0, -1]
+      const stNest3 = unwrap<number[]>(mod.sched_state_nested_elapsed_3phase(), "st_nest3");
+      check(
+        JSON.stringify(stNest3) === JSON.stringify([0, 0, 0, 0, 0, -1]),
+        `§3a M3 stateful nested 3-phase elapsed mismatch: ${JSON.stringify(stNest3)}`,
+      );
+      const stNonRetry = unwrap<number[]>(mod.sched_state_non_retryable_keeps_state(), "st_nonretry");
+      check(
+        JSON.stringify(stNonRetry) === JSON.stringify([0, -1]),
+        `§3a M3 stateful retryable=false mismatch: ${JSON.stringify(stNonRetry)}`,
+      );
+
       // --- 3b. Std.CircuitBreaker tests ---
       const cbRes = unwrap<[number, number, number, boolean, boolean, number]>(
         mod.cb_lifecycle_scenario(),
@@ -1083,6 +1246,34 @@ export fn rl_is_evictable(last_ms: Int, debt_ticks: Int, evictable_at_ms: Int, n
           iMix5.status === "ok" && Number(iMix5.value.v) === -1,
           `§3 interp P1-ScheduleElapsedPhase mixed left att=5 expected -1, got ${JSON.stringify(iMix5)}`,
         );
+        // Astra M3 P1-Schedule (`schednest` & stateful `schedplus`) interpreter parity
+        for (const [att, expected] of [
+          [0, 0],
+          [1, 0],
+          [2, -1],
+          [3, -1],
+        ] as const) {
+          const iNest = runInterp("Harness.sched_nested_elapsed_zero_left", [{ k: "Int", v: att }]);
+          check(
+            iNest.status === "ok" && Number(iNest.value.v) === expected,
+            `§3 interp M3 schednest att=${att} expected ${expected}, got ${JSON.stringify(iNest)}`,
+          );
+        }
+        const iStPlus = runInterp("Harness.sched_state_elapsed_then_one", [
+          { k: "Int", v: 0 },
+          { k: "Int", v: 10 },
+          { k: "Int", v: 20 },
+          { k: "Int", v: 30 },
+          { k: "Int", v: 10 },
+        ]);
+        check(
+          iStPlus.status === "ok" &&
+            Number(iStPlus.value.v[0].v) === 0 &&
+            Number(iStPlus.value.v[1].v) === 0 &&
+            Number(iStPlus.value.v[2].v) === -1 &&
+            Number(iStPlus.value.v[3].v) === -1,
+          `§3 interp M3 stateful schedplus mismatch: ${JSON.stringify(iStPlus)}`,
+        );
         const iCb = runInterp("Harness.cb_lifecycle_scenario", []);
         check(
           iCb.status === "ok" &&
@@ -1143,6 +1334,17 @@ pub export fn elapsed_then_one(attempt: Int) -> Int
   )
   ResC.Schedule.delay_or(ResC.Schedule.step(s, attempt: attempt, elapsed_ms: 0, jitter_permille: 0), fallback_ms: -1)
 }
+
+pub export fn nested_elapsed_then_two(attempt: Int) -> Int
+  requires 0 <= attempt && attempt <= 1_000_000_000
+= {
+  let inner = ResC.Schedule.and_then(
+    first: ResC.Schedule.max_elapsed(max_ms: 0),
+    second: ResC.Schedule.max_attempts(limit: 1),
+  )
+  let s = ResC.Schedule.and_then(first: inner, second: ResC.Schedule.max_attempts(limit: 1))
+  ResC.Schedule.delay_or(ResC.Schedule.step(s, attempt: attempt, elapsed_ms: 0, jitter_permille: 0), fallback_ms: -1)
+}
 `,
       );
       const cOut = join(cProj, "out_c");
@@ -1152,10 +1354,13 @@ pub export fn elapsed_then_one(attempt: Int) -> Int
       check(existsSync(cMod), "§4a expected taut_module.c");
       const cHdr = readFileSync(join(cOut, "taut_module.h"), "utf8");
       const cFnMatch = /int64_t\s+(taut_[A-Za-z0-9_]*elapsed__then__one)\s*\(/.exec(cHdr);
+      const cNestMatch = /int64_t\s+(taut_[A-Za-z0-9_]*nested__elapsed__then__two)\s*\(/.exec(cHdr);
       check(cFnMatch !== null, `§4a expected exported C99 symbol for elapsed_then_one in taut_module.h:\n${cHdr}`);
+      check(cNestMatch !== null, `§4a expected exported C99 symbol for nested_elapsed_then_two in taut_module.h:\n${cHdr}`);
       const cCaller = join(cOut, "probe_main.c");
       const cBin = join(cOut, "probe_main");
       const cSym = cFnMatch ? cFnMatch[1] : "taut_m_11_ResC_dProbe_elapsed__then__one";
+      const cNestSym = cNestMatch ? cNestMatch[1] : "taut_m_11_ResC_dProbe_nested__elapsed__then__two";
       writeFileSync(
         cCaller,
         `#include <stdio.h>
@@ -1166,8 +1371,14 @@ int main(void) {
   int64_t a1 = ${cSym}(1);
   int64_t a2 = ${cSym}(2);
   int64_t a1000 = ${cSym}(1000);
-  printf("%lld,%lld,%lld,%lld\\n", (long long)a0, (long long)a1, (long long)a2, (long long)a1000);
-  return (a0 == 0 && a1 == -1 && a2 == -1 && a1000 == -1) ? 0 : 1;
+  int64_t n0 = ${cNestSym}(0);
+  int64_t n1 = ${cNestSym}(1);
+  int64_t n2 = ${cNestSym}(2);
+  int64_t n3 = ${cNestSym}(3);
+  printf("%lld,%lld,%lld,%lld|%lld,%lld,%lld,%lld\\n",
+    (long long)a0, (long long)a1, (long long)a2, (long long)a1000,
+    (long long)n0, (long long)n1, (long long)n2, (long long)n3);
+  return (a0 == 0 && a1 == -1 && a2 == -1 && a1000 == -1 && n0 == 0 && n1 == 0 && n2 == -1 && n3 == -1) ? 0 : 1;
 }
 `,
         "utf8",
@@ -1181,8 +1392,8 @@ int main(void) {
       if (cc.status === 0) {
         const cRun = spawnSync(cBin, [], { encoding: "utf8" });
         check(
-          cRun.status === 0 && cRun.stdout.trim() === "0,-1,-1,-1",
-          `§4a C99 native elapsed_then_one mismatch: rc=${cRun.status} out=${cRun.stdout.trim()} err=${cRun.stderr}`,
+          cRun.status === 0 && cRun.stdout.trim() === "0,-1,-1,-1|0,0,-1,-1",
+          `§4a C99 native elapsed_then_one/nested_elapsed_then_two mismatch: rc=${cRun.status} out=${cRun.stdout.trim()} err=${cRun.stderr}`,
         );
       }
 

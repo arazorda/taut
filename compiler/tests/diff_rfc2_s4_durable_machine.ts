@@ -2217,6 +2217,16 @@ pub fn bad(order_id: Text) -> Std.Durable.TransitionMetric =
         applyFn?.determinacy?.status === "Complete",
         `§0 apply_step MUST be Complete (not Underdetermined), got ${JSON.stringify(applyFn?.determinacy)}`,
       );
+      const hasSeenFn = durMod?.functions.find((f) => f.fnName === "has_seen_edge");
+      check(
+        hasSeenFn?.determinacy?.status === "Complete",
+        `§0 has_seen_edge MUST be Complete (independent Array.sum_by spec), got ${JSON.stringify(hasSeenFn?.determinacy)}`,
+      );
+      const edgeCountFn = durMod?.functions.find((f) => f.fnName === "edge_count_in");
+      check(
+        edgeCountFn?.determinacy?.status === "Complete",
+        `§0 edge_count_in MUST be Complete, got ${JSON.stringify(edgeCountFn?.determinacy)}`,
+      );
 
       // Astra P1-DurableProofs mutation-refutation regression tests:
       // Mutating `OutboxCommand.payload_json` to `""`, `trace_ctx` to `None`, or
@@ -2267,9 +2277,80 @@ pub fn bad(order_id: Text) -> Std.Durable.TransitionMetric =
         baseVerifySrc.replace('{ key: "machine", value: machine_name }', '{ key: "machine", value: "tampered" }'),
         "record_transition",
       );
+      // Astra M3 P1-Durable mutants:
+      // 5. Replacing `has_seen_edge` body with `false` MUST be REFUTED by Z3!
+      verifyMutantRefuted(
+        "has_seen_edge_false",
+        baseVerifySrc.replace("edge_count_in(xs: xs, edge: edge) > 0", "false"),
+        "has_seen_edge",
+      );
+      // 6. Constructing `TransitionCounterTable` with duplicate entries `[e, e]`
+      //    MUST be REFUTED by Z3 (pairwise-distinctness struct invariant)!
+      verifyMutantRefuted(
+        "duplicate_seen_edges",
+        `${baseVerifySrc}\npub fn bad_dup_table() -> TransitionCounterTable = {\n  let e = make_edge(machine_name: "M", from_state: "Idle", msg: "Go", to_state: "Done")\n  TransitionCounterTable { state_count: 2, msg_count: 1, edge_count: 2, distinct_label_sets: 2, total_recorded: 2, seen_edges: TrackedEdges.NonEmpty([e, e]), overflow_count: 0 }\n}\n`,
+        "bad_dup_table",
+      );
+
+      // Astra M3 P1-Durable runtime regression (`/tmp/rfc2-m3-astra/table`):
+      // Constructing `TransitionCounterTable` with duplicate `[edge, edge]` in an
+      // L1 caller MUST trap at runtime with StructInvariant violation (never falsely
+      // overflowing capacity-2 table on a second distinct edge)!
+      const dupProj = mkTmp("taut_dur_dup_trap_");
+      const dupDist = join(dupProj, "dist");
+      writeFiles(dupProj, {
+        "src/DupTable.tt": `module DupTable
+level L1
+realm shared
+
+import Std.Durable
+
+pub export fn run_dup() -> Bool = {
+  let edge = Std.Durable.TransitionEdge { machine: "M", from_state: "Idle", msg: "Go", to_state: "Done" }
+  let dup = Std.Durable.TransitionCounterTable {
+    state_count: 2,
+    msg_count: 1,
+    edge_count: 2,
+    distinct_label_sets: 2,
+    total_recorded: 2,
+    seen_edges: Std.Durable.TrackedEdges.NonEmpty([edge, edge]),
+    overflow_count: 0,
+  }
+  let other = Std.Durable.TransitionEdge { machine: "M", from_state: "Done", msg: "Go", to_state: "Idle" }
+  Std.Durable.record_table_transition(table: dup, edge: other).overflowed
+}
+`,
+      });
+      const dupBld = runTautc(bin, [
+        "--std-dir",
+        liveStd,
+        "--allow-unpinned-std",
+        "build",
+        "--js",
+        "--no-cache",
+        dupProj,
+        "--out",
+        dupDist,
+      ]);
+      check(dupBld.status === 0, `§0 DupTable build failed:\n${dupBld.stdout}\n${dupBld.stderr}`);
+      const dupMod = (await import(pathToFileURL(join(dupDist, "DupTable.mjs")).href)) as {
+        run_dup: () => unknown;
+      };
+      let dupTrapped = false;
+      let dupErrMsg = "";
+      try {
+        dupMod.run_dup();
+      } catch (e) {
+        dupTrapped = true;
+        dupErrMsg = String(e instanceof Error ? e.message : e);
+      }
+      check(
+        dupTrapped && dupErrMsg.includes("TransitionCounterTable"),
+        `§0 duplicate-edge TransitionCounterTable MUST trap at runtime, got trapped=${dupTrapped} msg=${dupErrMsg}`,
+      );
 
       console.log(
-        `  [§0] fmt=OK, purity=OK, multi-realm=OK, static PII/StaticText guard=OK, Z3 verify --ci bare Proved: Std.Durable(${durFns} fns, ${durVcs} VCs, apply_step=Complete) + OrderSagaLaws(${sum.fns - durFns} fns, ${sum.vcs - durVcs} VCs) = ${sum.fns} fns / ${sum.vcs} VCs, 0 ProvedModulo, 4/4 Z3 mutants REFUTED (${ENGINE}): OK`,
+        `  [§0] fmt=OK, purity=OK, multi-realm=OK, static PII/StaticText guard=OK, dup-edge trap=OK, Z3 verify --ci bare Proved: Std.Durable(${durFns} fns, ${durVcs} VCs, apply_step/has_seen_edge/edge_count_in=Complete) + OrderSagaLaws(${sum.fns - durFns} fns, ${sum.vcs - durVcs} VCs) = ${sum.fns} fns / ${sum.vcs} VCs, 0 ProvedModulo, 6/6 Z3 mutants REFUTED (${ENGINE}): OK`,
       );
     }
 

@@ -65,6 +65,35 @@ pub type ScheduleDecision =
   | Wait(Int)
   | Stop
 
+-- Pure data cursor for exact stateful phase stepping across arbitrary monotonic
+-- `elapsed_ms` histories (including `AndThen` after positive-duration `MaxElapsed`
+-- phases where the transition attempt depends on runtime elapsed progression).
+--   - `attempt`: zero-based global attempt counter for the next `step_state` call
+--   - `stopped_at`: per-bytecode-node recorded phase-local attempt offset when that
+--     node first transitioned to `Stop` (`-1` while still active)
+pub struct ScheduleState {
+  attempt: Int,
+  stopped_at: Array(Int),
+}
+  invariant 0 <= self.attempt && self.attempt <= 1_000_000_000
+  invariant Array.len(self.stopped_at) <= 100_000
+
+struct EvalResult {
+  delay_ms: Int,
+  consumed_attempts: Int,
+}
+  invariant -1 <= self.delay_ms && self.delay_ms <= 1_000_000_000_000
+  invariant 0 <= self.consumed_attempts && self.consumed_attempts <= 1_000_000_000
+
+struct StateEvalResult {
+  delay_ms: Int,
+  consumed_attempts: Int,
+  stopped_at: Array(Int),
+}
+  invariant -1 <= self.delay_ms && self.delay_ms <= 1_000_000_000_000
+  invariant 0 <= self.consumed_attempts && self.consumed_attempts <= 1_000_000_000
+  invariant Array.len(self.stopped_at) <= 100_000
+
 -- ---------------------------------------------------------------------------
 -- Pure Scalar Arithmetic Cores (53-bit Overflow-Free & WASM-Compatible)
 -- ---------------------------------------------------------------------------
@@ -562,14 +591,14 @@ fn eval_op(
   attempt: Int,
   elapsed_ms: Int,
   jitter_permille: Int,
-) -> Int
+) -> EvalResult
   requires 0 <= idx && idx <= 100_000
   requires (idx + 1) * 5 <= Array.len(ops)
   requires 0 <= attempt && attempt <= 1_000_000_000
   requires 0 <= elapsed_ms && elapsed_ms <= 315_576_000_000_000
   requires 0 <= jitter_permille && jitter_permille <= 1000
   ensures match outcome {
-    Ok(r) => -1 <= r && r <= 1_000_000_000_000,
+    Ok(r) => -1 <= r.delay_ms && r.delay_ms <= 1_000_000_000_000 && 0 <= r.consumed_attempts && r.consumed_attempts <= attempt,
     Fail(_) => false,
   }
   decreases idx
@@ -578,9 +607,8 @@ fn eval_op(
   let tag = ops[base]
   let a0 = ops[base + 1]
   let a1 = ops[base + 2]
-  let a2 = ops[base + 3]
   if tag == 0 {
-    Int.min(1_000_000_000_000, Int.max(0, a0))
+    EvalResult { delay_ms: Int.min(1_000_000_000_000, Int.max(0, a0)), consumed_attempts: 0 }
   } else if tag == 1 || tag == 2 || tag == 3 {
     let cap = Int.min(1_000_000_000_000, Int.max(0, a1))
     let bms = Int.min(cap, Int.max(0, a0))
@@ -592,52 +620,66 @@ fn eval_op(
     } else {
       JitterMode.Full
     }
-    apply_jitter_ms(raw_delay_ms: raw, mode: jm, jitter_permille: jitter_permille)
+    EvalResult { delay_ms: apply_jitter_ms(raw_delay_ms: raw, mode: jm, jitter_permille: jitter_permille), consumed_attempts: 0 }
   } else if tag == 4 {
     let lim = Int.min(1_000_000_000, Int.max(0, a0))
     if attempt >= lim {
-      -1
+      EvalResult { delay_ms: -1, consumed_attempts: lim }
     } else {
-      0
+      EvalResult { delay_ms: 0, consumed_attempts: 0 }
     }
   } else if tag == 5 {
     let lim = Int.min(315_576_000_000_000, Int.max(0, a0))
     if elapsed_ms >= lim {
-      -1
+      EvalResult { delay_ms: -1, consumed_attempts: 0 }
     } else {
-      0
+      EvalResult { delay_ms: 0, consumed_attempts: 0 }
     }
   } else if tag == 6 {
     if a0 < 0 || a0 >= idx || a1 < 0 || a1 >= idx {
-      -1
+      EvalResult { delay_ms: -1, consumed_attempts: 0 }
     } else {
-      let r1 = Int.min(1_000_000_000_000, Int.max(-1, eval_op(ops: ops, idx: a0, attempt: attempt, elapsed_ms: elapsed_ms, jitter_permille: jitter_permille)))
-      if r1 >= 0 {
-        r1
+      let r1 = eval_op(ops: ops, idx: a0, attempt: attempt, elapsed_ms: elapsed_ms, jitter_permille: jitter_permille)
+      let d1 = Int.min(1_000_000_000_000, Int.max(-1, r1.delay_ms))
+      if d1 >= 0 {
+        EvalResult { delay_ms: d1, consumed_attempts: 0 }
       } else {
-        let fb = Int.min(1_000_000_000, Int.max(-2, a2))
-        let next_att = next_phase_attempt(attempt: attempt, left_budget: fb)
-        Int.min(1_000_000_000_000, Int.max(-1, eval_op(ops: ops, idx: a1, attempt: next_att, elapsed_ms: elapsed_ms, jitter_permille: jitter_permille)))
+        let c1 = Int.min(attempt, Int.max(0, r1.consumed_attempts))
+        let next_att = attempt - c1
+        let r2 = eval_op(ops: ops, idx: a1, attempt: next_att, elapsed_ms: elapsed_ms, jitter_permille: jitter_permille)
+        let d2 = Int.min(1_000_000_000_000, Int.max(-1, r2.delay_ms))
+        if d2 >= 0 {
+          EvalResult { delay_ms: d2, consumed_attempts: 0 }
+        } else {
+          let c2 = Int.min(next_att, Int.max(0, r2.consumed_attempts))
+          EvalResult { delay_ms: -1, consumed_attempts: c1 + c2 }
+        }
       }
     }
   } else if tag == 7 {
     if a0 < 0 || a0 >= idx || a1 < 0 || a1 >= idx {
-      -1
+      EvalResult { delay_ms: -1, consumed_attempts: 0 }
     } else {
-      let r1 = Int.min(1_000_000_000_000, Int.max(-1, eval_op(ops: ops, idx: a0, attempt: attempt, elapsed_ms: elapsed_ms, jitter_permille: jitter_permille)))
-      if r1 < 0 {
-        -1
+      let r1 = eval_op(ops: ops, idx: a0, attempt: attempt, elapsed_ms: elapsed_ms, jitter_permille: jitter_permille)
+      let d1 = Int.min(1_000_000_000_000, Int.max(-1, r1.delay_ms))
+      let r2 = eval_op(ops: ops, idx: a1, attempt: attempt, elapsed_ms: elapsed_ms, jitter_permille: jitter_permille)
+      let d2 = Int.min(1_000_000_000_000, Int.max(-1, r2.delay_ms))
+      if d1 < 0 && d2 < 0 {
+        let c1 = Int.min(attempt, Int.max(0, r1.consumed_attempts))
+        let c2 = Int.min(attempt, Int.max(0, r2.consumed_attempts))
+        EvalResult { delay_ms: -1, consumed_attempts: Int.min(c1, c2) }
+      } else if d1 < 0 {
+        let c1 = Int.min(attempt, Int.max(0, r1.consumed_attempts))
+        EvalResult { delay_ms: -1, consumed_attempts: c1 }
+      } else if d2 < 0 {
+        let c2 = Int.min(attempt, Int.max(0, r2.consumed_attempts))
+        EvalResult { delay_ms: -1, consumed_attempts: c2 }
       } else {
-        let r2 = Int.min(1_000_000_000_000, Int.max(-1, eval_op(ops: ops, idx: a1, attempt: attempt, elapsed_ms: elapsed_ms, jitter_permille: jitter_permille)))
-        if r2 < 0 {
-          -1
-        } else {
-          Int.max(r1, r2)
-        }
+        EvalResult { delay_ms: Int.max(d1, d2), consumed_attempts: 0 }
       }
     }
   } else {
-    -1
+    EvalResult { delay_ms: -1, consumed_attempts: 0 }
   }
 }
 
@@ -662,17 +704,23 @@ fn eval_ops_root(
   if n < 1 || n > 100_000 || n * 5 > Array.len(ops) {
     ScheduleDecision.Stop
   } else {
-    let d = eval_op(ops: ops, idx: n - 1, attempt: attempt, elapsed_ms: elapsed_ms, jitter_permille: jitter_permille)
-    if d < 0 {
+    let res = eval_op(ops: ops, idx: n - 1, attempt: attempt, elapsed_ms: elapsed_ms, jitter_permille: jitter_permille)
+    if res.delay_ms < 0 {
       ScheduleDecision.Stop
     } else {
-      ScheduleDecision.Wait(Int.min(1_000_000_000_000, d))
+      ScheduleDecision.Wait(Int.min(1_000_000_000_000, res.delay_ms))
     }
   }
 }
 
--- Evaluates `sched` at zero-based retry `attempt`, cumulative `elapsed_ms`, and
--- explicit bounded `jitter_permille` (`0..=1000`).
+-- Evaluates `sched` statelessly at zero-based retry `attempt`, cumulative
+-- `elapsed_ms`, and explicit bounded `jitter_permille` (`0..=1000`).
+-- For nested `AndThen` / `Intersect` trees, `eval_op` tracks exact recursively
+-- consumed attempts across finite `MaxAttempts` and `MaxElapsed(0)` phases.
+-- Note: `AndThen` following a positive-duration `MaxElapsed(max_ms > 0)` phase
+-- depends on which runtime attempt first crossed `max_ms`; use `init_state` +
+-- `step_state` (or `retry_decision_state`) for exact phase-relative attempt
+-- tracking across arbitrary monotonic `elapsed_ms` histories.
 pub fn step(
   _ sched: Schedule,
   attempt: Int,
@@ -762,6 +810,326 @@ pub fn retry_decision(
   ScheduleDecision.Stop
 } else {
   step(sched, attempt: attempt, elapsed_ms: elapsed_ms, jitter_permille: jitter_permille)
+}
+
+-- ---------------------------------------------------------------------------
+-- Pure Stateful Phase Stepping (`init_state`, `step_state`, `retry_decision_state`)
+-- ---------------------------------------------------------------------------
+fn fill_neg_ones_state(
+  acc: Array(Int),
+  remaining: Int,
+) -> ScheduleState
+  requires 0 <= remaining && remaining <= 100_000
+  requires Array.len(acc) + remaining <= 100_000
+  ensures match outcome {
+    Ok(st) => Array.len(st.stopped_at) <= 100_000,
+    Fail(_) => false,
+  }
+  decreases remaining
+= if remaining == 0 {
+  ScheduleState { attempt: 0, stopped_at: acc }
+} else {
+  fill_neg_ones_state(acc: Array.push(acc, value: -1), remaining: remaining - 1)
+}
+
+fn ops_node_count(
+  ops: Array(Int),
+) -> Int
+  ensures match outcome {
+    Ok(n) => 0 <= n && n <= 100_000,
+    Fail(_) => false,
+  }
+= {
+  let raw = Int.div_euclid(lhs: Array.len(ops), rhs: 5)
+  if raw < 0 {
+    0
+  } else if raw > 100_000 {
+    100_000
+  } else {
+    raw
+  }
+}
+
+-- Initializes a pure `ScheduleState` cursor for `sched` at `attempt == 0`.
+pub fn init_state(
+  _ sched: Schedule,
+) -> ScheduleState
+  ensures match outcome {
+    Ok(st) => st.attempt == 0 && Array.len(st.stopped_at) <= 100_000,
+    Fail(_) => false,
+  }
+= {
+  let n = match sched {
+    Schedule.Fixed { .. } => 1,
+    Schedule.Exponential(ExpConfig { .. }) => 1,
+    Schedule.MaxAttempts { .. } => 1,
+    Schedule.MaxElapsed { .. } => 1,
+    Schedule.AndThen { ops } => ops_node_count(ops: ops),
+    Schedule.Intersect { ops } => ops_node_count(ops: ops),
+  }
+  let empty: Array(Int) = []
+  let res = fill_neg_ones_state(acc: empty, remaining: n)
+  ScheduleState { attempt: 0, stopped_at: res.stopped_at }
+}
+
+fn eval_op_state(
+  ops: Array(Int),
+  idx: Int,
+  attempt: Int,
+  elapsed_ms: Int,
+  jitter_permille: Int,
+  stopped_at: Array(Int),
+) -> StateEvalResult
+  requires 0 <= idx && idx <= 100_000
+  requires (idx + 1) * 5 <= Array.len(ops)
+  requires 0 <= attempt && attempt <= 1_000_000_000
+  requires 0 <= elapsed_ms && elapsed_ms <= 315_576_000_000_000
+  requires 0 <= jitter_permille && jitter_permille <= 1000
+  requires Array.len(stopped_at) <= 100_000
+  ensures match outcome {
+    Ok(r) => -1 <= r.delay_ms && r.delay_ms <= 1_000_000_000_000 && 0 <= r.consumed_attempts && r.consumed_attempts <= attempt && Array.len(r.stopped_at) <= 100_000,
+    Fail(_) => false,
+  }
+  decreases idx
+= {
+  let base = idx * 5
+  let tag = ops[base]
+  let a0 = ops[base + 1]
+  let a1 = ops[base + 2]
+  if tag == 0 {
+    StateEvalResult { delay_ms: Int.min(1_000_000_000_000, Int.max(0, a0)), consumed_attempts: 0, stopped_at: stopped_at }
+  } else if tag == 1 || tag == 2 || tag == 3 {
+    let cap = Int.min(1_000_000_000_000, Int.max(0, a1))
+    let bms = Int.min(cap, Int.max(0, a0))
+    let raw = exp_backoff_ms(base_ms: bms, cap_ms: cap, attempt: attempt)
+    let jm = if tag == 1 {
+      JitterMode.None
+    } else if tag == 2 {
+      JitterMode.Equal
+    } else {
+      JitterMode.Full
+    }
+    StateEvalResult { delay_ms: apply_jitter_ms(raw_delay_ms: raw, mode: jm, jitter_permille: jitter_permille), consumed_attempts: 0, stopped_at: stopped_at }
+  } else if tag == 4 {
+    let lim = Int.min(1_000_000_000, Int.max(0, a0))
+    if attempt >= lim {
+      StateEvalResult { delay_ms: -1, consumed_attempts: lim, stopped_at: stopped_at }
+    } else {
+      StateEvalResult { delay_ms: 0, consumed_attempts: 0, stopped_at: stopped_at }
+    }
+  } else if tag == 5 {
+    let lim = Int.min(315_576_000_000_000, Int.max(0, a0))
+    let recorded = if idx < Array.len(stopped_at) {
+      stopped_at[idx]
+    } else {
+      -1
+    }
+    if recorded >= 0 {
+      StateEvalResult { delay_ms: -1, consumed_attempts: Int.min(attempt, recorded), stopped_at: stopped_at }
+    } else if elapsed_ms >= lim {
+      let next_st = if idx < Array.len(stopped_at) {
+        Array.set(stopped_at, idx, value: attempt)
+      } else {
+        stopped_at
+      }
+      StateEvalResult { delay_ms: -1, consumed_attempts: attempt, stopped_at: next_st }
+    } else {
+      StateEvalResult { delay_ms: 0, consumed_attempts: 0, stopped_at: stopped_at }
+    }
+  } else if tag == 6 {
+    if a0 < 0 || a0 >= idx || a1 < 0 || a1 >= idx {
+      StateEvalResult { delay_ms: -1, consumed_attempts: 0, stopped_at: stopped_at }
+    } else {
+      let r1 = eval_op_state(ops: ops, idx: a0, attempt: attempt, elapsed_ms: elapsed_ms, jitter_permille: jitter_permille, stopped_at: stopped_at)
+      let d1 = Int.min(1_000_000_000_000, Int.max(-1, r1.delay_ms))
+      if d1 >= 0 {
+        StateEvalResult { delay_ms: d1, consumed_attempts: 0, stopped_at: r1.stopped_at }
+      } else {
+        let c1 = Int.min(attempt, Int.max(0, r1.consumed_attempts))
+        let next_att = attempt - c1
+        let r2 = eval_op_state(ops: ops, idx: a1, attempt: next_att, elapsed_ms: elapsed_ms, jitter_permille: jitter_permille, stopped_at: r1.stopped_at)
+        let d2 = Int.min(1_000_000_000_000, Int.max(-1, r2.delay_ms))
+        if d2 >= 0 {
+          StateEvalResult { delay_ms: d2, consumed_attempts: 0, stopped_at: r2.stopped_at }
+        } else {
+          let c2 = Int.min(next_att, Int.max(0, r2.consumed_attempts))
+          StateEvalResult { delay_ms: -1, consumed_attempts: c1 + c2, stopped_at: r2.stopped_at }
+        }
+      }
+    }
+  } else if tag == 7 {
+    if a0 < 0 || a0 >= idx || a1 < 0 || a1 >= idx {
+      StateEvalResult { delay_ms: -1, consumed_attempts: 0, stopped_at: stopped_at }
+    } else {
+      let recorded = if idx < Array.len(stopped_at) {
+        stopped_at[idx]
+      } else {
+        -1
+      }
+      if recorded >= 0 {
+        StateEvalResult { delay_ms: -1, consumed_attempts: Int.min(attempt, recorded), stopped_at: stopped_at }
+      } else {
+        let r1 = eval_op_state(ops: ops, idx: a0, attempt: attempt, elapsed_ms: elapsed_ms, jitter_permille: jitter_permille, stopped_at: stopped_at)
+        let d1 = Int.min(1_000_000_000_000, Int.max(-1, r1.delay_ms))
+        let r2 = eval_op_state(ops: ops, idx: a1, attempt: attempt, elapsed_ms: elapsed_ms, jitter_permille: jitter_permille, stopped_at: r1.stopped_at)
+        let d2 = Int.min(1_000_000_000_000, Int.max(-1, r2.delay_ms))
+        if d1 >= 0 && d2 >= 0 {
+          StateEvalResult { delay_ms: Int.max(d1, d2), consumed_attempts: 0, stopped_at: r2.stopped_at }
+        } else {
+          let c = if d1 < 0 && d2 < 0 {
+            let c1 = Int.min(attempt, Int.max(0, r1.consumed_attempts))
+            let c2 = Int.min(attempt, Int.max(0, r2.consumed_attempts))
+            Int.min(c1, c2)
+          } else if d1 < 0 {
+            Int.min(attempt, Int.max(0, r1.consumed_attempts))
+          } else {
+            Int.min(attempt, Int.max(0, r2.consumed_attempts))
+          }
+          let next_st = if idx < Array.len(r2.stopped_at) {
+            Array.set(r2.stopped_at, idx, value: c)
+          } else {
+            r2.stopped_at
+          }
+          StateEvalResult { delay_ms: -1, consumed_attempts: c, stopped_at: next_st }
+        }
+      }
+    }
+  } else {
+    StateEvalResult { delay_ms: -1, consumed_attempts: 0, stopped_at: stopped_at }
+  }
+}
+
+-- Evaluates `sched` statefully using cursor `state` at cumulative `elapsed_ms`
+-- and bounded `jitter_permille` (`0..=1000`), returning `(next_state, decision)`
+-- with exact phase-relative attempt accounting across arbitrary monotonic
+-- `elapsed_ms` progressions (including `AndThen` after positive `MaxElapsed`).
+pub fn step_state(
+  _ sched: Schedule,
+  state: ScheduleState,
+  elapsed_ms: Int,
+  jitter_permille: Int,
+) -> (ScheduleState, ScheduleDecision)
+  requires state.attempt < 1_000_000_000
+  requires 0 <= elapsed_ms && elapsed_ms <= 315_576_000_000_000
+  requires 0 <= jitter_permille && jitter_permille <= 1000
+  ensures match outcome {
+    Ok(pair) => {
+      let (next, dec) = pair
+      next.attempt == state.attempt + 1 && (match dec {
+        ScheduleDecision.Wait(d) => 0 <= d && d <= 1_000_000_000_000,
+        ScheduleDecision.Stop => true,
+      }) && match sched {
+        Schedule.Fixed { delay_ms } => if 0 <= delay_ms && delay_ms <= 1_000_000_000_000 {
+          dec == ScheduleDecision.Wait(delay_ms)
+        } else {
+          true
+        },
+        Schedule.Exponential(cfg) => match dec {
+          ScheduleDecision.Wait(d) => 0 <= d && d <= cfg.cap_ms,
+          ScheduleDecision.Stop => false,
+        },
+        Schedule.MaxAttempts { limit } => if 0 <= limit && limit <= 1_000_000_000 {
+          if state.attempt >= limit {
+            dec == ScheduleDecision.Stop
+          } else {
+            dec == ScheduleDecision.Wait(0)
+          }
+        } else {
+          true
+        },
+        Schedule.MaxElapsed { max_ms } => if 0 <= max_ms && max_ms <= 315_576_000_000_000 {
+          if elapsed_ms >= max_ms {
+            dec == ScheduleDecision.Stop
+          } else {
+            dec == ScheduleDecision.Wait(0)
+          }
+        } else {
+          true
+        },
+        Schedule.AndThen { .. } => true,
+        Schedule.Intersect { .. } => true,
+      }
+    },
+    Fail(_) => false,
+  }
+= match sched {
+  Schedule.Fixed { delay_ms } => (ScheduleState { attempt: state.attempt + 1, stopped_at: state.stopped_at }, ScheduleDecision.Wait(Int.min(1_000_000_000_000, Int.max(0, delay_ms)))),
+  Schedule.Exponential(cfg) => {
+    let raw = exp_backoff_ms(base_ms: cfg.base_ms, cap_ms: cfg.cap_ms, attempt: state.attempt)
+    (ScheduleState { attempt: state.attempt + 1, stopped_at: state.stopped_at }, ScheduleDecision.Wait(apply_jitter_ms(raw_delay_ms: raw, mode: cfg.jitter, jitter_permille: jitter_permille)))
+  },
+  Schedule.MaxAttempts { limit } => {
+    let dec = if state.attempt >= limit {
+      ScheduleDecision.Stop
+    } else {
+      ScheduleDecision.Wait(0)
+    }
+    (ScheduleState { attempt: state.attempt + 1, stopped_at: state.stopped_at }, dec)
+  },
+  Schedule.MaxElapsed { max_ms } => {
+    let dec = if elapsed_ms >= max_ms {
+      ScheduleDecision.Stop
+    } else {
+      ScheduleDecision.Wait(0)
+    }
+    (ScheduleState { attempt: state.attempt + 1, stopped_at: state.stopped_at }, dec)
+  },
+  Schedule.AndThen { ops } => {
+    let n = Int.div_euclid(lhs: Array.len(ops), rhs: 5)
+    if n < 1 || n > 100_000 || n * 5 > Array.len(ops) {
+      (ScheduleState { attempt: state.attempt + 1, stopped_at: state.stopped_at }, ScheduleDecision.Stop)
+    } else {
+      let res = eval_op_state(ops: ops, idx: n - 1, attempt: state.attempt, elapsed_ms: elapsed_ms, jitter_permille: jitter_permille, stopped_at: state.stopped_at)
+      let dec = if res.delay_ms < 0 {
+        ScheduleDecision.Stop
+      } else {
+        ScheduleDecision.Wait(Int.min(1_000_000_000_000, res.delay_ms))
+      }
+      (ScheduleState { attempt: state.attempt + 1, stopped_at: res.stopped_at }, dec)
+    }
+  },
+  Schedule.Intersect { ops } => {
+    let n = Int.div_euclid(lhs: Array.len(ops), rhs: 5)
+    if n < 1 || n > 100_000 || n * 5 > Array.len(ops) {
+      (ScheduleState { attempt: state.attempt + 1, stopped_at: state.stopped_at }, ScheduleDecision.Stop)
+    } else {
+      let res = eval_op_state(ops: ops, idx: n - 1, attempt: state.attempt, elapsed_ms: elapsed_ms, jitter_permille: jitter_permille, stopped_at: state.stopped_at)
+      let dec = if res.delay_ms < 0 {
+        ScheduleDecision.Stop
+      } else {
+        ScheduleDecision.Wait(Int.min(1_000_000_000_000, res.delay_ms))
+      }
+      (ScheduleState { attempt: state.attempt + 1, stopped_at: res.stopped_at }, dec)
+    }
+  },
+}
+
+-- Pure stateful decision helper for `Outcome`-based retry loops: immediately
+-- stops when `retryable == false`; otherwise advances via `Schedule.step_state`.
+pub fn retry_decision_state(
+  _ sched: Schedule,
+  state: ScheduleState,
+  elapsed_ms: Int,
+  jitter_permille: Int,
+  retryable: Bool,
+) -> (ScheduleState, ScheduleDecision)
+  requires state.attempt < 1_000_000_000
+  requires 0 <= elapsed_ms && elapsed_ms <= 315_576_000_000_000
+  requires 0 <= jitter_permille && jitter_permille <= 1000
+  ensures match outcome {
+    Ok(pair) => {
+      let (next, dec) = pair
+      (retryable || (dec == ScheduleDecision.Stop && next == state)) && match dec {
+        ScheduleDecision.Wait(d) => retryable && next.attempt == state.attempt + 1 && 0 <= d && d <= 1_000_000_000_000,
+        ScheduleDecision.Stop => true,
+      }
+    },
+    Fail(_) => false,
+  }
+= if !retryable {
+  (state, ScheduleDecision.Stop)
+} else {
+  step_state(sched, state: state, elapsed_ms: elapsed_ms, jitter_permille: jitter_permille)
 }
 
 -- True iff `dec` is `Wait(_)`.
