@@ -1,0 +1,757 @@
+-- Taut Standard Library — Std.SqlAsync (RFC-0002 Stage 3 / Phase 7A)
+-- Asynchronous SQL capability (`cap AsyncDb in realm server`) leaving synchronous
+-- SQLite `Std.Sql` untouched. Features:
+--   - Single-call direct row return via `RawAsyncRows.rows_json` (ZERO module-global
+--     `_lastDecodedRows` stash; 100% safe across 1,000+ interleaved async requests).
+--   - Canonical `?` placeholders in `.tt` source with space-inserting `concat` and
+--     conditional `when` (numbered `$1, $2, ...` by Postgres drivers).
+--   - Explicit 3-way transaction commit outcome (`Committed(a) | RolledBack(e) | CommitUnknown`)
+--     pinning 1 physical connection per tx and enforcing `SET TRANSACTION READ ONLY`
+--     on read transactions.
+--   - Bounded `SqlAsync.stream(scope, q, row, max_rows, max_bytes)` with idle cursor timeout.
+module Std.SqlAsync
+level L1
+realm server
+
+import Core.Array
+import Core.Option
+import Core.Outcome
+import Core.Text
+import Std.Channel
+import Std.Sql
+import Std.Stream
+
+pub type AsyncTxScope =
+  | AsyncTxScope
+
+-- Explicit 3-way commit outcome preventing blind replay on mid-COMMIT socket drops.
+pub type CommitOutcome(a, e) =
+  | Committed(a)
+  | RolledBack(e)
+  | CommitUnknown
+
+pub struct RawAsyncRows {
+  err_code: Int,
+  message: Text,
+  detail_int: Int,
+  rows_json: Array(Text),
+}
+
+pub struct RawAsyncCount {
+  err_code: Int,
+  message: Text,
+  changes: Int,
+}
+
+pub struct RawAsyncTxBegin {
+  err_code: Int,
+  message: Text,
+  conn_id: Int,
+  tx_id: Int,
+}
+
+-- `status`: 0 = Committed, 1 = RolledBack/Error, 2 = CommitUnknown (socket drop mid-COMMIT).
+pub struct RawAsyncCommit {
+  status: Int,
+  err_code: Int,
+  message: Text,
+}
+
+pub struct RawAsyncCursor {
+  err_code: Int,
+  message: Text,
+  cursor_id: Int,
+}
+
+pub struct RawAsyncCursorNext {
+  err_code: Int,
+  message: Text,
+  done: Bool,
+  row_json: Text,
+  row_bytes: Int,
+}
+
+pub struct RawAsyncStatus {
+  err_code: Int,
+  message: Text,
+  detail_int: Int,
+}
+
+struct AsyncSqlInner {
+  sql: Text,
+  fragments: Array(Text),
+  params: Array(Std.Sql.SqlParam),
+  is_empty: Bool,
+}
+
+struct AsyncTxInner {
+  conn_id: Int,
+  tx_id: Int,
+  read_only: Bool,
+}
+
+-- Phantom-typed async SQL fragment/query using canonical `?` placeholders.
+pub opaque type AsyncSql(mode) = AsyncSqlInner
+
+-- Region-bound pinned-connection asynchronous transaction handle.
+pub opaque type AsyncTx(r) = AsyncTxInner
+
+fn unwrap_sql(
+  _ q: AsyncSql(m),
+) -> AsyncSqlInner
+= q
+
+fn unwrap_tx(
+  _ tx: AsyncTx(r),
+) -> AsyncTxInner
+= tx
+
+-- Separate server-only asynchronous database capability (leaves `Std.Sql.Db` untouched).
+pub cap AsyncDb in realm server {
+  pub fn raw_query_read(
+    sql: Text,
+    fragments: Array(Text),
+    params: Array(Std.Sql.SqlParam),
+  ) -> RawAsyncRows uses { Async }
+  pub fn raw_query_write(
+    sql: Text,
+    params: Array(Std.Sql.SqlParam),
+  ) -> RawAsyncRows uses { Async, Write }
+  pub fn raw_execute(
+    sql: Text,
+    params: Array(Std.Sql.SqlParam),
+  ) -> RawAsyncCount uses { Async, Write }
+  pub fn raw_begin_write_tx() -> RawAsyncTxBegin uses { Async, Write }
+  pub fn raw_begin_read_tx() -> RawAsyncTxBegin uses { Async }
+  pub fn raw_commit_tx(
+    conn_id: Int,
+    tx_id: Int,
+  ) -> RawAsyncCommit uses { Async, Write }
+  pub fn raw_commit_read_tx(
+    conn_id: Int,
+    tx_id: Int,
+  ) -> RawAsyncCommit uses { Async }
+  pub fn raw_rollback_tx(
+    conn_id: Int,
+    tx_id: Int,
+  ) -> Unit uses { Async }
+  pub fn raw_tx_query_read(
+    conn_id: Int,
+    tx_id: Int,
+    sql: Text,
+    fragments: Array(Text),
+    params: Array(Std.Sql.SqlParam),
+  ) -> RawAsyncRows uses { Async }
+  pub fn raw_tx_query_write(
+    conn_id: Int,
+    tx_id: Int,
+    sql: Text,
+    params: Array(Std.Sql.SqlParam),
+  ) -> RawAsyncRows uses { Async, Write }
+  pub fn raw_tx_execute(
+    conn_id: Int,
+    tx_id: Int,
+    sql: Text,
+    params: Array(Std.Sql.SqlParam),
+  ) -> RawAsyncCount uses { Async, Write }
+  pub fn raw_open_stream(
+    sql: Text,
+    fragments: Array(Text),
+    params: Array(Std.Sql.SqlParam),
+    max_rows: Int,
+    max_bytes: Int,
+    idle_timeout_ms: Int,
+  ) -> RawAsyncCursor uses { Async }
+  pub fn raw_stream_next(
+    cursor_id: Int,
+  ) -> RawAsyncCursorNext uses { Async }
+  pub fn raw_stream_close(
+    cursor_id: Int,
+  ) -> Unit uses { Async }
+  pub fn raw_migrate(
+    migrations: Array(Std.Sql.Migration),
+  ) -> RawAsyncStatus uses { Async, Write }
+}
+
+fn map_sql_error(
+  code: Int,
+  message: Text,
+  detail_int: Int,
+) -> Std.Sql.SqlError
+= if code == 1 {
+  Std.Sql.SqlError.ReadOnlyViolation(message)
+} else if code == 2 {
+  Std.Sql.SqlError.SyntaxError(message)
+} else if code == 3 {
+  Std.Sql.SqlError.ConstraintViolation(message)
+} else if code == 4 {
+  Std.Sql.SqlError.Decode(message)
+} else if code == 5 {
+  Std.Sql.SqlError.NotFound
+} else if code == 6 {
+  Std.Sql.SqlError.MultipleRows(detail_int)
+} else if code == 7 {
+  Std.Sql.SqlError.TransactionError(message)
+} else if code == 8 {
+  Std.Sql.SqlError.MigrationTampered(detail_int, message)
+} else if code == 9 {
+  Std.Sql.SqlError.MigrationMissing(detail_int, message)
+} else if code == 10 {
+  Std.Sql.SqlError.MigrationError(message)
+} else {
+  Std.Sql.SqlError.DriverError(message)
+}
+
+-- ---------------------------------------------------------------------------
+-- Query Constructors & Space-Inserting Composable Combinators
+-- ---------------------------------------------------------------------------
+pub fn read(
+  sql: StaticText,
+  params: Array(Std.Sql.SqlParam),
+) -> AsyncSql(Std.Sql.SqlRead)
+= {
+  let s: Text = sql
+  AsyncSqlInner { sql: s, fragments: [s], params: params, is_empty: Text.is_empty(s) }
+}
+
+pub fn write(
+  sql: StaticText,
+  params: Array(Std.Sql.SqlParam),
+) -> AsyncSql(Std.Sql.SqlWrite)
+= {
+  let s: Text = sql
+  AsyncSqlInner { sql: s, fragments: [s], params: params, is_empty: Text.is_empty(s) }
+}
+
+-- Space-inserting concatenation of async SQL fragments preserving canonical `?`
+-- placeholders in exact parameter order (never colliding on `$1`).
+pub fn concat(
+  parts: Array(AsyncSql(m)),
+) -> AsyncSql(m)
+= {
+  let empty_sqls: Array(Text) = []
+  let empty_frags: Array(Text) = []
+  let empty_params: Array(Std.Sql.SqlParam) = []
+  let non_empty_sqls = Array.fold(
+    parts,
+    init: empty_sqls,
+    step: fn(acc, p) => {
+      let inner = unwrap_sql(p)
+      if inner.is_empty || Text.is_empty(inner.sql) {
+        acc
+      } else {
+        Array.push(acc, value: inner.sql)
+      }
+    },
+  )
+  let frags = Array.fold(
+    parts,
+    init: empty_frags,
+    step: fn(acc, p) => {
+      let inner = unwrap_sql(p)
+      if inner.is_empty {
+        acc
+      } else {
+        Array.concat(acc, ys: inner.fragments)
+      }
+    },
+  )
+  let ps = Array.fold(
+    parts,
+    init: empty_params,
+    step: fn(acc, p) => {
+      let inner = unwrap_sql(p)
+      if inner.is_empty {
+        acc
+      } else {
+        Array.concat(acc, ys: inner.params)
+      }
+    },
+  )
+  let joined = Text.join(non_empty_sqls, " ")
+  AsyncSqlInner { sql: joined, fragments: frags, params: ps, is_empty: Text.is_empty(joined) }
+}
+
+pub fn when(
+  cond: Bool,
+  piece: AsyncSql(m),
+) -> AsyncSql(m)
+= if cond {
+  piece
+} else {
+  let ef: Array(Text) = []
+  let ep: Array(Std.Sql.SqlParam) = []
+  AsyncSqlInner { sql: "", fragments: ef, params: ep, is_empty: true }
+}
+
+pub fn as_write(
+  q: AsyncSql(Std.Sql.SqlRead),
+) -> AsyncSql(Std.Sql.SqlWrite)
+= unwrap_sql(q)
+
+-- ---------------------------------------------------------------------------
+-- Direct Single-Call Row Decoding (ZERO Global Row Stash)
+-- ---------------------------------------------------------------------------
+struct RawDecodedOne(a) {
+  ok: Bool,
+  value: a,
+  err_msg: Text,
+}
+
+struct RawDecodedRows(a) {
+  ok: Bool,
+  value: Array(a),
+  err_msg: Text,
+}
+
+foreign npm "../_taut_outbox.mjs" as OutboxRt
+
+foreign fn OutboxRt.decode_one_row_json(
+  row_json: Text,
+  schema: Schema(a, rd, re),
+) -> RawDecodedOne(a)
+  access read
+  idempotent true
+
+foreign fn OutboxRt.decode_rows_json(
+  rows_json: Array(Text),
+  schema: Schema(a, rd, re),
+) -> RawDecodedRows(a)
+  access read
+  idempotent true
+
+fn decode_single_row(
+  row_json: Text,
+  row: Schema(a, rd, re),
+) -> Outcome(a, Std.Sql.SqlError)
+= {
+  let r = OutboxRt.decode_one_row_json(row_json: row_json, schema: row)
+  if r.ok {
+    Ok(r.value)
+  } else {
+    Fail(Std.Sql.SqlError.Decode(r.err_msg))
+  }
+}
+
+fn decode_rows_array(
+  rows_json: Array(Text),
+  row: Schema(a, rd, re),
+) -> Array(a)
+  fails Std.Sql.SqlError
+= {
+  let r = OutboxRt.decode_rows_json(rows_json: rows_json, schema: row)
+  if r.ok {
+    r.value
+  } else {
+    fail Std.Sql.SqlError.Decode(r.err_msg)
+  }
+}
+
+-- ---------------------------------------------------------------------------
+-- Standalone Query Execution
+-- ---------------------------------------------------------------------------
+pub fn all(
+  q: AsyncSql(Std.Sql.SqlRead),
+  row: Schema(a, rd, re),
+) -> Array(a)
+  fails Std.Sql.SqlError
+  uses { AsyncDb, Async }
+= {
+  let inner = unwrap_sql(q)
+  let raw = AsyncDb.raw_query_read(sql: inner.sql, fragments: inner.fragments, params: inner.params).await
+  if raw.err_code != 0 {
+    fail map_sql_error(code: raw.err_code, message: raw.message, detail_int: raw.detail_int)
+  } else {
+    decode_rows_array(rows_json: raw.rows_json, row: row)?
+  }
+}
+
+pub fn maybe_one(
+  q: AsyncSql(Std.Sql.SqlRead),
+  row: Schema(a, rd, re),
+) -> Core.Option.Option(a)
+  fails Std.Sql.SqlError
+  uses { AsyncDb, Async }
+= {
+  let rows = all(q: q, row: row).await?
+  let n = Array.len(rows)
+  if n == 0 {
+    Core.Option.Option.None
+  } else if n == 1 {
+    Core.Option.Option.Some(Array.get(rows, 0))
+  } else {
+    fail Std.Sql.SqlError.MultipleRows(n)
+  }
+}
+
+pub fn one(
+  q: AsyncSql(Std.Sql.SqlRead),
+  row: Schema(a, rd, re),
+) -> a
+  fails Std.Sql.SqlError
+  uses { AsyncDb, Async }
+= match maybe_one(q: q, row: row).await? {
+  Core.Option.Option.Some(v) => v,
+  Core.Option.Option.None => fail Std.Sql.SqlError.NotFound,
+}
+
+pub fn execute(
+  q: AsyncSql(Std.Sql.SqlWrite),
+) -> Int
+  fails Std.Sql.SqlError
+  uses { AsyncDb, Write, Async }
+= {
+  let inner = unwrap_sql(q)
+  let res = AsyncDb.raw_execute(sql: inner.sql, params: inner.params).await
+  if res.err_code == 0 {
+    res.changes
+  } else {
+    fail map_sql_error(code: res.err_code, message: res.message, detail_int: 0)
+  }
+}
+
+pub fn all_writing(
+  q: AsyncSql(Std.Sql.SqlWrite),
+  row: Schema(a, rd, re),
+) -> Array(a)
+  fails Std.Sql.SqlError
+  uses { AsyncDb, Write, Async }
+= {
+  let inner = unwrap_sql(q)
+  let raw = AsyncDb.raw_query_write(sql: inner.sql, params: inner.params).await
+  if raw.err_code != 0 {
+    fail map_sql_error(code: raw.err_code, message: raw.message, detail_int: raw.detail_int)
+  } else {
+    decode_rows_array(rows_json: raw.rows_json, row: row)?
+  }
+}
+
+-- ---------------------------------------------------------------------------
+-- Pinned-Connection Transaction Execution (`AsyncTx`) & 3-Way `CommitOutcome`
+-- ---------------------------------------------------------------------------
+pub fn tx_all(
+  tx: AsyncTx(r),
+  q: AsyncSql(Std.Sql.SqlRead),
+  row: Schema(a, rd, re),
+) -> Array(a)
+  fails Std.Sql.SqlError
+  uses { AsyncDb, Async }
+= {
+  let t = unwrap_tx(tx)
+  let inner = unwrap_sql(q)
+  let raw = AsyncDb.raw_tx_query_read(conn_id: t.conn_id, tx_id: t.tx_id, sql: inner.sql, fragments: inner.fragments, params: inner.params).await
+  if raw.err_code != 0 {
+    fail map_sql_error(code: raw.err_code, message: raw.message, detail_int: raw.detail_int)
+  } else {
+    decode_rows_array(rows_json: raw.rows_json, row: row)?
+  }
+}
+
+pub fn tx_maybe_one(
+  tx: AsyncTx(r),
+  q: AsyncSql(Std.Sql.SqlRead),
+  row: Schema(a, rd, re),
+) -> Core.Option.Option(a)
+  fails Std.Sql.SqlError
+  uses { AsyncDb, Async }
+= {
+  let rows = tx_all(tx: tx, q: q, row: row).await?
+  let n = Array.len(rows)
+  if n == 0 {
+    Core.Option.Option.None
+  } else if n == 1 {
+    Core.Option.Option.Some(Array.get(rows, 0))
+  } else {
+    fail Std.Sql.SqlError.MultipleRows(n)
+  }
+}
+
+pub fn tx_one(
+  tx: AsyncTx(r),
+  q: AsyncSql(Std.Sql.SqlRead),
+  row: Schema(a, rd, re),
+) -> a
+  fails Std.Sql.SqlError
+  uses { AsyncDb, Async }
+= match tx_maybe_one(tx: tx, q: q, row: row).await? {
+  Core.Option.Option.Some(v) => v,
+  Core.Option.Option.None => fail Std.Sql.SqlError.NotFound,
+}
+
+pub fn tx_execute(
+  tx: AsyncTx(r),
+  q: AsyncSql(Std.Sql.SqlWrite),
+) -> Int
+  fails Std.Sql.SqlError
+  uses { AsyncDb, Write, Async }
+= {
+  let t = unwrap_tx(tx)
+  if t.read_only {
+    fail Std.Sql.SqlError.ReadOnlyViolation("Cannot execute write statement inside read-only transaction")
+  } else {
+    let inner = unwrap_sql(q)
+    let res = AsyncDb.raw_tx_execute(conn_id: t.conn_id, tx_id: t.tx_id, sql: inner.sql, params: inner.params).await
+    if res.err_code == 0 {
+      res.changes
+    } else {
+      fail map_sql_error(code: res.err_code, message: res.message, detail_int: 0)
+    }
+  }
+}
+
+pub fn tx_all_writing(
+  tx: AsyncTx(r),
+  q: AsyncSql(Std.Sql.SqlWrite),
+  row: Schema(a, rd, re),
+) -> Array(a)
+  fails Std.Sql.SqlError
+  uses { AsyncDb, Write, Async }
+= {
+  let t = unwrap_tx(tx)
+  if t.read_only {
+    fail Std.Sql.SqlError.ReadOnlyViolation("Cannot execute writing query inside read-only transaction")
+  } else {
+    let inner = unwrap_sql(q)
+    let raw = AsyncDb.raw_tx_query_write(conn_id: t.conn_id, tx_id: t.tx_id, sql: inner.sql, params: inner.params).await
+    if raw.err_code != 0 {
+      fail map_sql_error(code: raw.err_code, message: raw.message, detail_int: raw.detail_int)
+    } else {
+      decode_rows_array(rows_json: raw.rows_json, row: row)?
+    }
+  }
+}
+
+-- Internal guard layer preventing nested `transaction` / `read_transaction`
+-- checkouts from deadlocking a connection pool while forwarding all other ops
+-- to the outer `AsyncDb` provider.
+layer PinnedTxGuard provides { AsyncDb } uses { AsyncDb } = provide { AsyncDb: { raw_query_read: fn(sql: Text, fragments: Array(Text), params: Array(Std.Sql.SqlParam)) => AsyncDb.raw_query_read(sql: sql, fragments: fragments, params: params).await, raw_query_write: fn(sql: Text, params: Array(Std.Sql.SqlParam)) => AsyncDb.raw_query_write(sql: sql, params: params).await, raw_execute: fn(sql: Text, params: Array(Std.Sql.SqlParam)) => AsyncDb.raw_execute(sql: sql, params: params).await, raw_begin_write_tx: fn() => RawAsyncTxBegin { err_code: 7, message: "Nested AsyncDb transaction checkout forbidden (1 pinned connection per tx)", conn_id: 0, tx_id: 0 }, raw_begin_read_tx: fn() => RawAsyncTxBegin { err_code: 7, message: "Nested AsyncDb transaction checkout forbidden (1 pinned connection per tx)", conn_id: 0, tx_id: 0 }, raw_commit_tx: fn(conn_id: Int, tx_id: Int) => AsyncDb.raw_commit_tx(conn_id: conn_id, tx_id: tx_id).await, raw_commit_read_tx: fn(conn_id: Int, tx_id: Int) => AsyncDb.raw_commit_read_tx(conn_id: conn_id, tx_id: tx_id).await, raw_rollback_tx: fn(conn_id: Int, tx_id: Int) => AsyncDb.raw_rollback_tx(conn_id: conn_id, tx_id: tx_id).await, raw_tx_query_read: fn(conn_id: Int, tx_id: Int, sql: Text, fragments: Array(Text), params: Array(Std.Sql.SqlParam)) => AsyncDb.raw_tx_query_read(conn_id: conn_id, tx_id: tx_id, sql: sql, fragments: fragments, params: params).await, raw_tx_query_write: fn(conn_id: Int, tx_id: Int, sql: Text, params: Array(Std.Sql.SqlParam)) => AsyncDb.raw_tx_query_write(conn_id: conn_id, tx_id: tx_id, sql: sql, params: params).await, raw_tx_execute: fn(conn_id: Int, tx_id: Int, sql: Text, params: Array(Std.Sql.SqlParam)) => AsyncDb.raw_tx_execute(conn_id: conn_id, tx_id: tx_id, sql: sql, params: params).await, raw_open_stream: fn(sql: Text, fragments: Array(Text), params: Array(Std.Sql.SqlParam), max_rows: Int, max_bytes: Int, idle_timeout_ms: Int) => AsyncDb.raw_open_stream(sql: sql, fragments: fragments, params: params, max_rows: max_rows, max_bytes: max_bytes, idle_timeout_ms: idle_timeout_ms).await, raw_stream_next: fn(cursor_id: Int) => AsyncDb.raw_stream_next(cursor_id: cursor_id).await, raw_stream_close: fn(cursor_id: Int) => AsyncDb.raw_stream_close(cursor_id: cursor_id).await, raw_migrate: fn(migrations: Array(Std.Sql.Migration)) => AsyncDb.raw_migrate(migrations: migrations).await } }
+
+-- Runs `body` on 1 pinned physical connection with explicit 3-way commit outcome:
+--   - `CommitOutcome.Committed(a)` on confirmed COMMIT
+--   - `CommitOutcome.RolledBack(e)` on application `Fail(e)` (with ROLLBACK)
+--   - `CommitOutcome.CommitUnknown` if the socket/connection drops mid-COMMIT
+pub fn transaction(
+  body: fn(AsyncTx(AsyncTxScope)) -> Outcome(a, e) fails Std.Sql.SqlError uses { AsyncDb, Write, Async, ..u },
+) -> CommitOutcome(a, e)
+  fails Std.Sql.SqlError
+  uses { AsyncDb, Write, Async, ..u }
+= with_scope(
+  fn(s) => {
+    let began = AsyncDb.raw_begin_write_tx().await
+    if began.err_code != 0 {
+      fail map_sql_error(code: began.err_code, message: began.message, detail_int: 0)
+    }
+    let cid = began.conn_id
+    let tid = began.tx_id
+    let finalized = Ref.new(false)
+    Scope.on_exit(
+      s,
+      fn() => {
+        if !Ref.get(finalized) {
+          Ref.set(finalized, true)
+          AsyncDb.raw_rollback_tx(conn_id: cid, tx_id: tid).await
+        } else {
+          ()
+        }
+      },
+    )
+    let tx: AsyncTx(AsyncTxScope) = AsyncTxInner { conn_id: cid, tx_id: tid, read_only: false }
+    let res = with_layer(PinnedTxGuard, fn() => body(tx).await?)
+    match res {
+      Ok(val) => {
+        Ref.set(finalized, true)
+        let c = AsyncDb.raw_commit_tx(conn_id: cid, tx_id: tid).await
+        if c.status == 0 {
+          CommitOutcome.Committed(val)
+        } else if c.status == 2 {
+          CommitOutcome.CommitUnknown
+        } else {
+          fail map_sql_error(code: c.err_code, message: c.message, detail_int: 0)
+        }
+      },
+      Fail(app_err) => {
+        Ref.set(finalized, true)
+        AsyncDb.raw_rollback_tx(conn_id: cid, tx_id: tid).await
+        CommitOutcome.RolledBack(app_err)
+      },
+    }
+  },
+).await
+
+-- Runs `body` on 1 pinned physical connection with `SET TRANSACTION READ ONLY`.
+pub fn read_transaction(
+  body: fn(AsyncTx(AsyncTxScope)) -> Outcome(a, e) fails Std.Sql.SqlError uses { AsyncDb, Async, ..u },
+) -> CommitOutcome(a, e)
+  fails Std.Sql.SqlError
+  uses { AsyncDb, Async, ..u }
+= with_scope(
+  fn(s) => {
+    let began = AsyncDb.raw_begin_read_tx().await
+    if began.err_code != 0 {
+      fail map_sql_error(code: began.err_code, message: began.message, detail_int: 0)
+    }
+    let cid = began.conn_id
+    let tid = began.tx_id
+    let finalized = Ref.new(false)
+    Scope.on_exit(
+      s,
+      fn() => {
+        if !Ref.get(finalized) {
+          Ref.set(finalized, true)
+          AsyncDb.raw_rollback_tx(conn_id: cid, tx_id: tid).await
+        } else {
+          ()
+        }
+      },
+    )
+    let tx: AsyncTx(AsyncTxScope) = AsyncTxInner { conn_id: cid, tx_id: tid, read_only: true }
+    let res = with_layer(PinnedTxGuard, fn() => body(tx).await?)
+    match res {
+      Ok(val) => {
+        Ref.set(finalized, true)
+        let c = AsyncDb.raw_commit_read_tx(conn_id: cid, tx_id: tid).await
+        if c.status == 0 {
+          CommitOutcome.Committed(val)
+        } else if c.status == 2 {
+          CommitOutcome.CommitUnknown
+        } else {
+          fail map_sql_error(code: c.err_code, message: c.message, detail_int: 0)
+        }
+      },
+      Fail(app_err) => {
+        Ref.set(finalized, true)
+        AsyncDb.raw_rollback_tx(conn_id: cid, tx_id: tid).await
+        CommitOutcome.RolledBack(app_err)
+      },
+    }
+  },
+).await
+
+-- ---------------------------------------------------------------------------
+-- Bounded Row Streaming with Explicit `max_rows`, `max_bytes` & Idle Timeout
+-- ---------------------------------------------------------------------------
+fn pump_cursor(
+  cursor_id: Int,
+  row: Schema(a, rd, re),
+  max_rows: Int,
+  max_bytes: Int,
+  seen_rows: Int,
+  seen_bytes: Int,
+  ch: Std.Channel.Channel(Outcome(a, Std.Sql.SqlError)),
+) -> Unit
+  uses { AsyncDb, Async }
+= {
+  let nxt = AsyncDb.raw_stream_next(cursor_id: cursor_id).await
+  if nxt.err_code != 0 {
+    let err = map_sql_error(code: nxt.err_code, message: nxt.message, detail_int: 0)
+    let _ = try {
+      Std.Channel.send(ch: ch, item: Fail(err)).await?
+    } catch {
+      Std.Channel.ChannelError.Closed => (),
+      Std.Channel.ChannelError.Full => (),
+      Std.Channel.ChannelError.InvalidCapacity => (),
+    }
+    AsyncDb.raw_stream_close(cursor_id: cursor_id).await
+    Std.Channel.close(ch: ch).await
+  } else if nxt.done {
+    AsyncDb.raw_stream_close(cursor_id: cursor_id).await
+    Std.Channel.close(ch: ch).await
+  } else {
+    let next_rows = seen_rows + 1
+    let next_bytes = seen_bytes + nxt.row_bytes
+    if next_rows > max_rows {
+      let _ = try {
+        Std.Channel.send(ch: ch, item: Fail(Std.Sql.SqlError.DriverError("SqlAsync.stream max_rows limit exceeded"))).await?
+      } catch {
+        Std.Channel.ChannelError.Closed => (),
+        Std.Channel.ChannelError.Full => (),
+        Std.Channel.ChannelError.InvalidCapacity => (),
+      }
+      AsyncDb.raw_stream_close(cursor_id: cursor_id).await
+      Std.Channel.close(ch: ch).await
+    } else if next_bytes > max_bytes {
+      let _ = try {
+        Std.Channel.send(ch: ch, item: Fail(Std.Sql.SqlError.DriverError("SqlAsync.stream max_bytes limit exceeded"))).await?
+      } catch {
+        Std.Channel.ChannelError.Closed => (),
+        Std.Channel.ChannelError.Full => (),
+        Std.Channel.ChannelError.InvalidCapacity => (),
+      }
+      AsyncDb.raw_stream_close(cursor_id: cursor_id).await
+      Std.Channel.close(ch: ch).await
+    } else {
+      let decoded = decode_single_row(row_json: nxt.row_json, row: row)
+      let keep_going = try {
+        Std.Channel.send(ch: ch, item: decoded).await?
+        true
+      } catch {
+        Std.Channel.ChannelError.Closed => false,
+        Std.Channel.ChannelError.Full => false,
+        Std.Channel.ChannelError.InvalidCapacity => false,
+      }
+      if keep_going {
+        pump_cursor(cursor_id: cursor_id, row: row, max_rows: max_rows, max_bytes: max_bytes, seen_rows: next_rows, seen_bytes: next_bytes, ch: ch).await
+      } else {
+        AsyncDb.raw_stream_close(cursor_id: cursor_id).await
+        Std.Channel.close(ch: ch).await
+      }
+    }
+  }
+}
+
+-- Bounded read-only row stream with configurable idle cursor timeout.
+pub fn stream_with_idle_timeout(
+  scope: Scope(r),
+  q: AsyncSql(Std.Sql.SqlRead),
+  row: Schema(a, rd, re),
+  max_rows: Int,
+  max_bytes: Int,
+  idle_timeout_ms: Int,
+) -> Std.Stream.Stream(Outcome(a, Std.Sql.SqlError))
+  fails Std.Sql.SqlError
+  uses { AsyncDb, Async }
+= if max_rows <= 0 || max_bytes <= 0 || idle_timeout_ms < 0 {
+  fail Std.Sql.SqlError.DriverError("SqlAsync.stream requires positive max_rows, max_bytes, and non-negative idle_timeout_ms")
+} else {
+  let inner = unwrap_sql(q)
+  let opened = AsyncDb.raw_open_stream(sql: inner.sql, fragments: inner.fragments, params: inner.params, max_rows: max_rows, max_bytes: max_bytes, idle_timeout_ms: idle_timeout_ms).await
+  if opened.err_code != 0 {
+    fail map_sql_error(code: opened.err_code, message: opened.message, detail_int: 0)
+  } else {
+    let cid = opened.cursor_id
+    Scope.on_exit(scope, fn() => AsyncDb.raw_stream_close(cursor_id: cid).await)
+    let ch = try {
+      Std.Channel.bounded(scope: scope, capacity: 8, policy: Std.Channel.OverflowPolicy.Suspend)?
+    } catch {
+      Std.Channel.ChannelError.InvalidCapacity => fail Std.Sql.SqlError.DriverError("SqlAsync.stream channel init failed"),
+      Std.Channel.ChannelError.Full => fail Std.Sql.SqlError.DriverError("SqlAsync.stream channel init failed"),
+      Std.Channel.ChannelError.Closed => fail Std.Sql.SqlError.DriverError("SqlAsync.stream channel init failed"),
+    }
+    let _ = Scope.spawn(scope, fn() => pump_cursor(cursor_id: cid, row: row, max_rows: max_rows, max_bytes: max_bytes, seen_rows: 0, seen_bytes: 0, ch: ch).await)
+    Std.Stream.from_channel(ch: ch)
+  }
+}
+
+-- Bounded read-only row stream (`max_rows`, `max_bytes`, default 5000 ms idle cursor timeout).
+pub fn stream(
+  scope: Scope(r),
+  q: AsyncSql(Std.Sql.SqlRead),
+  row: Schema(a, rd, re),
+  max_rows: Int,
+  max_bytes: Int,
+) -> Std.Stream.Stream(Outcome(a, Std.Sql.SqlError))
+  fails Std.Sql.SqlError
+  uses { AsyncDb, Async }
+= stream_with_idle_timeout(scope: scope, q: q, row: row, max_rows: max_rows, max_bytes: max_bytes, idle_timeout_ms: 5000).await?
+
+pub fn migrate(
+  migrations: Array(Std.Sql.Migration),
+) -> Unit
+  fails Std.Sql.SqlError
+  uses { AsyncDb, Write, Async }
+= {
+  let res = AsyncDb.raw_migrate(migrations: migrations).await
+  if res.err_code != 0 {
+    fail map_sql_error(code: res.err_code, message: res.message, detail_int: res.detail_int)
+  }
+}

@@ -1,0 +1,198 @@
+-- Taut Standard Library — Std.Pool (RFC-0002 Stage 3 / Phase 7A)
+-- Lease-scoped, structured-concurrency resource pool (`level L1`, `realm shared`).
+-- Features:
+--   - Explicit item lifecycle states (`Opening | Idle | Leased | Draining | Quarantined | Closed`).
+--   - Counts `Opening` toward `max_size`; enforces `min_size`, `max_size`, `idle_ttl_ms`, `acquire_timeout_ms`.
+--   - Uses `_ctx.acquireRelease` so checkin/validate/destroy ALWAYS runs on an
+--     uninterruptible pool-owned context (never the borrower's aborted `_ctx`).
+--   - Connections cancelled mid-protocol (`Interrupt`/`Timeout`) or raising `Defect`
+--     are immediately Quarantined and Destroyed, never recycled.
+--   - Pull-based `Pool.stats(pool)` with zero hot-path telemetry overhead.
+module Std.Pool
+level L1
+realm shared
+
+import Core.Outcome
+
+pub type PoolItemState =
+  | Opening
+  | Idle
+  | Leased
+  | Draining
+  | Quarantined
+  | Closed
+
+pub struct PoolConfig {
+  min_size: Int,
+  max_size: Int,
+  idle_ttl_ms: Int,
+  acquire_timeout_ms: Int,
+}
+
+pub struct PoolStats {
+  opening: Int,
+  idle: Int,
+  leased: Int,
+  quarantined: Int,
+  waiters: Int,
+  total_borrows: Int,
+  total_timeouts: Int,
+}
+
+pub error PoolError =
+  | InvalidConfig(Text)
+  | AcquireTimeout
+  | PoolClosed
+  | OpenFailed(Text)
+  | ValidateFailed(Text)
+
+struct PoolInner {
+  id: Int,
+}
+
+-- Scope-bound opaque pool handle. Shutdown is registered on the owning `Scope(r)`
+-- via `Scope.on_exit` in `Pool.make`, allowing shorter-lived child request scopes
+-- to lease resources cleanly via `Pool.with_resource`.
+pub opaque type Pool(a) = PoolInner
+
+fn unwrap_pool(
+  _ pool: Pool(a),
+) -> PoolInner
+= pool
+
+struct RawPoolCreate {
+  err_code: Int,
+  id: Int,
+  message: Text,
+}
+
+foreign npm "../_taut_pool.mjs" as PoolRt
+
+foreign fn PoolRt.pool_make(
+  scope: Scope,
+  min_size: Int,
+  max_size: Int,
+  idle_ttl_ms: Int,
+  acquire_timeout_ms: Int,
+  open_fn: fn() -> Outcome(a, Text) uses { Async },
+  validate_fn: fn(a) -> Bool uses { Async },
+  destroy_fn: fn(a) -> Unit uses { Async },
+) -> RawPoolCreate
+  uses { Async }
+  via Promise
+  cancel none
+  access read
+  idempotent true
+
+foreign fn PoolRt.pool_with_resource(
+  scope: Scope,
+  pool_id: Int,
+  use_fn: f,
+  fail_fn: g,
+) -> b
+  uses { Async }
+  via Promise
+  cancel none
+  access read
+  idempotent true
+
+foreign fn PoolRt.pool_stats(
+  pool_id: Int,
+) -> PoolStats
+  access read
+  idempotent true
+
+foreign fn PoolRt.pool_close(
+  pool_id: Int,
+) -> Unit
+  uses { Async }
+  via Promise
+  cancel none
+  access read
+  idempotent true
+
+foreign fn PoolRt.pool_is_closed(
+  pool_id: Int,
+) -> Bool
+  access read
+  idempotent true
+
+fn map_pool_error(
+  code: Int,
+  message: Text,
+) -> PoolError
+= if code == 1 {
+  PoolError.InvalidConfig(message)
+} else if code == 2 {
+  PoolError.AcquireTimeout
+} else if code == 3 {
+  PoolError.PoolClosed
+} else if code == 4 {
+  PoolError.OpenFailed(message)
+} else {
+  PoolError.ValidateFailed(message)
+}
+
+pub fn default_config() -> PoolConfig
+= PoolConfig { min_size: 0, max_size: 8, idle_ttl_ms: 60000, acquire_timeout_ms: 5000 }
+
+-- Creates a lease-scoped resource pool bound to `scope`.
+-- Pre-opens `config.min_size` resources and registers automatic drain/close on
+-- `Scope.on_exit(scope, ...)`.
+pub fn make(
+  scope: Scope(r),
+  config: PoolConfig,
+  open: fn() -> Outcome(a, Text) uses { Async },
+  validate: fn(a) -> Bool uses { Async },
+  destroy: fn(a) -> Unit uses { Async },
+) -> Pool(a)
+  fails PoolError
+  uses { Async }
+= if config.min_size < 0 || config.max_size < 1 || config.min_size > config.max_size || config.idle_ttl_ms < 0 || config.acquire_timeout_ms < 0 {
+  fail PoolError.InvalidConfig("Invalid pool config bounds")
+} else {
+  let raw = PoolRt.pool_make(scope: scope, min_size: config.min_size, max_size: config.max_size, idle_ttl_ms: config.idle_ttl_ms, acquire_timeout_ms: config.acquire_timeout_ms, open_fn: open, validate_fn: validate, destroy_fn: destroy).await
+  if raw.err_code != 0 {
+    fail map_pool_error(code: raw.err_code, message: raw.message)
+  } else {
+    PoolInner { id: raw.id }
+  }
+}
+
+fn fail_pool_err(
+  code: Int,
+  msg: Text,
+) -> b
+  fails PoolError
+= fail map_pool_error(code: code, message: msg)
+
+-- Acquires a resource lease scoped to `scope`, runs `use(resource)`, and
+-- unconditionally checks in / validates / quarantines / destroys the resource
+-- on an uninterruptible pool-owned context via `_ctx.acquireRelease`.
+pub fn with_resource(
+  scope: Scope(r),
+  pool: Pool(a),
+  use: fn(a) -> b fails x uses e,
+) -> b
+  fails { PoolError, ..x }
+  uses { Async, ..e }
+= PoolRt.pool_with_resource(scope: scope, pool_id: unwrap_pool(pool).id, use_fn: use, fail_fn: fail_pool_err).await
+
+-- Pull-based pool statistics snapshot with zero hot-path telemetry overhead.
+pub fn stats(
+  pool: Pool(a),
+) -> PoolStats
+= PoolRt.pool_stats(pool_id: unwrap_pool(pool).id)
+
+-- Drains and closes the pool, failing queued waiters with `PoolError.PoolClosed`
+-- and destroying all idle resources on an uninterruptible pool-owned context.
+pub fn close(
+  pool: Pool(a),
+) -> Unit
+  uses { Async }
+= PoolRt.pool_close(pool_id: unwrap_pool(pool).id).await
+
+pub fn is_closed(
+  pool: Pool(a),
+) -> Bool
+= PoolRt.pool_is_closed(pool_id: unwrap_pool(pool).id)

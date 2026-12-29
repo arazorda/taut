@@ -1,0 +1,505 @@
+-- Taut Tier-2 Package — TautPg.Validator (RFC-0002 Stage 3 / Phase 7A)
+-- Pure `.tt` (`level L1`, `realm shared`) Postgres-specific read-only SQL lexer
+-- and canonical `?` -> `$1, $2, ...` placeholder rewriter built on Z3-proved
+-- `TautPg.Lexer` predicates.
+--
+-- Handles:
+--   - `$$...$$` and `$tag$...$tag$` dollar-quoted string literals
+--   - Arbitrarily nested `/* /* ... */ */` PostgreSQL block comments
+--   - `E'...'` / `e'...'` escape string literals (`\'`, `\\`, `''`)
+--   - Standard `'...'` strings (`''`) and `"..."` quoted identifiers (`""`)
+--   - Rejects `--` line comments, `;`, NUL bytes, `${` interpolation, and all
+--     banned Postgres write/DDL/admin/session keywords & side-effecting functions.
+module TautPg.Validator
+level L1
+realm shared
+
+import Core.Array
+import Core.Int
+import Core.Outcome
+import Core.Text
+import TautPg.Lexer
+
+pub struct RewriteResult {
+  sql: Text,
+  param_count: Int,
+}
+
+fn char_at(
+  cs: Array(Int),
+  idx: Int,
+) -> Int
+= if idx >= 0 && idx < Array.len(cs) {
+  Array.get(cs, idx)
+} else {
+  -1
+}
+
+fn slice_lower_text(
+  cs: Array(Int),
+  start: Int,
+  end_idx: Int,
+) -> Text
+= {
+  let acc: Array(Int) = []
+  let out = collect_lower(cs: cs, i: start, end_idx: end_idx, acc: acc)
+  Text.from_scalars(out)
+}
+
+fn collect_lower(
+  cs: Array(Int),
+  i: Int,
+  end_idx: Int,
+  acc: Array(Int),
+) -> Array(Int)
+= if i >= end_idx {
+  acc
+} else {
+  let c = char_at(cs: cs, idx: i)
+  let lc = if c >= 0 && c <= 1_114_111 {
+    TautPg.Lexer.to_ascii_lower(c)
+  } else {
+    c
+  }
+  collect_lower(cs: cs, i: i + 1, end_idx: end_idx, acc: Array.push(acc, value: lc))
+}
+
+fn slice_text(
+  cs: Array(Int),
+  start: Int,
+  end_idx: Int,
+) -> Text
+= {
+  let acc: Array(Int) = []
+  let out = collect_raw(cs: cs, i: start, end_idx: end_idx, acc: acc)
+  Text.from_scalars(out)
+}
+
+fn collect_raw(
+  cs: Array(Int),
+  i: Int,
+  end_idx: Int,
+  acc: Array(Int),
+) -> Array(Int)
+= if i >= end_idx {
+  acc
+} else {
+  collect_raw(cs: cs, i: i + 1, end_idx: end_idx, acc: Array.push(acc, value: char_at(cs: cs, idx: i)))
+}
+
+-- Attempts to parse a PostgreSQL dollar-quote delimiter `$tag$` starting at `start` (where `cs[start] == '$'`).
+-- Returns `-1` if not a valid dollar-quote tag (e.g. `$1`), else index right after closing `$`.
+fn parse_dollar_tag_end(
+  cs: Array(Int),
+  start: Int,
+) -> Int
+= {
+  let n = Array.len(cs)
+  let next = start + 1
+  if next >= n {
+    -1
+  } else {
+    let c1 = char_at(cs: cs, idx: next)
+    if c1 == 36 {
+      next + 1
+    } else if TautPg.Lexer.is_dollar_tag_start(c1) {
+      scan_dollar_tag_rest(cs: cs, i: next + 1, n: n)
+    } else {
+      -1
+    }
+  }
+}
+
+fn scan_dollar_tag_rest(
+  cs: Array(Int),
+  i: Int,
+  n: Int,
+) -> Int
+= if i >= n {
+  -1
+} else {
+  let c = char_at(cs: cs, idx: i)
+  if c == 36 {
+    i + 1
+  } else if TautPg.Lexer.is_dollar_tag_cont(c) {
+    scan_dollar_tag_rest(cs: cs, i: i + 1, n: n)
+  } else {
+    -1
+  }
+}
+
+fn matches_slice(
+  cs: Array(Int),
+  pos: Int,
+  tag_start: Int,
+  tag_len: Int,
+  k: Int,
+) -> Bool
+= if k >= tag_len {
+  true
+} else if char_at(cs: cs, idx: pos + k) != char_at(cs: cs, idx: tag_start + k) {
+  false
+} else {
+  matches_slice(cs: cs, pos: pos, tag_start: tag_start, tag_len: tag_len, k: k + 1)
+}
+
+fn scan_dollar_body(
+  cs: Array(Int),
+  i: Int,
+  n: Int,
+  tag_start: Int,
+  tag_len: Int,
+) -> Int
+= if i + tag_len > n {
+  -1
+} else if char_at(cs: cs, idx: i) == 36 && matches_slice(cs: cs, pos: i, tag_start: tag_start, tag_len: tag_len, k: 0) {
+  i + tag_len
+} else {
+  scan_dollar_body(cs: cs, i: i + 1, n: n, tag_start: tag_start, tag_len: tag_len)
+}
+
+-- Scans arbitrarily nested PostgreSQL `/* /* ... */ */` block comments.
+-- Expects `i` positioned immediately after opening `/*` with `depth = 1`.
+fn scan_nested_block_comment(
+  cs: Array(Int),
+  i: Int,
+  n: Int,
+  depth: Int,
+) -> Int
+= if depth <= 0 {
+  i
+} else if i + 1 >= n {
+  -1
+} else {
+  let c0 = char_at(cs: cs, idx: i)
+  let c1 = char_at(cs: cs, idx: i + 1)
+  if c0 == 47 && c1 == 42 {
+    scan_nested_block_comment(cs: cs, i: i + 2, n: n, depth: depth + 1)
+  } else if c0 == 42 && c1 == 47 {
+    scan_nested_block_comment(cs: cs, i: i + 2, n: n, depth: depth - 1)
+  } else {
+    scan_nested_block_comment(cs: cs, i: i + 1, n: n, depth: depth)
+  }
+}
+
+-- Scans standard single-quoted `'...'` string (`''` escape). `i` starts after opening `'`.
+fn scan_single_quote(
+  cs: Array(Int),
+  i: Int,
+  n: Int,
+) -> Int
+= if i >= n {
+  -1
+} else if char_at(cs: cs, idx: i) == 39 {
+  if i + 1 < n && char_at(cs: cs, idx: i + 1) == 39 {
+    scan_single_quote(cs: cs, i: i + 2, n: n)
+  } else {
+    i + 1
+  }
+} else {
+  scan_single_quote(cs: cs, i: i + 1, n: n)
+}
+
+-- Scans PostgreSQL `E'...'` escape string (`\'`, `\\`, `''` escapes). `i` starts after `E'`.
+fn scan_escape_string(
+  cs: Array(Int),
+  i: Int,
+  n: Int,
+) -> Int
+= if i >= n {
+  -1
+} else {
+  let c = char_at(cs: cs, idx: i)
+  if c == 92 {
+    if i + 1 >= n {
+      -1
+    } else {
+      scan_escape_string(cs: cs, i: i + 2, n: n)
+    }
+  } else if c == 39 {
+    if i + 1 < n && char_at(cs: cs, idx: i + 1) == 39 {
+      scan_escape_string(cs: cs, i: i + 2, n: n)
+    } else {
+      i + 1
+    }
+  } else {
+    scan_escape_string(cs: cs, i: i + 1, n: n)
+  }
+}
+
+-- Scans double-quoted identifier `"..."` (`""` escape), collecting lowercased identifier text.
+fn scan_double_quote(
+  cs: Array(Int),
+  i: Int,
+  n: Int,
+  acc: Array(Int),
+) -> (Int, Text)
+= if i >= n {
+  (-1, "")
+} else {
+  let c = char_at(cs: cs, idx: i)
+  if c == 34 {
+    if i + 1 < n && char_at(cs: cs, idx: i + 1) == 34 {
+      scan_double_quote(cs: cs, i: i + 2, n: n, acc: Array.push(acc, value: 34))
+    } else {
+      (i + 1, Text.from_scalars(acc))
+    }
+  } else {
+    let lc = if c >= 0 && c <= 1_114_111 {
+      TautPg.Lexer.to_ascii_lower(c)
+    } else {
+      c
+    }
+    scan_double_quote(cs: cs, i: i + 1, n: n, acc: Array.push(acc, value: lc))
+  }
+}
+
+fn scan_ident_end(
+  cs: Array(Int),
+  i: Int,
+  n: Int,
+) -> Int
+= if i < n && TautPg.Lexer.is_ident_cont(char_at(cs: cs, idx: i)) {
+  scan_ident_end(cs: cs, i: i + 1, n: n)
+} else {
+  i
+}
+
+fn has_nul_or_interp(
+  cs: Array(Int),
+  i: Int,
+  n: Int,
+) -> Text
+= if i >= n {
+  ""
+} else {
+  let c = char_at(cs: cs, idx: i)
+  if c == 0 {
+    "SqlAsync.read forbids NUL bytes in SQL literal"
+  } else if c == 36 && i + 1 < n && char_at(cs: cs, idx: i + 1) == 123 {
+    "SqlAsync.read forbids raw interpolation '${...}'; use '?' bound parameters"
+  } else {
+    has_nul_or_interp(cs: cs, i: i + 1, n: n)
+  }
+}
+
+struct ReadScanState {
+  tok_count: Int,
+  kw0: Text,
+  kw1: Text,
+  saw_select_or_values: Bool,
+}
+
+fn record_tok(
+  st: ReadScanState,
+  tok: Text,
+) -> ReadScanState
+= {
+  let ssv = st.saw_select_or_values || tok == "select" || tok == "values"
+  if st.tok_count == 0 {
+    ReadScanState { tok_count: 1, kw0: tok, kw1: st.kw1, saw_select_or_values: ssv }
+  } else if st.tok_count == 1 {
+    ReadScanState { tok_count: 2, kw0: st.kw0, kw1: tok, saw_select_or_values: ssv }
+  } else {
+    ReadScanState { tok_count: st.tok_count + 1, kw0: st.kw0, kw1: st.kw1, saw_select_or_values: ssv }
+  }
+}
+
+fn validate_read_loop(
+  cs: Array(Int),
+  i: Int,
+  n: Int,
+  st: ReadScanState,
+  require_lead: Bool,
+) -> Outcome(Unit, Text)
+= if i >= n {
+  if st.tok_count == 0 {
+    Fail("SqlAsync.read requires at least one SQL token")
+  } else if require_lead {
+    let lead = TautPg.Lexer.classify_lead_keyword(st.kw0)
+    if TautPg.Lexer.is_valid_read_statement_lead(lead: lead, kw1: st.kw1, saw_select_or_values: st.saw_select_or_values) {
+      Ok(())
+    } else {
+      Fail("SqlAsync.read Postgres query must start with SELECT, VALUES, TABLE, EXPLAIN, or read-only WITH ... SELECT")
+    }
+  } else {
+    Ok(())
+  }
+} else {
+  let c = char_at(cs: cs, idx: i)
+  if TautPg.Lexer.is_sql_ws(c) {
+    validate_read_loop(cs: cs, i: i + 1, n: n, st: st, require_lead: require_lead)
+  } else if c == 45 && i + 1 < n && char_at(cs: cs, idx: i + 1) == 45 {
+    Fail("SqlAsync.read forbids '--' line comments")
+  } else if c == 47 && i + 1 < n && char_at(cs: cs, idx: i + 1) == 42 {
+    let end_c = scan_nested_block_comment(cs: cs, i: i + 2, n: n, depth: 1)
+    if end_c < 0 {
+      Fail("SqlAsync.read forbids unclosed nested '/* ... */' block comment")
+    } else {
+      validate_read_loop(cs: cs, i: end_c, n: n, st: st, require_lead: require_lead)
+    }
+  } else if c == 42 && i + 1 < n && char_at(cs: cs, idx: i + 1) == 47 {
+    Fail("SqlAsync.read forbids unmatched '*/' block comment terminator")
+  } else if c == 59 {
+    Fail("SqlAsync.read forbids unquoted semicolon ';'")
+  } else if (c == 69 || c == 101) && i + 1 < n && char_at(cs: cs, idx: i + 1) == 39 {
+    let end_e = scan_escape_string(cs: cs, i: i + 2, n: n)
+    if end_e < 0 {
+      Fail("SqlAsync.read forbids unclosed E'...' escape string literal")
+    } else {
+      validate_read_loop(cs: cs, i: end_e, n: n, st: record_tok(st: st, tok: "<lit>"), require_lead: require_lead)
+    }
+  } else if c == 39 {
+    let end_s = scan_single_quote(cs: cs, i: i + 1, n: n)
+    if end_s < 0 {
+      Fail("SqlAsync.read forbids unclosed single-quoted string literal")
+    } else {
+      validate_read_loop(cs: cs, i: end_s, n: n, st: record_tok(st: st, tok: "<lit>"), require_lead: require_lead)
+    }
+  } else if c == 34 {
+    let empty_acc: Array(Int) = []
+    let (end_q, ident_lower) = scan_double_quote(cs: cs, i: i + 1, n: n, acc: empty_acc)
+    if end_q < 0 {
+      Fail("SqlAsync.read forbids unclosed double-quoted identifier")
+    } else if TautPg.Lexer.is_banned_pg_read_function(ident_lower) {
+      Fail("SqlAsync.read forbids side-effecting Postgres function '" ++ ident_lower ++ "'")
+    } else {
+      validate_read_loop(cs: cs, i: end_q, n: n, st: record_tok(st: st, tok: "<ident>"), require_lead: require_lead)
+    }
+  } else if c == 36 {
+    let tag_end = parse_dollar_tag_end(cs: cs, start: i)
+    if tag_end >= 0 {
+      let tag_len = tag_end - i
+      let body_end = scan_dollar_body(cs: cs, i: tag_end, n: n, tag_start: i, tag_len: tag_len)
+      if body_end < 0 {
+        Fail("SqlAsync.read forbids unclosed dollar-quoted string literal")
+      } else {
+        validate_read_loop(cs: cs, i: body_end, n: n, st: record_tok(st: st, tok: "<lit>"), require_lead: require_lead)
+      }
+    } else {
+      let p_end = scan_ident_end(cs: cs, i: i + 1, n: n)
+      validate_read_loop(cs: cs, i: p_end, n: n, st: record_tok(st: st, tok: "<param>"), require_lead: require_lead)
+    }
+  } else if TautPg.Lexer.is_ident_start(c) {
+    let id_end = scan_ident_end(cs: cs, i: i + 1, n: n)
+    let tok = slice_lower_text(cs: cs, start: i, end_idx: id_end)
+    if TautPg.Lexer.is_banned_pg_read_keyword(tok) {
+      Fail("SqlAsync.read forbids Postgres write/DDL/admin keyword '" ++ tok ++ "'")
+    } else if TautPg.Lexer.is_banned_pg_read_function(tok) {
+      Fail("SqlAsync.read forbids side-effecting Postgres function '" ++ tok ++ "'")
+    } else {
+      validate_read_loop(cs: cs, i: id_end, n: n, st: record_tok(st: st, tok: tok), require_lead: require_lead)
+    }
+  } else {
+    validate_read_loop(cs: cs, i: i + 1, n: n, st: record_tok(st: st, tok: "<op>"), require_lead: require_lead)
+  }
+}
+
+-- Validates a Postgres `SqlRead` SQL string (either a composable fragment when
+-- `require_leading_read_kw == false` or a complete read query when `true`).
+pub fn validate_pg_read_sql(
+  sql: Text,
+  require_leading_read_kw: Bool,
+) -> Outcome(Unit, Text)
+= if Text.is_empty(sql) {
+  Fail("SqlAsync.read requires a non-empty SQL literal")
+} else {
+  let cs = Text.scalars(sql)
+  let n = Array.len(cs)
+  let pre_err = has_nul_or_interp(cs: cs, i: 0, n: n)
+  if !Text.is_empty(pre_err) {
+    Fail(pre_err)
+  } else {
+    let st = ReadScanState { tok_count: 0, kw0: "", kw1: "", saw_select_or_values: false }
+    validate_read_loop(cs: cs, i: 0, n: n, st: st, require_lead: require_leading_read_kw)
+  }
+}
+
+-- Rewrites canonical `?` placeholders outside strings, dollar-quotes, identifiers,
+-- and nested comments into PostgreSQL positional `$1, $2, ...` parameters.
+fn rewrite_loop(
+  cs: Array(Int),
+  i: Int,
+  n: Int,
+  pnum: Int,
+  chunks: Array(Text),
+) -> Outcome(RewriteResult, Text)
+= if i >= n {
+  Ok(RewriteResult { sql: Text.join(chunks, ""), param_count: pnum })
+} else {
+  let c = char_at(cs: cs, idx: i)
+  if c == 45 && i + 1 < n && char_at(cs: cs, idx: i + 1) == 45 {
+    let eol = scan_to_eol(cs: cs, i: i + 2, n: n)
+    rewrite_loop(cs: cs, i: eol, n: n, pnum: pnum, chunks: Array.push(chunks, value: slice_text(cs: cs, start: i, end_idx: eol)))
+  } else if c == 47 && i + 1 < n && char_at(cs: cs, idx: i + 1) == 42 {
+    let end_c = scan_nested_block_comment(cs: cs, i: i + 2, n: n, depth: 1)
+    if end_c < 0 {
+      Fail("Unclosed nested '/* ... */' block comment")
+    } else {
+      rewrite_loop(cs: cs, i: end_c, n: n, pnum: pnum, chunks: Array.push(chunks, value: slice_text(cs: cs, start: i, end_idx: end_c)))
+    }
+  } else if (c == 69 || c == 101) && i + 1 < n && char_at(cs: cs, idx: i + 1) == 39 {
+    let end_e = scan_escape_string(cs: cs, i: i + 2, n: n)
+    if end_e < 0 {
+      Fail("Unclosed E'...' escape string literal")
+    } else {
+      rewrite_loop(cs: cs, i: end_e, n: n, pnum: pnum, chunks: Array.push(chunks, value: slice_text(cs: cs, start: i, end_idx: end_e)))
+    }
+  } else if c == 39 {
+    let end_s = scan_single_quote(cs: cs, i: i + 1, n: n)
+    if end_s < 0 {
+      Fail("Unclosed single-quoted string literal")
+    } else {
+      rewrite_loop(cs: cs, i: end_s, n: n, pnum: pnum, chunks: Array.push(chunks, value: slice_text(cs: cs, start: i, end_idx: end_s)))
+    }
+  } else if c == 34 {
+    let empty_acc: Array(Int) = []
+    let (end_q, _) = scan_double_quote(cs: cs, i: i + 1, n: n, acc: empty_acc)
+    if end_q < 0 {
+      Fail("Unclosed double-quoted identifier")
+    } else {
+      rewrite_loop(cs: cs, i: end_q, n: n, pnum: pnum, chunks: Array.push(chunks, value: slice_text(cs: cs, start: i, end_idx: end_q)))
+    }
+  } else if c == 36 {
+    let tag_end = parse_dollar_tag_end(cs: cs, start: i)
+    if tag_end >= 0 {
+      let tag_len = tag_end - i
+      let body_end = scan_dollar_body(cs: cs, i: tag_end, n: n, tag_start: i, tag_len: tag_len)
+      if body_end < 0 {
+        Fail("Unclosed dollar-quoted string literal")
+      } else {
+        rewrite_loop(cs: cs, i: body_end, n: n, pnum: pnum, chunks: Array.push(chunks, value: slice_text(cs: cs, start: i, end_idx: body_end)))
+      }
+    } else {
+      rewrite_loop(cs: cs, i: i + 1, n: n, pnum: pnum, chunks: Array.push(chunks, value: "$"))
+    }
+  } else if c == 63 {
+    let next_n = pnum + 1
+    let ph = "$" ++ Int.to_text(next_n)
+    rewrite_loop(cs: cs, i: i + 1, n: n, pnum: next_n, chunks: Array.push(chunks, value: ph))
+  } else {
+    rewrite_loop(cs: cs, i: i + 1, n: n, pnum: pnum, chunks: Array.push(chunks, value: Text.from_scalars([c])))
+  }
+}
+
+fn scan_to_eol(
+  cs: Array(Int),
+  i: Int,
+  n: Int,
+) -> Int
+= if i >= n {
+  n
+} else if char_at(cs: cs, idx: i) == 10 {
+  i + 1
+} else {
+  scan_to_eol(cs: cs, i: i + 1, n: n)
+}
+
+pub fn rewrite_pg_placeholders(
+  sql: Text,
+) -> Outcome(RewriteResult, Text)
+= {
+  let cs = Text.scalars(sql)
+  let empty_chunks: Array(Text) = []
+  rewrite_loop(cs: cs, i: 0, n: Array.len(cs), pnum: 0, chunks: empty_chunks)
+}

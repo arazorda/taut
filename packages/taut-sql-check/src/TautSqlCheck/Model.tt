@@ -1,0 +1,200 @@
+-- Taut Tier-2 Package — TautSqlCheck.Model (RFC-0002 Stage 3 / Phase 7A)
+-- Pure `level L3`, `realm shared` Z3-proved verification status lattice,
+-- `Sql.when` branch-enumeration bounds, and honest nullability/dynamic-type
+-- classification policy for the external `taut-sql-check` CLI verifier
+-- (0 npm deps, 0 B `libsqlite3` in `tautc`).
+module TautSqlCheck.Model
+level L3
+realm shared
+
+pub type CheckStatus =
+  | Verified
+  | PartialNullability
+  | Error
+
+pub struct BranchEnumerationPlan {
+  variant_count: Int,
+  truncated: Bool,
+}
+  invariant self.variant_count >= 1 && self.variant_count <= 1024
+
+-- Join lattice over `CheckStatus`: `Error > PartialNullability > Verified`.
+@complete
+pub fn combine_status(
+  a: CheckStatus,
+  b: CheckStatus,
+) -> CheckStatus
+  ensures match outcome {
+    Ok(r) => match a {
+      CheckStatus.Error => r == CheckStatus.Error,
+      CheckStatus.PartialNullability => match b {
+        CheckStatus.Error => r == CheckStatus.Error,
+        CheckStatus.PartialNullability => r == CheckStatus.PartialNullability,
+        CheckStatus.Verified => r == CheckStatus.PartialNullability,
+      },
+      CheckStatus.Verified => r == b,
+    },
+    Fail(_) => false,
+  }
+= match a {
+  CheckStatus.Error => CheckStatus.Error,
+  CheckStatus.PartialNullability => match b {
+    CheckStatus.Error => CheckStatus.Error,
+    CheckStatus.PartialNullability => CheckStatus.PartialNullability,
+    CheckStatus.Verified => CheckStatus.PartialNullability,
+  },
+  CheckStatus.Verified => b,
+}
+
+-- Computes bounded `2^branch_count` variant count for `Sql.when` enumeration.
+-- Caps at `max_variants` (`1..=1024`) and honestly flags truncation.
+@complete
+pub fn plan_when_enumeration(
+  branch_count: Int,
+  max_variants: Int,
+) -> BranchEnumerationPlan
+  requires branch_count >= 0 && branch_count <= 30 && max_variants >= 1 && max_variants <= 1024
+  ensures match outcome {
+    Ok(p) => {
+      let raw = if branch_count == 0 {
+        1
+      } else if branch_count == 1 {
+        2
+      } else if branch_count == 2 {
+        4
+      } else if branch_count == 3 {
+        8
+      } else if branch_count == 4 {
+        16
+      } else if branch_count == 5 {
+        32
+      } else if branch_count == 6 {
+        64
+      } else if branch_count == 7 {
+        128
+      } else if branch_count == 8 {
+        256
+      } else if branch_count == 9 {
+        512
+      } else if branch_count == 10 {
+        1024
+      } else {
+        2048
+      }
+      if raw > max_variants {
+        p.variant_count == max_variants && p.truncated == true
+      } else {
+        p.variant_count == raw && p.truncated == false
+      }
+    },
+    Fail(_) => false,
+  }
+= {
+  let raw = if branch_count == 0 {
+    1
+  } else if branch_count == 1 {
+    2
+  } else if branch_count == 2 {
+    4
+  } else if branch_count == 3 {
+    8
+  } else if branch_count == 4 {
+    16
+  } else if branch_count == 5 {
+    32
+  } else if branch_count == 6 {
+    64
+  } else if branch_count == 7 {
+    128
+  } else if branch_count == 8 {
+    256
+  } else if branch_count == 9 {
+    512
+  } else if branch_count == 10 {
+    1024
+  } else {
+    2048
+  }
+  if raw > max_variants {
+    BranchEnumerationPlan { variant_count: max_variants, truncated: true }
+  } else {
+    BranchEnumerationPlan { variant_count: raw, truncated: false }
+  }
+}
+
+-- Honest SQLite column verification classifier:
+--   - Missing column or incompatible declared type affinity -> `Error`
+--   - Dynamic/untyped expression, outer-join nullability on non-nullable field,
+--     or nullable column mapped to non-nullable schema field -> `PartialNullability`
+--   - Column exists, affinity matches, and nullability is proven safe -> `Verified`
+@complete
+pub fn classify_column_match(
+  col_exists: Bool,
+  affinity_compatible: Bool,
+  schema_nullable: Bool,
+  col_known_not_null: Bool,
+  is_outer_join: Bool,
+  is_dynamic_or_untyped: Bool,
+) -> CheckStatus
+  ensures match outcome {
+    Ok(s) => if !col_exists || !affinity_compatible {
+      s == CheckStatus.Error
+    } else if is_dynamic_or_untyped {
+      s == CheckStatus.PartialNullability
+    } else if !schema_nullable && (is_outer_join || !col_known_not_null) {
+      s == CheckStatus.PartialNullability
+    } else {
+      s == CheckStatus.Verified
+    },
+    Fail(_) => false,
+  }
+= if !col_exists || !affinity_compatible {
+  CheckStatus.Error
+} else if is_dynamic_or_untyped {
+  CheckStatus.PartialNullability
+} else if !schema_nullable && (is_outer_join || !col_known_not_null) {
+  CheckStatus.PartialNullability
+} else {
+  CheckStatus.Verified
+}
+
+@complete
+pub fn param_count_matches(
+  expected: Int,
+  actual: Int,
+) -> Bool
+  requires expected >= 0 && actual >= 0
+  ensures match outcome {
+    Ok(ok) => ok == (expected == actual),
+    Fail(_) => false,
+  }
+= expected == actual
+
+-- CLI exit code policy: `0` on `Verified` (or non-strict `PartialNullability`),
+-- `1` on `Error` or strict `PartialNullability`.
+@complete
+pub fn cli_exit_code(
+  status: CheckStatus,
+  strict_nullability: Bool,
+) -> Int
+  ensures match outcome {
+    Ok(code) => match status {
+      CheckStatus.Verified => code == 0,
+      CheckStatus.PartialNullability => code == (if strict_nullability {
+        1
+      } else {
+        0
+      }),
+      CheckStatus.Error => code == 1,
+    },
+    Fail(_) => false,
+  }
+= match status {
+  CheckStatus.Verified => 0,
+  CheckStatus.PartialNullability => if strict_nullability {
+    1
+  } else {
+    0
+  },
+  CheckStatus.Error => 1,
+}
