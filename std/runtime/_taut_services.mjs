@@ -668,6 +668,8 @@ export function format_uuid_v7(epochMs, rand10) {
 // ---------------------------------------------------------------------------
 
 let _liveEnvBinding = null;
+let _lastEnvSnapshot = null;
+const _configSchemaMetaCache = new WeakMap();
 
 export function setLiveEnv(envObj) {
   _liveEnvBinding = envObj ?? null;
@@ -682,17 +684,262 @@ export function live_config_snapshot() {
     _liveEnvBinding ??
     (typeof globalThis.process !== "undefined" && globalThis.process?.env
       ? globalThis.process.env
-      : {});
+      : typeof globalThis.Bun !== "undefined" && globalThis.Bun?.env
+        ? globalThis.Bun.env
+        : {});
   const out = {};
   for (const k of Object.keys(src)) {
     if (k === "__proto__" || k === "constructor" || k === "prototype") continue;
     if (src[k] !== undefined) out[k] = src[k];
   }
-  return JSON.stringify(out);
+  const snap = JSON.stringify(out);
+  _lastEnvSnapshot = snap;
+  return snap;
 }
 
 export function sim_config_snapshot(ctx) {
-  return JSON.stringify(resolveSimEnv(ctx).config);
+  const snap = JSON.stringify(resolveSimEnv(ctx).config);
+  _lastEnvSnapshot = snap;
+  return snap;
+}
+
+function toUpperSnakeCase(fieldName) {
+  return String(fieldName)
+    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1_$2")
+    .toUpperCase();
+}
+
+function setOwnField(obj, key, val) {
+  if (key === "__proto__" || key === "constructor" || key === "prototype") {
+    Object.defineProperty(obj, key, {
+      value: val,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  } else {
+    obj[key] = val;
+  }
+}
+
+function hasOnlyTypeAcceptableErrors(pr) {
+  if (pr.ok) return true;
+  if (pr.kinds.length === 0) return false;
+  for (let i = 0; i < pr.kinds.length; i++) {
+    const k = pr.kinds[i];
+    if (k !== "Taut.Boundary.RangeError" && k !== "Taut.Boundary.InvariantViolation") {
+      return false;
+    }
+  }
+  return true;
+}
+
+function probeConfigField(schema, fnm, totalFields, testVal) {
+  const obj = {};
+  setOwnField(obj, fnm, testVal);
+  let res;
+  try {
+    res = schema._decode(obj);
+  } catch {
+    return { ok: false, kinds: ["Taut.Boundary.TypeMismatch"], messages: [], paths: [] };
+  }
+  if (res && res.ok === true) {
+    return { ok: true, kinds: [], messages: [], paths: [] };
+  }
+  const errs = Array.isArray(res?.errors) ? res.errors : [];
+  let missingOtherRemaining = totalFields - 1;
+  const ownErrs = [];
+  for (let i = 0; i < errs.length; i++) {
+    const e = errs[i];
+    const p = Array.isArray(e?.path) ? e.path : [];
+    if (
+      missingOtherRemaining > 0 &&
+      e?.kind === "Taut.Boundary.MissingField" &&
+      p.length === 1 &&
+      p[0] !== fnm
+    ) {
+      missingOtherRemaining--;
+      continue;
+    }
+    ownErrs.push(e);
+  }
+  return {
+    ok: ownErrs.length === 0,
+    kinds: ownErrs.map((e) => String(e?.kind ?? "")),
+    messages: ownErrs.map((e) => String(e?.message ?? "")),
+    paths: ownErrs.map((e) => (Array.isArray(e?.path) ? e.path.join(".") : String(e?.path ?? ""))),
+  };
+}
+
+function inspectConfigSchema(schema) {
+  const cached = _configSchemaMetaCache.get(schema);
+  if (cached !== undefined) return cached;
+
+  const probedFields = [];
+  const seenProbed = new Set();
+  const probeProxy = new Proxy(
+    {},
+    {
+      getOwnPropertyDescriptor(_target, prop) {
+        if (
+          typeof prop === "string" &&
+          prop !== "__proto__" &&
+          prop !== "constructor" &&
+          prop !== "prototype"
+        ) {
+          if (!seenProbed.has(prop)) {
+            seenProbed.add(prop);
+            probedFields.push(prop);
+          }
+        }
+        return undefined;
+      },
+      ownKeys() {
+        return [];
+      },
+    },
+  );
+
+  let emptyRes;
+  try {
+    emptyRes = schema._decode(probeProxy);
+  } catch {
+    const meta = { isStruct: false, fields: [] };
+    _configSchemaMetaCache.set(schema, meta);
+    return meta;
+  }
+
+  if (probedFields.length === 0) {
+    let isEmptyStruct = false;
+    if (emptyRes && emptyRes.ok === true) {
+      try {
+        const extraRes = schema._decode({ __taut_probe_unknown__: "x" });
+        isEmptyStruct =
+          !extraRes?.ok &&
+          Array.isArray(extraRes?.errors) &&
+          extraRes.errors.some((e) => e?.kind === "Taut.Boundary.UnknownField");
+      } catch {
+        isEmptyStruct = false;
+      }
+    }
+    const meta = { isStruct: isEmptyStruct, fields: [] };
+    _configSchemaMetaCache.set(schema, meta);
+    return meta;
+  }
+
+  if (probedFields.length === 1 && probedFields[0] === "tag") {
+    try {
+      const adtRes = schema._decode({ tag: "__taut_probe_bad_tag__" });
+      if (
+        !adtRes?.ok &&
+        Array.isArray(adtRes?.errors) &&
+        adtRes.errors.some((e) => {
+          const m = String(e?.message ?? "");
+          return m.includes("Unknown variant") || m.includes("Expected Option tag");
+        })
+      ) {
+        const meta = { isStruct: false, fields: [] };
+        _configSchemaMetaCache.set(schema, meta);
+        return meta;
+      }
+    } catch {
+      // Fall through as struct
+    }
+  }
+
+  const totalFields = probedFields.length;
+  const hasRedacted = (pr) =>
+    pr.paths.some((p) => p.includes("<redacted>")) ||
+    pr.messages.some((m) => m.includes("<redacted>") || m.includes("(redacted)"));
+
+  const fields = [];
+  for (let i = 0; i < totalFields; i++) {
+    const fnm = probedFields[i];
+    const pNull = probeConfigField(schema, fnm, totalFields, null);
+    const pInt = probeConfigField(schema, fnm, totalFields, 0);
+    const pBool = probeConfigField(schema, fnm, totalFields, true);
+    const isSecret = hasRedacted(pInt) || hasRedacted(pBool) || hasRedacted(pNull);
+
+    const acceptsInt = hasOnlyTypeAcceptableErrors(pInt);
+    let coerceKind = "none";
+    if (acceptsInt) {
+      const pFloat = probeConfigField(schema, fnm, totalFields, 0.5);
+      coerceKind = hasOnlyTypeAcceptableErrors(pFloat) ? "float" : "int";
+    } else if (hasOnlyTypeAcceptableErrors(pBool)) {
+      coerceKind = "bool";
+    }
+
+    let optionalKind = "none";
+    if (hasOnlyTypeAcceptableErrors(pNull)) {
+      const isUnit = pBool.messages.some((m) => m === "Expected null for Unit");
+      if (!isUnit) {
+        optionalKind = "null";
+      }
+    } else {
+      const pTaggedNone = probeConfigField(schema, fnm, totalFields, { tag: "None" });
+      if (hasOnlyTypeAcceptableErrors(pTaggedNone)) {
+        const pTaggedExtra = probeConfigField(schema, fnm, totalFields, {
+          tag: "None",
+          __taut_probe_extra__: "x",
+        });
+        const pTaggedBad = probeConfigField(schema, fnm, totalFields, {
+          tag: "__taut_probe_bad_tag__",
+        });
+        const pTaggedSome = probeConfigField(schema, fnm, totalFields, { tag: "Some" });
+        if (
+          !pTaggedExtra.ok &&
+          !pTaggedBad.ok &&
+          pTaggedSome.kinds.includes("Taut.Boundary.MissingField")
+        ) {
+          optionalKind = "tagged";
+        }
+      }
+    }
+
+    fields.push(
+      Object.freeze({
+        name: fnm,
+        envName: toUpperSnakeCase(fnm),
+        optionalKind,
+        coerceKind,
+        isSecret,
+      }),
+    );
+  }
+
+  const meta = Object.freeze({ isStruct: true, fields: Object.freeze(fields) });
+  _configSchemaMetaCache.set(schema, meta);
+  return meta;
+}
+
+const ENV_INT_RE = /^(?:0|-?[1-9][0-9]*)$/;
+const ENV_FLOAT_RE = /^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$/;
+
+function coerceEnvValue(raw, coerceKind) {
+  if (typeof raw !== "string") return raw;
+  if (coerceKind === "int") {
+    if (!ENV_INT_RE.test(raw)) return raw;
+    if (raw.length > 17) return Number(raw);
+    const bv = BigInt(raw);
+    if (bv < BigInt(MIN_SAFE) || bv > BigInt(MAX_SAFE)) {
+      return Number(raw);
+    }
+    const n = Number(bv);
+    return n === 0 ? 0 : n;
+  }
+  if (coerceKind === "bool") {
+    if (raw === "true") return true;
+    if (raw === "false") return false;
+    return raw;
+  }
+  if (coerceKind === "float") {
+    if (!ENV_FLOAT_RE.test(raw)) return raw;
+    const n = Number(raw);
+    if (!Number.isFinite(n)) return raw;
+    return n === 0 ? 0 : n;
+  }
+  return raw;
 }
 
 function collectPossibleSecretStrings(rawObj) {
@@ -734,7 +981,13 @@ function collectPossibleSecretStrings(rawObj) {
   return out;
 }
 
-function decodeConfigCore(schema, rawJson) {
+function decodeConfigCore(schema, rawJson, opts) {
+  const envMode =
+    opts && typeof opts === "object" && typeof opts.env === "boolean"
+      ? opts.env
+      : typeof rawJson === "string" && _lastEnvSnapshot !== null && rawJson === _lastEnvSnapshot;
+  _lastEnvSnapshot = null;
+
   if (
     !schema ||
     typeof schema !== "object" ||
@@ -743,6 +996,7 @@ function decodeConfigCore(schema, rawJson) {
   ) {
     return { ok: false, error: { tag: "InvalidSchema" } };
   }
+
   let parsed;
   try {
     parsed = typeof rawJson === "string" ? JSON.parse(rawJson) : rawJson;
@@ -753,10 +1007,81 @@ function decodeConfigCore(schema, rawJson) {
     return { ok: false, error: { tag: "InvalidSource" } };
   }
 
-  const secretCandidates = collectPossibleSecretStrings(parsed);
+  let inputForDecode = parsed;
+  const extraSecrets = [];
+  const meta = inspectConfigSchema(schema);
+  if (meta && meta.isStruct) {
+    if (envMode) {
+      const normalized = {};
+      for (let i = 0; i < meta.fields.length; i++) {
+        const f = meta.fields[i];
+        let found = false;
+        let rawVal;
+        if (Object.hasOwn(parsed, f.name) && parsed[f.name] !== undefined) {
+          found = true;
+          rawVal = parsed[f.name];
+        } else if (
+          f.envName !== f.name &&
+          Object.hasOwn(parsed, f.envName) &&
+          parsed[f.envName] !== undefined
+        ) {
+          found = true;
+          rawVal = parsed[f.envName];
+        }
+        if (found) {
+          if (f.isSecret && typeof rawVal === "string" && rawVal.length > 0) {
+            extraSecrets.push(rawVal);
+          }
+          setOwnField(normalized, f.name, coerceEnvValue(rawVal, f.coerceKind));
+        } else if (f.optionalKind === "null") {
+          setOwnField(normalized, f.name, null);
+        } else if (f.optionalKind === "tagged") {
+          setOwnField(normalized, f.name, { tag: "None" });
+        }
+      }
+      inputForDecode = normalized;
+    } else {
+      let needsOptionalFill = false;
+      for (let i = 0; i < meta.fields.length; i++) {
+        const f = meta.fields[i];
+        if (f.isSecret && Object.hasOwn(parsed, f.name) && typeof parsed[f.name] === "string" && parsed[f.name].length > 0) {
+          extraSecrets.push(parsed[f.name]);
+        }
+        if (
+          f.optionalKind !== "none" &&
+          (!Object.hasOwn(parsed, f.name) || parsed[f.name] === undefined)
+        ) {
+          needsOptionalFill = true;
+        }
+      }
+      if (needsOptionalFill) {
+        const filled = {};
+        const ownKeys = Object.keys(parsed);
+        for (let i = 0; i < ownKeys.length; i++) {
+          const k = ownKeys[i];
+          if (parsed[k] !== undefined) {
+            setOwnField(filled, k, parsed[k]);
+          }
+        }
+        for (let i = 0; i < meta.fields.length; i++) {
+          const f = meta.fields[i];
+          if (!Object.hasOwn(filled, f.name)) {
+            if (f.optionalKind === "null") {
+              setOwnField(filled, f.name, null);
+            } else if (f.optionalKind === "tagged") {
+              setOwnField(filled, f.name, { tag: "None" });
+            }
+          }
+        }
+        inputForDecode = filled;
+      }
+    }
+  }
+
+  const secretCandidates = extraSecrets.concat(collectPossibleSecretStrings(inputForDecode));
   let res;
   try {
-    res = schema._decode(parsed);
+    res = schema._decode(inputForDecode);
   } catch {
     return {
       ok: false,
@@ -814,14 +1139,17 @@ function decodeConfigCore(schema, rawJson) {
 }
 
 let _lastValidatedConfigValue = undefined;
+let _hasValidatedConfigValue = false;
 
 export function config_validate_raw(schema, rawJson) {
   const r = decodeConfigCore(schema, rawJson);
   if (r.ok) {
     _lastValidatedConfigValue = r.value;
+    _hasValidatedConfigValue = true;
     return { err_code: 0, errors: [] };
   }
   _lastValidatedConfigValue = undefined;
+  _hasValidatedConfigValue = false;
   if (r.error.tag === "ValidationFailed") {
     return { err_code: 1, errors: r.error._0 };
   }
@@ -832,9 +1160,10 @@ export function config_validate_raw(schema, rawJson) {
 }
 
 export function config_extract_ok(schema, rawJson) {
-  if (_lastValidatedConfigValue !== undefined) {
+  if (_hasValidatedConfigValue) {
     const v = _lastValidatedConfigValue;
     _lastValidatedConfigValue = undefined;
+    _hasValidatedConfigValue = false;
     return v;
   }
   const r = decodeConfigCore(schema, rawJson);
@@ -842,8 +1171,8 @@ export function config_extract_ok(schema, rawJson) {
   return r.value;
 }
 
-export function decodeConfigJs(schema, rawObjOrJson) {
-  return decodeConfigCore(schema, rawObjOrJson);
+export function decodeConfigJs(schema, rawObjOrJson, opts) {
+  return decodeConfigCore(schema, rawObjOrJson, opts);
 }
 
 // ---------------------------------------------------------------------------
