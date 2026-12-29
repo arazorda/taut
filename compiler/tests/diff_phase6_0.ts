@@ -929,6 +929,7 @@ level L1
 realm shared
 import Core.Text
 import Core.Int
+import Core.WrapInt32
 import Core.Float64
 import Core.Decimal
 import Core.Array
@@ -984,6 +985,15 @@ pub export fn exercise_all() -> Int fails E = {
   let _i6 = Int.parse("42")
   let _i7 = Int.to_text(42)
   let _i8 = Int.pow(2, 3)
+  let _w0 = WrapInt32.from_int(42)
+  let _w1 = WrapInt32.to_int(_w0)
+  let _w2 = WrapInt32.not(_w0)
+  let _w3 = WrapInt32.and(_w0, _w2)
+  let _w4 = WrapInt32.or(_w0, _w2)
+  let _w5 = WrapInt32.xor(_w0, _w2)
+  let _w6 = WrapInt32.shl(_w0, 2)
+  let _w7 = WrapInt32.shr(_w0, 1)
+  let _w8 = WrapInt32.ushr(_w0, 1)
   let _f0 = Float64.total_cmp(lhs: 1.0, rhs: 2.0)
   let _d0 = Decimal.mul_int(1.25d, 4)
   let _d1 = Decimal.mul(1.50d, 2.00d, to: 2, round: HalfEven)
