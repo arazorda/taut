@@ -1,0 +1,162 @@
+-- Taut Tier-2 Package (`taut-mcp`) — Typed MCP JSON-RPC 2.0 Protocol, Tool Policy Classification
+-- (`TautAi.Guard.ToolKind`), Transport Framing & Guarded Dispatch (`TautMcp.Protocol`).
+module TautMcp.Protocol
+level L1
+realm server
+
+import Core.Array
+import Core.Option
+import Core.Outcome
+import Core.Text
+import TautAi.Guard
+import TautMcp.Schema
+
+pub type McpTransportKind =
+  | StdioContentLength
+  | StdioJsonl
+  | HttpJsonRpc
+
+pub type JsonRpcErrorCode =
+  | ParseError
+  | InvalidRequest
+  | MethodNotFound
+  | InvalidParams
+  | InternalError
+  | PayloadTooLarge
+  | ApprovalRequired
+  | PolicyDenied
+
+pub struct McpServerInfo {
+  name: Text,
+  version: Text,
+  protocol_version: Text,
+}
+  invariant !Text.is_empty(self.name) && !Text.is_empty(self.version) && !Text.is_empty(self.protocol_version)
+
+pub struct McpToolDef {
+  name: Text,
+  description: Text,
+  tool_kind: TautAi.Guard.ToolKind,
+  estimated_cost_cents: Int,
+  input_schema_json: Text,
+}
+  invariant !Text.is_empty(self.name) && self.estimated_cost_cents >= 0
+
+pub struct McpToolCallRequest {
+  request_id: Text,
+  proposal_id: Text,
+  tool_name: Text,
+  args_json: Text,
+  arg_hash: Text,
+  policy_revision: Int,
+}
+  invariant !Text.is_empty(self.request_id) && !Text.is_empty(self.proposal_id) && !Text.is_empty(self.tool_name) && !Text.is_empty(self.arg_hash) && self.policy_revision >= 1
+
+pub type GuardedDispatchOutcome =
+  | ExecuteReadOnlyNow { tool_name: Text, arg_hash: Text, next_state: TautAi.Guard.GuardState }
+  | AwaitingHumanApproval { pending: TautAi.Guard.PendingProposal, next_state: TautAi.Guard.GuardState }
+  | Rejected { code: JsonRpcErrorCode, reason: Text, next_state: TautAi.Guard.GuardState }
+
+pub export fn protocol_version() -> Text
+= "2024-11-05"
+
+pub export fn default_server_info(
+  name: Text,
+  version: Text,
+) -> McpServerInfo
+= {
+  let safe_name = if Text.is_empty(name) {
+    "taut-mcp-server"
+  } else {
+    name
+  }
+  let safe_ver = if Text.is_empty(version) {
+    "0.1.0"
+  } else {
+    version
+  }
+  McpServerInfo { name: safe_name, version: safe_ver, protocol_version: protocol_version() }
+}
+
+pub export fn error_code_int(
+  code: JsonRpcErrorCode,
+) -> Int
+= match code {
+  JsonRpcErrorCode.ParseError => -32700,
+  JsonRpcErrorCode.InvalidRequest => -32600,
+  JsonRpcErrorCode.MethodNotFound => -32601,
+  JsonRpcErrorCode.InvalidParams => -32602,
+  JsonRpcErrorCode.InternalError => -32603,
+  JsonRpcErrorCode.PayloadTooLarge => -32001,
+  JsonRpcErrorCode.ApprovalRequired => -32002,
+  JsonRpcErrorCode.PolicyDenied => -32003,
+}
+
+-- Classifies an MCP tool via `TautAi.Guard.requires_approval`: `ReadOnly` may run directly
+-- within budget/steps; `Mutating` and `HighRisk` ALWAYS require human approval.
+pub export fn tool_requires_approval(
+  tool: McpToolDef,
+) -> Bool
+= TautAi.Guard.requires_approval(kind: tool.tool_kind)
+
+-- Looks up a registered MCP tool by exact name.
+pub export fn find_tool(
+  tools: Array(McpToolDef),
+  name: Text,
+) -> Core.Option.Option(McpToolDef)
+= Array.fold(
+  tools,
+  init: Core.Option.Option.None,
+  step: fn(acc, t) => match acc {
+    Core.Option.Option.Some(found) => Core.Option.Option.Some(found),
+    Core.Option.Option.None => if t.name == name {
+      Core.Option.Option.Some(t)
+    } else {
+      Core.Option.Option.None
+    },
+  },
+)
+
+-- Plans an incoming MCP `tools/call` through the L3 Z3-proved `TautAi.Guard` state machine.
+-- Enforces ingress size caps first, looks up tool policy (`ReadOnly` vs `Mutating`/`HighRisk`),
+-- and guarantees `Mutating`/`HighRisk` tools NEVER execute directly on a model proposal!
+pub export fn dispatch_guarded_tool_call(
+  state: TautAi.Guard.GuardState,
+  tools: Array(McpToolDef),
+  req: McpToolCallRequest,
+  caps: TautMcp.Schema.IngressCaps,
+) -> GuardedDispatchOutcome
+= match TautMcp.Schema.check_ingress_size(payload: req.args_json, caps: caps) {
+  Fail(TautMcp.Schema.IngressCheckError.EmptyPayload) => GuardedDispatchOutcome.Rejected { code: JsonRpcErrorCode.InvalidParams, reason: "Empty args_json payload", next_state: state },
+  Fail(TautMcp.Schema.IngressCheckError.MessageTooLarge { .. }) => GuardedDispatchOutcome.Rejected { code: JsonRpcErrorCode.PayloadTooLarge, reason: "Tool arguments exceed ingress size cap", next_state: state },
+  Ok(_) => match find_tool(tools: tools, name: req.tool_name) {
+    Core.Option.Option.None => GuardedDispatchOutcome.Rejected { code: JsonRpcErrorCode.MethodNotFound, reason: "Unknown MCP tool: " ++ req.tool_name, next_state: state },
+    Core.Option.Option.Some(tool) => if state.next_op_seq >= 9_007_199_254_740_991 {
+      GuardedDispatchOutcome.Rejected { code: JsonRpcErrorCode.InternalError, reason: "OpKey sequence exhausted", next_state: state }
+    } else {
+      let proposal = TautAi.Guard.ModelProposalMsg { proposal_id: req.proposal_id, tool_name: tool.name, tool_kind: tool.tool_kind, arg_hash: req.arg_hash, estimated_cost_cents: tool.estimated_cost_cents, policy_revision: req.policy_revision }
+      let (next_state, cmds) = TautAi.Guard.on_model_proposal(state: state, msg: proposal)
+      if Array.len(cmds) == 0 {
+        GuardedDispatchOutcome.Rejected { code: JsonRpcErrorCode.PolicyDenied, reason: "Proposal refused by L3 Guard policy/budget/step cap", next_state: next_state }
+      } else {
+        match cmds[0] {
+          TautAi.Guard.GuardCmd.ExecuteReadOnly { tool_name, arg_hash, .. } => GuardedDispatchOutcome.ExecuteReadOnlyNow { tool_name: tool_name, arg_hash: arg_hash, next_state: next_state },
+          TautAi.Guard.GuardCmd.RequestHumanApproval(pending) => GuardedDispatchOutcome.AwaitingHumanApproval { pending: pending, next_state: next_state },
+          TautAi.Guard.GuardCmd.ExecuteMutating { .. } => GuardedDispatchOutcome.Rejected { code: JsonRpcErrorCode.ApprovalRequired, reason: "Unreachable: mutating tool requires human approval", next_state: next_state },
+        }
+      }
+    },
+  },
+}
+
+-- Formats a JSON-RPC message using either Content-Length framing or JSONL framing.
+pub export fn frame_stdio_message(
+  transport: McpTransportKind,
+  json_body: Text,
+  byte_length: Int,
+) -> Text
+= match transport {
+  McpTransportKind.StdioContentLength => "Content-Length: " ++ Debug.show(byte_length) ++ "\r\n\r\n" ++ json_body,
+  McpTransportKind.StdioJsonl => json_body ++ "\n",
+  McpTransportKind.HttpJsonRpc => json_body,
+}

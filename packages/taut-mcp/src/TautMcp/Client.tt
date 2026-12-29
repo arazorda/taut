@@ -1,0 +1,111 @@
+-- Taut Tier-2 Package (`taut-mcp`) — Typed MCP JSON-RPC 2.0 HTTP Client over `Std.Http`
+-- (`TautMcp.Client`). Uses `<Type>.schema` wire codecs with strict ingress caps and
+-- `Secret(Text)` bearer header isolation.
+module TautMcp.Client
+level L1
+realm server
+
+import Core.Option
+import Core.Outcome
+import Core.Text
+import Std.Http
+import TautMcp.Protocol
+import TautMcp.Schema
+
+pub struct McpClientConfig {
+  endpoint_url: Text,
+  timeout_ms: Int,
+  caps: TautMcp.Schema.IngressCaps,
+}
+  invariant !Text.is_empty(self.endpoint_url) && self.timeout_ms >= 1
+
+pub type McpClientError =
+  | Transport(Text)
+  | Timeout
+  | HttpStatus(Int)
+  | ResponseTooLarge
+  | DecodeFailed(Text)
+
+pub struct JsonRpcEnvelopeWire {
+  jsonrpc: Text,
+  id: Text,
+  method: Text,
+}
+
+pub export fn default_client_config(
+  endpoint_url: Text,
+) -> McpClientConfig
+= {
+  let safe_url = if Text.is_empty(endpoint_url) {
+    "http://127.0.0.1:8787/mcp"
+  } else {
+    endpoint_url
+  }
+  McpClientConfig { endpoint_url: safe_url, timeout_ms: 15_000, caps: TautMcp.Schema.default_ingress_caps() }
+}
+
+pub export fn build_jsonrpc_request(
+  id: Text,
+  method: Text,
+  params_json: Text,
+) -> Text
+= "{\"jsonrpc\":\"2.0\",\"id\":" ++ TautMcp.Schema.encode_typed(schema: Text.schema, value: id) ++ ",\"method\":" ++ TautMcp.Schema.encode_typed(schema: Text.schema, value: method) ++ ",\"params\":" ++ params_json ++ "}"
+
+-- Sends a raw JSON-RPC 2.0 request to an MCP HTTP endpoint via `Std.Http.HttpClient`.
+-- Optional `bearer_token: Option(Secret(Text))` is exposed ONLY inside the Authorization header.
+pub fn send_jsonrpc_http(
+  cfg: McpClientConfig,
+  bearer_token: Core.Option.Option(Secret(Text)),
+  id: Text,
+  method: Text,
+  params_json: Text,
+) -> Outcome(Text, McpClientError)
+  uses { Std.Http.HttpClient, Async }
+= {
+  let body = build_jsonrpc_request(id: id, method: method, params_json: params_json)
+  let headers: Array((Text, Text)) = match bearer_token {
+    Core.Option.Option.None => [("content-type", "application/json"), ("accept", "application/json")],
+    Core.Option.Option.Some(tok) => [("content-type", "application/json"), ("accept", "application/json"), ("authorization", "Bearer " ++ Secret.expose(tok))],
+  }
+  match Std.Http.request_raw(method: Std.Http.HttpMethod.Post, url: cfg.endpoint_url, headers: headers, body: Core.Option.Option.Some(body), idempotency_key: Core.Option.Option.None, timeout_ms: cfg.timeout_ms).await {
+    Fail(Std.Http.HttpError.Timeout) => Fail(McpClientError.Timeout),
+    Fail(Std.Http.HttpError.Transport(msg)) => Fail(McpClientError.Transport(msg)),
+    Fail(Std.Http.HttpError.MalformedJson(msg)) => Fail(McpClientError.DecodeFailed(msg)),
+    Fail(Std.Http.HttpError.SchemaMismatch(msg)) => Fail(McpClientError.DecodeFailed(msg)),
+    Fail(Std.Http.HttpError.UnexpectedStatus(code)) => Fail(McpClientError.HttpStatus(code)),
+    Fail(Std.Http.HttpError.Status { code, .. }) => Fail(McpClientError.HttpStatus(code)),
+    Ok(resp) => if resp.status < 200 || resp.status >= 300 {
+      Fail(McpClientError.HttpStatus(resp.status))
+    } else {
+      match TautMcp.Schema.check_ingress_size(payload: resp.body, caps: cfg.caps) {
+        Fail(TautMcp.Schema.IngressCheckError.MessageTooLarge { .. }) => Fail(McpClientError.ResponseTooLarge),
+        Fail(TautMcp.Schema.IngressCheckError.EmptyPayload) => Fail(McpClientError.DecodeFailed("Empty MCP HTTP response")),
+        Ok(_) => Ok(resp.body),
+      }
+    },
+  }
+}
+
+-- Typed `tools/call` over `Std.Http.HttpClient` encoding `args` via `input_schema` (`<In>.schema`)
+-- and decoding the wire response via `output_schema` (`<Out>.schema`).
+pub fn call_tool_typed(
+  cfg: McpClientConfig,
+  bearer_token: Core.Option.Option(Secret(Text)),
+  request_id: Text,
+  tool_name: Text,
+  args: a,
+  input_schema: Schema(a, rdi, rei),
+  output_schema: Schema(b, rdo, reo),
+) -> Outcome(b, McpClientError)
+  uses { Std.Http.HttpClient, Async }
+= {
+  let args_json = TautMcp.Schema.encode_typed(schema: input_schema, value: args)
+  let params_json = "{\"name\":" ++ TautMcp.Schema.encode_typed(schema: Text.schema, value: tool_name) ++ ",\"arguments\":" ++ args_json ++ "}"
+  match send_jsonrpc_http(cfg: cfg, bearer_token: bearer_token, id: request_id, method: "tools/call", params_json: params_json).await {
+    Fail(err) => Fail(err),
+    Ok(raw_resp) => match TautMcp.Schema.decode_typed(schema: output_schema, raw: raw_resp, caps: cfg.caps) {
+      Ok(val) => Ok(val),
+      Fail(msg) => Fail(McpClientError.DecodeFailed(msg)),
+    },
+  }
+}

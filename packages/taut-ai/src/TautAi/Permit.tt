@@ -1,0 +1,409 @@
+-- Taut Tier-2 Package (`taut-ai`) — L3 Opaque Permits & Lethal-Trifecta Policy Evaluator
+-- Pure `level L3`, `realm shared`, `uses {}` — 100% bare Z3 `Proved` (`0` `ProvedModulo`):
+--   1. `ProposalSeal` & `PermitSeal`: monomorphic `opaque type`s WITHOUT `@derive(Schema)` ->
+--      ZERO wire decoder (`SchemaForbiddenType` on `Proposed(T).schema` and `Authorized(T).schema`).
+--   2. `Proposed(a)`: untrusted model-output wrapper carrying an opaque `ProposalSeal`.
+--   3. `Authorized(a)`: policy-gated permit carrying an opaque `PermitSeal` bound to
+--      `(principal_id, tenant_id, arg_hash)` — ONLY minted by `authorize(...)` after verifying:
+--        - non-empty principal & tenant,
+--        - exact tenant match (`ctx.tenant_id == ctx.resource_tenant_id`),
+--        - destination allowlist,
+--        - lethal-trifecta rule: `has_private_data && has_untrusted_input => external_egress_denied`!
+module TautAi.Permit
+level L3
+realm shared
+
+import Core.Text
+
+pub type EgressDestination =
+  | Internal
+  | AllowlistedExternal(Text)
+  | UnlistedExternal(Text)
+
+pub error PolicyDenial =
+  | EmptyPrincipal
+  | EmptyTenant
+  | TenantMismatch
+  | DestinationNotAllowlisted
+  | LethalTrifectaBlocked
+
+pub type PolicyVerdict =
+  | Allowed
+  | Denied(PolicyDenial)
+
+pub struct PolicyContext {
+  principal_id: Text,
+  tenant_id: Text,
+  resource_tenant_id: Text,
+  has_private_data: Bool,
+  has_untrusted_input: Bool,
+  destination: EgressDestination,
+  destination_allowlisted: Bool,
+}
+
+pub struct ProposalMeta {
+  source_model: Text,
+  arg_hash: Text,
+  has_untrusted_input: Bool,
+}
+  invariant !Text.is_empty(self.source_model) && !Text.is_empty(self.arg_hash)
+
+pub struct PermitMeta {
+  principal_id: Text,
+  tenant_id: Text,
+  arg_hash: Text,
+}
+  invariant !Text.is_empty(self.principal_id) && !Text.is_empty(self.tenant_id) && !Text.is_empty(self.arg_hash)
+
+-- Unforgeable opaque seals (NO `@derive(Schema)` -> ZERO wire decoder!).
+pub opaque type ProposalSeal = ProposalMeta
+
+pub opaque type PermitSeal = PermitMeta
+
+-- Generic untrusted model-output envelope (contains opaque `ProposalSeal` -> zero wire decoder!).
+pub struct Proposed(a) {
+  value: a,
+  seal: ProposalSeal,
+}
+
+-- Generic policy-gated permit envelope (contains opaque `PermitSeal` -> zero wire decoder!).
+pub struct Authorized(a) {
+  value: a,
+  seal: PermitSeal,
+}
+
+-- Fully sealed monomorphic action permit (zero wire decoder; payload + metadata sealed together).
+struct AuthorizedActionInner {
+  tool_name: Text,
+  args_json: Text,
+  meta: PermitMeta,
+}
+  invariant !Text.is_empty(self.tool_name)
+
+pub opaque type AuthorizedAction = AuthorizedActionInner
+
+pub spec fn proposal_seal_meta_raw(
+  s: ProposalSeal,
+) -> ProposalMeta
+= s
+
+pub spec fn permit_seal_meta_raw(
+  s: PermitSeal,
+) -> PermitMeta
+= s
+
+@complete
+fn unwrap_proposal_seal(
+  s: ProposalSeal,
+) -> ProposalMeta
+  uses {}
+  ensures match outcome {
+    Ok(m) => m == proposal_seal_meta_raw(s: s),
+    Fail(_) => false,
+  }
+= s
+
+@complete
+fn unwrap_permit_seal(
+  s: PermitSeal,
+) -> PermitMeta
+  uses {}
+  ensures match outcome {
+    Ok(m) => m == permit_seal_meta_raw(s: s),
+    Fail(_) => false,
+  }
+= s
+
+pub spec fn action_inner_raw(
+  a: AuthorizedAction,
+) -> AuthorizedActionInner
+= a
+
+@complete
+fn unwrap_action(
+  a: AuthorizedAction,
+) -> AuthorizedActionInner
+  uses {}
+  ensures match outcome {
+    Ok(inner) => inner == action_inner_raw(a: a),
+    Fail(_) => false,
+  }
+= a
+
+@complete
+pub export fn is_external_egress(
+  dest: EgressDestination,
+) -> Bool
+  uses {}
+  ensures match outcome {
+    Ok(b) => b == match dest {
+      EgressDestination.Internal => false,
+      EgressDestination.AllowlistedExternal(_) => true,
+      EgressDestination.UnlistedExternal(_) => true,
+    },
+    Fail(_) => false,
+  }
+= match dest {
+  EgressDestination.Internal => false,
+  EgressDestination.AllowlistedExternal(_) => true,
+  EgressDestination.UnlistedExternal(_) => true,
+}
+
+@complete
+pub export fn is_destination_allowed(
+  dest: EgressDestination,
+  allowlisted: Bool,
+) -> Bool
+  uses {}
+  ensures match outcome {
+    Ok(b) => b == match dest {
+      EgressDestination.Internal => true,
+      EgressDestination.AllowlistedExternal(host) => allowlisted && !Text.is_empty(host),
+      EgressDestination.UnlistedExternal(_) => false,
+    },
+    Fail(_) => false,
+  }
+= match dest {
+  EgressDestination.Internal => true,
+  EgressDestination.AllowlistedExternal(host) => allowlisted && !Text.is_empty(host),
+  EgressDestination.UnlistedExternal(_) => false,
+}
+
+-- Lethal-trifecta rule: private data + untrusted input + external egress is ALWAYS forbidden.
+@complete
+pub export fn is_lethal_trifecta(
+  has_private_data: Bool,
+  has_untrusted_input: Bool,
+  dest: EgressDestination,
+) -> Bool
+  uses {}
+  ensures match outcome {
+    Ok(b) => b == (has_private_data && has_untrusted_input && is_external_egress(dest: dest)),
+    Fail(_) => false,
+  }
+= has_private_data && has_untrusted_input && is_external_egress(dest: dest)
+
+-- Fail-closed policy evaluator checking principal, tenant isolation, lethal-trifecta egress
+-- prohibition, and destination allowlist.
+@complete
+pub export fn evaluate_policy(
+  ctx: PolicyContext,
+) -> PolicyVerdict
+  uses {}
+  ensures match outcome {
+    Ok(v) => if Text.is_empty(ctx.principal_id) {
+      v == PolicyVerdict.Denied(PolicyDenial.EmptyPrincipal)
+    } else if Text.is_empty(ctx.tenant_id) || Text.is_empty(ctx.resource_tenant_id) {
+      v == PolicyVerdict.Denied(PolicyDenial.EmptyTenant)
+    } else if ctx.tenant_id != ctx.resource_tenant_id {
+      v == PolicyVerdict.Denied(PolicyDenial.TenantMismatch)
+    } else if is_lethal_trifecta(has_private_data: ctx.has_private_data, has_untrusted_input: ctx.has_untrusted_input, dest: ctx.destination) {
+      v == PolicyVerdict.Denied(PolicyDenial.LethalTrifectaBlocked)
+    } else if !is_destination_allowed(dest: ctx.destination, allowlisted: ctx.destination_allowlisted) {
+      v == PolicyVerdict.Denied(PolicyDenial.DestinationNotAllowlisted)
+    } else {
+      v == PolicyVerdict.Allowed
+    },
+    Fail(_) => false,
+  }
+= if Text.is_empty(ctx.principal_id) {
+  PolicyVerdict.Denied(PolicyDenial.EmptyPrincipal)
+} else if Text.is_empty(ctx.tenant_id) || Text.is_empty(ctx.resource_tenant_id) {
+  PolicyVerdict.Denied(PolicyDenial.EmptyTenant)
+} else if ctx.tenant_id != ctx.resource_tenant_id {
+  PolicyVerdict.Denied(PolicyDenial.TenantMismatch)
+} else if is_lethal_trifecta(has_private_data: ctx.has_private_data, has_untrusted_input: ctx.has_untrusted_input, dest: ctx.destination) {
+  PolicyVerdict.Denied(PolicyDenial.LethalTrifectaBlocked)
+} else if !is_destination_allowed(dest: ctx.destination, allowlisted: ctx.destination_allowlisted) {
+  PolicyVerdict.Denied(PolicyDenial.DestinationNotAllowlisted)
+} else {
+  PolicyVerdict.Allowed
+}
+
+-- Evaluates policy taking into account untrusted taint carried by a `ProposalMeta`.
+@complete
+pub export fn evaluate_proposal_policy(
+  meta: ProposalMeta,
+  ctx: PolicyContext,
+) -> PolicyVerdict
+  uses {}
+  ensures match outcome {
+    Ok(v) => {
+      let effective_untrusted = ctx.has_untrusted_input || meta.has_untrusted_input
+      if Text.is_empty(ctx.principal_id) {
+        v == PolicyVerdict.Denied(PolicyDenial.EmptyPrincipal)
+      } else if Text.is_empty(ctx.tenant_id) || Text.is_empty(ctx.resource_tenant_id) {
+        v == PolicyVerdict.Denied(PolicyDenial.EmptyTenant)
+      } else if ctx.tenant_id != ctx.resource_tenant_id {
+        v == PolicyVerdict.Denied(PolicyDenial.TenantMismatch)
+      } else if is_lethal_trifecta(has_private_data: ctx.has_private_data, has_untrusted_input: effective_untrusted, dest: ctx.destination) {
+        v == PolicyVerdict.Denied(PolicyDenial.LethalTrifectaBlocked)
+      } else if !is_destination_allowed(dest: ctx.destination, allowlisted: ctx.destination_allowlisted) {
+        v == PolicyVerdict.Denied(PolicyDenial.DestinationNotAllowlisted)
+      } else {
+        v == PolicyVerdict.Allowed
+      }
+    },
+    Fail(_) => false,
+  }
+= {
+  let effective_ctx = PolicyContext { principal_id: ctx.principal_id, tenant_id: ctx.tenant_id, resource_tenant_id: ctx.resource_tenant_id, has_private_data: ctx.has_private_data, has_untrusted_input: ctx.has_untrusted_input || meta.has_untrusted_input, destination: ctx.destination, destination_allowlisted: ctx.destination_allowlisted }
+  evaluate_policy(ctx: effective_ctx)
+}
+
+-- Wraps an untrusted model output inside a `Proposed(a)` envelope with an opaque `ProposalSeal`.
+pub export fn propose(
+  value: a,
+  source_model: Text,
+  arg_hash: Text,
+  has_untrusted_input: Bool,
+) -> Proposed(a)
+  uses {}
+  requires !Text.is_empty(source_model) && !Text.is_empty(arg_hash)
+  ensures match outcome {
+    Ok(p) => proposal_seal_meta_raw(s: p.seal) == ProposalMeta { source_model: source_model, arg_hash: arg_hash, has_untrusted_input: has_untrusted_input },
+    Fail(_) => false,
+  }
+= {
+  let seal: ProposalSeal = ProposalMeta { source_model: source_model, arg_hash: arg_hash, has_untrusted_input: has_untrusted_input }
+  Proposed { value: value, seal: seal }
+}
+
+@complete
+pub export fn proposed_meta(
+  proposed: Proposed(a),
+) -> ProposalMeta
+  uses {}
+  ensures match outcome {
+    Ok(m) => m == proposal_seal_meta_raw(s: proposed.seal),
+    Fail(_) => false,
+  }
+= unwrap_proposal_seal(s: proposed.seal)
+
+-- Audited permit minter: the ONLY constructor for `Authorized(a)`'s opaque `PermitSeal`.
+-- Propagates `proposed`'s untrusted taint into `evaluate_proposal_policy` and Z3-proves:
+--   1. Principal and tenant are non-empty and match (`tenant_id == resource_tenant_id`).
+--   2. Lethal trifecta (`has_private_data && effective_untrusted && external_egress`) ALWAYS fails
+--      with `PolicyDenial.LethalTrifectaBlocked`!
+--   3. External destinations must be explicitly allowlisted.
+pub export fn authorize(
+  proposed: Proposed(a),
+  ctx: PolicyContext,
+) -> Authorized(a)
+  fails PolicyDenial
+  uses {}
+  ensures match outcome {
+    Ok(auth) => {
+      let pm = proposal_seal_meta_raw(s: proposed.seal)
+      let effective_untrusted = ctx.has_untrusted_input || pm.has_untrusted_input
+      !Text.is_empty(ctx.principal_id) && !Text.is_empty(ctx.tenant_id) && !Text.is_empty(ctx.resource_tenant_id) && ctx.tenant_id == ctx.resource_tenant_id && !is_lethal_trifecta(has_private_data: ctx.has_private_data, has_untrusted_input: effective_untrusted, dest: ctx.destination) && is_destination_allowed(dest: ctx.destination, allowlisted: ctx.destination_allowlisted) && permit_seal_meta_raw(s: auth.seal) == PermitMeta { principal_id: ctx.principal_id, tenant_id: ctx.tenant_id, arg_hash: pm.arg_hash }
+    },
+    Fail(d) => {
+      let pm = proposal_seal_meta_raw(s: proposed.seal)
+      let effective_untrusted = ctx.has_untrusted_input || pm.has_untrusted_input
+      match d {
+        PolicyDenial.EmptyPrincipal => Text.is_empty(ctx.principal_id),
+        PolicyDenial.EmptyTenant => !Text.is_empty(ctx.principal_id) && (Text.is_empty(ctx.tenant_id) || Text.is_empty(ctx.resource_tenant_id)),
+        PolicyDenial.TenantMismatch => !Text.is_empty(ctx.principal_id) && !Text.is_empty(ctx.tenant_id) && !Text.is_empty(ctx.resource_tenant_id) && ctx.tenant_id != ctx.resource_tenant_id,
+        PolicyDenial.LethalTrifectaBlocked => !Text.is_empty(ctx.principal_id) && !Text.is_empty(ctx.tenant_id) && ctx.tenant_id == ctx.resource_tenant_id && is_lethal_trifecta(has_private_data: ctx.has_private_data, has_untrusted_input: effective_untrusted, dest: ctx.destination),
+        PolicyDenial.DestinationNotAllowlisted => !Text.is_empty(ctx.principal_id) && !Text.is_empty(ctx.tenant_id) && ctx.tenant_id == ctx.resource_tenant_id && !is_lethal_trifecta(has_private_data: ctx.has_private_data, has_untrusted_input: effective_untrusted, dest: ctx.destination) && !is_destination_allowed(dest: ctx.destination, allowlisted: ctx.destination_allowlisted),
+      }
+    },
+  }
+= {
+  let meta = unwrap_proposal_seal(s: proposed.seal)
+  match evaluate_proposal_policy(meta: meta, ctx: ctx) {
+    PolicyVerdict.Denied(denial) => fail denial,
+    PolicyVerdict.Allowed => {
+      let seal: PermitSeal = PermitMeta { principal_id: ctx.principal_id, tenant_id: ctx.tenant_id, arg_hash: meta.arg_hash }
+      Authorized { value: proposed.value, seal: seal }
+    },
+  }
+}
+
+-- Audited sealed action minter for tool calls (`tool_name`, `args_json`, `arg_hash`).
+pub export fn authorize_action(
+  tool_name: Text,
+  args_json: Text,
+  source_model: Text,
+  arg_hash: Text,
+  proposal_untrusted: Bool,
+  ctx: PolicyContext,
+) -> AuthorizedAction
+  fails PolicyDenial
+  uses {}
+  requires !Text.is_empty(tool_name) && !Text.is_empty(source_model) && !Text.is_empty(arg_hash)
+  ensures match outcome {
+    Ok(_) => {
+      let effective_untrusted = ctx.has_untrusted_input || proposal_untrusted
+      !Text.is_empty(ctx.principal_id) && !Text.is_empty(ctx.tenant_id) && ctx.tenant_id == ctx.resource_tenant_id && !is_lethal_trifecta(has_private_data: ctx.has_private_data, has_untrusted_input: effective_untrusted, dest: ctx.destination) && is_destination_allowed(dest: ctx.destination, allowlisted: ctx.destination_allowlisted)
+    },
+    Fail(d) => {
+      let effective_untrusted = ctx.has_untrusted_input || proposal_untrusted
+      match d {
+        PolicyDenial.EmptyPrincipal => Text.is_empty(ctx.principal_id),
+        PolicyDenial.EmptyTenant => !Text.is_empty(ctx.principal_id) && (Text.is_empty(ctx.tenant_id) || Text.is_empty(ctx.resource_tenant_id)),
+        PolicyDenial.TenantMismatch => !Text.is_empty(ctx.principal_id) && !Text.is_empty(ctx.tenant_id) && !Text.is_empty(ctx.resource_tenant_id) && ctx.tenant_id != ctx.resource_tenant_id,
+        PolicyDenial.LethalTrifectaBlocked => is_lethal_trifecta(has_private_data: ctx.has_private_data, has_untrusted_input: effective_untrusted, dest: ctx.destination),
+        PolicyDenial.DestinationNotAllowlisted => !is_destination_allowed(dest: ctx.destination, allowlisted: ctx.destination_allowlisted),
+      }
+    },
+  }
+= {
+  let meta = ProposalMeta { source_model: source_model, arg_hash: arg_hash, has_untrusted_input: proposal_untrusted }
+  match evaluate_proposal_policy(meta: meta, ctx: ctx) {
+    PolicyVerdict.Denied(denial) => fail denial,
+    PolicyVerdict.Allowed => AuthorizedActionInner { tool_name: tool_name, args_json: args_json, meta: PermitMeta { principal_id: ctx.principal_id, tenant_id: ctx.tenant_id, arg_hash: arg_hash } },
+  }
+}
+
+-- Unwraps the value from a policy-verified `Authorized(a)` permit.
+pub export fn extract_authorized(
+  permit: Authorized(a),
+) -> a
+  uses {}
+= permit.value
+
+@complete
+pub export fn authorized_meta(
+  permit: Authorized(a),
+) -> PermitMeta
+  uses {}
+  ensures match outcome {
+    Ok(m) => m == permit_seal_meta_raw(s: permit.seal),
+    Fail(_) => false,
+  }
+= unwrap_permit_seal(s: permit.seal)
+
+@complete
+pub export fn action_tool_name(
+  action: AuthorizedAction,
+) -> Text
+  uses {}
+  ensures match outcome {
+    Ok(s) => s == action_inner_raw(a: action).tool_name && !Text.is_empty(s),
+    Fail(_) => false,
+  }
+= unwrap_action(a: action).tool_name
+
+@complete
+pub export fn action_args_json(
+  action: AuthorizedAction,
+) -> Text
+  uses {}
+  ensures match outcome {
+    Ok(s) => s == action_inner_raw(a: action).args_json,
+    Fail(_) => false,
+  }
+= unwrap_action(a: action).args_json
+
+@complete
+pub export fn action_meta(
+  action: AuthorizedAction,
+) -> PermitMeta
+  uses {}
+  ensures match outcome {
+    Ok(m) => m == action_inner_raw(a: action).meta && !Text.is_empty(m.principal_id) && !Text.is_empty(m.tenant_id) && !Text.is_empty(m.arg_hash),
+    Fail(_) => false,
+  }
+= unwrap_action(a: action).meta

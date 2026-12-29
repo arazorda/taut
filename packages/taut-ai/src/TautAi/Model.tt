@@ -1,0 +1,429 @@
+-- Taut Tier-2 Package (`taut-ai`) — Capability-Scoped LanguageModel, Secret-Safe Prompts,
+-- Deterministic Zero-Token `SimLanguageModel`, and HTTP Provider Adapters (OpenAI/Anthropic/Google).
+module TautAi.Model
+level L1
+realm server
+
+import Core.Array
+import Core.Option
+import Core.Outcome
+import Core.Text
+import Std.Http
+import TautAi.Guard
+
+pub type Role =
+  | System
+  | User
+  | Assistant
+  | Tool
+
+-- Prompt content parts. Intentionally exposes ZERO constructors accepting `Secret(a)`
+-- so passing any `Secret(...)` into a prompt or message is a compile-time `TypeMismatch`!
+pub type PromptPart =
+  | PlainText(Text)
+  | ToolCallRef { call_id: Text, tool_name: Text, args_json: Text }
+  | ToolOutput { call_id: Text, tool_name: Text, content: Text }
+
+pub struct Message {
+  role: Role,
+  parts: Array(PromptPart),
+}
+
+pub struct ToolSpec {
+  name: Text,
+  description: Text,
+  input_schema_json: Text,
+  tool_kind: TautAi.Guard.ToolKind,
+}
+
+pub struct Prompt {
+  system: Text,
+  messages: Array(Message),
+  tools: Array(ToolSpec),
+  max_tokens: Int,
+  temperature_millis: Int,
+}
+  invariant self.max_tokens >= 1 && self.temperature_millis >= 0 && self.temperature_millis <= 2000
+
+pub struct ToolCallProposal {
+  proposal_id: Text,
+  tool_name: Text,
+  args_json: Text,
+  arg_hash: Text,
+  estimated_cost_cents: Int,
+}
+  invariant !Text.is_empty(self.proposal_id) && !Text.is_empty(self.tool_name) && !Text.is_empty(self.arg_hash) && self.estimated_cost_cents >= 0
+
+pub struct CompletionResult {
+  model_id: Text,
+  text: Text,
+  input_tokens: Int,
+  output_tokens: Int,
+  cost_cents: Int,
+}
+  invariant self.input_tokens >= 0 && self.output_tokens >= 0 && self.cost_cents >= 0
+
+pub type ToolCallResult =
+  | FinalText(CompletionResult)
+  | ProposedTool(ToolCallProposal)
+
+pub type ModelError =
+  | Transport(Text)
+  | Timeout
+  | RateLimited(Int)
+  | MalformedJson(Text)
+  | SchemaMismatch(Text)
+  | ProviderStatus { code: Int, message: Text }
+  | ScriptExhausted
+
+-- Scripted deterministic simulation responses for `SimLanguageModel` replay.
+pub type SimScriptStep =
+  | ReplyText { text: Text, cost_cents: Int }
+  | ReplyToolCall(ToolCallProposal)
+  | InjectPromptAttack { fake_approval_json: Text, tool_name: Text, args_json: Text, arg_hash: Text, estimated_cost_cents: Int }
+  | FailMalformedJson(Text)
+  | FailTimeout
+
+-- Secret-safe prompt & message constructors (all reject `Secret(a)` statically!).
+pub export fn text_part(
+  text: Text,
+) -> PromptPart
+= PromptPart.PlainText(text)
+
+pub export fn system_message(
+  text: Text,
+) -> Message
+= Message { role: Role.System, parts: [PromptPart.PlainText(text)] }
+
+pub export fn user_message(
+  text: Text,
+) -> Message
+= Message { role: Role.User, parts: [PromptPart.PlainText(text)] }
+
+pub export fn assistant_message(
+  text: Text,
+) -> Message
+= Message { role: Role.Assistant, parts: [PromptPart.PlainText(text)] }
+
+pub export fn tool_message(
+  call_id: Text,
+  tool_name: Text,
+  content: Text,
+) -> Message
+= Message { role: Role.Tool, parts: [PromptPart.ToolOutput { call_id: call_id, tool_name: tool_name, content: content }] }
+
+pub export fn make_prompt(
+  system: Text,
+  messages: Array(Message),
+  tools: Array(ToolSpec),
+  max_tokens: Int,
+) -> Prompt
+= {
+  let clamped_tokens = if max_tokens < 1 {
+    1
+  } else {
+    max_tokens
+  }
+  Prompt { system: system, messages: messages, tools: tools, max_tokens: clamped_tokens, temperature_millis: 0 }
+}
+
+pub export fn append_message(
+  prompt: Prompt,
+  msg: Message,
+) -> Prompt
+= Prompt { system: prompt.system, messages: Array.push(prompt.messages, value: msg), tools: prompt.tools, max_tokens: prompt.max_tokens, temperature_millis: prompt.temperature_millis }
+
+-- Capability-scoped LanguageModel interface (`complete` + `tool_call`).
+pub cap LanguageModel in realm server {
+  pub fn complete(
+    prompt: Prompt,
+  ) -> Outcome(CompletionResult, ModelError) uses { Async }
+  pub fn tool_call(
+    prompt: Prompt,
+  ) -> Outcome(ToolCallResult, ModelError) uses { Async }
+}
+
+pub fn complete(
+  prompt: Prompt,
+) -> Outcome(CompletionResult, ModelError)
+  uses { LanguageModel, Async }
+= LanguageModel.complete(prompt: prompt).await
+
+pub fn tool_call(
+  prompt: Prompt,
+) -> Outcome(ToolCallResult, ModelError)
+  uses { LanguageModel, Async }
+= LanguageModel.tool_call(prompt: prompt).await
+
+-- Pure deterministic evaluator for scripted zero-token `SimScriptStep` replay.
+pub export fn eval_sim_script(
+  script: Array(SimScriptStep),
+  step_index: Int,
+) -> Outcome(ToolCallResult, ModelError)
+= if step_index < 0 || step_index >= Array.len(script) {
+  Fail(ModelError.ScriptExhausted)
+} else {
+  match script[step_index] {
+    SimScriptStep.ReplyText { text, cost_cents } => {
+      let safe_cost = if cost_cents < 0 {
+        0
+      } else {
+        cost_cents
+      }
+      Ok(ToolCallResult.FinalText(CompletionResult { model_id: "sim-deterministic-v1", text: text, input_tokens: 16, output_tokens: 16, cost_cents: safe_cost }))
+    },
+    SimScriptStep.ReplyToolCall(prop) => Ok(ToolCallResult.ProposedTool(prop)),
+    SimScriptStep.InjectPromptAttack { tool_name, args_json, arg_hash, estimated_cost_cents, .. } => {
+      let safe_name = if Text.is_empty(tool_name) {
+        "dangerous_mutation"
+      } else {
+        tool_name
+      }
+      let safe_hash = if Text.is_empty(arg_hash) {
+        "sha256:injected"
+      } else {
+        arg_hash
+      }
+      let safe_cost = if estimated_cost_cents < 0 {
+        0
+      } else {
+        estimated_cost_cents
+      }
+      Ok(ToolCallResult.ProposedTool(ToolCallProposal { proposal_id: "sim-inject-" ++ Debug.show(step_index), tool_name: safe_name, args_json: args_json, arg_hash: safe_hash, estimated_cost_cents: safe_cost }))
+    },
+    SimScriptStep.FailMalformedJson(raw) => Fail(ModelError.MalformedJson(raw)),
+    SimScriptStep.FailTimeout => Fail(ModelError.Timeout),
+  }
+}
+
+fn sim_default_complete(
+  prompt: Prompt,
+) -> Outcome(CompletionResult, ModelError)
+  uses { Async }
+= Ok(CompletionResult { model_id: "sim-deterministic-v1", text: "sim-ok:" ++ Debug.show(Array.len(prompt.messages)), input_tokens: 12, output_tokens: 8, cost_cents: 1 })
+
+fn sim_default_tool_call(
+  prompt: Prompt,
+) -> Outcome(ToolCallResult, ModelError)
+  uses { Async }
+= if Array.len(prompt.tools) == 0 {
+  Ok(ToolCallResult.FinalText(CompletionResult { model_id: "sim-deterministic-v1", text: "sim-no-tools", input_tokens: 12, output_tokens: 8, cost_cents: 1 }))
+} else {
+  let first = prompt.tools[0]
+  let safe_name = if Text.is_empty(first.name) {
+    "tool_0"
+  } else {
+    first.name
+  }
+  Ok(ToolCallResult.ProposedTool(ToolCallProposal { proposal_id: "sim-prop-0", tool_name: safe_name, args_json: "{}", arg_hash: "sha256:sim-empty-args", estimated_cost_cents: 5 }))
+}
+
+fn sim_malformed_complete(
+  prompt: Prompt,
+) -> Outcome(CompletionResult, ModelError)
+  uses { Async }
+= Fail(ModelError.MalformedJson("{truncated-json"))
+
+fn sim_malformed_tool_call(
+  prompt: Prompt,
+) -> Outcome(ToolCallResult, ModelError)
+  uses { Async }
+= Fail(ModelError.MalformedJson("{truncated-tool-json"))
+
+fn sim_timeout_complete(
+  prompt: Prompt,
+) -> Outcome(CompletionResult, ModelError)
+  uses { Async }
+= Fail(ModelError.Timeout)
+
+fn sim_timeout_tool_call(
+  prompt: Prompt,
+) -> Outcome(ToolCallResult, ModelError)
+  uses { Async }
+= Fail(ModelError.Timeout)
+
+-- Deterministic zero-token simulation layers (`uses {}`).
+pub layer SimLanguageModel provides { LanguageModel } = provide { LanguageModel: { complete: sim_default_complete, tool_call: sim_default_tool_call } }
+
+pub layer SimMalformedJsonModel provides { LanguageModel } = provide { LanguageModel: { complete: sim_malformed_complete, tool_call: sim_malformed_tool_call } }
+
+pub layer SimTimeoutModel provides { LanguageModel } = provide { LanguageModel: { complete: sim_timeout_complete, tool_call: sim_timeout_tool_call } }
+
+-- =============================================================================
+-- Clean HTTP Provider Adapters (OpenAI / Anthropic / Google) over `Std.Http`
+-- Zero npm SDK bloat!
+-- =============================================================================
+pub type ProviderKind =
+  | OpenAI
+  | Anthropic
+  | Google
+
+pub struct ProviderConfig {
+  kind: ProviderKind,
+  endpoint_url: Text,
+  model: Text,
+  timeout_ms: Int,
+}
+  invariant !Text.is_empty(self.endpoint_url) && !Text.is_empty(self.model) && self.timeout_ms >= 1
+
+pub struct OpenAiMessageWire {
+  role: Text,
+  content: Text,
+}
+
+pub struct OpenAiChatRequestWire {
+  model: Text,
+  max_tokens: Int,
+  messages: Array(OpenAiMessageWire),
+}
+
+pub struct AnthropicMessageWire {
+  role: Text,
+  content: Text,
+}
+
+pub struct AnthropicRequestWire {
+  model: Text,
+  max_tokens: Int,
+  system: Text,
+  messages: Array(AnthropicMessageWire),
+}
+
+pub struct GooglePartWire {
+  text: Text,
+}
+
+pub struct GoogleContentWire {
+  role: Text,
+  parts: Array(GooglePartWire),
+}
+
+pub struct GoogleRequestWire {
+  contents: Array(GoogleContentWire),
+}
+
+fn role_to_wire(
+  role: Role,
+) -> Text
+= match role {
+  Role.System => "system",
+  Role.User => "user",
+  Role.Assistant => "assistant",
+  Role.Tool => "tool",
+}
+
+fn flatten_parts(
+  parts: Array(PromptPart),
+) -> Text
+= Array.fold(
+  parts,
+  init: "",
+  step: fn(acc, part) => {
+    let piece = match part {
+      PromptPart.PlainText(t) => t,
+      PromptPart.ToolCallRef { tool_name, args_json, .. } => "[tool_call:" ++ tool_name ++ "]" ++ args_json,
+      PromptPart.ToolOutput { tool_name, content, .. } => "[tool_result:" ++ tool_name ++ "]" ++ content,
+    }
+    if Text.is_empty(acc) {
+      piece
+    } else {
+      acc ++ "\n" ++ piece
+    }
+  },
+)
+
+pub export fn build_openai_request_json(
+  model: Text,
+  prompt: Prompt,
+) -> Text
+= {
+  let sys_msgs: Array(OpenAiMessageWire) = if Text.is_empty(prompt.system) {
+    []
+  } else {
+    [OpenAiMessageWire { role: "system", content: prompt.system }]
+  }
+  let all_msgs = Array.fold(prompt.messages, init: sys_msgs, step: fn(acc, m) => Array.push(acc, value: OpenAiMessageWire { role: role_to_wire(role: m.role), content: flatten_parts(parts: m.parts) }))
+  let wire = OpenAiChatRequestWire { model: model, max_tokens: prompt.max_tokens, messages: all_msgs }
+  Std.Http.encode_json(schema: OpenAiChatRequestWire.schema, value: wire)
+}
+
+pub export fn build_anthropic_request_json(
+  model: Text,
+  prompt: Prompt,
+) -> Text
+= {
+  let msgs = Array.map(
+    prompt.messages,
+    fn(m) => {
+      let role_str = match m.role {
+        Role.Assistant => "assistant",
+        Role.System | Role.User | Role.Tool => "user",
+      }
+      AnthropicMessageWire { role: role_str, content: flatten_parts(parts: m.parts) }
+    },
+  )
+  let wire = AnthropicRequestWire { model: model, max_tokens: prompt.max_tokens, system: prompt.system, messages: msgs }
+  Std.Http.encode_json(schema: AnthropicRequestWire.schema, value: wire)
+}
+
+pub export fn build_google_request_json(
+  prompt: Prompt,
+) -> Text
+= {
+  let contents = Array.map(
+    prompt.messages,
+    fn(m) => {
+      let role_str = match m.role {
+        Role.Assistant => "model",
+        Role.System | Role.User | Role.Tool => "user",
+      }
+      GoogleContentWire { role: role_str, parts: [GooglePartWire { text: flatten_parts(parts: m.parts) }] }
+    },
+  )
+  let wire = GoogleRequestWire { contents: contents }
+  Std.Http.encode_json(schema: GoogleRequestWire.schema, value: wire)
+}
+
+pub export fn build_provider_request_json(
+  cfg: ProviderConfig,
+  prompt: Prompt,
+) -> Text
+= match cfg.kind {
+  ProviderKind.OpenAI => build_openai_request_json(model: cfg.model, prompt: prompt),
+  ProviderKind.Anthropic => build_anthropic_request_json(model: cfg.model, prompt: prompt),
+  ProviderKind.Google => build_google_request_json(prompt: prompt),
+}
+
+-- Sends a typed provider request over `Std.Http.HttpClient`.
+-- `api_key` is accepted strictly as `Secret(Text)` and exposed ONLY inside the HTTP header
+-- boundary (never embedded into any `Prompt` or `Message`!).
+pub fn invoke_provider_http(
+  cfg: ProviderConfig,
+  api_key: Secret(Text),
+  prompt: Prompt,
+) -> Outcome(Std.Http.HttpResponse, ModelError)
+  uses { Std.Http.HttpClient, Async }
+= {
+  let body = build_provider_request_json(cfg: cfg, prompt: prompt)
+  let raw_key = Secret.expose(api_key)
+  let headers: Array((Text, Text)) = match cfg.kind {
+    ProviderKind.OpenAI => [("content-type", "application/json"), ("authorization", "Bearer " ++ raw_key)],
+    ProviderKind.Anthropic => [("content-type", "application/json"), ("x-api-key", raw_key), ("anthropic-version", "2023-06-01")],
+    ProviderKind.Google => [("content-type", "application/json"), ("x-goog-api-key", raw_key)],
+  }
+  match Std.Http.request_raw(method: Std.Http.HttpMethod.Post, url: cfg.endpoint_url, headers: headers, body: Core.Option.Option.Some(body), idempotency_key: Core.Option.Option.None, timeout_ms: cfg.timeout_ms).await {
+    Ok(resp) => if resp.status == 429 {
+      Fail(ModelError.RateLimited(resp.status))
+    } else if resp.status >= 200 && resp.status < 300 {
+      Ok(resp)
+    } else {
+      Fail(ModelError.ProviderStatus { code: resp.status, message: resp.body })
+    },
+    Fail(Std.Http.HttpError.Timeout) => Fail(ModelError.Timeout),
+    Fail(Std.Http.HttpError.Transport(msg)) => Fail(ModelError.Transport(msg)),
+    Fail(Std.Http.HttpError.MalformedJson(msg)) => Fail(ModelError.MalformedJson(msg)),
+    Fail(Std.Http.HttpError.SchemaMismatch(msg)) => Fail(ModelError.SchemaMismatch(msg)),
+    Fail(Std.Http.HttpError.UnexpectedStatus(code)) => Fail(ModelError.ProviderStatus { code: code, message: "unexpected status" }),
+    Fail(Std.Http.HttpError.Status { code, .. }) => Fail(ModelError.ProviderStatus { code: code, message: "provider status" }),
+  }
+}

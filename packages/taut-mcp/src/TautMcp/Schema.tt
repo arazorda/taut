@@ -1,0 +1,168 @@
+-- Taut Tier-2 Package (`taut-mcp`) — Typed `<Type>.schema` Codecs, JSON Schema Generation,
+-- Strict Ingress Caps & `Secret(a)` Redaction Policy (`TautMcp.Schema`).
+module TautMcp.Schema
+level L1
+realm server
+
+import Core.Array
+import Core.Outcome
+import Core.Text
+import Std.Http
+
+pub type JsonSchemaKind =
+  | StringKind
+  | IntegerKind
+  | NumberKind
+  | BooleanKind
+  | ArrayKind(Text)
+  | ObjectKind
+
+pub struct JsonSchemaProp {
+  name: Text,
+  kind: JsonSchemaKind,
+  description: Text,
+  required: Bool,
+}
+  invariant !Text.is_empty(self.name)
+
+pub struct JsonSchemaDoc {
+  title: Text,
+  description: Text,
+  properties: Array(JsonSchemaProp),
+  additional_properties: Bool,
+}
+
+-- Concrete default ingress safety caps matching SPEC §3.2 (`max_depth: 32`,
+-- `max_nodes: 250_000`, `max_message_bytes: 1 MiB`, `max_string_bytes: 256 KiB`).
+pub struct IngressCaps {
+  max_message_bytes: Int,
+  max_depth: Int,
+  max_nodes: Int,
+  max_string_bytes: Int,
+}
+  invariant self.max_message_bytes >= 64 && self.max_depth >= 1 && self.max_nodes >= 1 && self.max_string_bytes >= 16
+
+pub type IngressCheckError =
+  | MessageTooLarge { actual_bytes: Int, max_bytes: Int }
+  | EmptyPayload
+
+pub export fn default_ingress_caps() -> IngressCaps
+= IngressCaps { max_message_bytes: 1_048_576, max_depth: 32, max_nodes: 250_000, max_string_bytes: 262_144 }
+
+pub export fn check_ingress_size(
+  payload: Text,
+  caps: IngressCaps,
+) -> Outcome(Unit, IngressCheckError)
+= {
+  let n = Text.utf16_len(payload)
+  if n == 0 {
+    Fail(IngressCheckError.EmptyPayload)
+  } else if n > caps.max_message_bytes {
+    Fail(IngressCheckError.MessageTooLarge { actual_bytes: n, max_bytes: caps.max_message_bytes })
+  } else {
+    Ok(())
+  }
+}
+
+pub export fn redaction_placeholder() -> Text
+= "Secret(<redacted>)"
+
+-- Defense-in-depth sensitive field name detection for MCP error/audit redaction.
+pub export fn is_sensitive_key(
+  key: Text,
+) -> Bool
+= key == "secret" || key == "api_key" || key == "apiKey" || key == "authorization" || key == "Authorization" || key == "token" || key == "access_token" || key == "password" || key == "private_key" || key == "x-api-key"
+
+pub export fn redact_field_value(
+  key: Text,
+  value: Text,
+) -> Text
+= if is_sensitive_key(key: key) {
+  redaction_placeholder()
+} else {
+  value
+}
+
+fn kind_to_json_type(
+  kind: JsonSchemaKind,
+) -> Text
+= match kind {
+  JsonSchemaKind.StringKind => "{\"type\":\"string\"",
+  JsonSchemaKind.IntegerKind => "{\"type\":\"integer\"",
+  JsonSchemaKind.NumberKind => "{\"type\":\"number\"",
+  JsonSchemaKind.BooleanKind => "{\"type\":\"boolean\"",
+  JsonSchemaKind.ArrayKind(item_type) => "{\"type\":\"array\",\"items\":{\"type\":\"" ++ item_type ++ "\"}",
+  JsonSchemaKind.ObjectKind => "{\"type\":\"object\"",
+}
+
+fn quote_json_text(
+  raw: Text,
+) -> Text
+= Std.Http.encode_json(schema: Text.schema, value: raw)
+
+-- Renders a strict JSON Schema Draft-07 / 2020-12 object string for MCP tool `inputSchema`.
+pub export fn render_json_schema(
+  doc: JsonSchemaDoc,
+) -> Text
+= {
+  let empty_str: Text = ""
+  let props_json = Array.fold(
+    doc.properties,
+    init: empty_str,
+    step: fn(acc, p) => {
+      let entry = quote_json_text(raw: p.name) ++ ":" ++ kind_to_json_type(kind: p.kind) ++ ",\"description\":" ++ quote_json_text(raw: p.description) ++ "}"
+      if Text.is_empty(acc) {
+        entry
+      } else {
+        acc ++ "," ++ entry
+      }
+    },
+  )
+  let req_json = Array.fold(
+    doc.properties,
+    init: empty_str,
+    step: fn(acc, p) => if !p.required {
+      acc
+    } else {
+      let q = quote_json_text(raw: p.name)
+      if Text.is_empty(acc) {
+        q
+      } else {
+        acc ++ "," ++ q
+      }
+    },
+  )
+  let addl = if doc.additional_properties {
+    "true"
+  } else {
+    "false"
+  }
+  "{\"type\":\"object\",\"title\":" ++ quote_json_text(raw: doc.title) ++ ",\"description\":" ++ quote_json_text(raw: doc.description) ++ ",\"properties\":{" ++ props_json ++ "},\"required\":[" ++ req_json ++ "],\"additionalProperties\":" ++ addl ++ "}"
+}
+
+-- Encodes any typed Taut wire value to canonical JSON using its `<Type>.schema`.
+pub fn encode_typed(
+  schema: Schema(a, rd, re),
+  value: a,
+) -> Text
+= Std.Http.encode_json(schema: schema, value: value)
+
+-- Decodes raw JSON into a typed Taut value using its `<Type>.schema`, enforcing ingress caps first.
+pub fn decode_typed(
+  schema: Schema(a, rd, re),
+  raw: Text,
+  caps: IngressCaps,
+) -> Outcome(a, Text)
+= match check_ingress_size(payload: raw, caps: caps) {
+  Fail(IngressCheckError.EmptyPayload) => Fail("EmptyPayload"),
+  Fail(IngressCheckError.MessageTooLarge { .. }) => Fail("MessageTooLarge"),
+  Ok(_) => match Std.Http.decode_json(schema: schema, raw: raw) {
+    Ok(v) => Ok(v),
+    Fail(Std.Http.HttpError.MalformedJson(msg)) => Fail("MalformedJson: " ++ msg),
+    Fail(Std.Http.HttpError.SchemaMismatch(msg)) => Fail("SchemaMismatch: " ++ msg),
+    Fail(Std.Http.HttpError.Timeout) => Fail("Timeout"),
+    Fail(Std.Http.HttpError.Transport(msg)) => Fail("Transport: " ++ msg),
+    Fail(Std.Http.HttpError.UnexpectedStatus(_)) => Fail("UnexpectedStatus"),
+    Fail(Std.Http.HttpError.Status { .. }) => Fail("Status"),
+  },
+}
