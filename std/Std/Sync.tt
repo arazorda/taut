@@ -1,0 +1,656 @@
+-- Taut Standard Library — Std.Sync (RFC-0002 Stage 1b)
+-- Structured-concurrency coordination primitives bound to `Scope(r)`:
+-- `Deferred`, `Semaphore`/`Mutex`, `Latch`, `race`/`race_first_ok`,
+-- `Supervisor` (exponential backoff + crash-loop tripwire), and
+-- `FiberMap` (latest-wins keyed background fibers with zero leaked fibers).
+-- All primitives emit deterministic object-keyed DPOR steps so races and
+-- AB-BA deadlocks are discoverable and shrinkable under `--sim --dpor`.
+module Std.Sync
+level L1
+realm shared
+
+import Core.Array
+import Core.Option
+
+pub error SyncError =
+  | InvalidPermits
+  | ExceedsMaxPermits
+  | Closed
+  | EmptyTasks
+  | AllFailed
+  | CrashLoop
+  | InvalidConfig
+
+pub type RaceResult(a, b) =
+  | Left(a)
+  | Right(b)
+
+pub struct RestartPolicy {
+  max_restarts: Int,
+  window_ms: Int,
+  base_delay_ms: Int,
+  max_delay_ms: Int,
+}
+
+pub struct SupervisorStats {
+  active_fibers: Int,
+  total_restarts: Int,
+  tripped_count: Int,
+}
+
+-- Region-bound one-shot rendezvous promise carrying `scope: Scope` so
+-- `tautc check` statically prevents escaping its enclosing `with_scope`.
+-- Use `Deferred(Outcome(a, E))` for fallible rendezvous.
+pub struct Deferred(a) {
+  id: Int,
+  dpor_key: Text,
+  scope: Scope,
+}
+
+-- Region-bound FIFO counting semaphore (`permits >= 1`) backed by
+-- `_ctx.acquireRelease` so cancellation at any `await` leaks 0 permits.
+pub struct Semaphore {
+  id: Int,
+  max_permits: Int,
+  dpor_key: Text,
+  scope: Scope,
+}
+
+-- Region-bound mutual-exclusion lock (1-permit FIFO `Semaphore`).
+pub struct Mutex {
+  sem: Semaphore,
+}
+
+-- Region-bound reusable gate (`open` / `close` / `await`).
+pub struct Latch {
+  id: Int,
+  dpor_key: Text,
+  scope: Scope,
+}
+
+-- Region-bound restart supervisor with rolling-window crash-loop tripwire.
+pub struct Supervisor {
+  id: Int,
+  dpor_key: Text,
+  scope: Scope,
+}
+
+-- Region-bound map of keyed background fibers with latest-wins cancellation.
+pub struct FiberMap(k) {
+  id: Int,
+  dpor_key: Text,
+  scope: Scope,
+}
+
+foreign npm "../_taut_coord.mjs" as CoordRt
+
+foreign fn CoordRt.h_mk(
+  sc: Scope,
+  kind: Text,
+  arg: Int,
+) -> r
+  access read
+  idempotent true
+
+foreign fn CoordRt.h_get(
+  id: Int,
+  kind: Text,
+) -> r
+  access read
+  idempotent true
+
+foreign fn CoordRt.g_set(
+  id: Int,
+  open: Bool,
+  val: a,
+  once: Bool,
+) -> Bool
+  access read
+  idempotent true
+
+foreign fn CoordRt.g_wait(
+  id: Int,
+) -> a
+  uses { Async }
+  via Promise
+  cancel AbortSignal
+  access read
+  idempotent true
+
+foreign fn CoordRt.sem_run(
+  ctx: Scope,
+  id: Int,
+  count: Int,
+  try_only: Bool,
+  body: f,
+) -> r
+  uses { Async }
+  via Promise
+  cancel none(grace: 60000)
+  access read
+  idempotent true
+
+foreign fn CoordRt.race_run(
+  ctx: Scope,
+  pin_id: Int,
+  tasks: ts,
+  first_ok: Bool,
+) -> r
+  uses { Async }
+  via Promise
+  cancel none(grace: 60000)
+  access read
+  idempotent true
+
+foreign fn CoordRt.sup_run(
+  ctx: Scope,
+  id: Int,
+  max_r: Int,
+  win_ms: Int,
+  base_ms: Int,
+  max_ms: Int,
+  body: f,
+) -> Int
+  uses { Async }
+  via Promise
+  cancel none(grace: 60000)
+  access read
+  idempotent true
+
+foreign fn CoordRt.fm_op(
+  ctx: Scope,
+  id: Int,
+  key: k,
+  body: f,
+  op: Int,
+) -> Int
+  uses { Async }
+  via Promise
+  cancel none(grace: 60000)
+  access read
+  idempotent true
+
+-- ---------------------------------------------------------------------------
+-- Deferred
+-- ---------------------------------------------------------------------------
+-- Creates a one-shot rendezvous `Deferred(a)` bound to `scope`.
+-- Closing or aborting `scope` wakes all pending waiters with `Interrupt`.
+pub fn deferred_make(
+  scope: Scope(r),
+) -> Deferred(a)
+= {
+  let raw: (Int, Text) = CoordRt.h_mk(sc: scope, kind: "d", arg: 0)
+  Deferred { id: raw.0, dpor_key: raw.1, scope: scope }
+}
+
+-- Completes `d` with `val` (idempotent first-writer-wins) with DPOR write
+-- tracking. Returns `true` if this call completed `d`, `false` if already done
+-- or closed.
+pub fn deferred_succeed(
+  d: Deferred(a),
+  val: a,
+) -> Bool
+  uses { Async }
+= Scope.step_write(d.dpor_key, fn() => CoordRt.g_set(id: d.id, open: true, val: val, once: true)).await
+
+-- Synchronous first-writer-wins completion helper for non-async finalizers.
+pub fn deferred_succeed_now(
+  d: Deferred(a),
+  val: a,
+) -> Bool
+= CoordRt.g_set(id: d.id, open: true, val: val, once: true)
+
+-- Returns `true` if `d` has been completed with a value.
+pub fn deferred_is_done(
+  d: Deferred(a),
+) -> Bool
+= {
+  let poll: (Int, a) = CoordRt.h_get(id: d.id, kind: "d")
+  poll.0 == 1
+}
+
+-- Suspends until `d` completes with a value or its owning `Scope(r)` closes
+-- (raising `Interrupt`). Emits object-keyed DPOR `Scope.step_read`.
+pub fn deferred_await(
+  d: Deferred(a),
+) -> a
+  uses { Async }
+= {
+  let poll: (Int, a) = Scope.step_read(d.dpor_key, fn() => CoordRt.h_get(id: d.id, kind: "d")).await
+  if poll.0 == 1 {
+    poll.1
+  } else {
+    CoordRt.g_wait(id: d.id).await
+  }
+}
+
+-- ---------------------------------------------------------------------------
+-- Semaphore & Mutex
+-- ---------------------------------------------------------------------------
+-- Creates a FIFO counting `Semaphore` bound to `scope`.
+-- Fails with `SyncError.InvalidPermits` when `permits < 1`.
+pub fn semaphore_make(
+  scope: Scope(r),
+  permits: Int,
+) -> Semaphore
+  fails SyncError
+= if permits < 1 {
+  fail SyncError.InvalidPermits
+} else {
+  let raw: (Int, Text) = CoordRt.h_mk(sc: scope, kind: "s", arg: permits)
+  Semaphore { id: raw.0, max_permits: permits, dpor_key: raw.1, scope: scope }
+}
+
+-- Creates a 1-permit FIFO `Mutex` bound to `scope`.
+pub fn mutex_make(
+  scope: Scope(r),
+) -> Mutex
+= {
+  let raw: (Int, Text) = CoordRt.h_mk(sc: scope, kind: "s", arg: 1)
+  Mutex { sem: Semaphore { id: raw.0, max_permits: 1, dpor_key: raw.1, scope: scope } }
+}
+
+-- Acquires `count` permits in strict FIFO order using `_ctx.acquireRelease`,
+-- runs `body`, and releases all `count` permits uninterruptibly on normal
+-- return, typed `fail`, `Interrupt`, or `Defect` (0 leaked permits).
+-- Supports nested semaphore acquisitions (e.g. AB-BA testing under `--sim --dpor`).
+-- Fails immediately with `SyncError.InvalidPermits` (`count < 1`) or
+-- `SyncError.ExceedsMaxPermits` (`count > max_permits`).
+pub fn semaphore_with_permits(
+  sem: Semaphore,
+  count: Int,
+  body: fn() -> a fails SyncError uses e,
+) -> a
+  fails SyncError
+  uses { Async, ..e }
+= if count < 1 {
+  fail SyncError.InvalidPermits
+} else if count > sem.max_permits {
+  fail SyncError.ExceedsMaxPermits
+} else {
+  let av: Int = CoordRt.h_get(id: sem.id, kind: "s")
+  if av < 0 {
+    fail SyncError.Closed
+  } else {
+    with_scope(fn(caller_ctx) => CoordRt.sem_run(ctx: caller_ctx, id: sem.id, count: count, try_only: false, body: body).await).await
+  }
+}
+
+-- Fallible-body variant of `semaphore_with_permits` allowing `body` to fail
+-- with a disjoint user error row `x` while guaranteeing 0 leaked permits.
+pub fn semaphore_with_permits_try(
+  sem: Semaphore,
+  count: Int,
+  body: fn() -> a fails x uses e,
+) -> a
+  fails { SyncError, ..x }
+  uses { Async, ..e }
+= if count < 1 {
+  fail SyncError.InvalidPermits
+} else if count > sem.max_permits {
+  fail SyncError.ExceedsMaxPermits
+} else {
+  let av: Int = CoordRt.h_get(id: sem.id, kind: "s")
+  if av < 0 {
+    fail SyncError.Closed
+  } else {
+    with_scope(fn(caller_ctx) => CoordRt.sem_run(ctx: caller_ctx, id: sem.id, count: count, try_only: false, body: body).await).await
+  }
+}
+
+-- Non-blocking permit acquisition. Runs `body` and returns `Option.Some(res)`
+-- if `count` permits are immediately available with no queued waiters, else
+-- returns `Option.None` without blocking. Validates `1 <= count <= max_permits`.
+pub fn semaphore_try_with_permits(
+  sem: Semaphore,
+  count: Int,
+  body: fn() -> a fails SyncError uses e,
+) -> Core.Option.Option(a)
+  fails SyncError
+  uses { Async, ..e }
+= if count < 1 {
+  fail SyncError.InvalidPermits
+} else if count > sem.max_permits {
+  fail SyncError.ExceedsMaxPermits
+} else {
+  let av: Int = CoordRt.h_get(id: sem.id, kind: "s")
+  if av < 0 {
+    fail SyncError.Closed
+  } else {
+    with_scope(
+      fn(caller_ctx) => {
+        let raw: (Bool, a) = CoordRt.sem_run(ctx: caller_ctx, id: sem.id, count: count, try_only: true, body: body).await
+        if raw.0 {
+          Core.Option.Option.Some(raw.1)
+        } else {
+          Core.Option.Option.None
+        }
+      },
+    ).await
+  }
+}
+
+-- Fallible-body variant of `semaphore_try_with_permits` for disjoint user error `x`.
+pub fn semaphore_try_with_permits_try(
+  sem: Semaphore,
+  count: Int,
+  body: fn() -> a fails x uses e,
+) -> Core.Option.Option(a)
+  fails { SyncError, ..x }
+  uses { Async, ..e }
+= if count < 1 {
+  fail SyncError.InvalidPermits
+} else if count > sem.max_permits {
+  fail SyncError.ExceedsMaxPermits
+} else {
+  let av: Int = CoordRt.h_get(id: sem.id, kind: "s")
+  if av < 0 {
+    fail SyncError.Closed
+  } else {
+    with_scope(
+      fn(caller_ctx) => {
+        let raw: (Bool, a) = CoordRt.sem_run(ctx: caller_ctx, id: sem.id, count: count, try_only: true, body: body).await
+        if raw.0 {
+          Core.Option.Option.Some(raw.1)
+        } else {
+          Core.Option.Option.None
+        }
+      },
+    ).await
+  }
+}
+
+-- Acquires exclusive lock on `mutex`, runs `body`, and releases uninterruptibly.
+pub fn mutex_with_lock(
+  mutex: Mutex,
+  body: fn() -> a fails SyncError uses e,
+) -> a
+  fails SyncError
+  uses { Async, ..e }
+= semaphore_with_permits(sem: mutex.sem, count: 1, body: body).await?
+
+-- Fallible-body variant of `mutex_with_lock` for disjoint user error `x`.
+pub fn mutex_with_lock_try(
+  mutex: Mutex,
+  body: fn() -> a fails x uses e,
+) -> a
+  fails { SyncError, ..x }
+  uses { Async, ..e }
+= semaphore_with_permits_try(sem: mutex.sem, count: 1, body: body).await?
+
+-- Non-blocking exclusive lock attempt on `mutex`.
+pub fn mutex_try_with_lock(
+  mutex: Mutex,
+  body: fn() -> a fails SyncError uses e,
+) -> Core.Option.Option(a)
+  fails SyncError
+  uses { Async, ..e }
+= semaphore_try_with_permits(sem: mutex.sem, count: 1, body: body).await?
+
+-- Returns the number of currently available permits on `sem` (0 if closed).
+pub fn semaphore_available(
+  sem: Semaphore,
+) -> Int
+= {
+  let av: Int = CoordRt.h_get(id: sem.id, kind: "s")
+  if av < 0 {
+    0
+  } else {
+    av
+  }
+}
+
+-- Returns the maximum permit capacity of `sem`.
+pub fn semaphore_max_permits(
+  sem: Semaphore,
+) -> Int
+= sem.max_permits
+
+-- ---------------------------------------------------------------------------
+-- Latch
+-- ---------------------------------------------------------------------------
+-- Creates a reusable `Latch` bound to `scope` with initial `open` state.
+pub fn latch_make(
+  scope: Scope(r),
+  open: Bool,
+) -> Latch
+= {
+  let init = if open {
+    1
+  } else {
+    0
+  }
+  let raw: (Int, Text) = CoordRt.h_mk(sc: scope, kind: "l", arg: init)
+  Latch { id: raw.0, dpor_key: raw.1, scope: scope }
+}
+
+-- Opens `l` with DPOR write tracking, waking all currently blocked waiters.
+pub fn latch_open(
+  l: Latch,
+) -> Unit
+  uses { Async }
+= {
+  let _ = Scope.step_write(l.dpor_key, fn() => CoordRt.g_set(id: l.id, open: true, val: (), once: false)).await
+  ()
+}
+
+-- Closes `l` with DPOR write tracking so subsequent `latch_await` calls block.
+pub fn latch_close(
+  l: Latch,
+) -> Unit
+  uses { Async }
+= {
+  let _ = Scope.step_write(l.dpor_key, fn() => CoordRt.g_set(id: l.id, open: false, val: (), once: false)).await
+  ()
+}
+
+-- Synchronous latch open helper for non-async finalizers.
+pub fn latch_open_now(
+  l: Latch,
+) -> Unit
+= {
+  let _ = CoordRt.g_set(id: l.id, open: true, val: (), once: false)
+  ()
+}
+
+-- Synchronous latch close helper for non-async finalizers.
+pub fn latch_close_now(
+  l: Latch,
+) -> Unit
+= {
+  let _ = CoordRt.g_set(id: l.id, open: false, val: (), once: false)
+  ()
+}
+
+-- Returns `true` if `l` is currently open (and its scope is alive).
+pub fn latch_is_open(
+  l: Latch,
+) -> Bool
+= {
+  let poll: (Int, Unit) = CoordRt.h_get(id: l.id, kind: "l")
+  poll.0 == 1
+}
+
+-- Suspends until `l` is open (or returns immediately if already open).
+-- Emits object-keyed DPOR `Scope.step_read`.
+pub fn latch_await(
+  l: Latch,
+) -> Unit
+  uses { Async }
+= {
+  let poll: (Int, Unit) = Scope.step_read(l.dpor_key, fn() => CoordRt.h_get(id: l.id, kind: "l")).await
+  if poll.0 == 1 {
+    ()
+  } else {
+    CoordRt.g_wait(id: l.id).await
+  }
+}
+
+-- ---------------------------------------------------------------------------
+-- Structured Race (`race` / `race_first_ok`)
+-- ---------------------------------------------------------------------------
+-- Races `left` and `right` in child scopes under `scope`.
+-- Cancels AND awaits the losing fiber (through all LIFO `Scope.on_exit` and
+-- `Scope.on_abort` finalizers) before returning `RaceResult`.
+pub fn race(
+  scope: Scope(r),
+  left: fn() -> a fails x uses e,
+  right: fn() -> b fails x uses e,
+) -> RaceResult(a, b)
+  fails x
+  uses { Async, ..e }
+= {
+  let pin: Int = CoordRt.h_mk(sc: scope, kind: "", arg: 0)
+  with_scope(
+    fn(caller_ctx) => {
+      let raw: (Int, a, b) = CoordRt.race_run(ctx: caller_ctx, pin_id: pin, tasks: (left, right), first_ok: false).await
+      if raw.0 == 0 {
+        RaceResult.Left(raw.1)
+      } else {
+        RaceResult.Right(raw.2)
+      }
+    },
+  ).await
+}
+
+-- Races all `tasks` in child scopes under `scope` and returns the first `Ok(v)`
+-- value, cancelling AND awaiting every losing fiber (through all LIFO
+-- `Scope.on_exit` / `Scope.on_abort` finalizers) before returning.
+-- Fails with `SyncError.EmptyTasks` when `tasks` is empty, or
+-- `SyncError.AllFailed` when every task returns `Fail(_)`.
+pub fn race_first_ok(
+  scope: Scope(r),
+  tasks: Array(fn() -> Outcome(a, err) uses { Async }),
+) -> a
+  fails SyncError
+  uses { Async }
+= if Array.len(tasks) == 0 {
+  fail SyncError.EmptyTasks
+} else {
+  let pin: Int = CoordRt.h_mk(sc: scope, kind: "", arg: 0)
+  with_scope(
+    fn(caller_ctx) => {
+      let raw: (Bool, a) = CoordRt.race_run(ctx: caller_ctx, pin_id: pin, tasks: tasks, first_ok: true).await
+      if raw.0 {
+        raw.1
+      } else {
+        fail SyncError.AllFailed
+      }
+    },
+  ).await
+}
+
+-- ---------------------------------------------------------------------------
+-- Supervisor & FiberMap
+-- ---------------------------------------------------------------------------
+-- Creates a `Supervisor` bound to `scope`.
+pub fn supervisor_make(
+  scope: Scope(r),
+) -> Supervisor
+= {
+  let raw: (Int, Text) = CoordRt.h_mk(sc: scope, kind: "u", arg: 0)
+  Supervisor { id: raw.0, dpor_key: raw.1, scope: scope }
+}
+
+-- Runs `body(attempt)` under a supervised restart loop with exponential backoff
+-- and a rolling-window crash-loop tripwire. Each failed (`Fail(_)`) attempt's
+-- child scope runs its LIFO finalizers before the next restart. Trips
+-- `SyncError.CrashLoop` when crashes within `policy.window_ms` exceed
+-- `policy.max_restarts`.
+pub fn supervise_restart(
+  sup: Supervisor,
+  policy: RestartPolicy,
+  body: fn(Int) -> Outcome(Unit, err) uses { Async, ..e },
+) -> Unit
+  fails SyncError
+  uses { Async, ..e }
+= if policy.max_restarts < 0 || policy.window_ms < 0 || policy.base_delay_ms < 0 || policy.max_delay_ms < policy.base_delay_ms {
+  fail SyncError.InvalidConfig
+} else {
+  let code = with_scope(fn(caller_ctx) => CoordRt.sup_run(ctx: caller_ctx, id: sup.id, max_r: policy.max_restarts, win_ms: policy.window_ms, base_ms: policy.base_delay_ms, max_ms: policy.max_delay_ms, body: body).await).await
+  if code == 0 {
+    ()
+  } else if code == 2 {
+    fail SyncError.CrashLoop
+  } else {
+    fail SyncError.Closed
+  }
+}
+
+-- Returns live counters for `sup`.
+pub fn supervisor_stats(
+  sup: Supervisor,
+) -> SupervisorStats
+= {
+  let s: (Int, Int, Int) = CoordRt.h_get(id: sup.id, kind: "u")
+  SupervisorStats { active_fibers: s.0, total_restarts: s.1, tripped_count: s.2 }
+}
+
+-- Creates a keyed `FiberMap(k)` bound to `scope`.
+-- Closing or aborting `scope` cancels and awaits all active keyed fibers.
+pub fn fibermap_make(
+  scope: Scope(r),
+) -> FiberMap(k)
+= {
+  let raw: (Int, Text) = CoordRt.h_mk(sc: scope, kind: "f", arg: 0)
+  FiberMap { id: raw.0, dpor_key: raw.1, scope: scope }
+}
+
+-- Starts `body` under `fm.scope` for `key`, cancelling AND awaiting any
+-- previous fiber for `key` (including all its `Scope.on_exit`/`on_abort`
+-- finalizers) before spawning the replacement fiber.
+pub fn fibermap_run_latest(
+  fm: FiberMap(k),
+  key: k,
+  body: fn() -> Unit uses e,
+) -> Unit
+  fails SyncError
+  uses { Async, ..e }
+= {
+  let sz: Int = CoordRt.h_get(id: fm.id, kind: "f")
+  if sz < 0 {
+    fail SyncError.Closed
+  } else {
+    let code = with_scope(fn(caller_ctx) => CoordRt.fm_op(ctx: caller_ctx, id: fm.id, key: key, body: body, op: 2).await).await
+    if code == 0 {
+      ()
+    } else {
+      fail SyncError.Closed
+    }
+  }
+}
+
+-- Cancels AND awaits the active fiber for `key` (returning `true` if one was
+-- active).
+pub fn fibermap_cancel(
+  fm: FiberMap(k),
+  key: k,
+) -> Bool
+  uses { Async }
+= {
+  let code = with_scope(fn(caller_ctx) => CoordRt.fm_op(ctx: caller_ctx, id: fm.id, key: key, body: (), op: 1).await).await
+  code != 0
+}
+
+-- Awaits completion of all currently active fibers in `fm`.
+pub fn fibermap_await_all(
+  fm: FiberMap(k),
+) -> Unit
+  uses { Async }
+= {
+  let _ = with_scope(fn(caller_ctx) => CoordRt.fm_op(ctx: caller_ctx, id: fm.id, key: (), body: (), op: 0).await).await
+  ()
+}
+
+-- Returns the number of currently active keys in `fm` (0 if closed).
+pub fn fibermap_size(
+  fm: FiberMap(k),
+) -> Int
+= {
+  let sz: Int = CoordRt.h_get(id: fm.id, kind: "f")
+  if sz < 0 {
+    0
+  } else {
+    sz
+  }
+}
