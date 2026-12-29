@@ -1,17 +1,28 @@
--- Taut Standard Library — Std.Metrics (Phase 6C / Gate 0 client-realm split)
--- Counter, gauge, and histogram capability usable from `realm shared`,
--- `realm client`, and `realm server` with bounded label cardinality and OTLP
--- drop-on-full resilience (exporter failures never fail business requests).
--- Production `LiveMetrics` (`uses { Host }`) lives in
+-- Taut Standard Library — Std.Metrics (Phase 6C / RFC-0002 Stage 1b Tier-1)
+-- Counter, gauge, and fixed-bucket histogram capability usable from `realm shared`,
+-- `realm client`, and `realm server` with compile-time cardinality-safe
+-- `StaticLabel`s by default, an audited cardinality-capped `dynamic_label` escape
+-- hatch, explicit `Metrics.snapshot()` ready for `taut-prom`, and OTLP drop-on-full
+-- resilience. Production `LiveMetrics` (`uses { Host }`) lives in
 -- `Std.Host.Client.LiveMetrics` and `Std.Host.Server.LiveMetrics`.
 module Std.Metrics
 level L1
 realm shared
 
--- Metric label pair (no `Secret` constructor allowed).
+import Core.Array
+
+-- Metric label pair (no `Secret` constructor allowed; kept for Phase 6C compat
+-- and audited `dynamic_label` escape hatch).
 pub struct MetricLabel {
   key: Text,
   value: Text,
+}
+
+-- Cardinality-safe metric label whose key AND value are strictly `StaticText`.
+-- Passing runtime `Text` (e.g. `user_id`) is rejected at compile time!
+pub struct StaticLabel {
+  key: StaticText,
+  value: StaticText,
 }
 
 pub struct MetricStats {
@@ -20,8 +31,40 @@ pub struct MetricStats {
   cardinality_overflow_count: Int,
 }
 
+pub struct CounterSnapshot {
+  name: Text,
+  labels: Text,
+  value: Float64,
+}
+
+pub struct GaugeSnapshot {
+  name: Text,
+  labels: Text,
+  value: Float64,
+}
+
+pub struct HistogramSnapshot {
+  name: Text,
+  labels: Text,
+  bounds: Array(Float64),
+  counts: Array(Int),
+  cumulative: Bool,
+  count: Int,
+  sum: Float64,
+  min: Float64,
+  max: Float64,
+}
+
+pub struct MetricsSnapshot {
+  counters: Array(CounterSnapshot),
+  gauges: Array(GaugeSnapshot),
+  histograms: Array(HistogramSnapshot),
+  stats: MetricStats,
+}
+
 foreign npm "../_taut_services.mjs" as Services
 
+@pure_foreign
 foreign fn Services.sim_metrics_counter_inc(
   name: StaticText,
   delta: Int,
@@ -30,6 +73,7 @@ foreign fn Services.sim_metrics_counter_inc(
   access read
   idempotent true
 
+@pure_foreign
 foreign fn Services.sim_metrics_gauge_set(
   name: StaticText,
   value: Float64,
@@ -38,6 +82,7 @@ foreign fn Services.sim_metrics_gauge_set(
   access read
   idempotent true
 
+@pure_foreign
 foreign fn Services.sim_metrics_histogram_observe(
   name: StaticText,
   value: Float64,
@@ -46,11 +91,28 @@ foreign fn Services.sim_metrics_histogram_observe(
   access read
   idempotent true
 
+@pure_foreign
 foreign fn Services.sim_metrics_flush() -> Unit
   access read
   idempotent true
 
+@pure_foreign
 foreign fn Services.sim_metrics_get_stats() -> MetricStats
+  access read
+  idempotent true
+
+@pure_foreign
+foreign fn Services.metrics_make_dynamic_label(
+  key: StaticText,
+  value: Text,
+) -> MetricLabel
+  access read
+  idempotent true
+
+@pure_foreign
+foreign fn Services.metrics_take_last_snapshot(
+  fallback_stats: MetricStats,
+) -> MetricsSnapshot
   access read
   idempotent true
 
@@ -78,12 +140,71 @@ pub cap Metrics in realm shared {
 -- and drop-on-full accounting.
 pub layer SimMetrics provides { Metrics } = provide { Metrics: { counter_inc: fn(name: StaticText, delta: Int, labels: Array(MetricLabel)) => Services.sim_metrics_counter_inc(name: name, delta: delta, labels: labels), gauge_set: fn(name: StaticText, value: Float64, labels: Array(MetricLabel)) => Services.sim_metrics_gauge_set(name: name, value: value, labels: labels), histogram_observe: fn(name: StaticText, value: Float64, labels: Array(MetricLabel)) => Services.sim_metrics_histogram_observe(name: name, value: value, labels: labels), flush: fn() => Services.sim_metrics_flush(), stats: fn() => Services.sim_metrics_get_stats() } }
 
+fn static_to_metric_label(
+  sl: StaticLabel,
+) -> MetricLabel
+= MetricLabel { key: sl.key, value: sl.value }
+
+fn static_labels_to_metric_labels(
+  labels: Array(StaticLabel),
+) -> Array(MetricLabel)
+= Array.map(labels, fn(sl) => static_to_metric_label(sl: sl))
+
 pub fn label(
   key: Text,
   value: Text,
 ) -> MetricLabel
 = MetricLabel { key: key, value: value }
 
+-- Compile-time cardinality-safe label constructor (`StaticText` key AND value).
+pub fn static_label(
+  key: StaticText,
+  value: StaticText,
+) -> StaticLabel
+= StaticLabel { key: key, value: value }
+
+-- Audited dynamic label escape hatch: requires `StaticText` key, caps value at
+-- 128 chars, redacts secrets, and enforces collector cardinality cap (`__overflow`).
+pub fn dynamic_label(
+  key: StaticText,
+  value: Text,
+) -> MetricLabel
+= Services.metrics_make_dynamic_label(key: key, value: value)
+
+-- Cardinality-safe metric recording helpers accepting `Array(StaticLabel)` only.
+pub fn counter_inc_static(
+  name: StaticText,
+  delta: Int,
+  labels: Array(StaticLabel),
+) -> Unit
+  uses { Metrics }
+= Metrics.counter_inc(name: name, delta: delta, labels: static_labels_to_metric_labels(labels: labels))
+
+pub fn gauge_set_static(
+  name: StaticText,
+  value: Float64,
+  labels: Array(StaticLabel),
+) -> Unit
+  uses { Metrics }
+= Metrics.gauge_set(name: name, value: value, labels: static_labels_to_metric_labels(labels: labels))
+
+pub fn histogram_observe_static(
+  name: StaticText,
+  value: Float64,
+  labels: Array(StaticLabel),
+) -> Unit
+  uses { Metrics }
+= Metrics.histogram_observe(name: name, value: value, labels: static_labels_to_metric_labels(labels: labels))
+
 pub fn stats() -> MetricStats
   uses { Metrics }
 = Metrics.stats()
+
+-- Explicit metrics snapshot (counters, gauges, cumulative fixed-bucket histograms,
+-- and overflow/drop stats) directly compatible with `packages/taut-prom`.
+pub fn snapshot() -> MetricsSnapshot
+  uses { Metrics }
+= {
+  let st = Metrics.stats()
+  Services.metrics_take_last_snapshot(fallback_stats: st)
+}

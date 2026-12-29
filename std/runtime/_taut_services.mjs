@@ -847,11 +847,365 @@ export function decodeConfigJs(schema, rawObjOrJson) {
 }
 
 // ---------------------------------------------------------------------------
-// 4. Std.Log (Structured JSON Lines & Deterministic Sim Sink)
+// 4. Std.Log (Structured JSON Lines, Linked Frames, Trace Correlation, Pluggable Sink)
 // ---------------------------------------------------------------------------
+
+const MAX_LOG_FIELD_DEPTH = 16;
+const MAX_LOG_FIELDS_PER_REC = 64;
+const MAX_LOG_STR_LEN = 2048;
+const MAX_SPAN_ATTRS = 64;
+const MAX_SPAN_EVENTS = 64;
+const MAX_SPAN_LINKS = 32;
+const MAX_DYNAMIC_LABEL_LEN = 128;
+
+const SENSITIVE_HEADER_KEYS = new Set([
+  "authorization",
+  "proxy-authorization",
+  "cookie",
+  "set-cookie",
+  "x-api-key",
+]);
+
+function truncateStr(s, maxLen) {
+  const str = String(s ?? "");
+  return str.length > maxLen ? str.slice(0, maxLen) : str;
+}
+
+function sanitizeNominalTag(raw, fallback = "Error") {
+  if (isSecretWrapper(raw)) return SECRET_REDACTED;
+  let s = String(raw ?? "").trim();
+  if (!s) return fallback;
+  // Strip any parenthesized payload or whitespace/newlines so secrets/PII can never leak.
+  const paren = s.indexOf("(");
+  if (paren >= 0) s = s.slice(0, paren);
+  let out = "";
+  for (let i = 0; i < s.length && out.length < 96; i++) {
+    const ch = s[i];
+    const code = s.charCodeAt(i);
+    if (
+      (code >= 48 && code <= 57) ||
+      (code >= 65 && code <= 90) ||
+      (code >= 97 && code <= 122) ||
+      ch === "_" ||
+      ch === "-" ||
+      ch === "." ||
+      ch === ":"
+    ) {
+      out += ch;
+    } else {
+      break;
+    }
+  }
+  return out || fallback;
+}
+
+// Immutable `_ctx.tel` helpers (RFC-0002 §5.1 — single `_ctx.tel` slot `{ span, fields, suppressed }`)
+function cloneCtxWithTel(ctx, patch) {
+  const baseTel = ctx && typeof ctx === "object" && ctx.tel && typeof ctx.tel === "object" ? ctx.tel : {};
+  const nextTel = Object.freeze({ ...baseTel, ...patch });
+  if (ctx && typeof ctx === "object") {
+    if (typeof ctx.withCaps === "function" && Object.getPrototypeOf(ctx) !== Object.prototype) {
+      const next = Object.assign(Object.create(Object.getPrototypeOf(ctx)), ctx, { tel: nextTel });
+      return next;
+    }
+    return Object.freeze({ ...ctx, tel: nextTel });
+  }
+  return Object.freeze({ tel: nextTel });
+}
+
+export function withTelFields(ctx, fields, fn) {
+  const prevNode = ctx?.tel?.fields ?? null;
+  const prevDepth = prevNode && typeof prevNode.depth === "number" ? prevNode.depth : 0;
+  const node =
+    prevDepth < MAX_LOG_FIELD_DEPTH
+      ? Object.freeze({ fields: Array.isArray(fields) ? fields : [], parent: prevNode, depth: prevDepth + 1 })
+      : prevNode;
+  const nextCtx = cloneCtxWithTel(ctx, { fields: node });
+  let isAsync = false;
+  try {
+    const res = fn(nextCtx);
+    if (res && typeof res.then === "function") {
+      isAsync = true;
+      return res;
+    }
+    return res;
+  } finally {
+    void isAsync;
+  }
+}
+
+export function withSuppressedTracing(ctx, fn) {
+  const nextCtx = cloneCtxWithTel(ctx, { suppressed: true });
+  return fn(nextCtx);
+}
+
+export function isTracingSuppressed(ctx) {
+  if (ctx && typeof ctx === "object" && ctx.tel && ctx.tel.suppressed === true) return true;
+  return _traceSuppressDepth > 0;
+}
+
+export function createTelSpanContext(ctx, spanCtx) {
+  return cloneCtxWithTel(ctx, { span: spanCtx ? Object.freeze({ ...spanCtx }) : null });
+}
+
+function createLiveLogPipeline({ maxBuffer = 1024, sink = null, exporter = null, flush_async = null } = {}) {
+  const target = sink ?? exporter;
+  let exportFn = null;
+  let flushAsyncHook = typeof flush_async === "function" ? flush_async : null;
+  if (typeof target === "function") {
+    exportFn = target;
+  } else if (target && typeof target === "object") {
+    if (typeof target.recordLog === "function") {
+      exportFn = (rec) => {
+        const ok = target.recordLog(
+          rec.level,
+          rec.message,
+          rec.fields,
+          rec.trace_id || rec.span_id ? { traceId: rec.trace_id, spanId: rec.span_id } : undefined,
+        );
+        if (ok === false) throw new Error("LogSinkFull");
+      };
+    } else if (typeof target.export === "function") {
+      exportFn = (rec) => target.export(rec);
+    }
+    if (!flushAsyncHook) {
+      if (typeof target.flush_async === "function") {
+        flushAsyncHook = (dl) => target.flush_async(dl);
+      } else if (typeof target.flushAsync === "function") {
+        flushAsyncHook = (dl) => target.flushAsync(dl);
+      }
+    }
+  }
+  return {
+    ring: new BoundedRing(maxBuffer),
+    maxBuffer: Math.max(1, Math.trunc(maxBuffer)),
+    exporter: exportFn,
+    flushAsyncHook,
+    exportedCount: 0,
+    droppedCount: 0,
+    inFlight: false,
+    inFlightPromise: null,
+    closed: false,
+  };
+}
 
 let _liveLogWriter = null;
 let _liveLogMinLevel = "debug";
+let _liveLogPipeline = createLiveLogPipeline();
+
+// O(1) linked log context frames for Taut `Log.with_fields` (zero ancestor array copy, bounded depth 16)
+let _nextLogFrameId = 1;
+let _stagedLogFrame = null;
+let _activeLogFrameHead = null;
+let _nextLogFrameToken = 1;
+
+export function log_stage_frame(fields) {
+  const frame = { id: _nextLogFrameId++, fields: Array.isArray(fields) ? fields : [] };
+  _stagedLogFrame = frame;
+  return frame;
+}
+
+export function log_take_staged_frame() {
+  const f = _stagedLogFrame;
+  _stagedLogFrame = null;
+  return f ?? { id: 0, fields: [] };
+}
+
+export function log_push_active_frame(frame) {
+  const prevDepth = _activeLogFrameHead ? _activeLogFrameHead.depth : 0;
+  if (prevDepth >= MAX_LOG_FIELD_DEPTH) return 0;
+  const token = _nextLogFrameToken++;
+  _activeLogFrameHead = {
+    frame,
+    prev: _activeLogFrameHead,
+    depth: prevDepth + 1,
+    token,
+  };
+  return token;
+}
+
+export function log_pop_active_frame(token) {
+  if (token <= 0 || !_activeLogFrameHead) return;
+  if (_activeLogFrameHead.token === token) {
+    _activeLogFrameHead = _activeLogFrameHead.prev;
+    return;
+  }
+  // Defensive unlink if an inner frame failed abnormally
+  let cur = _activeLogFrameHead;
+  while (cur && cur.prev) {
+    if (cur.prev.token === token) {
+      cur.prev = cur.prev.prev;
+      return;
+    }
+    cur = cur.prev;
+  }
+}
+
+export function log_cleanup_frame(frame) {
+  if (!frame || !_activeLogFrameHead) return;
+  while (_activeLogFrameHead && _activeLogFrameHead.frame === frame) {
+    _activeLogFrameHead = _activeLogFrameHead.prev;
+  }
+  let cur = _activeLogFrameHead;
+  while (cur && cur.prev) {
+    if (cur.prev.frame === frame) {
+      cur.prev = cur.prev.prev;
+    } else {
+      cur = cur.prev;
+    }
+  }
+}
+
+export function log_eval_fields_thunk(thunk) {
+  try {
+    const res = typeof thunk === "function" ? thunk() : [];
+    return Array.isArray(res) ? res : [];
+  } catch (err) {
+    const tag = sanitizeNominalTag(err?.tag || err?.kind || err?.name || "Defect", "Defect");
+    return [{ _tag: 0, tag: "Str", _0: "taut.log.thunk_defect", _1: tag }];
+  }
+}
+
+function pumpLiveLogPipeline(pipe) {
+  if (pipe.closed || pipe.inFlight || !pipe.exporter) return pipe.inFlightPromise;
+  while (!pipe.closed && pipe.ring.size > 0) {
+    const rec = pipe.ring.shift();
+    let res;
+    try {
+      res = pipe.exporter(rec);
+    } catch {
+      if (!pipe.closed) pipe.droppedCount++;
+      continue;
+    }
+    if (res && typeof res.then === "function") {
+      pipe.inFlight = true;
+      const loopPromise = (async () => {
+        let curPromise = res;
+        while (true) {
+          try {
+            await curPromise;
+            if (!pipe.closed) pipe.exportedCount++;
+          } catch {
+            if (!pipe.closed) pipe.droppedCount++;
+          }
+          if (pipe.closed || pipe.ring.size === 0) break;
+          let nextRes = null;
+          let gotAsync = false;
+          while (!pipe.closed && pipe.ring.size > 0) {
+            const nextRec = pipe.ring.shift();
+            try {
+              nextRes = pipe.exporter(nextRec);
+            } catch {
+              if (!pipe.closed) pipe.droppedCount++;
+              continue;
+            }
+            if (nextRes && typeof nextRes.then === "function") {
+              gotAsync = true;
+              break;
+            } else {
+              if (!pipe.closed) pipe.exportedCount++;
+            }
+          }
+          if (!gotAsync) break;
+          curPromise = nextRes;
+        }
+        pipe.inFlight = false;
+        pipe.inFlightPromise = null;
+      })();
+      pipe.inFlightPromise = loopPromise;
+      return loopPromise;
+    } else {
+      if (!pipe.closed) pipe.exportedCount++;
+    }
+  }
+  return null;
+}
+
+export function configureLogging({ minLevel, maxBuffer = 1024, sink = null, exporter = null, writer = undefined, flush_async = null } = {}) {
+  if (minLevel !== undefined) _liveLogMinLevel = normalizeLogLevel(minLevel);
+  if (writer !== undefined) _liveLogWriter = typeof writer === "function" ? writer : null;
+  _liveLogPipeline.closed = true;
+  _liveLogPipeline.ring.clear();
+  _liveLogPipeline = createLiveLogPipeline({ maxBuffer, sink, exporter, flush_async });
+}
+
+export function setLiveLogSink(sink, opts = {}) {
+  configureLogging({ ...opts, sink });
+}
+
+export function resetLiveLogging(opts = {}) {
+  _liveLogWriter = null;
+  _liveLogMinLevel = normalizeLogLevel(opts.minLevel ?? "debug");
+  _liveLogPipeline.closed = true;
+  _liveLogPipeline.ring.clear();
+  _liveLogPipeline = createLiveLogPipeline(opts);
+  _stagedLogFrame = null;
+  _activeLogFrameHead = null;
+}
+
+export function getLogStats() {
+  const pipe = _liveLogPipeline;
+  return {
+    exported_count: pipe.exportedCount,
+    dropped_count: pipe.droppedCount,
+    buffered_count: pipe.ring.size,
+    in_flight: pipe.inFlight,
+  };
+}
+
+export function live_log_flush() {
+  const pipe = _liveLogPipeline;
+  if (pipe.closed) return;
+  if (!pipe.exporter) {
+    const n = pipe.ring.size;
+    pipe.ring.clear();
+    pipe.exportedCount += n;
+    return;
+  }
+  pumpLiveLogPipeline(pipe);
+}
+
+export async function live_log_flush_async(deadlineMs) {
+  const pipe = _liveLogPipeline;
+  if (pipe.closed) {
+    return { ok: true, timedOut: false, exported_count: 0, dropped_count: 0 };
+  }
+  if (!pipe.exporter) {
+    const n = pipe.ring.size;
+    pipe.ring.clear();
+    pipe.exportedCount += n;
+  } else {
+    pumpLiveLogPipeline(pipe);
+  }
+  const tasks = [];
+  if (pipe.inFlightPromise) tasks.push(pipe.inFlightPromise);
+  if (pipe.flushAsyncHook) {
+    try {
+      const hr = pipe.flushAsyncHook(deadlineMs);
+      if (hr && typeof hr.then === "function") {
+        tasks.push(
+          hr.catch(() => {
+            if (!pipe.closed) pipe.droppedCount++;
+          }),
+        );
+      }
+    } catch {
+      if (!pipe.closed) pipe.droppedCount++;
+    }
+  }
+  const combined = tasks.length > 0 ? Promise.all(tasks) : null;
+  const { timedOut } = await awaitWithDeadline(combined, deadlineMs);
+  return {
+    ok: !timedOut,
+    timedOut,
+    exported_count: pipe.exportedCount,
+    dropped_count: pipe.droppedCount,
+  };
+}
+
+export function flushLogsAsync(deadlineMs) {
+  return live_log_flush_async(deadlineMs);
+}
 
 export function setLiveLogWriter(fn) {
   _liveLogWriter = typeof fn === "function" ? fn : null;
@@ -871,6 +1225,10 @@ export function getSimLogs(ctxOrEnv) {
 
 export function resetSimLogs(ctxOrEnv) {
   resolveSimEnv(ctxOrEnv).logs.length = 0;
+  if (!ctxOrEnv) {
+    _stagedLogFrame = null;
+    _activeLogFrameHead = null;
+  }
 }
 
 export function live_log_enabled(level) {
@@ -881,29 +1239,129 @@ export function sim_log_enabled(level, ctx) {
   return isLogLevelEnabled(level, resolveSimEnv(ctx).logMinLevel);
 }
 
-function normalizeFields(fields) {
-  const out = {};
-  if (!Array.isArray(fields)) return out;
-  for (const f of fields) {
+function applyFieldsInto(out, fields, countRef, maxFields, maxStrLen, scrubHeaders) {
+  if (!Array.isArray(fields)) return;
+  for (let i = 0; i < fields.length; i++) {
+    const f = fields[i];
     if (!f || typeof f !== "object") continue;
     const k = String(f._0 ?? f.key ?? "");
     if (!k || k === "__proto__" || k === "constructor" || k === "prototype") continue;
+    const exists = Object.hasOwn(out, k);
+    if (!exists && countRef.n >= maxFields) continue;
     const rawVal = Object.hasOwn(f, "_1") ? f._1 : f.value;
-    out[k] = isSecretWrapper(rawVal) ? SECRET_REDACTED : rawVal;
+    let val;
+    if (isSecretWrapper(rawVal) || (scrubHeaders && SENSITIVE_HEADER_KEYS.has(k.toLowerCase()))) {
+      val = SECRET_REDACTED;
+    } else if (typeof rawVal === "string") {
+      val = truncateStr(rawVal, maxStrLen);
+    } else {
+      val = rawVal;
+    }
+    if (!exists) countRef.n++;
+    out[k] = val;
+  }
+}
+
+function normalizeFields(fields, maxFields = MAX_SPAN_ATTRS, maxStrLen = MAX_LOG_STR_LEN, scrubHeaders = false) {
+  const out = {};
+  const countRef = { n: 0 };
+  applyFieldsInto(out, fields, countRef, maxFields, maxStrLen, scrubHeaders);
+  return out;
+}
+
+function collectMergedLogFields(callFields, ctx, activeSpanCtx) {
+  const out = {};
+  const countRef = { n: 0 };
+
+  // 1. `_ctx.tel.fields` linked chain (outermost -> innermost, bounded depth 16)
+  const telFrames = [];
+  let curTel = ctx && typeof ctx === "object" && ctx.tel ? ctx.tel.fields : null;
+  while (curTel && telFrames.length < MAX_LOG_FIELD_DEPTH) {
+    if (Array.isArray(curTel.fields)) telFrames.push(curTel.fields);
+    curTel = curTel.parent ?? null;
+  }
+  for (let i = telFrames.length - 1; i >= 0; i--) {
+    applyFieldsInto(out, telFrames[i], countRef, MAX_LOG_FIELDS_PER_REC, MAX_LOG_STR_LEN, true);
+  }
+
+  // 2. Active `WithFieldsLog` linked chain (head is outermost, tail is innermost)
+  //    Inner `WithFieldsLog` pushed first, then delegated to outer `WithFieldsLog` which pushed on top.
+  let curActive = _activeLogFrameHead;
+  let steps = 0;
+  while (curActive && steps < MAX_LOG_FIELD_DEPTH) {
+    if (curActive.frame && Array.isArray(curActive.frame.fields)) {
+      applyFieldsInto(out, curActive.frame.fields, countRef, MAX_LOG_FIELDS_PER_REC, MAX_LOG_STR_LEN, true);
+    }
+    curActive = curActive.prev;
+    steps++;
+  }
+
+  // 3. Explicit call-site fields win over ambient context frames
+  applyFieldsInto(out, callFields, countRef, MAX_LOG_FIELDS_PER_REC, MAX_LOG_STR_LEN, true);
+
+  // 4. Reserved `trace_id` / `span_id` correlation keys cannot be spoofed by user fields
+  if (activeSpanCtx) {
+    out.trace_id = activeSpanCtx.trace_id;
+    out.span_id = activeSpanCtx.span_id;
   }
   return out;
 }
 
-export function live_log_emit(level, message, fields) {
+function resolveActiveSpanForLog(ctx, simEnv) {
+  if (isTracingSuppressed(ctx)) return null;
+  const telSpan = ctx && typeof ctx === "object" && ctx.tel ? ctx.tel.span : null;
+  if (telSpan && isValidLowerHexNonZero(telSpan.trace_id, 32) && isValidLowerHexNonZero(telSpan.span_id, 16)) {
+    return {
+      trace_id: telSpan.trace_id,
+      span_id: telSpan.span_id,
+      trace_flags: typeof telSpan.trace_flags === "number" ? telSpan.trace_flags : 1,
+    };
+  }
+  if (_activeTelSpanStack.length > 0) {
+    for (let i = _activeTelSpanStack.length - 1; i >= 0; i--) {
+      const entry = _activeTelSpanStack[i];
+      if (!simEnv || !entry.simEnv || entry.simEnv === simEnv) {
+        if (isValidLowerHexNonZero(entry.trace_id, 32) && isValidLowerHexNonZero(entry.span_id, 16)) {
+          return {
+            trace_id: entry.trace_id,
+            span_id: entry.span_id,
+            trace_flags: entry.trace_flags ?? 1,
+          };
+        }
+      }
+    }
+  }
+  return null;
+}
+
+export function live_log_emit(level, message, fields, ctx) {
   try {
     const normLevel = normalizeLogLevel(level);
     if (!isLogLevelEnabled(normLevel, _liveLogMinLevel)) return;
+    const activeSpan = resolveActiveSpanForLog(ctx, null);
+    const mergedFields = collectMergedLogFields(fields, ctx, activeSpan);
     const rec = {
       timestamp_ms: live_clock_now(),
       level: normLevel,
-      message: String(message ?? ""),
-      fields: normalizeFields(fields),
+      message: truncateStr(message, MAX_LOG_STR_LEN),
+      fields: mergedFields,
     };
+    if (activeSpan) {
+      rec.trace_id = activeSpan.trace_id;
+      rec.span_id = activeSpan.span_id;
+    }
+    const pipe = _liveLogPipeline;
+    if (pipe.exporter && !pipe.closed) {
+      if (!pipe.ring.push(rec)) {
+        pipe.droppedCount++;
+      } else {
+        pumpLiveLogPipeline(pipe);
+      }
+      if (_liveLogWriter) {
+        _liveLogWriter(JSON.stringify(rec), rec);
+      }
+      return;
+    }
     const line = JSON.stringify(rec);
     if (_liveLogWriter) {
       _liveLogWriter(line, rec);
@@ -921,21 +1379,103 @@ export function sim_log_emit(level, message, fields, ctx) {
   const env = resolveSimEnv(ctx);
   const normLevel = normalizeLogLevel(level);
   if (!isLogLevelEnabled(normLevel, env.logMinLevel)) return;
+  const activeSpan = resolveActiveSpanForLog(ctx, env);
+  const mergedFields = collectMergedLogFields(fields, ctx, activeSpan);
   const rec = {
     timestamp_ms: sim_clock_now(ctx),
     level: normLevel,
-    message: String(message ?? ""),
-    fields: normalizeFields(fields),
+    message: truncateStr(message, MAX_LOG_STR_LEN),
+    fields: mergedFields,
   };
+  if (activeSpan) {
+    rec.trace_id = activeSpan.trace_id;
+    rec.span_id = activeSpan.span_id;
+  }
   env.logs.push(rec);
 }
 
 // ---------------------------------------------------------------------------
-// 5. Std.Trace (Owner-Authenticated Tracers, Draining Ring Buffer, Monotonic Timing)
+// 5. Std.Trace (Owner-Authenticated Tracers, Draining Ring Buffer, 4-Way Outcomes, Sinks)
 // ---------------------------------------------------------------------------
 
-function createLiveTracePipeline({ maxBuffer = 1024, exporter = null, flush_async = null } = {}) {
-  const { exportFn, flushAsyncHook } = extractExporterFns(exporter, flush_async);
+const SPAN_KIND_NAMES = Object.freeze([
+  "Unspecified",
+  "Internal",
+  "Server",
+  "Client",
+  "Producer",
+  "Consumer",
+]);
+
+function normalizeSpanKind(kind) {
+  if (typeof kind === "number" && Number.isInteger(kind) && kind >= 1 && kind <= 5) return kind;
+  if (typeof kind === "string") {
+    const idx = SPAN_KIND_NAMES.findIndex((n) => n.toLowerCase() === kind.toLowerCase());
+    if (idx >= 1) return idx;
+  }
+  return 1; // Internal
+}
+
+function normalizeSpanLinks(links) {
+  const out = [];
+  if (!Array.isArray(links)) return out;
+  for (let i = 0; i < links.length && out.length < MAX_SPAN_LINKS; i++) {
+    const item = links[i];
+    if (!item || typeof item !== "object") continue;
+    const tid = String(item.trace_id ?? item.traceId ?? "").toLowerCase();
+    const sid = String(item.span_id ?? item.spanId ?? "").toLowerCase();
+    if (isValidLowerHexNonZero(tid, 32) && isValidLowerHexNonZero(sid, 16)) {
+      out.push({ traceId: tid, spanId: sid });
+    }
+  }
+  return out;
+}
+
+function convertSpanForOtelSink(span) {
+  const times = spanTimesToUnixNanoStrings(span);
+  return {
+    traceId: span.traceId,
+    spanId: span.spanId,
+    parentSpanId: span.parentSpanId || "",
+    name: span.name,
+    kind: span.kind ?? 1,
+    startTimeUnixNano: times.startTimeUnixNano,
+    endTimeUnixNano: times.endTimeUnixNano,
+    attributes: span.attrs,
+    events: span.events,
+    links: span.links ?? [],
+    status: span.otlpStatus ?? { code: span.status === "Ok" ? 1 : 2 },
+  };
+}
+
+function extractTraceSinkFns(sink, exporter, flush_async) {
+  const target = sink ?? exporter;
+  let exportFn = null;
+  let flushAsyncHook = typeof flush_async === "function" ? flush_async : null;
+  if (typeof target === "function") {
+    exportFn = target;
+  } else if (target && typeof target === "object") {
+    if (typeof target.recordSpan === "function") {
+      exportFn = (span) => {
+        const ok = target.recordSpan(convertSpanForOtelSink(span));
+        if (ok === false) throw new Error("SpanSinkFull");
+      };
+    } else if (typeof target.export === "function") {
+      exportFn = (span) => target.export(span);
+    }
+    if (!flushAsyncHook) {
+      if (typeof target.flush_async === "function") {
+        flushAsyncHook = (dl) => target.flush_async(dl);
+      } else if (typeof target.flushAsync === "function") {
+        flushAsyncHook = (dl) => target.flushAsync(dl);
+      }
+    }
+  }
+  return { exportFn, flushAsyncHook };
+}
+
+function createLiveTracePipeline({ maxBuffer = 1024, sink = null, exporter = null, flush_async = null } = {}) {
+  const { exportFn, flushAsyncHook } = extractTraceSinkFns(sink, exporter, flush_async);
   return {
     ring: new BoundedRing(maxBuffer),
     maxBuffer: Math.max(1, Math.trunc(maxBuffer)),
@@ -954,10 +1494,28 @@ let _liveTracePipeline = createLiveTracePipeline();
 const _legacyLiveActiveSpans = new Map();
 let _legacyLivePendingHandle = null;
 
+// Active open spans index (traceId:spanId -> span; deleted immediately on close, zero leaks)
+const _openSpansByKey = new Map();
+
 // Synchronous active-span guard table (entries deleted immediately on span close; size == open depth)
 let _nextSpanGuardId = 1;
 const _activeSpanGuards = new Map();
 let _stagedSpanGuardId = 0;
+
+// Active span stack for automatic Log <-> Trace correlation (removed by exact guard ID on exit)
+const _activeTelSpanStack = [];
+
+// Suppression depth for `Trace.without_tracing`
+let _traceSuppressDepth = 0;
+let _nextSuppressToken = 1;
+const _activeSuppressTokens = new Set();
+
+// Staged span opts (`kind`, `links`) consumed synchronously in `trace_start_span_owned`
+let _activeSpanOpts = null;
+let _nextSpanOptsToken = 1;
+
+// Staged 4-way ExitCause info consumed synchronously in `trace_end_span_owned`
+let _stagedExitCause = null;
 
 // Synchronous parent-hint slot (innermost ActiveSpanTrace wins; consumed synchronously in startSpan)
 let _activeParentHint = null;
@@ -974,6 +1532,96 @@ function isValidLowerHexNonZero(str, expectedLen) {
     if (c !== 0x30) allZero = false;
   }
   return !allZero;
+}
+
+function isValidLowerHex(str, expectedLen) {
+  if (typeof str !== "string" || str.length !== expectedLen) return false;
+  for (let i = 0; i < expectedLen; i++) {
+    const c = str.charCodeAt(i);
+    const isDigit = c >= 0x30 && c <= 0x39;
+    const isLowerHex = c >= 0x61 && c <= 0x66;
+    if (!isDigit && !isLowerHex) return false;
+  }
+  return true;
+}
+
+// Hardened fixed-ASCII W3C traceparent parser (zero regex; v00 == 55 chars, lowercase hex, non-zero IDs)
+export function trace_parse_traceparent_ctx(raw) {
+  if (typeof raw !== "string" || raw.length !== 55) {
+    return { valid: false, trace_id: "", span_id: "", trace_flags: 0 };
+  }
+  if (raw.charCodeAt(0) !== 0x30 || raw.charCodeAt(1) !== 0x30) {
+    return { valid: false, trace_id: "", span_id: "", trace_flags: 0 };
+  }
+  if (raw.charCodeAt(2) !== 0x2d || raw.charCodeAt(35) !== 0x2d || raw.charCodeAt(52) !== 0x2d) {
+    return { valid: false, trace_id: "", span_id: "", trace_flags: 0 };
+  }
+  const traceId = raw.slice(3, 35);
+  const spanId = raw.slice(36, 52);
+  const flagsHex = raw.slice(53, 55);
+  if (!isValidLowerHexNonZero(traceId, 32) || !isValidLowerHexNonZero(spanId, 16) || !isValidLowerHex(flagsHex, 2)) {
+    return { valid: false, trace_id: "", span_id: "", trace_flags: 0 };
+  }
+  const flags = parseInt(flagsHex, 16);
+  return { valid: true, trace_id: traceId, span_id: spanId, trace_flags: flags };
+}
+
+export function trace_format_traceparent_with_flags(trace_id, span_id, trace_flags) {
+  if (!isValidLowerHexNonZero(trace_id, 32) || !isValidLowerHexNonZero(span_id, 16)) {
+    return "";
+  }
+  const f = Number.isInteger(trace_flags) ? trace_flags & 0xff : 1;
+  return `00-${trace_id}-${span_id}-${HEX_TABLE[f]}`;
+}
+
+export function trace_push_span_opts(kind, links) {
+  const token = _nextSpanOptsToken++;
+  _activeSpanOpts = {
+    kind: normalizeSpanKind(kind),
+    links: normalizeSpanLinks(links),
+    token,
+  };
+  return token;
+}
+
+export function trace_pop_span_opts(token) {
+  if (token > 0 && _activeSpanOpts !== null && _activeSpanOpts.token === token) {
+    _activeSpanOpts = null;
+  }
+}
+
+export function trace_push_suppressed() {
+  const token = _nextSuppressToken++;
+  _activeSuppressTokens.add(token);
+  _traceSuppressDepth = _activeSuppressTokens.size;
+  return token;
+}
+
+export function trace_pop_suppressed(token) {
+  if (_activeSuppressTokens.delete(token)) {
+    _traceSuppressDepth = _activeSuppressTokens.size;
+  }
+}
+
+export function trace_stage_exit_cause(guard, kind, outcome_code, detail_tag) {
+  _stagedExitCause = {
+    guard,
+    kind: normalizeSpanKind(kind),
+    outcomeCode: Number.isInteger(outcome_code) ? outcome_code : 0,
+    detailTag: sanitizeNominalTag(detail_tag, "Error"),
+  };
+}
+
+export function trace_clear_staged_exit_cause() {
+  _stagedExitCause = null;
+}
+
+export function trace_set_active_attr(trace_id, span_id, attr) {
+  if (!isValidLowerHexNonZero(trace_id, 32) || !isValidLowerHexNonZero(span_id, 16)) return;
+  const span = _openSpansByKey.get(`${trace_id}:${span_id}`);
+  if (!span || span.closed) return;
+  const countRef = { n: Object.keys(span.attrs).length };
+  applyFieldsInto(span.attrs, [attr], countRef, MAX_SPAN_ATTRS, MAX_LOG_STR_LEN, false);
 }
 
 function pumpLiveTracePipeline(pipe) {
@@ -1042,15 +1690,25 @@ function enqueueLiveSpan(span) {
   pumpLiveTracePipeline(pipe);
 }
 
-export function configureTracing({ maxBuffer = 1024, exporter = null, flush_async = null } = {}) {
+export function configureTracing({ maxBuffer = 1024, sink = null, exporter = null, flush_async = null } = {}) {
   _liveTracePipeline.closed = true;
   _liveTracePipeline.ring.clear();
-  _liveTracePipeline = createLiveTracePipeline({ maxBuffer, exporter, flush_async });
+  _liveTracePipeline = createLiveTracePipeline({ maxBuffer, sink, exporter, flush_async });
+}
+
+export function setLiveSpanSink(sink, opts = {}) {
+  configureTracing({ ...opts, sink });
 }
 
 export function resetLiveTracing(opts) {
   _legacyLiveActiveSpans.clear();
   _legacyLivePendingHandle = null;
+  _openSpansByKey.clear();
+  _activeTelSpanStack.length = 0;
+  _activeSuppressTokens.clear();
+  _traceSuppressDepth = 0;
+  _activeSpanOpts = null;
+  _stagedExitCause = null;
   configureTracing(opts);
 }
 
@@ -1137,9 +1795,15 @@ export function resetSimTraces(seed = 0, ctxOrEnv) {
     _liveTracePipeline.droppedCount = 0;
     _legacyLiveActiveSpans.clear();
     _legacyLivePendingHandle = null;
+    _openSpansByKey.clear();
     _activeSpanGuards.clear();
     _stagedSpanGuardId = 0;
     _activeParentHint = null;
+    _activeTelSpanStack.length = 0;
+    _activeSuppressTokens.clear();
+    _traceSuppressDepth = 0;
+    _activeSpanOpts = null;
+    _stagedExitCause = null;
   }
 }
 
@@ -1198,11 +1862,12 @@ export function trace_create_sim_tracer() {
   return (_nextTracerId++) * 2; // even = sim
 }
 
-function createSpanObject(tracerId, isSim, simEnv, parentTraceId, parentSpanId, name, attrs) {
+function createSpanObject(tracerId, isSim, simEnv, parentTraceId, parentSpanId, name, attrs, kind = 1, links = []) {
   const validParentTrace = isValidLowerHexNonZero(parentTraceId, 32) ? parentTraceId : "";
   const validParentSpan = isValidLowerHexNonZero(parentSpanId, 16) ? parentSpanId : "";
   const traceId = validParentTrace || randomHexBytes(16, isSim, simEnv);
   const spanId = randomHexBytes(8, isSim, simEnv);
+  const normKind = normalizeSpanKind(kind);
   const handle = {
     tracer_id: tracerId,
     trace_id: traceId,
@@ -1213,13 +1878,18 @@ function createSpanObject(tracerId, isSim, simEnv, parentTraceId, parentSpanId, 
     traceId,
     spanId,
     parentSpanId: validParentSpan || null,
-    name: String(name ?? ""),
-    attrs: normalizeFields(attrs),
+    name: truncateStr(name, 256),
+    kind: normKind,
+    kindName: SPAN_KIND_NAMES[normKind],
+    links: normalizeSpanLinks(links),
+    attrs: normalizeFields(attrs, MAX_SPAN_ATTRS, MAX_LOG_STR_LEN, false),
     events: [],
     startMs: isSim ? sim_clock_now(simEnv) : live_clock_now(),
     endMs: null,
     durationMs: null,
     status: "Open",
+    otlpStatus: { code: 0 },
+    outcome: "open",
     closed: false,
   };
   if (!isSim) {
@@ -1231,6 +1901,65 @@ function createSpanObject(tracerId, isSim, simEnv, parentTraceId, parentSpanId, 
     });
   }
   return { handle, span, key: `${traceId}:${spanId}` };
+}
+
+function applySpanOutcome(span, is_ok, err_msg, stagedCause) {
+  if (stagedCause) {
+    const kind = stagedCause.kind || span.kind || 1;
+    const code = stagedCause.outcomeCode;
+    const detail = stagedCause.detailTag;
+    if (code === 0) {
+      span.outcome = "succeeded";
+      span.otlpStatus = { code: 1 };
+      return "Ok";
+    }
+    if (code === 1) {
+      // Failed(variant_tag):
+      // - Client (3) -> Error + taut.error_variant
+      // - Server (2) -> Error ONLY when HTTP status >= 500 else Unset
+      // - Internal (1) / Producer (4) / Consumer (5) -> Unset + taut.error_variant
+      // Keep sim status string starting with "Error(" for Phase 6C compatibility!
+      span.outcome = "failed";
+      span.attrs["taut.outcome"] = "failed";
+      span.attrs["taut.error_variant"] = detail;
+      const httpStatus = Number(span.attrs["http.response.status_code"] ?? span.attrs["http.status_code"] ?? 0);
+      if (kind === 3 || (kind === 2 && Number.isFinite(httpStatus) && httpStatus >= 500)) {
+        span.otlpStatus = { code: 2, message: detail };
+      } else {
+        span.otlpStatus = { code: 0 };
+      }
+      return `Error(${detail})`;
+    }
+    if (code === 2) {
+      span.outcome = "interrupted";
+      span.attrs["taut.outcome"] = "interrupted";
+      span.attrs["taut.interrupt_reason"] = "caller";
+      span.otlpStatus = { code: 0 };
+      return "Interrupted(Caller)";
+    }
+    if (code === 3) {
+      span.outcome = "interrupted";
+      span.attrs["taut.outcome"] = "interrupted";
+      span.attrs["taut.interrupt_reason"] = "deadline";
+      span.otlpStatus = { code: 0 };
+      return "Interrupted(Deadline)";
+    }
+    // code === 4: Defected(tag)
+    span.outcome = "defect";
+    span.attrs["taut.outcome"] = "defect";
+    span.attrs["taut.defect_tag"] = detail;
+    span.otlpStatus = { code: 2, message: detail };
+    return `Error(Defected:${detail})`;
+  }
+  if (is_ok) {
+    span.outcome = "succeeded";
+    span.otlpStatus = { code: 1 };
+    return "Ok";
+  }
+  const cleanMsg = sanitizeNominalTag(err_msg, "Error");
+  span.outcome = "failed";
+  span.otlpStatus = { code: 2, message: cleanMsg };
+  return `Error(${String(err_msg ?? "")})`;
 }
 
 function finalizeSpanRecord(span, isSim, simEnv, statusText) {
@@ -1253,10 +1982,15 @@ function finalizeSpanRecord(span, isSim, simEnv, statusText) {
   }
 }
 
-export function trace_start_span_owned(tracer, name, attrs) {
+export function trace_start_span_owned(tracer, name, attrs, ctx) {
+  if (isTracingSuppressed(ctx)) {
+    _activeSpanOpts = null;
+    _activeParentHint = null;
+    return { tracer_id: 0, trace_id: "", span_id: "" };
+  }
   const isOwnedObj = tracer && typeof tracer === "object" && tracer.activeSpans instanceof Map;
   const isSim = isOwnedObj ? !!tracer.isSim : true;
-  const simEnv = isSim ? (tracer?.simEnv ?? resolveSimEnv()) : null;
+  const simEnv = isSim ? (tracer?.simEnv ?? resolveSimEnv(ctx)) : null;
   const tracerId = isOwnedObj ? tracer.id : 0;
   let parentTraceId = "";
   let parentSpanId = "";
@@ -1264,6 +1998,16 @@ export function trace_start_span_owned(tracer, name, attrs) {
     parentTraceId = _activeParentHint.traceId;
     parentSpanId = _activeParentHint.spanId;
     _activeParentHint = null;
+  } else if (ctx && typeof ctx === "object" && ctx.tel && ctx.tel.span) {
+    parentTraceId = ctx.tel.span.trace_id ?? "";
+    parentSpanId = ctx.tel.span.span_id ?? "";
+  }
+  let kind = 1;
+  let links = [];
+  if (_activeSpanOpts !== null) {
+    kind = _activeSpanOpts.kind;
+    links = _activeSpanOpts.links;
+    _activeSpanOpts = null;
   }
   const { handle, span, key } = createSpanObject(
     tracerId,
@@ -1273,25 +2017,32 @@ export function trace_start_span_owned(tracer, name, attrs) {
     parentSpanId,
     name,
     attrs,
+    kind,
+    links,
   );
   if (isOwnedObj) {
     tracer.activeSpans.set(key, span);
   } else {
-    resolveSimEnv().trace.activeSpans.set(key, span);
+    resolveSimEnv(ctx).trace.activeSpans.set(key, span);
   }
+  _openSpansByKey.set(key, span);
   return handle;
 }
 
 export function trace_end_span_owned(tracer, handle, is_ok, err_msg) {
+  const staged = _stagedExitCause;
+  _stagedExitCause = null;
   if (!tracer || typeof tracer !== "object" || !(tracer.activeSpans instanceof Map)) return;
   if (!handle || typeof handle !== "object") return;
+  if (handle.tracer_id === 0 && !handle.trace_id && !handle.span_id) return;
   // Strict owner authentication: wrong tracer owner cannot close another tracer's span.
   if (handle.tracer_id !== tracer.id) return;
   const key = `${handle.trace_id}:${handle.span_id}`;
   const span = tracer.activeSpans.get(key);
   if (!span || span.closed || span.tracerId !== tracer.id) return;
   tracer.activeSpans.delete(key);
-  const statusText = is_ok ? "Ok" : `Error(${String(err_msg ?? "")})`;
+  _openSpansByKey.delete(key);
+  const statusText = applySpanOutcome(span, is_ok, err_msg, staged);
   finalizeSpanRecord(span, !!tracer.isSim, tracer.simEnv ?? resolveSimEnv(), statusText);
 }
 
@@ -1302,6 +2053,7 @@ export function trace_record_event_owned(tracer, handle, name, attrs) {
   const key = `${handle.trace_id}:${handle.span_id}`;
   const span = tracer.activeSpans.get(key);
   if (!span || span.closed || span.tracerId !== tracer.id) return;
+  if (span.events.length >= MAX_SPAN_EVENTS) return;
   const ts = tracer.isSim
     ? sim_clock_now(tracer.simEnv ?? resolveSimEnv())
     : span.startMs +
@@ -1311,18 +2063,39 @@ export function trace_record_event_owned(tracer, handle, name, attrs) {
           (typeof span._startMonoMs === "number" ? span._startMonoMs : liveMonoNowFractional()),
       );
   span.events.push({
-    name: String(name ?? ""),
-    attrs: normalizeFields(attrs),
+    name: truncateStr(name, 128),
+    attrs: normalizeFields(attrs, MAX_SPAN_ATTRS, MAX_LOG_STR_LEN, false),
     timestamp_ms: ts,
   });
 }
 
 // ActiveSpanTrace guard & parent-hint helpers (zero leaks: deleted on span close)
-export function trace_begin_active_span(handle) {
+export function trace_begin_active_span_opts(handle, kind) {
   const id = _nextSpanGuardId++;
-  _activeSpanGuards.set(id, handle);
+  const normKind = normalizeSpanKind(kind);
+  _activeSpanGuards.set(id, { handle, kind: normKind });
   _stagedSpanGuardId = id;
+  if (
+    handle &&
+    isValidLowerHexNonZero(handle.trace_id, 32) &&
+    isValidLowerHexNonZero(handle.span_id, 16) &&
+    _traceSuppressDepth === 0
+  ) {
+    const key = `${handle.trace_id}:${handle.span_id}`;
+    const openSpan = _openSpansByKey.get(key);
+    _activeTelSpanStack.push({
+      guard: id,
+      trace_id: handle.trace_id,
+      span_id: handle.span_id,
+      trace_flags: 1,
+      simEnv: openSpan && (openSpan.tracerId & 1) === 0 ? resolveSimEnv() : null,
+    });
+  }
   return id;
+}
+
+export function trace_begin_active_span(handle) {
+  return trace_begin_active_span_opts(handle, 1);
 }
 
 export function trace_take_active_guard() {
@@ -1332,12 +2105,28 @@ export function trace_take_active_guard() {
 }
 
 export function trace_guard_handle(guard) {
-  return _activeSpanGuards.get(guard) ?? { tracer_id: 0, trace_id: "", span_id: "" };
+  const entry = _activeSpanGuards.get(guard);
+  return entry ? entry.handle : { tracer_id: 0, trace_id: "", span_id: "" };
+}
+
+export function trace_guard_kind(guard) {
+  const entry = _activeSpanGuards.get(guard);
+  return entry ? entry.kind : 1;
+}
+
+export function trace_pop_active_span_ctx(guard) {
+  for (let i = _activeTelSpanStack.length - 1; i >= 0; i--) {
+    if (_activeTelSpanStack[i].guard === guard) {
+      _activeTelSpanStack.splice(i, 1);
+      return;
+    }
+  }
 }
 
 export function trace_claim_guard_close(guard) {
   if (!_activeSpanGuards.has(guard)) return false;
   _activeSpanGuards.delete(guard);
+  trace_pop_active_span_ctx(guard);
   return true;
 }
 
@@ -1479,6 +2268,7 @@ export function trace_format_traceparent(trace_id, span_id) {
 // ---------------------------------------------------------------------------
 
 let _liveMetrics = createMetricsCollector({ isSim: false });
+let _lastStatsCollector = null;
 
 function applyMetricsConfig(col, { maxCardinality, maxBufferSize, exporter, flush_async, histogramBounds } = {}) {
   if (maxCardinality !== undefined) col.maxCardinality = Math.max(1, Math.trunc(maxCardinality));
@@ -1506,11 +2296,13 @@ export function resetSimMetrics(opts, ctxOrEnv) {
   const env = resolveSimEnv(ctxOrEnv);
   if (env.metrics) env.metrics.closed = true;
   env.metrics = createMetricsCollector({ ...(opts ?? {}), isSim: true });
+  _lastStatsCollector = null;
 }
 
 export function resetLiveMetrics(opts) {
   _liveMetrics.closed = true;
   _liveMetrics = createMetricsCollector({ ...(opts ?? {}), isSim: false });
+  _lastStatsCollector = null;
 }
 
 function statsForCollector(col) {
@@ -1531,12 +2323,89 @@ function snapshotForCollector(col) {
   };
 }
 
+function structuredSnapshotForCollector(col) {
+  const counters = [];
+  for (const [fullKey, value] of col.counters) {
+    const sep = fullKey.indexOf("|");
+    counters.push({
+      name: sep >= 0 ? fullKey.slice(0, sep) : fullKey,
+      labels: sep >= 0 ? fullKey.slice(sep + 1) : "",
+      value: Number(value),
+    });
+  }
+  const gauges = [];
+  for (const [fullKey, value] of col.gauges) {
+    const sep = fullKey.indexOf("|");
+    gauges.push({
+      name: sep >= 0 ? fullKey.slice(0, sep) : fullKey,
+      labels: sep >= 0 ? fullKey.slice(sep + 1) : "",
+      value: Number(value),
+    });
+  }
+  const histograms = [];
+  for (const [fullKey, b] of col.histograms) {
+    const sep = fullKey.indexOf("|");
+    const bounds = Array.from(b.bounds, Number);
+    const cumCounts = new Array(b.counts.length);
+    let running = 0;
+    for (let i = 0; i < b.counts.length; i++) {
+      running += b.counts[i];
+      cumCounts[i] = running;
+    }
+    histograms.push({
+      name: sep >= 0 ? fullKey.slice(0, sep) : fullKey,
+      labels: sep >= 0 ? fullKey.slice(sep + 1) : "",
+      bounds,
+      counts: cumCounts,
+      cumulative: true,
+      count: b.count,
+      sum: b.sum,
+      min: Number.isFinite(b.min) ? b.min : 0,
+      max: Number.isFinite(b.max) ? b.max : 0,
+    });
+  }
+  return {
+    counters,
+    gauges,
+    histograms,
+    stats: statsForCollector(col),
+  };
+}
+
 export function getSimMetrics(ctxOrEnv) {
   return snapshotForCollector(resolveSimEnv(ctxOrEnv).metrics);
 }
 
 export function getLiveMetrics() {
   return snapshotForCollector(_liveMetrics);
+}
+
+export function getSimMetricsSnapshot(ctxOrEnv) {
+  return structuredSnapshotForCollector(resolveSimEnv(ctxOrEnv).metrics);
+}
+
+export function getLiveMetricsSnapshot() {
+  return structuredSnapshotForCollector(_liveMetrics);
+}
+
+export function metrics_make_dynamic_label(key, value) {
+  const k = String(key ?? "");
+  const v = isSecretWrapper(value) ? SECRET_REDACTED : truncateStr(value, MAX_DYNAMIC_LABEL_LEN);
+  return { key: k, value: v };
+}
+
+export function metrics_take_last_snapshot(fallback_stats) {
+  const col = _lastStatsCollector;
+  _lastStatsCollector = null;
+  if (!col) {
+    return {
+      counters: [],
+      gauges: [],
+      histograms: [],
+      stats: fallback_stats ?? { exported_count: 0, dropped_count: 0, cardinality_overflow_count: 0 },
+    };
+  }
+  return structuredSnapshotForCollector(col);
 }
 
 export function getMetricsStats(ctxOrEnv) {
@@ -1548,10 +2417,13 @@ export function metrics_get_stats(ctxOrEnv) {
 }
 
 export function sim_metrics_get_stats(ctx) {
-  return statsForCollector(resolveSimEnv(ctx).metrics);
+  const col = resolveSimEnv(ctx).metrics;
+  _lastStatsCollector = col;
+  return statsForCollector(col);
 }
 
 export function live_metrics_get_stats() {
+  _lastStatsCollector = _liveMetrics;
   return statsForCollector(_liveMetrics);
 }
 
@@ -1904,15 +2776,17 @@ export function flushMetricsAsync(deadlineMs, ctxOrEnv) {
 }
 
 export async function flushTelemetryAsync(deadlineMs) {
-  const [trace, metrics] = await Promise.all([
+  const [trace, metrics, logs] = await Promise.all([
     live_trace_flush_async(deadlineMs),
     live_metrics_flush_async(deadlineMs),
+    live_log_flush_async(deadlineMs),
   ]);
   return {
-    ok: trace.ok && metrics.ok,
-    timedOut: trace.timedOut || metrics.timedOut,
+    ok: trace.ok && metrics.ok && logs.ok,
+    timedOut: trace.timedOut || metrics.timedOut || logs.timedOut,
     trace,
     metrics,
+    logs,
   };
 }
 

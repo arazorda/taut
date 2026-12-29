@@ -1,9 +1,11 @@
--- Taut Standard Library — Std.Log (Phase 6C / Gate 0 client-realm split)
+-- Taut Standard Library — Std.Log (Phase 6C / RFC-0002 Stage 1b Tier-1)
 -- Structured logging capability usable from `realm shared`, `realm client`,
--- and `realm server` with compile-time secret prevention: `LogField`
--- intentionally exposes ZERO constructors accepting `Secret(a)`, and `message`
--- is strictly `StaticText`. Production `LiveLog` (`uses { Host }`) lives in
--- `Std.Host.Client.LiveLog` and `Std.Host.Server.LiveLog`.
+-- and `realm server` with compile-time secret prevention (`LogField` exposes
+-- ZERO constructors accepting `Secret(a)`, `message` is strictly `StaticText`),
+-- O(1) linked `with_fields` context frames (sync & async safe, automatic
+-- `trace_id`/`span_id` correlation), and pure lazy `debug_with`/`log_with`
+-- gating with defect containment. Production `LiveLog` (`uses { Host }`) lives
+-- in `Std.Host.Client.LiveLog` and `Std.Host.Server.LiveLog`.
 module Std.Log
 level L1
 realm shared
@@ -22,8 +24,14 @@ pub type LogField =
   | Float(Text, Float64)
   | Bool(Text, Bool)
 
+-- Opaque GC-reclaimable context frame handle for O(1) linked `with_fields`.
+struct LogFrame {
+  id: Int,
+}
+
 foreign npm "../_taut_services.mjs" as Services
 
+@pure_foreign
 foreign fn Services.sim_log_emit(
   level: Text,
   message: StaticText,
@@ -32,9 +40,50 @@ foreign fn Services.sim_log_emit(
   access read
   idempotent true
 
+@pure_foreign
 foreign fn Services.sim_log_enabled(
   level: Text,
 ) -> Bool
+  access read
+  idempotent true
+
+@pure_foreign
+foreign fn Services.log_stage_frame(
+  fields: Array(LogField),
+) -> LogFrame
+  access read
+  idempotent true
+
+@pure_foreign
+foreign fn Services.log_take_staged_frame() -> LogFrame
+  access read
+  idempotent true
+
+@pure_foreign
+foreign fn Services.log_push_active_frame(
+  frame: LogFrame,
+) -> Int
+  access read
+  idempotent true
+
+@pure_foreign
+foreign fn Services.log_pop_active_frame(
+  token: Int,
+) -> Unit
+  access read
+  idempotent true
+
+@pure_foreign
+foreign fn Services.log_cleanup_frame(
+  frame: LogFrame,
+) -> Unit
+  access read
+  idempotent true
+
+@pure_foreign
+foreign fn Services.log_eval_fields_thunk(
+  thunk: fn() -> Array(LogField),
+) -> Array(LogField)
   access read
   idempotent true
 
@@ -79,3 +128,162 @@ pub cap Log in realm shared {
 
 -- Deterministic in-memory log sink for simulation and tests.
 pub layer SimLog provides { Log } = provide { Log: { debug: fn(message: StaticText, fields: Array(LogField)) => Services.sim_log_emit(level: "debug", message: message, fields: fields), info: fn(message: StaticText, fields: Array(LogField)) => Services.sim_log_emit(level: "info", message: message, fields: fields), warn: fn(message: StaticText, fields: Array(LogField)) => Services.sim_log_emit(level: "warn", message: message, fields: fields), err: fn(message: StaticText, fields: Array(LogField)) => Services.sim_log_emit(level: "error", message: message, fields: fields), emit: fn(level: LogLevel, message: StaticText, fields: Array(LogField)) => Services.sim_log_emit(level: level_name(level: level), message: message, fields: fields), enabled: fn(level: LogLevel) => Services.sim_log_enabled(level: level_name(level: level)) } }
+
+-- StaticText-keyed log field constructors (compile-time key safety; runtime `Text` keys rejected).
+pub fn field_static(
+  key: StaticText,
+  value: Text,
+) -> LogField
+= LogField.Str(key, value)
+
+pub fn field_static_int(
+  key: StaticText,
+  value: Int,
+) -> LogField
+= LogField.Int(key, value)
+
+pub fn field_static_float(
+  key: StaticText,
+  value: Float64,
+) -> LogField
+= LogField.Float(key, value)
+
+pub fn field_static_bool(
+  key: StaticText,
+  value: Bool,
+) -> LogField
+= LogField.Bool(key, value)
+
+-- Fast level check helper delegating to active `Log` capability.
+pub fn enabled(
+  level: LogLevel,
+) -> Bool
+  uses { Log }
+= Log.enabled(level: level)
+
+-- Pure lazy level-gated logging: skips evaluating `fields_thunk` completely
+-- when `level < min_level` (0 allocations), enforces `uses {} fails {}` at
+-- compile time, and contains pure runtime defects (e.g. `1 / 0`) inside the
+-- thunk into a structured internal error field instead of crashing business code.
+pub fn log_with(
+  level: LogLevel,
+  message: StaticText,
+  fields_thunk: fn() -> Array(LogField),
+) -> Unit
+  uses { Log }
+= if Log.enabled(level: level) {
+  let fields = Services.log_eval_fields_thunk(thunk: fields_thunk)
+  Log.emit(level: level, message: message, fields: fields)
+} else {
+  ()
+}
+
+pub fn debug_with(
+  message: StaticText,
+  fields_thunk: fn() -> Array(LogField),
+) -> Unit
+  uses { Log }
+= log_with(level: LogLevel.Debug, message: message, fields_thunk: fields_thunk)
+
+pub fn info_with(
+  message: StaticText,
+  fields_thunk: fn() -> Array(LogField),
+) -> Unit
+  uses { Log }
+= log_with(level: LogLevel.Info, message: message, fields_thunk: fields_thunk)
+
+pub fn warn_with(
+  message: StaticText,
+  fields_thunk: fn() -> Array(LogField),
+) -> Unit
+  uses { Log }
+= log_with(level: LogLevel.Warn, message: message, fields_thunk: fields_thunk)
+
+pub fn err_with(
+  message: StaticText,
+  fields_thunk: fn() -> Array(LogField),
+) -> Unit
+  uses { Log }
+= log_with(level: LogLevel.Error, message: message, fields_thunk: fields_thunk)
+
+-- Internal scoped layer attaching an O(1) linked log field frame onto immutable
+-- `_ctx.caps` so nested sync & async scopes (including `Scope.spawn`) inherit
+-- structured fields with zero ancestor array copying and clean exit restoration.
+layer WithFieldsLog(scope: Scope(r)) provides { Log } uses { Log } = {
+  let frame = Services.log_take_staged_frame()
+  Scope.on_exit(scope, fn() => Services.log_cleanup_frame(frame: frame))
+  provide {
+    Log: {
+      debug: fn(message: StaticText, fields: Array(LogField)) => {
+        if Log.enabled(level: LogLevel.Debug) {
+          let tok = Services.log_push_active_frame(frame: frame)
+          Log.debug(message: message, fields: fields)
+          Services.log_pop_active_frame(token: tok)
+        } else {
+          ()
+        }
+      },
+      info: fn(message: StaticText, fields: Array(LogField)) => {
+        if Log.enabled(level: LogLevel.Info) {
+          let tok = Services.log_push_active_frame(frame: frame)
+          Log.info(message: message, fields: fields)
+          Services.log_pop_active_frame(token: tok)
+        } else {
+          ()
+        }
+      },
+      warn: fn(message: StaticText, fields: Array(LogField)) => {
+        if Log.enabled(level: LogLevel.Warn) {
+          let tok = Services.log_push_active_frame(frame: frame)
+          Log.warn(message: message, fields: fields)
+          Services.log_pop_active_frame(token: tok)
+        } else {
+          ()
+        }
+      },
+      err: fn(message: StaticText, fields: Array(LogField)) => {
+        if Log.enabled(level: LogLevel.Error) {
+          let tok = Services.log_push_active_frame(frame: frame)
+          Log.err(message: message, fields: fields)
+          Services.log_pop_active_frame(token: tok)
+        } else {
+          ()
+        }
+      },
+      emit: fn(level: LogLevel, message: StaticText, fields: Array(LogField)) => {
+        if Log.enabled(level: level) {
+          let tok = Services.log_push_active_frame(frame: frame)
+          Log.emit(level: level, message: message, fields: fields)
+          Services.log_pop_active_frame(token: tok)
+        } else {
+          ()
+        }
+      },
+      enabled: fn(level: LogLevel) => Log.enabled(level: level),
+    },
+  }
+}
+
+-- Attaches structured fields for the dynamic extent of `body` (sync, async, or
+-- fallible) via an O(1) linked frame on `_ctx.caps` (restored cleanly on exit,
+-- Fail, Interrupt, or Defect; zero copy of ancestor arrays).
+pub fn with_fields(
+  fields: Array(LogField),
+  body: fn() -> a fails x uses e,
+) -> a
+  fails x
+  uses { Log, ..e }
+= {
+  let _ = Services.log_stage_frame(fields: fields)
+  with_scoped_layer(WithFieldsLog, fn() => body()?)
+}
+
+-- Convenience single-field wrapper over `with_fields` with compile-time `StaticText` key.
+pub fn with_field(
+  key: StaticText,
+  value: Text,
+  body: fn() -> a fails x uses e,
+) -> a
+  fails x
+  uses { Log, ..e }
+= with_fields(fields: [LogField.Str(key, value)], body: body)?
