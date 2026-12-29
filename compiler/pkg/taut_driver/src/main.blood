@@ -1185,12 +1185,13 @@ fn write_out_ensure_nl(s: view str) needs { std.sys.Stdio } fails { std.sys.IoEr
 
 @inline(never)
 fn eprint_decl_diags(diags: view Vec<taut_typecheck.DeclDiag>) needs { std.sys.Stdio } {
-    let di: u64 = 0u64
-    while di < diags.len() {
-        let d: view taut_typecheck.DeclDiag = diags[di]
-        std.sys.Stdio.eprintln("[${d.code}] ${d.file}:${d.line}:${d.col}: ${d.message}")
-        di = di + 1u64
-    }
+    eprint_enriched_diags_pure(diags)
+}
+
+fn i32_to_exit_u8(rc: i32) -> u8 {
+    if rc == 0i32 { return 0u8 }
+    if rc < 0i32 || rc > 255i32 { return 1u8 }
+    rc.to_u8()
 }
 
 @inline(never)
@@ -1366,6 +1367,1797 @@ fn validate_target_path_exists(
 }
 
 @inline(never)
+fn run_cmd_fmt(args: view Vec<str>) -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
+    if args.len() == 1u64 {
+        let src: str = try {
+            read_all_stdin()?
+        } catch {
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("tautc fmt: invalid UTF-8 on stdin")
+                return 1u8
+            },
+            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+        }
+        let out: str = try {
+            taut_syntax.format_source(src)?
+        } catch {
+            taut_syntax.SyntaxDiag { code, message, line, col, start, end, hint } => {
+                let code_s = taut_syntax.SyntaxCode.as_str(code)
+                std.sys.Stdio.eprintln("tautc fmt: [${code_s}] ${line}:${col}: ${message}")
+                match hint {
+                    Option.Some(h) => std.sys.Stdio.eprintln("  hint: ${h}"),
+                    Option.None => (),
+                }
+                return 1u8
+            }
+        }
+        std.sys.Stdio.write_out(out)?
+        return 0u8
+    }
+    let check_mode: bool = false
+    let write_mode: bool = false
+    let target: str = ""
+    let fi: u64 = 1u64
+    while fi < args.len() {
+        let a: view str = args[fi]
+        if a == "--check" {
+            check_mode = true
+        } else if a == "--write" {
+            write_mode = true
+        } else if a.len() > 0u64 && a.byte(0u64) == 45u8 {
+            std.sys.Stdio.eprintln("tautc fmt: unknown option '${a}'")
+            return 2u8
+        } else if target.len() == 0u64 {
+            target = a.to_owned()
+        } else {
+            std.sys.Stdio.eprintln("tautc fmt: unexpected argument '${a}'")
+            return 2u8
+        }
+        fi = fi + 1u64
+    }
+    if target.len() == 0u64 {
+        std.sys.Stdio.eprintln("tautc fmt: specify <file-or-dir> with --check/--write")
+        return 2u8
+    }
+    if check_mode && write_mode {
+        std.sys.Stdio.eprintln("tautc fmt: cannot pass both --check and --write")
+        return 2u8
+    }
+    let files: Vec<str> = Vec.new()
+    let is_single: bool = target.ends_with(".tt")
+    if is_single {
+        if !std.sys.Fs.exists(target)? {
+            std.sys.Stdio.eprintln("tautc fmt: file not found '${target}'")
+            return 1u8
+        }
+        files.push(target.clone())
+    } else {
+        if !std.sys.Fs.exists(target)? {
+            std.sys.Stdio.eprintln("tautc fmt: directory not found '${target}'")
+            return 1u8
+        }
+        files = taut_core.collect_tt_files_direct(target)?
+    }
+    if files.len() == 0u64 {
+        return 0u8
+    }
+    let any_unformatted: bool = false
+    let idx: u64 = 0u64
+    while idx < files.len() {
+        let fp: str = files[idx].clone()
+        let src: str = try {
+            std.sys.Fs.read_text(fp)?
+        } catch {
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("tautc fmt: invalid UTF-8 in '${fp}'")
+                return 1u8
+            },
+            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+        }
+        let formatted: str = try {
+            taut_syntax.format_source(src)?
+        } catch {
+            taut_syntax.SyntaxDiag { code, message, line, col, start, end, hint } => {
+                let code_s = taut_syntax.SyntaxCode.as_str(code)
+                std.sys.Stdio.eprintln("tautc fmt: ${fp}: [${code_s}] ${line}:${col}: ${message}")
+                match hint {
+                    Option.Some(h) => std.sys.Stdio.eprintln("  hint: ${h}"),
+                    Option.None => (),
+                }
+                return 1u8
+            }
+        }
+        if check_mode {
+            if formatted != src {
+                std.sys.Stdio.write_out("${fp}\n")?
+                any_unformatted = true
+            }
+        } else if write_mode {
+            if formatted != src {
+                std.sys.Fs.write_atomic(fp, std.bytes.of_str(formatted).view_of())?
+            }
+        } else {
+            std.sys.Stdio.write_out(formatted)?
+        }
+        idx = idx + 1u64
+    }
+    return if any_unformatted { 1u8 } else { 0u8 }
+}
+
+@inline(never)
+fn run_cmd_diff_eval(args: view Vec<str>) -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
+    let use_stdin: bool = false
+    let root_path: str = ""
+    let fn_path: str = ""
+    let args_json: str = "[]"
+    let args_file: str = ""
+    let check_contracts: bool = true
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a: view str = args[i]
+        if a == "--stdin" {
+            use_stdin = true
+        } else if a == "--no-contracts" {
+            check_contracts = false
+        } else if a == "--fn" && i + 1u64 < args.len() {
+            fn_path = args[i + 1u64].clone()
+            i = i + 1u64
+        } else if a == "--args" && i + 1u64 < args.len() {
+            args_json = args[i + 1u64].clone()
+            i = i + 1u64
+        } else if a == "--args-file" && i + 1u64 < args.len() {
+            args_file = args[i + 1u64].clone()
+            i = i + 1u64
+        } else if root_path.len() == 0u64 {
+            root_path = a.to_owned()
+        } else {
+            std.sys.Stdio.eprintln("tautc: unexpected argument '${a}' for '__diff-eval'")
+            return 2u8
+        }
+        i = i + 1u64
+    }
+    if args_file.len() > 0u64 {
+        args_json = try {
+            std.sys.Fs.read_text(args_file)?
+        } catch {
+            std.Malformed { .. } => {
+                std.sys.Stdio.write_out("{\"status\":\"trap\",\"kind\":\"MalformedText\",\"message\":\"invalid UTF-8 in --args-file\"}\n")?
+                return 1u8
+            },
+            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+        }
+    }
+    let paths: Vec<str> = Vec.new()
+    let srcs: Vec<str> = Vec.new()
+    if use_stdin {
+        match read_stdin_single_tt("src/Test/Mod.tt")? {
+            .Some((p, s)) => { paths = p; srcs = s },
+            .None => {
+                std.sys.Stdio.write_out("{\"stage\":\"typecheck\",\"diagnostics\":[{\"code\":\"UnexpectedChar\",\"file\":\"stdin\",\"line\":1,\"col\":1,\"message\":\"invalid UTF-8\"}]}\n")?
+                return 1u8
+            },
+        }
+    } else {
+        let collected = taut_core.collect_tt_files(root_path)?
+        let ci: u64 = 0u64
+        while ci < collected.len() {
+            let rel: str = collected[ci].clone()
+            let full_p: str = "${root_path}/${rel}"
+            let text: str = try {
+                std.sys.Fs.read_text(full_p)?
+            } catch {
+                std.Malformed { .. } => {
+                    std.sys.Stdio.write_out("{\"stage\":\"typecheck\",\"diagnostics\":[{\"code\":\"UnexpectedChar\",\"file\":\"${rel}\",\"line\":1,\"col\":1,\"message\":\"invalid UTF-8\"}]}\n")?
+                    return 1u8
+                },
+                std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+            }
+            paths.push(rel)
+            srcs.push(text)
+            ci = ci + 1u64
+        }
+    }
+    let (ok, json) = taut_interp.eval_files_json(paths, srcs, fn_path, args_json, check_contracts)
+    write_out_ln(json)?
+    return if ok { 0u8 } else { 1u8 }
+}
+
+@inline(never)
+fn run_cmd_check(args: view Vec<str>, std_args: view StdCliArgs) -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
+    let do_fix: bool = false
+    let emit_json: bool = false
+    let locked_flag: bool = false
+    let update_lock_flag: bool = false
+    let emit_sql_manifest: str = ""
+    let root_path: str = ""
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a: view str = args[i]
+        if a == "--fix" {
+            do_fix = true
+        } else if a == "--json" {
+            emit_json = true
+        } else if a == "--locked" {
+            locked_flag = true
+        } else if a == "--update-lock" {
+            update_lock_flag = true
+        } else if a == "--emit-sql-manifest" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("tautc check: --emit-sql-manifest requires a <path> argument (or '-' for stdout)")
+                return 2u8
+            }
+            emit_sql_manifest = args[i + 1u64].clone()
+            i = i + 1u64
+        } else if a.starts_with("--emit-sql-manifest=") {
+            let val: view str = a[20u64..a.len()]
+            if val.len() == 0u64 {
+                std.sys.Stdio.eprintln("tautc check: --emit-sql-manifest requires a non-empty <path>")
+                return 2u8
+            }
+            emit_sql_manifest = val.to_owned()
+        } else if a.len() > 0u64 && a.byte(0u64) == 45u8 {
+            std.sys.Stdio.eprintln("tautc check: unknown option '${a}'")
+            return 2u8
+        } else if root_path.len() == 0u64 {
+            root_path = a.to_owned()
+        } else {
+            std.sys.Stdio.eprintln("tautc check: unexpected argument '${a}'")
+            return 2u8
+        }
+        i = i + 1u64
+    }
+    if locked_flag && update_lock_flag {
+        std.sys.Stdio.eprintln("tautc check: cannot combine '--locked' and '--update-lock'")
+        return 2u8
+    }
+    root_path = match require_root_or_cwd("check", root_path, "<project-root> is required")? {
+        .Some(p) => p,
+        .None => return 2u8,
+    }
+    if !validate_target_path_exists("check", root_path, emit_json)? {
+        return 1u8
+    }
+    let (ok_cs, check_std_snap) = resolve_std_or_report(std_args, false, emit_json)?
+    if !ok_cs { return 1u8 }
+    let check_man: TautManifest = match load_manifest_cli("check", root_path)? {
+        .Some(m) => m,
+        .None => return 1u8,
+    }
+    if !enforce_pkg_lockfile_for_cmd("check", root_path, check_man, locked_flag, update_lock_flag, emit_json)? {
+        return 1u8
+    }
+    let check_src_dir: str = manifest_src_dir_or_default(check_man)
+    let check_with_deps = load_project_inputs_with_deps(root_path, check_src_dir, check_man, check_std_snap)?
+    if !check_with_deps.ok {
+        if emit_json {
+            let jb = std.bytes.Bytes.new()
+            jb.push_str("{\"ok\":false,\"fix\":false,\"fixed_files\":[],\"propagated_uses\":[],\"skipped_public\":[],\"diagnostics\":[{\"code\":\"ManifestError\",\"file\":\"taut.toml\",\"line\":1,\"col\":1,\"message\":")
+            taut_audit.push_json_str(mut jb, check_with_deps.err_msg)
+            jb.push_str("}]}\n")
+            let js: str = try { std.bytes.Bytes.into_str(move jb)? } catch { std.Malformed { .. } => "{\"ok\":false,\"diagnostics\":[]}\n" }
+            std.sys.Stdio.write_out(js)?
+        } else {
+            std.sys.Stdio.eprintln("tautc check: ${check_with_deps.err_msg}")
+        }
+        return 1u8
+    }
+    if !check_missing_std_imports(check_with_deps.combined_paths, check_with_deps.combined_contents, check_std_snap, emit_json)? {
+        return 1u8
+    }
+    let sql_dep_count: u64 = if emit_sql_manifest.len() > 0u64 && check_with_deps.combined_paths.len() >= check_with_deps.project_pairs.len() {
+        check_with_deps.combined_paths.len() - check_with_deps.project_pairs.len()
+    } else {
+        0u64
+    }
+    let sql_paths_snap: Vec<str> = if emit_sql_manifest.len() > 0u64 {
+        check_with_deps.combined_paths.clone()
+    } else {
+        Vec.new()
+    }
+    let sql_srcs_snap: Vec<str> = if emit_sql_manifest.len() > 0u64 {
+        check_with_deps.combined_contents.clone()
+    } else {
+        Vec.new()
+    }
+    let (check_all_p, check_all_s, check_std_pairs) = augment_with_reachable_std(
+        check_with_deps.combined_paths,
+        check_with_deps.combined_contents,
+        check_std_snap,
+    )
+    let check_use_inmem: bool = check_with_deps.has_deps || check_std_pairs.len() > 0u64
+    let res: taut_audit.CheckFixResult = if !check_use_inmem {
+        taut_audit.check_project_with_fix_in_src(root_path, check_src_dir, do_fix)?
+    } else if !do_fix {
+        let tc = taut_typecheck.check_files(check_all_p, check_all_s)
+        taut_audit.CheckFixResult {
+            ok: tc.env.diagnostics.len() == 0u64,
+            fix: false,
+            fixed_files: Vec.new(),
+            propagated_uses: Vec.new(),
+            skipped_public: Vec.new(),
+            diagnostics: tc.env.diagnostics,
+        }
+    } else {
+        let fix_res = taut_audit.check_project_with_fix_in_src(root_path, check_src_dir, true)?
+        let post_loaded = load_project_inputs_with_deps(root_path, check_src_dir, check_man, check_std_snap)?
+        if post_loaded.ok {
+            let (all_p, all_s, _cstd3) = augment_with_reachable_std(post_loaded.combined_paths, post_loaded.combined_contents, check_std_snap)
+            let tc = taut_typecheck.check_files(all_p, all_s)
+            taut_audit.CheckFixResult {
+                ok: tc.env.diagnostics.len() == 0u64,
+                fix: true,
+                fixed_files: fix_res.fixed_files,
+                propagated_uses: fix_res.propagated_uses,
+                skipped_public: fix_res.skipped_public,
+                diagnostics: tc.env.diagnostics,
+            }
+        } else {
+            fix_res
+        }
+    }
+    if res.ok && emit_sql_manifest.len() > 0u64 {
+        let proj_label: str = if check_man.name.len() > 0u64 {
+            check_man.name.clone()
+        } else {
+            strip_trailing_slash(root_path)
+        }
+        let sql_rep = extract_project_sql_manifest_scoped(proj_label, sql_paths_snap, sql_srcs_snap, sql_dep_count)
+        let sql_json = format_sql_manifest_json(sql_rep)
+        if emit_sql_manifest == "-" {
+            std.sys.Stdio.write_out(sql_json)?
+            return 0u8
+        } else {
+            let pdir: str = parent_dir_of(emit_sql_manifest)
+            if pdir.len() > 0u64 && pdir != "." {
+                std.sys.Fs.make_dir_all(pdir)?
+            }
+            std.sys.Fs.write_atomic(emit_sql_manifest, std.bytes.of_str(sql_json).view_of())?
+        }
+    }
+    if emit_json {
+        let check_j: str = enrich_report_json_live(taut_audit.dump_check_fix_json(res), res.diagnostics)
+        write_out_ln(check_j)?
+    } else if !res.ok {
+        eprint_enriched_diags(res.diagnostics)
+    }
+    return if res.ok { 0u8 } else { 1u8 }
+}
+
+@inline(never)
+fn run_cmd_import_jsx(args: view Vec<str>) -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
+    let emit_json: bool = false
+    let mod_name: str = ""
+    let file_path: str = ""
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a: view str = args[i]
+        if a == "--json" {
+            emit_json = true
+        } else if a == "--module" && i + 1u64 < args.len() {
+            mod_name = args[i + 1u64].clone()
+            i = i + 1u64
+        } else if file_path.len() == 0u64 {
+            file_path = a.to_owned()
+        } else {
+            std.sys.Stdio.eprintln("tautc import-jsx: unexpected argument '${a}'")
+            return 2u8
+        }
+        i = i + 1u64
+    }
+    if file_path.len() == 0u64 {
+        std.sys.Stdio.eprintln("tautc import-jsx: usage 'tautc import-jsx [--json] [--module <Mod>] <file.jsx|.tsx>'")
+        return 2u8
+    }
+    if mod_name.len() == 0u64 {
+        // Infer module name from file basename without extension.
+        let start_i: u64 = 0u64
+        let pi: u64 = 0u64
+        while pi < file_path.len() {
+            let c: u8 = file_path.byte(pi)
+            if c == 47u8 || c == 92u8 { start_i = pi + 1u64 }
+            pi = pi + 1u64
+        }
+        let base: view str = file_path[start_i..file_path.len()]
+        let end_i: u64 = base.len()
+        if base.ends_with(".tsx") || base.ends_with(".jsx") {
+            end_i = base.len() - 4u64
+        } else if base.ends_with(".ts") || base.ends_with(".js") {
+            end_i = base.len() - 3u64
+        }
+        let stem: view str = base[0u64..end_i]
+        let nb = std.bytes.Bytes.new()
+        let si: u64 = 0u64
+        let cap_next: bool = true
+        while si < stem.len() {
+            let c: u8 = stem.byte(si)
+            if (c >= 97u8 && c <= 122u8) {
+                nb.push_byte(if cap_next { c - 32u8 } else { c })
+                cap_next = false
+            } else if (c >= 65u8 && c <= 90u8) || (c >= 48u8 && c <= 57u8) {
+                nb.push_byte(c)
+                cap_next = false
+            } else {
+                cap_next = true
+            }
+            si = si + 1u64
+        }
+        mod_name = if nb.len() > 0u64 {
+            try { std.bytes.Bytes.into_str(move nb)? } catch { std.Malformed { .. } => "ImportedView" }
+        } else {
+            "ImportedView"
+        }
+    }
+    let src: str = try {
+        std.sys.Fs.read_text(file_path)?
+    } catch {
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("tautc import-jsx: invalid UTF-8 in '${file_path}'")
+            return 1u8
+        },
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+    }
+    let res: taut_audit.ImportJsxResult = taut_audit.import_jsx_source(src, mod_name)
+    let out_s: str = if emit_json {
+        taut_audit.format_import_jsx_json(res)
+    } else {
+        taut_audit.format_import_jsx_human(res)
+    }
+    std.sys.Stdio.write_out(out_s)?
+    return if res.ok { 0u8 } else { 1u8 }
+}
+
+@inline(never)
+fn run_cmd_query(args: view Vec<str>, std_args: view StdCliArgs) -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
+    let emit_json: bool = false
+    let lowered: bool = false
+    let cost_mode: bool = false
+    let emitted_mode: bool = false
+    let pattern: str = ""
+    let root_path: str = ""
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a: view str = args[i]
+        if a == "--json" {
+            emit_json = true
+        } else if a == "--lowered" {
+            lowered = true
+        } else if a == "--cost" {
+            cost_mode = true
+        } else if a == "--emitted" {
+            emitted_mode = true
+        } else if a.len() > 0u64 && a.byte(0u64) == 45u8 {
+            std.sys.Stdio.eprintln("tautc query: unknown option '${a}'")
+            return 2u8
+        } else if pattern.len() == 0u64 {
+            pattern = a.to_owned()
+        } else if root_path.len() == 0u64 {
+            root_path = a.to_owned()
+        } else {
+            std.sys.Stdio.eprintln("tautc query: unexpected argument '${a}'")
+            return 2u8
+        }
+        i = i + 1u64
+    }
+    if (cost_mode && lowered) || (emitted_mode && (cost_mode || lowered)) {
+        std.sys.Stdio.eprintln("tautc query: cannot combine '--cost', '--lowered', and '--emitted'")
+        return 2u8
+    }
+    if emitted_mode {
+        let eff_pat: str = pattern
+        let eff_root: str = root_path
+        if eff_root.len() == 0u64 {
+            if eff_pat.len() > 0u64 {
+                if is_existing_dir(eff_pat) {
+                    eff_root = eff_pat
+                    eff_pat = "*"
+                } else if std.sys.Fs.exists("taut.toml")? {
+                    eff_root = "."
+                } else {
+                    eff_root = eff_pat
+                    eff_pat = "*"
+                }
+            } else {
+                eff_pat = "*"
+                eff_root = match require_root_or_cwd("query", "", "usage 'tautc query --emitted [<pattern>] [--json] [<project-root>]'")? {
+                    .Some(p) => p,
+                    .None => return 2u8,
+                }
+            }
+        }
+        if !validate_target_path_exists("query", eff_root, emit_json)? {
+            return 1u8
+        }
+        let (ok_e, out_e) = taut_audit.query_emitted_symbols(eff_root, eff_pat, emit_json)
+        write_out_ensure_nl(out_e)?
+        return if ok_e { 0u8 } else { 1u8 }
+    }
+    if cost_mode {
+        if pattern.len() == 0u64 {
+            std.sys.Stdio.eprintln("tautc query: usage 'tautc query <Target> --cost [--json] [<project-root>]'")
+            return 2u8
+        }
+        root_path = match require_root_or_cwd("query", root_path, "usage 'tautc query <Target> --cost [--json] <project-root>'")? {
+            .Some(p) => p,
+            .None => return 2u8,
+        }
+        if !validate_target_path_exists("query", root_path, emit_json)? {
+            return 1u8
+        }
+        let (ok_qs, cost_std_snap) = resolve_std_or_report(std_args, false, emit_json)?
+        if !ok_qs { return 1u8 }
+        let qc_man: TautManifest = match load_manifest_cli("query", root_path)? {
+            .Some(m) => m,
+            .None => return 1u8,
+        }
+        let qc_src_dir: str = manifest_src_dir_or_default(qc_man)
+        let qc_loaded = load_project_inputs_with_deps(root_path, qc_src_dir, qc_man, cost_std_snap)?
+        if !qc_loaded.ok {
+            std.sys.Stdio.eprintln("tautc query --cost: ${qc_loaded.err_msg}")
+            return 1u8
+        }
+        if !check_missing_std_imports(qc_loaded.combined_paths, qc_loaded.combined_contents, cost_std_snap, emit_json)? {
+            return 1u8
+        }
+        let (qc_all_p, qc_all_s, _qc_std) = augment_with_reachable_std(qc_loaded.combined_paths, qc_loaded.combined_contents, cost_std_snap)
+        let rep: taut_audit.CostReport = taut_audit.analyze_cost_files(qc_all_p, qc_all_s, pattern, cost_std_snap)
+        if emit_json {
+            write_out_ln(taut_audit.dump_cost_json(rep))?
+        } else {
+            std.sys.Stdio.write_out(taut_audit.format_cost_human(rep))?
+        }
+        return if rep.ok { 0u8 } else { 1u8 }
+    }
+    if lowered {
+        let eff_pat: str = pattern
+        let eff_root: str = root_path
+        if eff_root.len() == 0u64 && eff_pat.len() > 0u64 {
+            eff_root = eff_pat
+            eff_pat = "*"
+        }
+        if eff_root.len() == 0u64 {
+            std.sys.Stdio.eprintln("tautc query: usage 'tautc query --lowered [<pattern>] [--json] <project-root>'")
+            return 2u8
+        }
+        if !validate_target_path_exists("query", eff_root, emit_json)? {
+            return 1u8
+        }
+        let ql_man: TautManifest = match load_manifest_cli("query", eff_root)? {
+            .Some(m) => m,
+            .None => return 1u8,
+        }
+        let ql_src_dir: str = manifest_src_dir_or_default(ql_man)
+        let (ok_l, out_l) = taut_audit.run_query_lowered_in_src(eff_root, ql_src_dir, eff_pat, emit_json)
+        write_out_ensure_nl(out_l)?
+        return if ok_l { 0u8 } else { 1u8 }
+    }
+    if pattern.len() == 0u64 || root_path.len() == 0u64 {
+        std.sys.Stdio.eprintln("tautc query: usage 'tautc query [--lowered | --cost] <pattern> [--json] <project-root>'")
+        return 2u8
+    }
+    if !validate_target_path_exists("query", root_path, emit_json)? {
+        return 1u8
+    }
+    let q_man: TautManifest = match load_manifest_cli("query", root_path)? {
+        .Some(m) => m,
+        .None => return 1u8,
+    }
+    let q_src_dir: str = manifest_src_dir_or_default(q_man)
+    let res: taut_audit.QueryResult = taut_audit.query_project_in_src(root_path, q_src_dir, pattern)?
+    if emit_json {
+        write_out_ln(taut_audit.dump_query_json(res))?
+    } else {
+        std.sys.Stdio.write_out(taut_audit.format_query_human(res))?
+    }
+    return if res.ok { 0u8 } else { 1u8 }
+}
+
+@inline(never)
+fn run_cmd_run(args: view Vec<str>, std_args: view StdCliArgs) -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
+    let root_path: str = ""
+    let fn_path: str = ""
+    let args_json: str = "[]"
+    let args_file: str = ""
+    let check_contracts: bool = true
+    let emit_json: bool = false
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a: view str = args[i]
+        if a == "--json" {
+            emit_json = true
+        } else if a == "--no-contracts" {
+            check_contracts = false
+        } else if a == "--fn" && i + 1u64 < args.len() {
+            fn_path = args[i + 1u64].clone()
+            i = i + 1u64
+        } else if a == "--args" && i + 1u64 < args.len() {
+            args_json = args[i + 1u64].clone()
+            i = i + 1u64
+        } else if a == "--args-file" && i + 1u64 < args.len() {
+            args_file = args[i + 1u64].clone()
+            i = i + 1u64
+        } else if a.len() > 0u64 && a.byte(0u64) == 45u8 {
+            std.sys.Stdio.eprintln("tautc run: unknown option '${a}'")
+            return 2u8
+        } else if root_path.len() == 0u64 {
+            root_path = a.to_owned()
+        } else {
+            std.sys.Stdio.eprintln("tautc run: unexpected argument '${a}'")
+            return 2u8
+        }
+        i = i + 1u64
+    }
+    if root_path.len() == 0u64 || fn_path.len() == 0u64 {
+        std.sys.Stdio.eprintln("tautc run: usage 'tautc run <project-root> --fn <Mod.fn> [--args <json> | --args-file <path>] [--no-contracts] [--json]'")
+        return 2u8
+    }
+    if !validate_target_path_exists("run", root_path, emit_json)? {
+        return 1u8
+    }
+    let (ok_rs, run_std_snap) = resolve_std_or_report(std_args, false, emit_json)?
+    if !ok_rs { return 1u8 }
+    if args_file.len() > 0u64 {
+        args_json = try {
+            std.sys.Fs.read_text(args_file)?
+        } catch {
+            std.Malformed { .. } => {
+                std.sys.Stdio.write_out("{\"status\":\"trap\",\"kind\":\"MalformedText\",\"message\":\"invalid UTF-8 in --args-file\"}\n")?
+                return 1u8
+            },
+            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+        }
+    }
+    let run_man: TautManifest = match load_manifest_cli("run", root_path)? {
+        .Some(m) => m,
+        .None => return 1u8,
+    }
+    let run_src_dir: str = manifest_src_dir_or_default(run_man)
+    let run_loaded = load_project_inputs_with_deps(root_path, run_src_dir, run_man, run_std_snap)?
+    if !run_loaded.ok {
+        std.sys.Stdio.eprintln("tautc run: ${run_loaded.err_msg}")
+        return 1u8
+    }
+    if !check_missing_std_imports(run_loaded.combined_paths, run_loaded.combined_contents, run_std_snap, emit_json)? {
+        return 1u8
+    }
+    let (all_p, all_s, rstd) = augment_with_reachable_std(run_loaded.combined_paths, run_loaded.combined_contents, run_std_snap)
+    let (ok, json) = if run_loaded.has_deps || rstd.len() > 0u64 {
+        taut_interp.eval_files_json(all_p, all_s, fn_path, args_json, check_contracts)
+    } else {
+        taut_audit.run_project_fn_in_src(root_path, run_src_dir, fn_path, args_json, check_contracts)?
+    }
+    write_out_ln(json)?
+    return if ok { 0u8 } else { 1u8 }
+}
+
+@inline(never)
+fn run_cmd_test(args: view Vec<str>, std_args: view StdCliArgs) -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
+    let root_path: str = ""
+    let cache_dir: str = ""
+    let no_cache: bool = false
+    let emit_json: bool = false
+    let sim_opts: taut_audit.SimTestOptions = taut_audit.SimTestOptions.default()
+    let has_seed: bool = false
+    let has_runtime: bool = false
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a: view str = args[i]
+        if a == "--json" {
+            emit_json = true
+        } else if a == "--no-cache" {
+            no_cache = true
+        } else if a == "--sim" {
+            sim_opts.enabled = true
+        } else if a == "--dpor" {
+            sim_opts.dpor = true
+        } else if a == "--no-dpor" {
+            sim_opts.dpor = false
+        } else if a == "--shrink" {
+            sim_opts.shrink = true
+        } else if a == "--no-shrink" {
+            sim_opts.shrink = false
+        } else if a == "--faults" {
+            sim_opts.inject_faults = true
+        } else if a == "--seed" && i + 1u64 < args.len() {
+            match parse_u64_flag_cli("test", "--seed", args[i + 1u64]) {
+                .Some(v) => { sim_opts.seed = v; has_seed = true },
+                .None => return 2u8,
+            }
+            i = i + 1u64
+        } else if a == "--max-schedules" && i + 1u64 < args.len() {
+            match parse_u64_flag_cli("test", "--max-schedules", args[i + 1u64]) {
+                .Some(v) => sim_opts.max_schedules = v,
+                .None => return 2u8,
+            }
+            i = i + 1u64
+        } else if a == "--runtime" && i + 1u64 < args.len() {
+            let rt: view str = args[i + 1u64]
+            if rt != "bun" && rt != "node" {
+                std.sys.Stdio.eprintln("tautc test: --runtime must be 'bun' or 'node', got '${rt}'")
+                return 2u8
+            }
+            sim_opts.runtime = rt.to_owned()
+            has_runtime = true
+            i = i + 1u64
+        } else if a == "--cache-dir" && i + 1u64 < args.len() {
+            cache_dir = args[i + 1u64].clone()
+            i = i + 1u64
+        } else if a.len() > 0u64 && a.byte(0u64) == 45u8 {
+            std.sys.Stdio.eprintln("tautc test: unknown option '${a}'")
+            return 2u8
+        } else if root_path.len() == 0u64 {
+            root_path = a.to_owned()
+        } else {
+            std.sys.Stdio.eprintln("tautc test: unexpected argument '${a}'")
+            return 2u8
+        }
+        i = i + 1u64
+    }
+    root_path = match require_root_or_cwd("test", root_path, "<project-root> is required")? {
+        .Some(p) => p,
+        .None => return 2u8,
+    }
+    if !validate_target_path_exists("test", root_path, emit_json)? {
+        return 1u8
+    }
+    let (ok_ts, test_std_snap) = resolve_std_or_report(std_args, false, emit_json)?
+    if !ok_ts { return 1u8 }
+    let test_man: TautManifest = match load_manifest_cli("test", root_path)? {
+        .Some(m) => m,
+        .None => return 1u8,
+    }
+    if !has_seed && test_man.has_file && test_man.seed > 0u64 {
+        sim_opts.seed = test_man.seed
+    }
+    if !has_runtime && test_man.has_file && test_man.runtime.len() > 0u64 {
+        sim_opts.runtime = test_man.runtime.clone()
+    }
+    let eff_cache_enabled: bool = !no_cache
+    let eff_cache_dir: str = if cache_dir.len() > 0u64 {
+        cache_dir
+    } else if test_man.has_file && test_man.cache_dir.len() > 0u64 {
+        if test_man.cache_dir.starts_with("/") { test_man.cache_dir.clone() } else { "${root_path}/${test_man.cache_dir}" }
+    } else {
+        "${root_path}/.taut-cache"
+    }
+    let test_src_dir: str = manifest_src_dir_or_default(test_man)
+    let test_loaded = load_project_inputs_with_deps(root_path, test_src_dir, test_man, test_std_snap)?
+    if !test_loaded.ok {
+        std.sys.Stdio.eprintln("tautc test: ${test_loaded.err_msg}")
+        return 1u8
+    }
+    if !check_missing_std_imports(test_loaded.combined_paths, test_loaded.combined_contents, test_std_snap, emit_json)? {
+        return 1u8
+    }
+    let (test_all_p, test_all_s, _test_std) = augment_with_reachable_std(test_loaded.combined_paths, test_loaded.combined_contents, test_std_snap)
+    let res: taut_audit.TestSuiteResult = run_project_tests_with_std(
+        root_path,
+        test_loaded.combined_paths,
+        test_loaded.combined_contents,
+        test_all_p,
+        test_all_s,
+        eff_cache_dir,
+        eff_cache_enabled,
+        sim_opts,
+        test_std_snap,
+    )?
+    if emit_json {
+        let test_j: str = enrich_report_json_live(taut_audit.dump_test_suite_json(res), res.diagnostics)
+        write_out_ln(test_j)?
+    } else {
+        let ri: u64 = 0u64
+        while ri < res.results.len() {
+            let r: view taut_audit.TestCaseResult = res.results[ri]
+            let tag: view str = if r.ok { "PASS" } else { "FAIL" }
+            let ctag: view str = if r.cached { " (cached)" } else { "" }
+            if r.schedules_explored > 0u64 {
+                std.sys.Stdio.write_out("${tag} ${r.qualified}${ctag} [schedules=${r.schedules_explored}]\n")?
+            } else {
+                std.sys.Stdio.write_out("${tag} ${r.qualified}${ctag}\n")?
+            }
+            if !r.ok && r.shrunk_switches > 0u64 {
+                std.sys.Stdio.write_out("  shrunk switches: ${r.original_switches} -> ${r.shrunk_switches}\n")?
+            }
+            ri = ri + 1u64
+        }
+        eprint_enriched_diags(res.diagnostics)
+    }
+    return if res.ok { 0u8 } else { 1u8 }
+}
+
+@inline(never)
+fn run_cmd_verify(args: view Vec<str>, std_args: view StdCliArgs) -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
+    let v_locked: bool = false
+    let v_update_lock: bool = false
+    let v_json: bool = false
+    let v_target: str = ""
+    let v_filtered: Vec<str> = Vec.with_capacity(args.len())
+    v_filtered.push(args[0u64].clone())
+    let vi: u64 = 1u64
+    while vi < args.len() {
+        let va: view str = args[vi]
+        if va == "--locked" {
+            v_locked = true
+        } else if va == "--update-lock" {
+            v_update_lock = true
+        } else {
+            if va == "--json" { v_json = true }
+            v_filtered.push(va.to_owned())
+            if (va == "--seed" || va == "--rlimit" || va == "--cache-dir" || va == "--std-sha256") && vi + 1u64 < args.len() {
+                v_filtered.push(args[vi + 1u64].clone())
+                vi = vi + 1u64
+            } else if va.len() > 0u64 && va.byte(0u64) != 45u8 && v_target.len() == 0u64 {
+                v_target = va.to_owned()
+            }
+        }
+        vi = vi + 1u64
+    }
+    if v_locked && v_update_lock {
+        std.sys.Stdio.eprintln("tautc verify: cannot combine '--locked' and '--update-lock'")
+        return 2u8
+    }
+    let v_eff_root: str = if v_target.len() > 0u64 {
+        v_target
+    } else if std.sys.Fs.exists("taut.toml")? {
+        "."
+    } else {
+        ""
+    }
+    if v_eff_root.len() > 0u64 {
+        if !validate_target_path_exists("verify", v_eff_root, v_json)? {
+            return 1u8
+        }
+    }
+    if v_eff_root.len() > 0u64 && !v_eff_root.ends_with(".tt") {
+        let vm_opt: Option<TautManifest> = load_manifest_cli("verify", v_eff_root)?
+        match vm_opt {
+            .Some(vm) => {
+                if !enforce_pkg_lockfile_for_cmd("verify", v_eff_root, vm, v_locked, v_update_lock, v_json)? {
+                    return 1u8
+                }
+            },
+            .None => return 1u8,
+        }
+    } else if v_locked {
+        std.sys.Stdio.eprintln("tautc verify: --locked requires a project directory with taut.lock")
+        return 1u8
+    }
+    if !std_args.allow_unpinned && !std_args.has_std_dir && v_eff_root.len() > 0u64 && discover_std_dir().is_none() {
+        let no_snap: Option<taut_core.StdSnapshot> = Option.None
+        let v_pre = load_tt_inputs_auto_src_with_deps(v_eff_root, no_snap)?
+        if v_pre.ok {
+            if !check_missing_std_imports(v_pre.rel_paths, v_pre.contents, no_snap, v_json)? {
+                return 1u8
+            }
+        }
+    }
+    return run_verify_cli_with_std(v_filtered, std_args)?
+}
+
+@inline(never)
+fn run_cmd_audit(args: view Vec<str>, std_args: view StdCliArgs) -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
+    let root_path: str = ""
+    let diff_base: str = ""
+    let ci_mode: bool = false
+    let use_z3: bool = false
+    let show_witnesses: bool = false
+    let show_interactions: bool = false
+    let show_filmstrip: bool = false
+    let _show_separated: bool = false
+    let seed: u64 = 0u64
+    let rlimit: u64 = 1000000u64
+    let emit_json: bool = false
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a: view str = args[i]
+        if a == "--json" {
+            emit_json = true
+        } else if a == "--ci" {
+            ci_mode = true
+        } else if a == "--z3" {
+            use_z3 = true
+        } else if a == "--witnesses" {
+            show_witnesses = true
+        } else if a == "--interactions" {
+            show_interactions = true
+        } else if a == "--filmstrip" {
+            show_filmstrip = true
+        } else if a == "--separated" {
+            _show_separated = true
+        } else if a == "--diff" && i + 1u64 < args.len() {
+            diff_base = args[i + 1u64].clone()
+            i = i + 1u64
+        } else if a == "--seed" && i + 1u64 < args.len() {
+            match parse_u64_flag_cli("audit", "--seed", args[i + 1u64]) {
+                .Some(n) => seed = n,
+                .None => return 2u8,
+            }
+            i = i + 1u64
+        } else if a == "--rlimit" && i + 1u64 < args.len() {
+            match parse_u64_flag_cli("audit", "--rlimit", args[i + 1u64]) {
+                .Some(n) => rlimit = n,
+                .None => return 2u8,
+            }
+            i = i + 1u64
+        } else if a.len() > 0u64 && a.byte(0u64) == 45u8 {
+            std.sys.Stdio.eprintln("tautc audit: unknown option '${a}'")
+            return 2u8
+        } else if root_path.len() == 0u64 {
+            root_path = a.to_owned()
+        } else {
+            std.sys.Stdio.eprintln("tautc audit: unexpected argument '${a}'")
+            return 2u8
+        }
+        i = i + 1u64
+    }
+    if std_args.allow_unpinned {
+        let err = taut_core.StdlibIntegrityError.new(
+            if std_args.has_std_dir { std_args.std_dir } else { "std" },
+            "`--allow-unpinned-std` is forbidden under `tautc audit` and `--ci`",
+        )
+        report_std_integrity_error(err, emit_json)?
+        return 1u8
+    }
+    let (ok_as, audit_std_snap) = resolve_std_or_report(std_args, true, emit_json)?
+    if !ok_as { return 1u8 }
+    let audit_std_sha: str = match audit_std_snap {
+        Option.Some(snap) => snap.manifest_sha256.clone(),
+        Option.None => taut_core.PINNED_STD_SHA256.clone(),
+    }
+    root_path = match require_root_or_cwd("audit", root_path, "<project-root> is required")? {
+        .Some(p) => p,
+        .None => return 2u8,
+    }
+    if !validate_target_path_exists("audit", root_path, emit_json)? {
+        return 1u8
+    }
+    if diff_base.len() > 0u64 {
+        if !validate_target_path_exists("audit", diff_base, emit_json)? {
+            return 1u8
+        }
+    }
+    let audit_man: TautManifest = if root_path.ends_with(".tt") {
+        TautManifest.defaults()
+    } else {
+        match load_manifest_cli("audit", root_path)? {
+            .Some(m) => m,
+            .None => return 1u8,
+        }
+    }
+    if diff_base.len() > 0u64 && (use_z3 || ci_mode || root_path.ends_with(".tt") || diff_base.ends_with(".tt")) {
+        return run_audit_diff_combined(root_path, diff_base, seed, rlimit, emit_json, show_filmstrip, audit_std_sha, audit_std_snap)?
+    }
+    let cur_asts: Vec<taut_syntax.Ast> = Vec.new()
+    let cur_paths: Vec<str> = Vec.new()
+    let diags: Vec<taut_typecheck.DeclDiag> = Vec.new()
+    if root_path.ends_with(".tt") {
+        let src: str = try {
+            std.sys.Fs.read_text(root_path)?
+        } catch {
+            std.Malformed { .. } => {
+                diags.push(taut_typecheck.DeclDiag.new("UnexpectedChar", root_path, 1u32, 1u32, "File is not valid UTF-8"))
+                ""
+            },
+            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+        }
+        if diags.len() == 0u64 {
+            let parsed_opt: Option<taut_syntax.Ast> = try {
+                Option.Some(taut_syntax.parse_module(src, false)?)
+            } catch {
+                taut_syntax.SyntaxDiag { code, message, line, col, .. } => {
+                    diags.push(taut_typecheck.DeclDiag.new(taut_syntax.SyntaxCode.as_str(code), root_path, line, col, message))
+                    Option.None
+                }
+            }
+            match parsed_opt {
+                Option.Some(ast) => { cur_paths.push(root_path.clone()); cur_asts.push(ast) }
+                Option.None => {}
+            }
+        }
+    } else {
+        let audit_src_dir: str = manifest_src_dir_or_default(audit_man)
+        audit_load_dir_asts(root_path, audit_src_dir, false, mut cur_paths, mut cur_asts, mut diags)?
+    }
+    let has_diff: bool = diff_base.len() > 0u64
+    if show_interactions && !has_diff {
+        let irep = taut_audit.analyze_project_interactions(cur_asts.view_of(), root_path)
+        write_out_ensure_nl(if emit_json { taut_audit.format_interactions_json(irep) } else { taut_audit.format_interactions_human(irep) })?
+        return if diags.len() == 0u64 { 0u8 } else { 1u8 }
+    }
+    if show_filmstrip && !has_diff {
+        let frep = taut_audit.extract_project_filmstrip(cur_asts.view_of(), root_path)
+        write_out_ensure_nl(if emit_json { taut_audit.format_filmstrip_json(frep) } else { taut_audit.format_filmstrip_human(frep) })?
+        return if diags.len() == 0u64 { 0u8 } else { 1u8 }
+    }
+    let base_asts: Vec<taut_syntax.Ast> = Vec.new()
+    if has_diff {
+        let mres_base = load_manifest_if_present(diff_base)?
+        if !mres_base.ok {
+            std.sys.Stdio.eprintln("tautc audit --diff: base taut.toml:${mres_base.error.line}: ${mres_base.error.message}")
+            return 1u8
+        }
+        let base_src_dir: str = manifest_src_dir_or_default(mres_base.manifest)
+        let dummy_paths: Vec<str> = Vec.new()
+        audit_load_dir_asts(diff_base, base_src_dir, true, mut dummy_paths, mut base_asts, mut diags)?
+    }
+    let tcb_rep = taut_audit.collect_project_tcb(cur_asts, cur_paths)
+    let tcb_json = taut_audit.dump_tcb_json(tcb_rep)
+    let witness_tables: Vec<taut_audit.ViewWitnessTable> = Vec.new()
+    if show_witnesses {
+        let wi_m: u64 = 0u64
+        while wi_m < cur_asts.len() {
+            let mn: str = taut_syntax.Ast.path_str(cur_asts[wi_m], cur_asts[wi_m].header.name)
+            let ts = taut_audit.extract_view_witnesses(mn, cur_asts[wi_m])
+            for t in move ts {
+                witness_tables.push(move t)
+            }
+            wi_m = wi_m + 1u64
+        }
+        if !has_diff {
+            write_out_ensure_nl(if emit_json {
+                taut_audit.format_witnesses_json(witness_tables.view_of())
+            } else {
+                taut_audit.format_witnesses_human(witness_tables.view_of())
+            })?
+            return if diags.len() == 0u64 { 0u8 } else { 1u8 }
+        }
+    }
+    let findings_ord: Vec<taut_audit.AuditFinding> = if has_diff {
+        taut_audit.diff_project_asts(base_asts, cur_asts, cur_paths)
+    } else {
+        Vec.new()
+    }
+    let diff_json: std.bytes.Bytes = if has_diff {
+        taut_audit.dump_audit_diff_json(findings_ord.view_of())
+    } else {
+        let empty = std.bytes.Bytes.new()
+        empty.push_str("[]")
+        empty
+    }
+    let wire_issues_ord: Vec<taut_audit.WireIssue> = if has_diff {
+        taut_audit.check_project_wire_compat(base_asts, cur_asts)
+    } else {
+        Vec.new()
+    }
+    let has_wire_incompat_ord: bool = has_wire_incompat_issue(wire_issues_ord.view_of())
+    let has_review_ord: bool = has_review_requiring_finding(findings_ord.view_of())
+    let wire_json: std.bytes.Bytes = if has_diff {
+        taut_audit.dump_wire_compat_json(wire_issues_ord.view_of())
+    } else {
+        let empty = std.bytes.Bytes.new()
+        empty.push_str("[]")
+        empty
+    }
+    let empty_sem: Vec<taut_audit.SemanticFnStatus> = Vec.new()
+    let sep_ord_opt: Option<taut_audit.SeparatedDiffReport> = if has_diff {
+        Option.Some(taut_audit.build_separated_diff(
+            base_asts.view_of(),
+            cur_asts.view_of(),
+            findings_ord.view_of(),
+            wire_issues_ord.view_of(),
+            empty_sem.view_of(),
+        ))
+    } else {
+        Option.None
+    }
+    let fs_diff_ord_opt: Option<taut_audit.FilmstripDiffReport> = if has_diff && show_filmstrip {
+        let bfs = taut_audit.extract_project_filmstrip(base_asts.view_of(), diff_base)
+        let cfs = taut_audit.extract_project_filmstrip(cur_asts.view_of(), root_path)
+        Option.Some(taut_audit.diff_project_filmstrips(bfs, cfs))
+    } else {
+        Option.None
+    }
+    let has_unverified_ord: bool = match sep_ord_opt {
+        Option.Some(sr) => sr.has_unverified_code_change,
+        Option.None => false,
+    }
+    let is_blocked_ord: bool = has_wire_incompat_ord || has_review_ord || has_unverified_ord
+    if has_diff && !emit_json {
+        let lbl: view str = if is_blocked_ord {
+            "[BLOCKED — CODEOWNERS APPROVAL REQUIRED]"
+        } else {
+            "[AUTO-APPROVED]"
+        }
+        std.sys.Stdio.write_out("${lbl} (${findings_ord.len()} structural findings, ${wire_issues_ord.len()} wire issues)\n")?
+        match sep_ord_opt {
+            Option.Some(sr) => {
+                std.sys.Stdio.write_out(taut_audit.format_separated_diff_human(sr))?
+            }
+            Option.None => {}
+        }
+        match fs_diff_ord_opt {
+            Option.Some(fsd) => {
+                std.sys.Stdio.write_out(taut_audit.format_filmstrip_diff_human(fsd))?
+            }
+            Option.None => {}
+        }
+        return if is_blocked_ord { 1u8 } else { 0u8 }
+    }
+    let out = std.bytes.Bytes.new()
+    let ok: bool = diags.len() == 0u64
+    out.push_str("{\"ok\":")
+    out.push_str(if ok { "true" } else { "false" })
+    if has_diff {
+        out.push_str(",\"verdict\":")
+        taut_audit.push_json_str(mut out, if is_blocked_ord { "BLOCKED" } else { "OK" })
+        if is_blocked_ord {
+            out.push_str(",\"approval\":\"[BLOCKED — CODEOWNERS APPROVAL REQUIRED]\"")
+        }
+    }
+    out.push_str(",\"project_root\":")
+    taut_audit.push_json_str(mut out, root_path)
+    out.push_str(",\"tcb\":")
+    out.push_bytes(tcb_json.view_of())
+    out.push_str(",\"diff\":")
+    out.push_bytes(diff_json.view_of())
+    out.push_str(",\"wire_compat\":")
+    out.push_bytes(wire_json.view_of())
+    match sep_ord_opt {
+        Option.Some(sr) => {
+            out.push_str(",\"separated\":")
+            out.push_str(taut_audit.format_separated_diff_json(sr))
+        }
+        Option.None => {}
+    }
+    match fs_diff_ord_opt {
+        Option.Some(fsd) => {
+            out.push_str(",\"filmstrip\":")
+            out.push_str(taut_audit.format_filmstrip_diff_json(fsd))
+        }
+        Option.None => {}
+    }
+    if show_witnesses {
+        out.push_str(",\"witnesses\":")
+        let wj_s: str = taut_audit.format_witnesses_json(witness_tables.view_of())
+        out.push_str(wj_s)
+    }
+    out.push_str(",\"diagnostics\":[")
+    push_decl_diags_json(mut out, diags)
+    out.push_str("]}\n")
+    let out_str: str = try {
+        std.bytes.Bytes.into_str(move out)?
+    } catch {
+        std.Malformed { .. } => "{\"ok\":false,\"diagnostics\":[]}\n",
+    }
+    if emit_json || true {
+        std.sys.Stdio.write_out(out_str)?
+    }
+    return if ok { 0u8 } else { 1u8 }
+}
+
+@inline(never)
+fn run_cmd_cache(args: view Vec<str>) -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
+    if args.len() < 2u64 || args[1u64] != "clean" {
+        std.sys.Stdio.eprintln("tautc cache: expected subcommand 'clean [<dir>] [--json]'")
+        return 2u8
+    }
+    let target_dir: str = ".taut-cache"
+    let has_dir: bool = false
+    let emit_json: bool = false
+    let ci: u64 = 2u64
+    while ci < args.len() {
+        let a: view str = args[ci]
+        if a == "--json" {
+            emit_json = true
+        } else if !has_dir {
+            target_dir = a.to_owned()
+            has_dir = true
+        } else {
+            std.sys.Stdio.eprintln("tautc cache clean: unexpected argument '${a}'")
+            return 2u8
+        }
+        ci = ci + 1u64
+    }
+    let clean_src_dir: str = "src"
+    if std.sys.Fs.exists("taut.toml")? {
+        let mres_c = load_manifest_if_present(".")?
+        if !mres_c.ok {
+            std.sys.Stdio.eprintln("tautc cache clean: taut.toml:${mres_c.error.line}: ${mres_c.error.message}")
+            return 1u8
+        }
+        if mres_c.manifest.has_file && mres_c.manifest.src_dir.len() > 0u64 {
+            clean_src_dir = mres_c.manifest.src_dir.clone()
+        }
+        if !has_dir && mres_c.manifest.has_file && mres_c.manifest.cache_dir.len() > 0u64 {
+            target_dir = mres_c.manifest.cache_dir.clone()
+        }
+    }
+    let check_norm: str = normalize_manifest_rel_dir(target_dir)
+    let norm_src: str = normalize_manifest_rel_dir(clean_src_dir)
+    let overlaps_src: bool = norm_src != "." && manifest_paths_overlap(check_norm, norm_src)
+    if manifest_is_unsafe_cache_target(target_dir) || manifest_is_unsafe_cache_target(check_norm) || overlaps_src {
+        std.sys.Stdio.eprintln("tautc cache clean: refusing to remove unsafe directory '${target_dir}' (unsafe path or overlaps src_dir '${norm_src}')")
+        return 1u8
+    }
+    let has_src_child: bool = norm_src != "." && std.sys.Fs.exists("${target_dir}/${norm_src}")?
+    if std.sys.Fs.exists("${target_dir}/taut.toml")? || std.sys.Fs.exists("${target_dir}/.git")? || std.sys.Fs.exists("${target_dir}/src")? || has_src_child {
+        std.sys.Stdio.eprintln("tautc cache clean: refusing to remove '${target_dir}' (looks like a project root containing taut.toml, .git, or source dir)")
+        return 1u8
+    }
+    let existed: bool = std.sys.Fs.exists(target_dir)?
+    if existed {
+        let tt_inside: Vec<str> = taut_core.collect_tt_files_direct(target_dir)?
+        if tt_inside.len() > 0u64 {
+            std.sys.Stdio.eprintln("tautc cache clean: refusing to remove '${target_dir}' (contains ${tt_inside.len()} .tt source file(s))")
+            return 1u8
+        }
+    }
+    std.sys.Fs.remove_tree(target_dir)?
+    if emit_json {
+        let removed_s: view str = if existed { "true" } else { "false" }
+        let esc_dir: str = init_json_escape(target_dir)
+        std.sys.Stdio.write_out("{\"ok\":true,\"cache_dir\":\"${esc_dir}\",\"removed\":${removed_s}}\n")?
+    }
+    return 0u8
+}
+
+@inline(never)
+fn run_cmd_build(args: view Vec<str>, std_args: view StdCliArgs) -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
+    let emit_js: bool = false
+    let emit_spa: bool = false
+    let emit_c: bool = false
+    let emit_native: bool = false
+    let emit_wasm: bool = false
+    let verified: bool = false
+    let has_verified_flag: bool = false
+    let opt_flag: bool = false
+    let has_opt_flag: bool = false
+    let erase_flag: bool = false
+    let ci_mode: bool = false
+    let z3_only: bool = false
+    let has_z3_only_flag: bool = false
+    let has_seed: bool = false
+    let has_rlimit: bool = false
+    let seed: u64 = 0u64
+    let rlimit: u64 = 1000000u64
+    let runtime_check_specs: bool = false
+    let link_runtime: bool = false
+    let emit_sourcemap: bool = true
+    let has_sourcemap_flag: bool = false
+    let emit_pkg_json: bool = false
+    let has_emit_pkg_json_flag: bool = false
+    let manifest_pkg_name: str = ""
+    let manifest_src_dir: str = "src"
+    let emit_json: bool = false
+    let use_stdin: bool = false
+    let no_cache: bool = false
+    let locked_flag: bool = false
+    let update_lock_flag: bool = false
+    let cache_dir: str = ""
+    let root_path: str = ""
+    let out_dir: str = ""
+    let cli_runtime_units: Vec<str> = Vec.new()
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a: view str = args[i]
+        if a == "--js" {
+            emit_js = true
+        } else if a == "--spa" {
+            emit_spa = true
+        } else if a == "--c" {
+            emit_c = true
+        } else if a == "--native" {
+            emit_native = true
+            emit_c = true
+        } else if a == "--wasm" {
+            emit_wasm = true
+        } else if a == "--verified" {
+            verified = true
+            has_verified_flag = true
+        } else if a == "--no-verified" {
+            verified = false
+            has_verified_flag = true
+        } else if a == "--opt" {
+            opt_flag = true
+            has_opt_flag = true
+        } else if a == "--no-opt" {
+            opt_flag = false
+            has_opt_flag = true
+        } else if a == "--erase-proved-checks" {
+            erase_flag = true
+            opt_flag = true
+            has_opt_flag = true
+        } else if a == "--ci" {
+            ci_mode = true
+        } else if a == "--z3-only" {
+            z3_only = true
+            has_z3_only_flag = true
+        } else if a == "--no-z3-only" {
+            z3_only = false
+            has_z3_only_flag = true
+        } else if a == "--runtime-check-specs" {
+            runtime_check_specs = true
+        } else if a == "--link-runtime" {
+            link_runtime = true
+        } else if a == "--no-link-runtime" {
+            link_runtime = false
+        } else if a == "--sourcemap" {
+            emit_sourcemap = true
+            has_sourcemap_flag = true
+        } else if a == "--no-sourcemap" {
+            emit_sourcemap = false
+            has_sourcemap_flag = true
+        } else if a == "--emit-pkg-json" {
+            emit_pkg_json = true
+            has_emit_pkg_json_flag = true
+        } else if a == "--no-emit-pkg-json" {
+            emit_pkg_json = false
+            has_emit_pkg_json_flag = true
+        } else if a == "--json" {
+            emit_json = true
+        } else if a == "--stdin" {
+            use_stdin = true
+        } else if a == "--no-cache" {
+            no_cache = true
+        } else if a == "--locked" {
+            locked_flag = true
+        } else if a == "--update-lock" {
+            update_lock_flag = true
+        } else if a == "--seed" && i + 1u64 < args.len() {
+            match parse_u64_flag_cli("build", "--seed", args[i + 1u64]) {
+                .Some(n) => { seed = n; has_seed = true },
+                .None => return 2u8,
+            }
+            i = i + 1u64
+        } else if a == "--rlimit" && i + 1u64 < args.len() {
+            match parse_u64_flag_cli("build", "--rlimit", args[i + 1u64]) {
+                .Some(n) => { rlimit = n; has_rlimit = true },
+                .None => return 2u8,
+            }
+            i = i + 1u64
+        } else if a == "--runtime-unit" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("tautc build: '--runtime-unit' requires a unit name")
+                return 2u8
+            }
+            cli_runtime_units.push(args[i + 1u64].clone())
+            i = i + 1u64
+        } else if a.starts_with("--runtime-unit=") {
+            let ruv: view str = a[15u64..a.len()]
+            if ruv.len() == 0u64 {
+                std.sys.Stdio.eprintln("tautc build: '--runtime-unit' requires a non-empty unit name")
+                return 2u8
+            }
+            cli_runtime_units.push(ruv.to_owned())
+        } else if a == "--cache-dir" && i + 1u64 < args.len() {
+            cache_dir = args[i + 1u64].clone()
+            i = i + 1u64
+        } else if a == "--out" && i + 1u64 < args.len() {
+            out_dir = args[i + 1u64].clone()
+            i = i + 1u64
+        } else if a.len() > 0u64 && a.byte(0u64) == 45u8 {
+            std.sys.Stdio.eprintln("tautc build: unknown option '${a}'")
+            return 2u8
+        } else if root_path.len() == 0u64 {
+            root_path = a.to_owned()
+        } else {
+            std.sys.Stdio.eprintln("tautc build: unexpected argument '${a}'")
+            return 2u8
+        }
+        i = i + 1u64
+    }
+    if !emit_js && !emit_spa && !emit_c && !emit_wasm {
+        std.sys.Stdio.eprintln("tautc build: specify '--js', '--spa', '--c', '--native', or '--wasm'")
+        return 2u8
+    }
+    if (emit_js || emit_spa) && (emit_c || emit_wasm) {
+        std.sys.Stdio.eprintln("tautc build: cannot combine '--js'/'--spa' with '--c'/'--native'/'--wasm'")
+        return 2u8
+    }
+    if emit_c && emit_wasm {
+        std.sys.Stdio.eprintln("tautc build: cannot combine '--c'/'--native' with '--wasm'")
+        return 2u8
+    }
+    if emit_spa && use_stdin {
+        std.sys.Stdio.eprintln("tautc build: '--spa' requires a <project-root> directory (not '--stdin')")
+        return 2u8
+    }
+    if locked_flag && update_lock_flag {
+        std.sys.Stdio.eprintln("tautc build: cannot combine '--locked' and '--update-lock'")
+        return 2u8
+    }
+    if use_stdin && locked_flag {
+        std.sys.Stdio.eprintln("tautc build: '--locked' requires a <project-root> directory (not '--stdin')")
+        return 1u8
+    }
+    if root_path.len() == 0u64 && !use_stdin && std.sys.Fs.exists("taut.toml")? {
+        root_path = "."
+    }
+    if !use_stdin && root_path.len() > 0u64 {
+        if !validate_target_path_exists("build", root_path, emit_json)? {
+            return 1u8
+        }
+    }
+    let build_manifest: TautManifest = TautManifest.defaults()
+    if !use_stdin && root_path.len() > 0u64 && !root_path.ends_with(".tt") {
+        let bm: TautManifest = match load_manifest_cli("build", root_path)? {
+            .Some(m) => m,
+            .None => return 1u8,
+        }
+        if !enforce_pkg_lockfile_for_cmd("build", root_path, bm, locked_flag, update_lock_flag, emit_json)? {
+            return 1u8
+        }
+        if bm.has_file {
+            if !has_opt_flag && bm.opt { opt_flag = true }
+            if !has_verified_flag && bm.verified { verified = true }
+            if !has_z3_only_flag && bm.z3_only { z3_only = true }
+            if !has_sourcemap_flag { emit_sourcemap = bm.sourcemap }
+            if !has_emit_pkg_json_flag && bm.emit_package_json { emit_pkg_json = true }
+            if bm.name.len() > 0u64 { manifest_pkg_name = bm.name.clone() }
+            if bm.src_dir.len() > 0u64 { manifest_src_dir = bm.src_dir.clone() }
+            if !has_seed && bm.seed > 0u64 { seed = bm.seed }
+            if !has_rlimit && bm.rlimit > 0u64 { rlimit = bm.rlimit }
+            if cache_dir.len() == 0u64 && bm.cache_dir.len() > 0u64 {
+                cache_dir = if bm.cache_dir.starts_with("/") { bm.cache_dir.clone() } else { "${root_path}/${bm.cache_dir}" }
+            }
+            if out_dir.len() == 0u64 && bm.out_dir.len() > 0u64 {
+                out_dir = if bm.out_dir.starts_with("/") { bm.out_dir.clone() } else { "${root_path}/${bm.out_dir}" }
+            }
+        }
+        build_manifest = bm
+    }
+    if erase_flag && !verified {
+        std.sys.Stdio.eprintln("tautc build: --erase-proved-checks requires --verified")
+        return 2u8
+    }
+    if out_dir.len() == 0u64 {
+        if emit_wasm {
+            out_dir = "./dist-wasm"
+        } else {
+            std.sys.Stdio.eprintln("tautc build: '--out <dir>' is required")
+            return 2u8
+        }
+    }
+    let (ok_bs, std_snap_opt) = resolve_std_or_report(std_args, ci_mode, emit_json)?
+    if !ok_bs { return 1u8 }
+    let active_std_sha: str = active_std_cache_key(std_snap_opt, "")
+    if emit_wasm || emit_c {
+        let eff_cache_enabled_cw: bool = !no_cache
+        let (in_p, in_s, eff_cd, use_c) = if use_stdin {
+            match read_stdin_single_tt("src/Main.tt")? {
+                .Some((p, s)) => (p, s, "", false),
+                .None => {
+                    std.sys.Stdio.eprintln("tautc build: invalid UTF-8 on stdin")
+                    return 1u8
+                },
+            }
+        } else {
+            if root_path.len() == 0u64 {
+                std.sys.Stdio.eprintln(if emit_wasm { "tautc build --wasm: specify '--stdin' or <project-or-file>" } else { "tautc build: specify '--stdin' or <project-root>" })
+                return 2u8
+            }
+            let loaded_cw = load_project_inputs_with_deps(root_path, manifest_src_dir, build_manifest, std_snap_opt)?
+            if !loaded_cw.ok {
+                std.sys.Stdio.eprintln(if emit_wasm { "tautc build --wasm: ${loaded_cw.err_msg}" } else { "tautc build: ${loaded_cw.err_msg}" })
+                return 1u8
+            }
+            let cd: str = if cache_dir.len() > 0u64 {
+                cache_dir
+            } else if emit_wasm && root_path.ends_with(".tt") {
+                "${parent_dir_of(root_path)}/.taut-cache"
+            } else {
+                "${root_path}/.taut-cache"
+            }
+            (loaded_cw.combined_paths, loaded_cw.combined_contents, cd, eff_cache_enabled_cw)
+        }
+        if !check_missing_std_imports(in_p, in_s, std_snap_opt, emit_json)? {
+            return 1u8
+        }
+        if emit_wasm {
+            return run_wasm_build(in_p, in_s, out_dir, verified, opt_flag, ci_mode, z3_only, seed, rlimit, eff_cd, use_c, active_std_sha, std_snap_opt, emit_json)?
+        }
+        return run_c_build(in_p, in_s, out_dir, emit_native, verified, opt_flag, ci_mode, z3_only, seed, rlimit, eff_cd, use_c, active_std_sha, std_snap_opt, emit_json)?
+    }
+    if use_stdin {
+        let (paths, srcs) = match read_stdin_single_tt("src/Main.tt")? {
+            .Some(pair) => pair,
+            .None => {
+                std.sys.Stdio.eprintln("tautc build: invalid UTF-8 on stdin")
+                return 1u8
+            },
+        }
+        if !check_missing_std_imports(paths, srcs, std_snap_opt, emit_json)? {
+            return 1u8
+        }
+        let stdin_opt: taut_js.JsOptConfig = if opt_flag && !verified {
+            taut_js.JsOptConfig.opt_only()
+        } else {
+            taut_js.JsOptConfig.none()
+        }
+        if verified {
+            let vopts = taut_verify.VerifyOptions {
+                z3_only: z3_only || ci_mode,
+                ci_mode,
+                random_seed: seed,
+                rlimit,
+                z3_path: "",
+                replay_counterexamples: true,
+            }
+            let vres = verify_project_with_std_snap(paths.clone(), srcs.clone(), vopts, std_snap_opt)?
+            if !vres.all_proved {
+                if emit_json {
+                    std.sys.Stdio.write_out("${taut_verify.dump_project_verify_json(vres)}\n")?
+                } else {
+                    print_verify_human(vres, 0u64)?
+                }
+                return 1u8
+            }
+            if opt_flag {
+                let es = taut_verify.filter_erasure_set_pure_sync(taut_verify.extract_bare_proved_fns(vres), srcs.view_of())
+                stdin_opt = taut_js.JsOptConfig {
+                    enable_opt: true,
+                    erase_proved_checks: true,
+                    proved_fns: es.proved_fns,
+                }
+            }
+        }
+        let (stdin_all_p, stdin_all_s, _stdin_std) = augment_with_reachable_std(paths, srcs, std_snap_opt)
+        let empty_only: std.Set<str> = std.Set.new()
+        let res: taut_js.JsBuildResult = taut_js.build_js_files_only_ex_opt_sm(
+            stdin_all_p,
+            stdin_all_s,
+            runtime_check_specs,
+            empty_only,
+            false,
+            false,
+            stdin_opt,
+            emit_sourcemap,
+        )
+        if res.ok {
+            write_emitted_js_bundle_ex(
+                res,
+                out_dir,
+                runtime_check_specs,
+                emit_sourcemap,
+                emit_pkg_json,
+                manifest_pkg_name,
+                std_snap_opt,
+                link_runtime,
+            )?
+        }
+        if emit_json {
+            let bj: str = enrich_report_json_live(taut_js.dump_js_build_json(res, out_dir, runtime_check_specs), res.diagnostics)
+            write_out_ln(bj)?
+        } else if !res.ok {
+            eprint_enriched_diags(res.diagnostics)
+        }
+        return if res.ok { 0u8 } else { 1u8 }
+    }
+    if root_path.len() == 0u64 {
+        std.sys.Stdio.eprintln("tautc build: specify '--stdin' or <project-root>")
+        return 2u8
+    }
+    let eff_cache_enabled: bool = !no_cache
+    let eff_cache_dir: str = if cache_dir.len() > 0u64 { cache_dir } else { "${root_path}/.taut-cache" }
+    let saved_verify: Option<CachedVerifyResult> = .None
+    let proj_opt: taut_js.JsOptConfig = if opt_flag && !verified {
+        taut_js.JsOptConfig.opt_only()
+    } else {
+        taut_js.JsOptConfig.none()
+    }
+    let es_hash: str = ""
+    let opt_mode_label: str = if opt_flag && !verified { "opt" } else { "none" }
+    let erased_fns_json: str = "[]"
+    let skipped_modulo_count: u64 = 0u64
+    let loaded_proj = load_project_inputs_with_deps(root_path, manifest_src_dir, build_manifest, std_snap_opt)?
+    if !loaded_proj.ok {
+        std.sys.Stdio.eprintln("tautc build: ${loaded_proj.err_msg}")
+        return 1u8
+    }
+    if !check_missing_std_imports(loaded_proj.combined_paths, loaded_proj.combined_contents, std_snap_opt, emit_json)? {
+        return 1u8
+    }
+    if emit_spa {
+        let spa_f: SpaRealmFilter = spa_check_and_filter_realms(
+            loaded_proj.combined_paths.clone(),
+            loaded_proj.combined_contents.clone(),
+        )
+        if !spa_f.ok {
+            if emit_json {
+                let eb = std.bytes.Bytes.new()
+                eb.push_str("{\"ok\":false,\"mode\":\"spa\",\"error\":")
+                taut_audit.push_json_str(mut eb, spa_f.err_code)
+                eb.push_str(",\"diagnostics\":[{\"code\":")
+                taut_audit.push_json_str(mut eb, spa_f.err_code)
+                eb.push_str(",\"file\":\"\",\"line\":1,\"col\":1,\"message\":")
+                taut_audit.push_json_str(mut eb, spa_f.err_msg)
+                eb.push_str("}]}\n")
+                let es_j: str = try { std.bytes.Bytes.into_str(move eb)? } catch { std.Malformed { .. } => "{\"ok\":false}\n" }
+                std.sys.Stdio.write_out(es_j)?
+            } else {
+                std.sys.Stdio.eprintln("[${spa_f.err_code}] ${spa_f.err_msg}")
+            }
+            return 1u8
+        }
+        let spa_opt: taut_js.JsOptConfig = if opt_flag && !verified {
+            taut_js.JsOptConfig.opt_only()
+        } else {
+            taut_js.JsOptConfig.none()
+        }
+        if verified {
+            let (v_ok, es_s, saved_s) = c_maybe_verify(
+                spa_f.paths, spa_f.contents, true, opt_flag, ci_mode, z3_only, seed, rlimit,
+                eff_cache_dir, eff_cache_enabled, active_std_sha, std_snap_opt, emit_json,
+            )?
+            if !v_ok { return 1u8 }
+            if opt_flag {
+                spa_opt = taut_js.JsOptConfig {
+                    enable_opt: true,
+                    erase_proved_checks: true,
+                    proved_fns: es_s.proved_fns,
+                }
+            }
+            c_maybe_persist_fp7(true, eff_cache_enabled, ci_mode, z3_only, eff_cache_dir, saved_s)?
+        }
+        let (spa_all_p, spa_all_s, _spa_std) = augment_with_reachable_std(spa_f.paths, spa_f.contents, std_snap_opt)
+        let empty_only_spa: std.Set<str> = std.Set.new()
+        let js_spa: taut_js.JsBuildResult = taut_js.build_js_files_only_ex_opt_sm(
+            spa_all_p,
+            spa_all_s,
+            runtime_check_specs,
+            empty_only_spa,
+            false,
+            false,
+            spa_opt,
+            emit_sourcemap,
+        )
+        if !js_spa.ok {
+            if emit_json {
+                let sj: str = enrich_report_json_live(taut_js.dump_js_build_json(js_spa, out_dir, runtime_check_specs), js_spa.diagnostics)
+                write_out_ln(sj)?
+            } else {
+                eprint_enriched_diags(js_spa.diagnostics)
+            }
+            return 1u8
+        }
+        let spa_summary_json: str = write_spa_bundle_and_manifest(
+            js_spa,
+            root_path,
+            out_dir,
+            manifest_pkg_name,
+            spa_f.entry_mod,
+            spa_f.entry_app,
+            spa_f.entry_is_app,
+            opt_flag,
+            runtime_check_specs,
+            emit_sourcemap,
+            std_snap_opt,
+        )?
+        if emit_json {
+            std.sys.Stdio.write_out(spa_summary_json)?
+        }
+        return 0u8
+    }
+    if verified {
+        let (v_ok, es, saved_v) = c_maybe_verify(
+            loaded_proj.combined_paths, loaded_proj.combined_contents, true, opt_flag, ci_mode, z3_only, seed, rlimit,
+            eff_cache_dir, eff_cache_enabled, active_std_sha, std_snap_opt, emit_json,
+        )?
+        if !v_ok { return 1u8 }
+        if opt_flag {
+            es_hash = taut_verify.format_erasure_set_hash(es)
+            erased_fns_json = taut_verify.format_erasure_set_json_array(es)
+            skipped_modulo_count = es.skipped_modulo_count
+            opt_mode_label = "verified-opt"
+            proj_opt = taut_js.JsOptConfig {
+                enable_opt: true,
+                erase_proved_checks: true,
+                proved_fns: es.proved_fns,
+            }
+        }
+        saved_verify = saved_v
+    }
+    let (proj_all_p, proj_all_s, _proj_std_pairs) = augment_with_reachable_std(
+        loaded_proj.combined_paths,
+        loaded_proj.combined_contents,
+        std_snap_opt,
+    )
+    let shim_pkg_roots: Vec<taut_cache.ShimPackageRoot> = Vec.new()
+    if build_manifest.dependencies.len() > 0u64 {
+        let dep_res_sh = resolve_manifest_dependencies(root_path, build_manifest)?
+        if dep_res_sh.ok {
+            let sdi: u64 = 0u64
+            while sdi < dep_res_sh.deps.len() && sdi < loaded_proj.dep_roots.len() {
+                let dr: view ResolvedDepRoot = dep_res_sh.deps[sdi]
+                let dpairs: view Vec<(str, str)> = loaded_proj.dep_roots[sdi]
+                let d_paths: Vec<str> = Vec.with_capacity(dpairs.len())
+                let d_srcs: Vec<str> = Vec.with_capacity(dpairs.len())
+                let dpi: u64 = 0u64
+                while dpi < dpairs.len() {
+                    d_paths.push(dpairs[dpi].0.clone())
+                    d_srcs.push(dpairs[dpi].1.clone())
+                    dpi = dpi + 1u64
+                }
+                shim_pkg_roots.push(taut_cache.ShimPackageRoot {
+                    pkg_name: dr.name.clone(),
+                    root_dir: dr.root_dir.clone(),
+                    src_dir: dr.src_dir.clone(),
+                    is_dep: true,
+                    mod_rel_paths: d_paths,
+                    mod_contents: d_srcs,
+                })
+                sdi = sdi + 1u64
+            }
+        }
+    }
+    let eff_shim_root: str = if root_path.ends_with(".tt") { parent_dir_of(root_path) } else { root_path.clone() }
+    let r_paths: Vec<str> = Vec.with_capacity(loaded_proj.project_pairs.len())
+    let r_srcs: Vec<str> = Vec.with_capacity(loaded_proj.project_pairs.len())
+    let rpi: u64 = 0u64
+    while rpi < loaded_proj.project_pairs.len() {
+        r_paths.push(loaded_proj.project_pairs[rpi].0.clone())
+        r_srcs.push(loaded_proj.project_pairs[rpi].1.clone())
+        rpi = rpi + 1u64
+    }
+    shim_pkg_roots.push(taut_cache.ShimPackageRoot {
+        pkg_name: manifest_pkg_name.clone(),
+        root_dir: eff_shim_root,
+        src_dir: manifest_src_dir.clone(),
+        is_dep: false,
+        mod_rel_paths: r_paths,
+        mod_contents: r_srcs,
+    })
+    let extra_runtime_units: Vec<str> = Vec.new()
+    let seen_rt_u: std.Set<str> = std.Set.new()
+    let mru_i: u64 = 0u64
+    while mru_i < build_manifest.runtime_units.len() {
+        let u: view str = build_manifest.runtime_units[mru_i]
+        if !seen_rt_u.contains(u.to_owned()) {
+            let _ = seen_rt_u.insert(u.to_owned())
+            extra_runtime_units.push(u.to_owned())
+        }
+        mru_i = mru_i + 1u64
+    }
+    let cru_i: u64 = 0u64
+    while cru_i < cli_runtime_units.len() {
+        let u: view str = cli_runtime_units[cru_i]
+        if !seen_rt_u.contains(u.to_owned()) {
+            let _ = seen_rt_u.insert(u.to_owned())
+            extra_runtime_units.push(u.to_owned())
+        }
+        cru_i = cru_i + 1u64
+    }
+    let inc_res: taut_cache.IncrementalBuildResult = taut_cache.build_project_incremental_linked_with_shims_and_runtime_units(
+        root_path,
+        proj_all_p,
+        proj_all_s,
+        out_dir,
+        eff_cache_dir,
+        eff_cache_enabled && !ci_mode,
+        runtime_check_specs,
+        proj_opt,
+        es_hash,
+        emit_sourcemap,
+        emit_pkg_json,
+        manifest_pkg_name,
+        manifest_src_dir,
+        std_snap_opt,
+        link_runtime,
+        shim_pkg_roots,
+        extra_runtime_units,
+    )?
+    if inc_res.ok {
+        c_maybe_persist_fp7(verified, eff_cache_enabled, ci_mode, z3_only, eff_cache_dir, saved_verify)?
+    }
+    if emit_json {
+        let json: str = if opt_flag {
+            taut_cache.dump_incremental_build_json_opt(inc_res, out_dir, runtime_check_specs, true, opt_mode_label, erased_fns_json, skipped_modulo_count)
+        } else {
+            taut_cache.dump_incremental_build_json(inc_res, out_dir, runtime_check_specs)
+        }
+        let out_json: str = enrich_report_json_live(json, inc_res.diagnostics)
+        write_out_ln(out_json)?
+    } else if inc_res.ok {
+        let host_sum: str = taut_cache.format_host_surface_summary(inc_res)
+        if host_sum.len() > 0u64 {
+            std.sys.Stdio.write_out(host_sum)?
+        }
+    } else {
+        eprint_enriched_diags(inc_res.diagnostics)
+    }
+    return if inc_res.ok { 0u8 } else { 1u8 }
+}
+
+@inline(never)
 pub fn run_cli(raw_args: Vec<str>) -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
     let ext: ExtractedStdArgs = extract_std_cli_args(raw_args)
     if !ext.ok {
@@ -1472,6 +3264,18 @@ pub fn run_cli(raw_args: Vec<str>) -> u8 needs { std.sys.Host } fails { std.sys.
     if cmd == "doctor" {
         return run_doctor_cli(args, std_args)?
     }
+    if cmd == "docs" {
+        return i32_to_exit_u8(run_docs_command(args, resolve_taut_share_dir()))
+    }
+    if cmd == "add" {
+        return i32_to_exit_u8(run_add_command(args, resolve_taut_share_dir()))
+    }
+    if cmd == "skill" {
+        return i32_to_exit_u8(run_skill_command(args, resolve_taut_share_dir()))
+    }
+    if cmd == "tool" {
+        return i32_to_exit_u8(run_tool_command(args, resolve_taut_share_dir()))
+    }
     if cmd == "init" {
         return run_init_cli(args)?
     }
@@ -1505,120 +3309,7 @@ pub fn run_cli(raw_args: Vec<str>) -> u8 needs { std.sys.Host } fails { std.sys.
         return run_diff_numerics()?
     }
     if cmd == "fmt" {
-        if args.len() == 1u64 {
-            let src: str = try {
-                read_all_stdin()?
-            } catch {
-                std.Malformed { .. } => {
-                    std.sys.Stdio.eprintln("tautc fmt: invalid UTF-8 on stdin")
-                    return 1u8
-                },
-                std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
-            }
-            let out: str = try {
-                taut_syntax.format_source(src)?
-            } catch {
-                taut_syntax.SyntaxDiag { code, message, line, col, start, end, hint } => {
-                    let code_s = taut_syntax.SyntaxCode.as_str(code)
-                    std.sys.Stdio.eprintln("tautc fmt: [${code_s}] ${line}:${col}: ${message}")
-                    match hint {
-                        Option.Some(h) => std.sys.Stdio.eprintln("  hint: ${h}"),
-                        Option.None => (),
-                    }
-                    return 1u8
-                }
-            }
-            std.sys.Stdio.write_out(out)?
-            return 0u8
-        }
-        let check_mode: bool = false
-        let write_mode: bool = false
-        let target: str = ""
-        let fi: u64 = 1u64
-        while fi < args.len() {
-            let a: view str = args[fi]
-            if a == "--check" {
-                check_mode = true
-            } else if a == "--write" {
-                write_mode = true
-            } else if a.len() > 0u64 && a.byte(0u64) == 45u8 {
-                std.sys.Stdio.eprintln("tautc fmt: unknown option '${a}'")
-                return 2u8
-            } else if target.len() == 0u64 {
-                target = a.to_owned()
-            } else {
-                std.sys.Stdio.eprintln("tautc fmt: unexpected argument '${a}'")
-                return 2u8
-            }
-            fi = fi + 1u64
-        }
-        if target.len() == 0u64 {
-            std.sys.Stdio.eprintln("tautc fmt: specify <file-or-dir> with --check/--write")
-            return 2u8
-        }
-        if check_mode && write_mode {
-            std.sys.Stdio.eprintln("tautc fmt: cannot pass both --check and --write")
-            return 2u8
-        }
-        let files: Vec<str> = Vec.new()
-        let is_single: bool = target.ends_with(".tt")
-        if is_single {
-            if !std.sys.Fs.exists(target)? {
-                std.sys.Stdio.eprintln("tautc fmt: file not found '${target}'")
-                return 1u8
-            }
-            files.push(target.clone())
-        } else {
-            if !std.sys.Fs.exists(target)? {
-                std.sys.Stdio.eprintln("tautc fmt: directory not found '${target}'")
-                return 1u8
-            }
-            files = taut_core.collect_tt_files_direct(target)?
-        }
-        if files.len() == 0u64 {
-            return 0u8
-        }
-        let any_unformatted: bool = false
-        let idx: u64 = 0u64
-        while idx < files.len() {
-            let fp: str = files[idx].clone()
-            let src: str = try {
-                std.sys.Fs.read_text(fp)?
-            } catch {
-                std.Malformed { .. } => {
-                    std.sys.Stdio.eprintln("tautc fmt: invalid UTF-8 in '${fp}'")
-                    return 1u8
-                },
-                std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
-            }
-            let formatted: str = try {
-                taut_syntax.format_source(src)?
-            } catch {
-                taut_syntax.SyntaxDiag { code, message, line, col, start, end, hint } => {
-                    let code_s = taut_syntax.SyntaxCode.as_str(code)
-                    std.sys.Stdio.eprintln("tautc fmt: ${fp}: [${code_s}] ${line}:${col}: ${message}")
-                    match hint {
-                        Option.Some(h) => std.sys.Stdio.eprintln("  hint: ${h}"),
-                        Option.None => (),
-                    }
-                    return 1u8
-                }
-            }
-            if check_mode {
-                if formatted != src {
-                    std.sys.Stdio.write_out("${fp}\n")?
-                    any_unformatted = true
-                }
-            } else if write_mode {
-                if formatted != src {
-                    std.sys.Fs.write_atomic(fp, std.bytes.of_str(formatted).view_of())?
-                }
-            } else {
-                std.sys.Stdio.write_out(formatted)?
-            }
-            idx = idx + 1u64
-        }
-        return if any_unformatted { 1u8 } else { 0u8 }
+        return run_cmd_fmt(args)?
     }
     if cmd == "__diff-parse" {
         let collect_lints: bool = false
@@ -1779,710 +3470,25 @@ pub fn run_cli(raw_args: Vec<str>) -> u8 needs { std.sys.Host } fails { std.sys.
         return 0u8
     }
     if cmd == "__diff-eval" {
-        let use_stdin: bool = false
-        let root_path: str = ""
-        let fn_path: str = ""
-        let args_json: str = "[]"
-        let args_file: str = ""
-        let check_contracts: bool = true
-        let i: u64 = 1u64
-        while i < args.len() {
-            let a: view str = args[i]
-            if a == "--stdin" {
-                use_stdin = true
-            } else if a == "--no-contracts" {
-                check_contracts = false
-            } else if a == "--fn" && i + 1u64 < args.len() {
-                fn_path = args[i + 1u64].clone()
-                i = i + 1u64
-            } else if a == "--args" && i + 1u64 < args.len() {
-                args_json = args[i + 1u64].clone()
-                i = i + 1u64
-            } else if a == "--args-file" && i + 1u64 < args.len() {
-                args_file = args[i + 1u64].clone()
-                i = i + 1u64
-            } else if root_path.len() == 0u64 {
-                root_path = a.to_owned()
-            } else {
-                std.sys.Stdio.eprintln("tautc: unexpected argument '${a}' for '__diff-eval'")
-                return 2u8
-            }
-            i = i + 1u64
-        }
-        if args_file.len() > 0u64 {
-            args_json = try {
-                std.sys.Fs.read_text(args_file)?
-            } catch {
-                std.Malformed { .. } => {
-                    std.sys.Stdio.write_out("{\"status\":\"trap\",\"kind\":\"MalformedText\",\"message\":\"invalid UTF-8 in --args-file\"}\n")?
-                    return 1u8
-                },
-                std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
-            }
-        }
-        let paths: Vec<str> = Vec.new()
-        let srcs: Vec<str> = Vec.new()
-        if use_stdin {
-            match read_stdin_single_tt("src/Test/Mod.tt")? {
-                .Some((p, s)) => { paths = p; srcs = s },
-                .None => {
-                    std.sys.Stdio.write_out("{\"stage\":\"typecheck\",\"diagnostics\":[{\"code\":\"UnexpectedChar\",\"file\":\"stdin\",\"line\":1,\"col\":1,\"message\":\"invalid UTF-8\"}]}\n")?
-                    return 1u8
-                },
-            }
-        } else {
-            let collected = taut_core.collect_tt_files(root_path)?
-            let ci: u64 = 0u64
-            while ci < collected.len() {
-                let rel: str = collected[ci].clone()
-                let full_p: str = "${root_path}/${rel}"
-                let text: str = try {
-                    std.sys.Fs.read_text(full_p)?
-                } catch {
-                    std.Malformed { .. } => {
-                        std.sys.Stdio.write_out("{\"stage\":\"typecheck\",\"diagnostics\":[{\"code\":\"UnexpectedChar\",\"file\":\"${rel}\",\"line\":1,\"col\":1,\"message\":\"invalid UTF-8\"}]}\n")?
-                        return 1u8
-                    },
-                    std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
-                }
-                paths.push(rel)
-                srcs.push(text)
-                ci = ci + 1u64
-            }
-        }
-        let (ok, json) = taut_interp.eval_files_json(paths, srcs, fn_path, args_json, check_contracts)
-        write_out_ln(json)?
-        return if ok { 0u8 } else { 1u8 }
+        return run_cmd_diff_eval(args)?
     }
     if cmd == "check" {
-        let do_fix: bool = false
-        let emit_json: bool = false
-        let locked_flag: bool = false
-        let update_lock_flag: bool = false
-        let emit_sql_manifest: str = ""
-        let root_path: str = ""
-        let i: u64 = 1u64
-        while i < args.len() {
-            let a: view str = args[i]
-            if a == "--fix" {
-                do_fix = true
-            } else if a == "--json" {
-                emit_json = true
-            } else if a == "--locked" {
-                locked_flag = true
-            } else if a == "--update-lock" {
-                update_lock_flag = true
-            } else if a == "--emit-sql-manifest" {
-                if i + 1u64 >= args.len() {
-                    std.sys.Stdio.eprintln("tautc check: --emit-sql-manifest requires a <path> argument (or '-' for stdout)")
-                    return 2u8
-                }
-                emit_sql_manifest = args[i + 1u64].clone()
-                i = i + 1u64
-            } else if a.starts_with("--emit-sql-manifest=") {
-                let val: view str = a[20u64..a.len()]
-                if val.len() == 0u64 {
-                    std.sys.Stdio.eprintln("tautc check: --emit-sql-manifest requires a non-empty <path>")
-                    return 2u8
-                }
-                emit_sql_manifest = val.to_owned()
-            } else if a.len() > 0u64 && a.byte(0u64) == 45u8 {
-                std.sys.Stdio.eprintln("tautc check: unknown option '${a}'")
-                return 2u8
-            } else if root_path.len() == 0u64 {
-                root_path = a.to_owned()
-            } else {
-                std.sys.Stdio.eprintln("tautc check: unexpected argument '${a}'")
-                return 2u8
-            }
-            i = i + 1u64
-        }
-        if locked_flag && update_lock_flag {
-            std.sys.Stdio.eprintln("tautc check: cannot combine '--locked' and '--update-lock'")
-            return 2u8
-        }
-        root_path = match require_root_or_cwd("check", root_path, "<project-root> is required")? {
-            .Some(p) => p,
-            .None => return 2u8,
-        }
-        if !validate_target_path_exists("check", root_path, emit_json)? {
-            return 1u8
-        }
-        let (ok_cs, check_std_snap) = resolve_std_or_report(std_args, false, emit_json)?
-        if !ok_cs { return 1u8 }
-        let check_man: TautManifest = match load_manifest_cli("check", root_path)? {
-            .Some(m) => m,
-            .None => return 1u8,
-        }
-        if !enforce_pkg_lockfile_for_cmd("check", root_path, check_man, locked_flag, update_lock_flag, emit_json)? {
-            return 1u8
-        }
-        let check_src_dir: str = manifest_src_dir_or_default(check_man)
-        let check_with_deps = load_project_inputs_with_deps(root_path, check_src_dir, check_man, check_std_snap)?
-        if !check_with_deps.ok {
-            if emit_json {
-                let jb = std.bytes.Bytes.new()
-                jb.push_str("{\"ok\":false,\"fix\":false,\"fixed_files\":[],\"propagated_uses\":[],\"skipped_public\":[],\"diagnostics\":[{\"code\":\"ManifestError\",\"file\":\"taut.toml\",\"line\":1,\"col\":1,\"message\":")
-                taut_audit.push_json_str(mut jb, check_with_deps.err_msg)
-                jb.push_str("}]}\n")
-                let js: str = try { std.bytes.Bytes.into_str(move jb)? } catch { std.Malformed { .. } => "{\"ok\":false,\"diagnostics\":[]}\n" }
-                std.sys.Stdio.write_out(js)?
-            } else {
-                std.sys.Stdio.eprintln("tautc check: ${check_with_deps.err_msg}")
-            }
-            return 1u8
-        }
-        if !check_missing_std_imports(check_with_deps.combined_paths, check_with_deps.combined_contents, check_std_snap, emit_json)? {
-            return 1u8
-        }
-        let sql_dep_count: u64 = if emit_sql_manifest.len() > 0u64 && check_with_deps.combined_paths.len() >= check_with_deps.project_pairs.len() {
-            check_with_deps.combined_paths.len() - check_with_deps.project_pairs.len()
-        } else {
-            0u64
-        }
-        let sql_paths_snap: Vec<str> = if emit_sql_manifest.len() > 0u64 {
-            check_with_deps.combined_paths.clone()
-        } else {
-            Vec.new()
-        }
-        let sql_srcs_snap: Vec<str> = if emit_sql_manifest.len() > 0u64 {
-            check_with_deps.combined_contents.clone()
-        } else {
-            Vec.new()
-        }
-        let (check_all_p, check_all_s, check_std_pairs) = augment_with_reachable_std(
-            check_with_deps.combined_paths,
-            check_with_deps.combined_contents,
-            check_std_snap,
-        )
-        let check_use_inmem: bool = check_with_deps.has_deps || check_std_pairs.len() > 0u64
-        let res: taut_audit.CheckFixResult = if !check_use_inmem {
-            taut_audit.check_project_with_fix_in_src(root_path, check_src_dir, do_fix)?
-        } else if !do_fix {
-            let tc = taut_typecheck.check_files(check_all_p, check_all_s)
-            taut_audit.CheckFixResult {
-                ok: tc.env.diagnostics.len() == 0u64,
-                fix: false,
-                fixed_files: Vec.new(),
-                propagated_uses: Vec.new(),
-                skipped_public: Vec.new(),
-                diagnostics: tc.env.diagnostics,
-            }
-        } else {
-            let fix_res = taut_audit.check_project_with_fix_in_src(root_path, check_src_dir, true)?
-            let post_loaded = load_project_inputs_with_deps(root_path, check_src_dir, check_man, check_std_snap)?
-            if post_loaded.ok {
-                let (all_p, all_s, _cstd3) = augment_with_reachable_std(post_loaded.combined_paths, post_loaded.combined_contents, check_std_snap)
-                let tc = taut_typecheck.check_files(all_p, all_s)
-                taut_audit.CheckFixResult {
-                    ok: tc.env.diagnostics.len() == 0u64,
-                    fix: true,
-                    fixed_files: fix_res.fixed_files,
-                    propagated_uses: fix_res.propagated_uses,
-                    skipped_public: fix_res.skipped_public,
-                    diagnostics: tc.env.diagnostics,
-                }
-            } else {
-                fix_res
-            }
-        }
-        if res.ok && emit_sql_manifest.len() > 0u64 {
-            let proj_label: str = if check_man.name.len() > 0u64 {
-                check_man.name.clone()
-            } else {
-                strip_trailing_slash(root_path)
-            }
-            let sql_rep = extract_project_sql_manifest_scoped(proj_label, sql_paths_snap, sql_srcs_snap, sql_dep_count)
-            let sql_json = format_sql_manifest_json(sql_rep)
-            if emit_sql_manifest == "-" {
-                std.sys.Stdio.write_out(sql_json)?
-                return 0u8
-            } else {
-                let pdir: str = parent_dir_of(emit_sql_manifest)
-                if pdir.len() > 0u64 && pdir != "." {
-                    std.sys.Fs.make_dir_all(pdir)?
-                }
-                std.sys.Fs.write_atomic(emit_sql_manifest, std.bytes.of_str(sql_json).view_of())?
-            }
-        }
-        if emit_json {
-            write_out_ln(taut_audit.dump_check_fix_json(res))?
-        } else if !res.ok {
-            eprint_decl_diags(res.diagnostics)
-        }
-        return if res.ok { 0u8 } else { 1u8 }
+        return run_cmd_check(args, std_args)?
     }
     if cmd == "import-jsx" {
-        let emit_json: bool = false
-        let mod_name: str = ""
-        let file_path: str = ""
-        let i: u64 = 1u64
-        while i < args.len() {
-            let a: view str = args[i]
-            if a == "--json" {
-                emit_json = true
-            } else if a == "--module" && i + 1u64 < args.len() {
-                mod_name = args[i + 1u64].clone()
-                i = i + 1u64
-            } else if file_path.len() == 0u64 {
-                file_path = a.to_owned()
-            } else {
-                std.sys.Stdio.eprintln("tautc import-jsx: unexpected argument '${a}'")
-                return 2u8
-            }
-            i = i + 1u64
-        }
-        if file_path.len() == 0u64 {
-            std.sys.Stdio.eprintln("tautc import-jsx: usage 'tautc import-jsx [--json] [--module <Mod>] <file.jsx|.tsx>'")
-            return 2u8
-        }
-        if mod_name.len() == 0u64 {
-            // Infer module name from file basename without extension.
-            let start_i: u64 = 0u64
-            let pi: u64 = 0u64
-            while pi < file_path.len() {
-                let c: u8 = file_path.byte(pi)
-                if c == 47u8 || c == 92u8 { start_i = pi + 1u64 }
-                pi = pi + 1u64
-            }
-            let base: view str = file_path[start_i..file_path.len()]
-            let end_i: u64 = base.len()
-            if base.ends_with(".tsx") || base.ends_with(".jsx") {
-                end_i = base.len() - 4u64
-            } else if base.ends_with(".ts") || base.ends_with(".js") {
-                end_i = base.len() - 3u64
-            }
-            let stem: view str = base[0u64..end_i]
-            let nb = std.bytes.Bytes.new()
-            let si: u64 = 0u64
-            let cap_next: bool = true
-            while si < stem.len() {
-                let c: u8 = stem.byte(si)
-                if (c >= 97u8 && c <= 122u8) {
-                    nb.push_byte(if cap_next { c - 32u8 } else { c })
-                    cap_next = false
-                } else if (c >= 65u8 && c <= 90u8) || (c >= 48u8 && c <= 57u8) {
-                    nb.push_byte(c)
-                    cap_next = false
-                } else {
-                    cap_next = true
-                }
-                si = si + 1u64
-            }
-            mod_name = if nb.len() > 0u64 {
-                try { std.bytes.Bytes.into_str(move nb)? } catch { std.Malformed { .. } => "ImportedView" }
-            } else {
-                "ImportedView"
-            }
-        }
-        let src: str = try {
-            std.sys.Fs.read_text(file_path)?
-        } catch {
-            std.Malformed { .. } => {
-                std.sys.Stdio.eprintln("tautc import-jsx: invalid UTF-8 in '${file_path}'")
-                return 1u8
-            },
-            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
-        }
-        let res: taut_audit.ImportJsxResult = taut_audit.import_jsx_source(src, mod_name)
-        let out_s: str = if emit_json {
-            taut_audit.format_import_jsx_json(res)
-        } else {
-            taut_audit.format_import_jsx_human(res)
-        }
-        std.sys.Stdio.write_out(out_s)?
-        return if res.ok { 0u8 } else { 1u8 }
+        return run_cmd_import_jsx(args)?
     }
     if cmd == "query" {
-        let emit_json: bool = false
-        let lowered: bool = false
-        let cost_mode: bool = false
-        let pattern: str = ""
-        let root_path: str = ""
-        let i: u64 = 1u64
-        while i < args.len() {
-            let a: view str = args[i]
-            if a == "--json" {
-                emit_json = true
-            } else if a == "--lowered" {
-                lowered = true
-            } else if a == "--cost" {
-                cost_mode = true
-            } else if a.len() > 0u64 && a.byte(0u64) == 45u8 {
-                std.sys.Stdio.eprintln("tautc query: unknown option '${a}'")
-                return 2u8
-            } else if pattern.len() == 0u64 {
-                pattern = a.to_owned()
-            } else if root_path.len() == 0u64 {
-                root_path = a.to_owned()
-            } else {
-                std.sys.Stdio.eprintln("tautc query: unexpected argument '${a}'")
-                return 2u8
-            }
-            i = i + 1u64
-        }
-        if cost_mode && lowered {
-            std.sys.Stdio.eprintln("tautc query: cannot combine '--cost' and '--lowered'")
-            return 2u8
-        }
-        if cost_mode {
-            if pattern.len() == 0u64 {
-                std.sys.Stdio.eprintln("tautc query: usage 'tautc query <Target> --cost [--json] [<project-root>]'")
-                return 2u8
-            }
-            root_path = match require_root_or_cwd("query", root_path, "usage 'tautc query <Target> --cost [--json] <project-root>'")? {
-                .Some(p) => p,
-                .None => return 2u8,
-            }
-            if !validate_target_path_exists("query", root_path, emit_json)? {
-                return 1u8
-            }
-            let (ok_qs, cost_std_snap) = resolve_std_or_report(std_args, false, emit_json)?
-            if !ok_qs { return 1u8 }
-            let qc_man: TautManifest = match load_manifest_cli("query", root_path)? {
-                .Some(m) => m,
-                .None => return 1u8,
-            }
-            let qc_src_dir: str = manifest_src_dir_or_default(qc_man)
-            let qc_loaded = load_project_inputs_with_deps(root_path, qc_src_dir, qc_man, cost_std_snap)?
-            if !qc_loaded.ok {
-                std.sys.Stdio.eprintln("tautc query --cost: ${qc_loaded.err_msg}")
-                return 1u8
-            }
-            if !check_missing_std_imports(qc_loaded.combined_paths, qc_loaded.combined_contents, cost_std_snap, emit_json)? {
-                return 1u8
-            }
-            let (qc_all_p, qc_all_s, _qc_std) = augment_with_reachable_std(qc_loaded.combined_paths, qc_loaded.combined_contents, cost_std_snap)
-            let rep: taut_audit.CostReport = taut_audit.analyze_cost_files(qc_all_p, qc_all_s, pattern, cost_std_snap)
-            if emit_json {
-                write_out_ln(taut_audit.dump_cost_json(rep))?
-            } else {
-                std.sys.Stdio.write_out(taut_audit.format_cost_human(rep))?
-            }
-            return if rep.ok { 0u8 } else { 1u8 }
-        }
-        if lowered {
-            let eff_pat: str = pattern
-            let eff_root: str = root_path
-            if eff_root.len() == 0u64 && eff_pat.len() > 0u64 {
-                eff_root = eff_pat
-                eff_pat = "*"
-            }
-            if eff_root.len() == 0u64 {
-                std.sys.Stdio.eprintln("tautc query: usage 'tautc query --lowered [<pattern>] [--json] <project-root>'")
-                return 2u8
-            }
-            if !validate_target_path_exists("query", eff_root, emit_json)? {
-                return 1u8
-            }
-            let ql_man: TautManifest = match load_manifest_cli("query", eff_root)? {
-                .Some(m) => m,
-                .None => return 1u8,
-            }
-            let ql_src_dir: str = manifest_src_dir_or_default(ql_man)
-            let (ok_l, out_l) = taut_audit.run_query_lowered_in_src(eff_root, ql_src_dir, eff_pat, emit_json)
-            write_out_ensure_nl(out_l)?
-            return if ok_l { 0u8 } else { 1u8 }
-        }
-        if pattern.len() == 0u64 || root_path.len() == 0u64 {
-            std.sys.Stdio.eprintln("tautc query: usage 'tautc query [--lowered | --cost] <pattern> [--json] <project-root>'")
-            return 2u8
-        }
-        if !validate_target_path_exists("query", root_path, emit_json)? {
-            return 1u8
-        }
-        let q_man: TautManifest = match load_manifest_cli("query", root_path)? {
-            .Some(m) => m,
-            .None => return 1u8,
-        }
-        let q_src_dir: str = manifest_src_dir_or_default(q_man)
-        let res: taut_audit.QueryResult = taut_audit.query_project_in_src(root_path, q_src_dir, pattern)?
-        if emit_json {
-            write_out_ln(taut_audit.dump_query_json(res))?
-        } else {
-            let mi: u64 = 0u64
-            while mi < res.matches.len() {
-                let m: view taut_audit.QueryMatch = res.matches[mi]
-                std.sys.Stdio.write_out("${m.file}:${m.line}: ${m.kind} ${m.qualified} — ${m.signature}\n")?
-                mi = mi + 1u64
-            }
-        }
-        return if res.ok { 0u8 } else { 1u8 }
+        return run_cmd_query(args, std_args)?
     }
     if cmd == "run" {
-        let root_path: str = ""
-        let fn_path: str = ""
-        let args_json: str = "[]"
-        let args_file: str = ""
-        let check_contracts: bool = true
-        let emit_json: bool = false
-        let i: u64 = 1u64
-        while i < args.len() {
-            let a: view str = args[i]
-            if a == "--json" {
-                emit_json = true
-            } else if a == "--no-contracts" {
-                check_contracts = false
-            } else if a == "--fn" && i + 1u64 < args.len() {
-                fn_path = args[i + 1u64].clone()
-                i = i + 1u64
-            } else if a == "--args" && i + 1u64 < args.len() {
-                args_json = args[i + 1u64].clone()
-                i = i + 1u64
-            } else if a == "--args-file" && i + 1u64 < args.len() {
-                args_file = args[i + 1u64].clone()
-                i = i + 1u64
-            } else if a.len() > 0u64 && a.byte(0u64) == 45u8 {
-                std.sys.Stdio.eprintln("tautc run: unknown option '${a}'")
-                return 2u8
-            } else if root_path.len() == 0u64 {
-                root_path = a.to_owned()
-            } else {
-                std.sys.Stdio.eprintln("tautc run: unexpected argument '${a}'")
-                return 2u8
-            }
-            i = i + 1u64
-        }
-        if root_path.len() == 0u64 || fn_path.len() == 0u64 {
-            std.sys.Stdio.eprintln("tautc run: usage 'tautc run <project-root> --fn <Mod.fn> [--args <json> | --args-file <path>] [--no-contracts] [--json]'")
-            return 2u8
-        }
-        if !validate_target_path_exists("run", root_path, emit_json)? {
-            return 1u8
-        }
-        let (ok_rs, run_std_snap) = resolve_std_or_report(std_args, false, emit_json)?
-        if !ok_rs { return 1u8 }
-        if args_file.len() > 0u64 {
-            args_json = try {
-                std.sys.Fs.read_text(args_file)?
-            } catch {
-                std.Malformed { .. } => {
-                    std.sys.Stdio.write_out("{\"status\":\"trap\",\"kind\":\"MalformedText\",\"message\":\"invalid UTF-8 in --args-file\"}\n")?
-                    return 1u8
-                },
-                std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
-            }
-        }
-        let run_man: TautManifest = match load_manifest_cli("run", root_path)? {
-            .Some(m) => m,
-            .None => return 1u8,
-        }
-        let run_src_dir: str = manifest_src_dir_or_default(run_man)
-        let run_loaded = load_project_inputs_with_deps(root_path, run_src_dir, run_man, run_std_snap)?
-        if !run_loaded.ok {
-            std.sys.Stdio.eprintln("tautc run: ${run_loaded.err_msg}")
-            return 1u8
-        }
-        if !check_missing_std_imports(run_loaded.combined_paths, run_loaded.combined_contents, run_std_snap, emit_json)? {
-            return 1u8
-        }
-        let (all_p, all_s, rstd) = augment_with_reachable_std(run_loaded.combined_paths, run_loaded.combined_contents, run_std_snap)
-        let (ok, json) = if run_loaded.has_deps || rstd.len() > 0u64 {
-            taut_interp.eval_files_json(all_p, all_s, fn_path, args_json, check_contracts)
-        } else {
-            taut_audit.run_project_fn_in_src(root_path, run_src_dir, fn_path, args_json, check_contracts)?
-        }
-        write_out_ln(json)?
-        return if ok { 0u8 } else { 1u8 }
+        return run_cmd_run(args, std_args)?
     }
     if cmd == "test" {
-        let root_path: str = ""
-        let cache_dir: str = ""
-        let no_cache: bool = false
-        let emit_json: bool = false
-        let sim_opts: taut_audit.SimTestOptions = taut_audit.SimTestOptions.default()
-        let has_seed: bool = false
-        let has_runtime: bool = false
-        let i: u64 = 1u64
-        while i < args.len() {
-            let a: view str = args[i]
-            if a == "--json" {
-                emit_json = true
-            } else if a == "--no-cache" {
-                no_cache = true
-            } else if a == "--sim" {
-                sim_opts.enabled = true
-            } else if a == "--dpor" {
-                sim_opts.dpor = true
-            } else if a == "--no-dpor" {
-                sim_opts.dpor = false
-            } else if a == "--shrink" {
-                sim_opts.shrink = true
-            } else if a == "--no-shrink" {
-                sim_opts.shrink = false
-            } else if a == "--faults" {
-                sim_opts.inject_faults = true
-            } else if a == "--seed" && i + 1u64 < args.len() {
-                match parse_u64_flag_cli("test", "--seed", args[i + 1u64]) {
-                    .Some(v) => { sim_opts.seed = v; has_seed = true },
-                    .None => return 2u8,
-                }
-                i = i + 1u64
-            } else if a == "--max-schedules" && i + 1u64 < args.len() {
-                match parse_u64_flag_cli("test", "--max-schedules", args[i + 1u64]) {
-                    .Some(v) => sim_opts.max_schedules = v,
-                    .None => return 2u8,
-                }
-                i = i + 1u64
-            } else if a == "--runtime" && i + 1u64 < args.len() {
-                let rt: view str = args[i + 1u64]
-                if rt != "bun" && rt != "node" {
-                    std.sys.Stdio.eprintln("tautc test: --runtime must be 'bun' or 'node', got '${rt}'")
-                    return 2u8
-                }
-                sim_opts.runtime = rt.to_owned()
-                has_runtime = true
-                i = i + 1u64
-            } else if a == "--cache-dir" && i + 1u64 < args.len() {
-                cache_dir = args[i + 1u64].clone()
-                i = i + 1u64
-            } else if a.len() > 0u64 && a.byte(0u64) == 45u8 {
-                std.sys.Stdio.eprintln("tautc test: unknown option '${a}'")
-                return 2u8
-            } else if root_path.len() == 0u64 {
-                root_path = a.to_owned()
-            } else {
-                std.sys.Stdio.eprintln("tautc test: unexpected argument '${a}'")
-                return 2u8
-            }
-            i = i + 1u64
-        }
-        root_path = match require_root_or_cwd("test", root_path, "<project-root> is required")? {
-            .Some(p) => p,
-            .None => return 2u8,
-        }
-        if !validate_target_path_exists("test", root_path, emit_json)? {
-            return 1u8
-        }
-        let (ok_ts, test_std_snap) = resolve_std_or_report(std_args, false, emit_json)?
-        if !ok_ts { return 1u8 }
-        let test_man: TautManifest = match load_manifest_cli("test", root_path)? {
-            .Some(m) => m,
-            .None => return 1u8,
-        }
-        if !has_seed && test_man.has_file && test_man.seed > 0u64 {
-            sim_opts.seed = test_man.seed
-        }
-        if !has_runtime && test_man.has_file && test_man.runtime.len() > 0u64 {
-            sim_opts.runtime = test_man.runtime.clone()
-        }
-        let eff_cache_enabled: bool = !no_cache
-        let eff_cache_dir: str = if cache_dir.len() > 0u64 {
-            cache_dir
-        } else if test_man.has_file && test_man.cache_dir.len() > 0u64 {
-            if test_man.cache_dir.starts_with("/") { test_man.cache_dir.clone() } else { "${root_path}/${test_man.cache_dir}" }
-        } else {
-            "${root_path}/.taut-cache"
-        }
-        let test_src_dir: str = manifest_src_dir_or_default(test_man)
-        let test_loaded = load_project_inputs_with_deps(root_path, test_src_dir, test_man, test_std_snap)?
-        if !test_loaded.ok {
-            std.sys.Stdio.eprintln("tautc test: ${test_loaded.err_msg}")
-            return 1u8
-        }
-        if !check_missing_std_imports(test_loaded.combined_paths, test_loaded.combined_contents, test_std_snap, emit_json)? {
-            return 1u8
-        }
-        let (test_all_p, test_all_s, _test_std) = augment_with_reachable_std(test_loaded.combined_paths, test_loaded.combined_contents, test_std_snap)
-        let res: taut_audit.TestSuiteResult = run_project_tests_with_std(
-            root_path,
-            test_loaded.combined_paths,
-            test_loaded.combined_contents,
-            test_all_p,
-            test_all_s,
-            eff_cache_dir,
-            eff_cache_enabled,
-            sim_opts,
-            test_std_snap,
-        )?
-        if emit_json {
-            write_out_ln(taut_audit.dump_test_suite_json(res))?
-        } else {
-            let ri: u64 = 0u64
-            while ri < res.results.len() {
-                let r: view taut_audit.TestCaseResult = res.results[ri]
-                let tag: view str = if r.ok { "PASS" } else { "FAIL" }
-                let ctag: view str = if r.cached { " (cached)" } else { "" }
-                if r.schedules_explored > 0u64 {
-                    std.sys.Stdio.write_out("${tag} ${r.qualified}${ctag} [schedules=${r.schedules_explored}]\n")?
-                } else {
-                    std.sys.Stdio.write_out("${tag} ${r.qualified}${ctag}\n")?
-                }
-                if !r.ok && r.shrunk_switches > 0u64 {
-                    std.sys.Stdio.write_out("  shrunk switches: ${r.original_switches} -> ${r.shrunk_switches}\n")?
-                }
-                ri = ri + 1u64
-            }
-            eprint_decl_diags(res.diagnostics)
-        }
-        return if res.ok { 0u8 } else { 1u8 }
+        return run_cmd_test(args, std_args)?
     }
     if cmd == "verify" {
-        let v_locked: bool = false
-        let v_update_lock: bool = false
-        let v_json: bool = false
-        let v_target: str = ""
-        let v_filtered: Vec<str> = Vec.with_capacity(args.len())
-        v_filtered.push(args[0u64].clone())
-        let vi: u64 = 1u64
-        while vi < args.len() {
-            let va: view str = args[vi]
-            if va == "--locked" {
-                v_locked = true
-            } else if va == "--update-lock" {
-                v_update_lock = true
-            } else {
-                if va == "--json" { v_json = true }
-                v_filtered.push(va.to_owned())
-                if (va == "--seed" || va == "--rlimit" || va == "--cache-dir" || va == "--std-sha256") && vi + 1u64 < args.len() {
-                    v_filtered.push(args[vi + 1u64].clone())
-                    vi = vi + 1u64
-                } else if va.len() > 0u64 && va.byte(0u64) != 45u8 && v_target.len() == 0u64 {
-                    v_target = va.to_owned()
-                }
-            }
-            vi = vi + 1u64
-        }
-        if v_locked && v_update_lock {
-            std.sys.Stdio.eprintln("tautc verify: cannot combine '--locked' and '--update-lock'")
-            return 2u8
-        }
-        let v_eff_root: str = if v_target.len() > 0u64 {
-            v_target
-        } else if std.sys.Fs.exists("taut.toml")? {
-            "."
-        } else {
-            ""
-        }
-        if v_eff_root.len() > 0u64 {
-            if !validate_target_path_exists("verify", v_eff_root, v_json)? {
-                return 1u8
-            }
-        }
-        if v_eff_root.len() > 0u64 && !v_eff_root.ends_with(".tt") {
-            let vm_opt: Option<TautManifest> = load_manifest_cli("verify", v_eff_root)?
-            match vm_opt {
-                .Some(vm) => {
-                    if !enforce_pkg_lockfile_for_cmd("verify", v_eff_root, vm, v_locked, v_update_lock, v_json)? {
-                        return 1u8
-                    }
-                },
-                .None => return 1u8,
-            }
-        } else if v_locked {
-            std.sys.Stdio.eprintln("tautc verify: --locked requires a project directory with taut.lock")
-            return 1u8
-        }
-        if !std_args.allow_unpinned && !std_args.has_std_dir && v_eff_root.len() > 0u64 && discover_std_dir().is_none() {
-            let no_snap: Option<taut_core.StdSnapshot> = Option.None
-            let v_pre = load_tt_inputs_auto_src_with_deps(v_eff_root, no_snap)?
-            if v_pre.ok {
-                if !check_missing_std_imports(v_pre.rel_paths, v_pre.contents, no_snap, v_json)? {
-                    return 1u8
-                }
-            }
-        }
-        return run_verify_cli_with_std(v_filtered, std_args)?
+        return run_cmd_verify(args, std_args)?
     }
     if cmd == "lock" {
         if should_use_pkg_lock_cli(args)? {
@@ -2502,878 +3508,13 @@ pub fn run_cli(raw_args: Vec<str>) -> u8 needs { std.sys.Host } fails { std.sys.
         return run_mutate_spec_cli_with_std(args, std_args)?
     }
     if cmd == "audit" {
-        let root_path: str = ""
-        let diff_base: str = ""
-        let ci_mode: bool = false
-        let use_z3: bool = false
-        let show_witnesses: bool = false
-        let show_interactions: bool = false
-        let show_filmstrip: bool = false
-        let _show_separated: bool = false
-        let seed: u64 = 0u64
-        let rlimit: u64 = 1000000u64
-        let emit_json: bool = false
-        let i: u64 = 1u64
-        while i < args.len() {
-            let a: view str = args[i]
-            if a == "--json" {
-                emit_json = true
-            } else if a == "--ci" {
-                ci_mode = true
-            } else if a == "--z3" {
-                use_z3 = true
-            } else if a == "--witnesses" {
-                show_witnesses = true
-            } else if a == "--interactions" {
-                show_interactions = true
-            } else if a == "--filmstrip" {
-                show_filmstrip = true
-            } else if a == "--separated" {
-                _show_separated = true
-            } else if a == "--diff" && i + 1u64 < args.len() {
-                diff_base = args[i + 1u64].clone()
-                i = i + 1u64
-            } else if a == "--seed" && i + 1u64 < args.len() {
-                match parse_u64_flag_cli("audit", "--seed", args[i + 1u64]) {
-                    .Some(n) => seed = n,
-                    .None => return 2u8,
-                }
-                i = i + 1u64
-            } else if a == "--rlimit" && i + 1u64 < args.len() {
-                match parse_u64_flag_cli("audit", "--rlimit", args[i + 1u64]) {
-                    .Some(n) => rlimit = n,
-                    .None => return 2u8,
-                }
-                i = i + 1u64
-            } else if a.len() > 0u64 && a.byte(0u64) == 45u8 {
-                std.sys.Stdio.eprintln("tautc audit: unknown option '${a}'")
-                return 2u8
-            } else if root_path.len() == 0u64 {
-                root_path = a.to_owned()
-            } else {
-                std.sys.Stdio.eprintln("tautc audit: unexpected argument '${a}'")
-                return 2u8
-            }
-            i = i + 1u64
-        }
-        if std_args.allow_unpinned {
-            let err = taut_core.StdlibIntegrityError.new(
-                if std_args.has_std_dir { std_args.std_dir } else { "std" },
-                "`--allow-unpinned-std` is forbidden under `tautc audit` and `--ci`",
-            )
-            report_std_integrity_error(err, emit_json)?
-            return 1u8
-        }
-        let (ok_as, audit_std_snap) = resolve_std_or_report(std_args, true, emit_json)?
-        if !ok_as { return 1u8 }
-        let audit_std_sha: str = match audit_std_snap {
-            Option.Some(snap) => snap.manifest_sha256.clone(),
-            Option.None => taut_core.PINNED_STD_SHA256.clone(),
-        }
-        root_path = match require_root_or_cwd("audit", root_path, "<project-root> is required")? {
-            .Some(p) => p,
-            .None => return 2u8,
-        }
-        if !validate_target_path_exists("audit", root_path, emit_json)? {
-            return 1u8
-        }
-        if diff_base.len() > 0u64 {
-            if !validate_target_path_exists("audit", diff_base, emit_json)? {
-                return 1u8
-            }
-        }
-        let audit_man: TautManifest = if root_path.ends_with(".tt") {
-            TautManifest.defaults()
-        } else {
-            match load_manifest_cli("audit", root_path)? {
-                .Some(m) => m,
-                .None => return 1u8,
-            }
-        }
-        if diff_base.len() > 0u64 && (use_z3 || ci_mode || root_path.ends_with(".tt") || diff_base.ends_with(".tt")) {
-            return run_audit_diff_combined(root_path, diff_base, seed, rlimit, emit_json, show_filmstrip, audit_std_sha, audit_std_snap)?
-        }
-        let cur_asts: Vec<taut_syntax.Ast> = Vec.new()
-        let cur_paths: Vec<str> = Vec.new()
-        let diags: Vec<taut_typecheck.DeclDiag> = Vec.new()
-        if root_path.ends_with(".tt") {
-            let src: str = try {
-                std.sys.Fs.read_text(root_path)?
-            } catch {
-                std.Malformed { .. } => {
-                    diags.push(taut_typecheck.DeclDiag.new("UnexpectedChar", root_path, 1u32, 1u32, "File is not valid UTF-8"))
-                    ""
-                },
-                std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
-            }
-            if diags.len() == 0u64 {
-                let parsed_opt: Option<taut_syntax.Ast> = try {
-                    Option.Some(taut_syntax.parse_module(src, false)?)
-                } catch {
-                    taut_syntax.SyntaxDiag { code, message, line, col, .. } => {
-                        diags.push(taut_typecheck.DeclDiag.new(taut_syntax.SyntaxCode.as_str(code), root_path, line, col, message))
-                        Option.None
-                    }
-                }
-                match parsed_opt {
-                    Option.Some(ast) => { cur_paths.push(root_path.clone()); cur_asts.push(ast) }
-                    Option.None => {}
-                }
-            }
-        } else {
-            let audit_src_dir: str = manifest_src_dir_or_default(audit_man)
-            audit_load_dir_asts(root_path, audit_src_dir, false, mut cur_paths, mut cur_asts, mut diags)?
-        }
-        let has_diff: bool = diff_base.len() > 0u64
-        if show_interactions && !has_diff {
-            let irep = taut_audit.analyze_project_interactions(cur_asts.view_of(), root_path)
-            write_out_ensure_nl(if emit_json { taut_audit.format_interactions_json(irep) } else { taut_audit.format_interactions_human(irep) })?
-            return if diags.len() == 0u64 { 0u8 } else { 1u8 }
-        }
-        if show_filmstrip && !has_diff {
-            let frep = taut_audit.extract_project_filmstrip(cur_asts.view_of(), root_path)
-            write_out_ensure_nl(if emit_json { taut_audit.format_filmstrip_json(frep) } else { taut_audit.format_filmstrip_human(frep) })?
-            return if diags.len() == 0u64 { 0u8 } else { 1u8 }
-        }
-        let base_asts: Vec<taut_syntax.Ast> = Vec.new()
-        if has_diff {
-            let mres_base = load_manifest_if_present(diff_base)?
-            if !mres_base.ok {
-                std.sys.Stdio.eprintln("tautc audit --diff: base taut.toml:${mres_base.error.line}: ${mres_base.error.message}")
-                return 1u8
-            }
-            let base_src_dir: str = manifest_src_dir_or_default(mres_base.manifest)
-            let dummy_paths: Vec<str> = Vec.new()
-            audit_load_dir_asts(diff_base, base_src_dir, true, mut dummy_paths, mut base_asts, mut diags)?
-        }
-        let tcb_rep = taut_audit.collect_project_tcb(cur_asts, cur_paths)
-        let tcb_json = taut_audit.dump_tcb_json(tcb_rep)
-        let witness_tables: Vec<taut_audit.ViewWitnessTable> = Vec.new()
-        if show_witnesses {
-            let wi_m: u64 = 0u64
-            while wi_m < cur_asts.len() {
-                let mn: str = taut_syntax.Ast.path_str(cur_asts[wi_m], cur_asts[wi_m].header.name)
-                let ts = taut_audit.extract_view_witnesses(mn, cur_asts[wi_m])
-                for t in move ts {
-                    witness_tables.push(move t)
-                }
-                wi_m = wi_m + 1u64
-            }
-            if !has_diff {
-                write_out_ensure_nl(if emit_json {
-                    taut_audit.format_witnesses_json(witness_tables.view_of())
-                } else {
-                    taut_audit.format_witnesses_human(witness_tables.view_of())
-                })?
-                return if diags.len() == 0u64 { 0u8 } else { 1u8 }
-            }
-        }
-        let findings_ord: Vec<taut_audit.AuditFinding> = if has_diff {
-            taut_audit.diff_project_asts(base_asts, cur_asts, cur_paths)
-        } else {
-            Vec.new()
-        }
-        let diff_json: std.bytes.Bytes = if has_diff {
-            taut_audit.dump_audit_diff_json(findings_ord.view_of())
-        } else {
-            let empty = std.bytes.Bytes.new()
-            empty.push_str("[]")
-            empty
-        }
-        let wire_issues_ord: Vec<taut_audit.WireIssue> = if has_diff {
-            taut_audit.check_project_wire_compat(base_asts, cur_asts)
-        } else {
-            Vec.new()
-        }
-        let has_wire_incompat_ord: bool = has_wire_incompat_issue(wire_issues_ord.view_of())
-        let has_review_ord: bool = has_review_requiring_finding(findings_ord.view_of())
-        let wire_json: std.bytes.Bytes = if has_diff {
-            taut_audit.dump_wire_compat_json(wire_issues_ord.view_of())
-        } else {
-            let empty = std.bytes.Bytes.new()
-            empty.push_str("[]")
-            empty
-        }
-        let empty_sem: Vec<taut_audit.SemanticFnStatus> = Vec.new()
-        let sep_ord_opt: Option<taut_audit.SeparatedDiffReport> = if has_diff {
-            Option.Some(taut_audit.build_separated_diff(
-                base_asts.view_of(),
-                cur_asts.view_of(),
-                findings_ord.view_of(),
-                wire_issues_ord.view_of(),
-                empty_sem.view_of(),
-            ))
-        } else {
-            Option.None
-        }
-        let fs_diff_ord_opt: Option<taut_audit.FilmstripDiffReport> = if has_diff && show_filmstrip {
-            let bfs = taut_audit.extract_project_filmstrip(base_asts.view_of(), diff_base)
-            let cfs = taut_audit.extract_project_filmstrip(cur_asts.view_of(), root_path)
-            Option.Some(taut_audit.diff_project_filmstrips(bfs, cfs))
-        } else {
-            Option.None
-        }
-        let has_unverified_ord: bool = match sep_ord_opt {
-            Option.Some(sr) => sr.has_unverified_code_change,
-            Option.None => false,
-        }
-        let is_blocked_ord: bool = has_wire_incompat_ord || has_review_ord || has_unverified_ord
-        if has_diff && !emit_json {
-            let lbl: view str = if is_blocked_ord {
-                "[BLOCKED — CODEOWNERS APPROVAL REQUIRED]"
-            } else {
-                "[AUTO-APPROVED]"
-            }
-            std.sys.Stdio.write_out("${lbl} (${findings_ord.len()} structural findings, ${wire_issues_ord.len()} wire issues)\n")?
-            match sep_ord_opt {
-                Option.Some(sr) => {
-                    std.sys.Stdio.write_out(taut_audit.format_separated_diff_human(sr))?
-                }
-                Option.None => {}
-            }
-            match fs_diff_ord_opt {
-                Option.Some(fsd) => {
-                    std.sys.Stdio.write_out(taut_audit.format_filmstrip_diff_human(fsd))?
-                }
-                Option.None => {}
-            }
-            return if is_blocked_ord { 1u8 } else { 0u8 }
-        }
-        let out = std.bytes.Bytes.new()
-        let ok: bool = diags.len() == 0u64
-        out.push_str("{\"ok\":")
-        out.push_str(if ok { "true" } else { "false" })
-        if has_diff {
-            out.push_str(",\"verdict\":")
-            taut_audit.push_json_str(mut out, if is_blocked_ord { "BLOCKED" } else { "OK" })
-            if is_blocked_ord {
-                out.push_str(",\"approval\":\"[BLOCKED — CODEOWNERS APPROVAL REQUIRED]\"")
-            }
-        }
-        out.push_str(",\"project_root\":")
-        taut_audit.push_json_str(mut out, root_path)
-        out.push_str(",\"tcb\":")
-        out.push_bytes(tcb_json.view_of())
-        out.push_str(",\"diff\":")
-        out.push_bytes(diff_json.view_of())
-        out.push_str(",\"wire_compat\":")
-        out.push_bytes(wire_json.view_of())
-        match sep_ord_opt {
-            Option.Some(sr) => {
-                out.push_str(",\"separated\":")
-                out.push_str(taut_audit.format_separated_diff_json(sr))
-            }
-            Option.None => {}
-        }
-        match fs_diff_ord_opt {
-            Option.Some(fsd) => {
-                out.push_str(",\"filmstrip\":")
-                out.push_str(taut_audit.format_filmstrip_diff_json(fsd))
-            }
-            Option.None => {}
-        }
-        if show_witnesses {
-            out.push_str(",\"witnesses\":")
-            let wj_s: str = taut_audit.format_witnesses_json(witness_tables.view_of())
-            out.push_str(wj_s)
-        }
-        out.push_str(",\"diagnostics\":[")
-        push_decl_diags_json(mut out, diags)
-        out.push_str("]}\n")
-        let out_str: str = try {
-            std.bytes.Bytes.into_str(move out)?
-        } catch {
-            std.Malformed { .. } => "{\"ok\":false,\"diagnostics\":[]}\n",
-        }
-        if emit_json || true {
-            std.sys.Stdio.write_out(out_str)?
-        }
-        return if ok { 0u8 } else { 1u8 }
+        return run_cmd_audit(args, std_args)?
     }
     if cmd == "cache" {
-        if args.len() < 2u64 || args[1u64] != "clean" {
-            std.sys.Stdio.eprintln("tautc cache: expected subcommand 'clean [<dir>] [--json]'")
-            return 2u8
-        }
-        let target_dir: str = ".taut-cache"
-        let has_dir: bool = false
-        let emit_json: bool = false
-        let ci: u64 = 2u64
-        while ci < args.len() {
-            let a: view str = args[ci]
-            if a == "--json" {
-                emit_json = true
-            } else if !has_dir {
-                target_dir = a.to_owned()
-                has_dir = true
-            } else {
-                std.sys.Stdio.eprintln("tautc cache clean: unexpected argument '${a}'")
-                return 2u8
-            }
-            ci = ci + 1u64
-        }
-        let clean_src_dir: str = "src"
-        if std.sys.Fs.exists("taut.toml")? {
-            let mres_c = load_manifest_if_present(".")?
-            if !mres_c.ok {
-                std.sys.Stdio.eprintln("tautc cache clean: taut.toml:${mres_c.error.line}: ${mres_c.error.message}")
-                return 1u8
-            }
-            if mres_c.manifest.has_file && mres_c.manifest.src_dir.len() > 0u64 {
-                clean_src_dir = mres_c.manifest.src_dir.clone()
-            }
-            if !has_dir && mres_c.manifest.has_file && mres_c.manifest.cache_dir.len() > 0u64 {
-                target_dir = mres_c.manifest.cache_dir.clone()
-            }
-        }
-        let check_norm: str = normalize_manifest_rel_dir(target_dir)
-        let norm_src: str = normalize_manifest_rel_dir(clean_src_dir)
-        let overlaps_src: bool = norm_src != "." && manifest_paths_overlap(check_norm, norm_src)
-        if manifest_is_unsafe_cache_target(target_dir) || manifest_is_unsafe_cache_target(check_norm) || overlaps_src {
-            std.sys.Stdio.eprintln("tautc cache clean: refusing to remove unsafe directory '${target_dir}' (unsafe path or overlaps src_dir '${norm_src}')")
-            return 1u8
-        }
-        let has_src_child: bool = norm_src != "." && std.sys.Fs.exists("${target_dir}/${norm_src}")?
-        if std.sys.Fs.exists("${target_dir}/taut.toml")? || std.sys.Fs.exists("${target_dir}/.git")? || std.sys.Fs.exists("${target_dir}/src")? || has_src_child {
-            std.sys.Stdio.eprintln("tautc cache clean: refusing to remove '${target_dir}' (looks like a project root containing taut.toml, .git, or source dir)")
-            return 1u8
-        }
-        let existed: bool = std.sys.Fs.exists(target_dir)?
-        if existed {
-            let tt_inside: Vec<str> = taut_core.collect_tt_files_direct(target_dir)?
-            if tt_inside.len() > 0u64 {
-                std.sys.Stdio.eprintln("tautc cache clean: refusing to remove '${target_dir}' (contains ${tt_inside.len()} .tt source file(s))")
-                return 1u8
-            }
-        }
-        std.sys.Fs.remove_tree(target_dir)?
-        if emit_json {
-            let removed_s: view str = if existed { "true" } else { "false" }
-            let esc_dir: str = init_json_escape(target_dir)
-            std.sys.Stdio.write_out("{\"ok\":true,\"cache_dir\":\"${esc_dir}\",\"removed\":${removed_s}}\n")?
-        }
-        return 0u8
+        return run_cmd_cache(args)?
     }
     if cmd == "build" {
-        let emit_js: bool = false
-        let emit_spa: bool = false
-        let emit_c: bool = false
-        let emit_native: bool = false
-        let emit_wasm: bool = false
-        let verified: bool = false
-        let has_verified_flag: bool = false
-        let opt_flag: bool = false
-        let has_opt_flag: bool = false
-        let erase_flag: bool = false
-        let ci_mode: bool = false
-        let z3_only: bool = false
-        let has_z3_only_flag: bool = false
-        let has_seed: bool = false
-        let has_rlimit: bool = false
-        let seed: u64 = 0u64
-        let rlimit: u64 = 1000000u64
-        let runtime_check_specs: bool = false
-        let link_runtime: bool = false
-        let emit_sourcemap: bool = true
-        let has_sourcemap_flag: bool = false
-        let emit_pkg_json: bool = false
-        let has_emit_pkg_json_flag: bool = false
-        let manifest_pkg_name: str = ""
-        let manifest_src_dir: str = "src"
-        let emit_json: bool = false
-        let use_stdin: bool = false
-        let no_cache: bool = false
-        let locked_flag: bool = false
-        let update_lock_flag: bool = false
-        let cache_dir: str = ""
-        let root_path: str = ""
-        let out_dir: str = ""
-        let i: u64 = 1u64
-        while i < args.len() {
-            let a: view str = args[i]
-            if a == "--js" {
-                emit_js = true
-            } else if a == "--spa" {
-                emit_spa = true
-            } else if a == "--c" {
-                emit_c = true
-            } else if a == "--native" {
-                emit_native = true
-                emit_c = true
-            } else if a == "--wasm" {
-                emit_wasm = true
-            } else if a == "--verified" {
-                verified = true
-                has_verified_flag = true
-            } else if a == "--no-verified" {
-                verified = false
-                has_verified_flag = true
-            } else if a == "--opt" {
-                opt_flag = true
-                has_opt_flag = true
-            } else if a == "--no-opt" {
-                opt_flag = false
-                has_opt_flag = true
-            } else if a == "--erase-proved-checks" {
-                erase_flag = true
-                opt_flag = true
-                has_opt_flag = true
-            } else if a == "--ci" {
-                ci_mode = true
-            } else if a == "--z3-only" {
-                z3_only = true
-                has_z3_only_flag = true
-            } else if a == "--no-z3-only" {
-                z3_only = false
-                has_z3_only_flag = true
-            } else if a == "--runtime-check-specs" {
-                runtime_check_specs = true
-            } else if a == "--link-runtime" {
-                link_runtime = true
-            } else if a == "--no-link-runtime" {
-                link_runtime = false
-            } else if a == "--sourcemap" {
-                emit_sourcemap = true
-                has_sourcemap_flag = true
-            } else if a == "--no-sourcemap" {
-                emit_sourcemap = false
-                has_sourcemap_flag = true
-            } else if a == "--emit-pkg-json" {
-                emit_pkg_json = true
-                has_emit_pkg_json_flag = true
-            } else if a == "--no-emit-pkg-json" {
-                emit_pkg_json = false
-                has_emit_pkg_json_flag = true
-            } else if a == "--json" {
-                emit_json = true
-            } else if a == "--stdin" {
-                use_stdin = true
-            } else if a == "--no-cache" {
-                no_cache = true
-            } else if a == "--locked" {
-                locked_flag = true
-            } else if a == "--update-lock" {
-                update_lock_flag = true
-            } else if a == "--seed" && i + 1u64 < args.len() {
-                match parse_u64_flag_cli("build", "--seed", args[i + 1u64]) {
-                    .Some(n) => { seed = n; has_seed = true },
-                    .None => return 2u8,
-                }
-                i = i + 1u64
-            } else if a == "--rlimit" && i + 1u64 < args.len() {
-                match parse_u64_flag_cli("build", "--rlimit", args[i + 1u64]) {
-                    .Some(n) => { rlimit = n; has_rlimit = true },
-                    .None => return 2u8,
-                }
-                i = i + 1u64
-            } else if a == "--cache-dir" && i + 1u64 < args.len() {
-                cache_dir = args[i + 1u64].clone()
-                i = i + 1u64
-            } else if a == "--out" && i + 1u64 < args.len() {
-                out_dir = args[i + 1u64].clone()
-                i = i + 1u64
-            } else if a.len() > 0u64 && a.byte(0u64) == 45u8 {
-                std.sys.Stdio.eprintln("tautc build: unknown option '${a}'")
-                return 2u8
-            } else if root_path.len() == 0u64 {
-                root_path = a.to_owned()
-            } else {
-                std.sys.Stdio.eprintln("tautc build: unexpected argument '${a}'")
-                return 2u8
-            }
-            i = i + 1u64
-        }
-        if !emit_js && !emit_spa && !emit_c && !emit_wasm {
-            std.sys.Stdio.eprintln("tautc build: specify '--js', '--spa', '--c', '--native', or '--wasm'")
-            return 2u8
-        }
-        if (emit_js || emit_spa) && (emit_c || emit_wasm) {
-            std.sys.Stdio.eprintln("tautc build: cannot combine '--js'/'--spa' with '--c'/'--native'/'--wasm'")
-            return 2u8
-        }
-        if emit_c && emit_wasm {
-            std.sys.Stdio.eprintln("tautc build: cannot combine '--c'/'--native' with '--wasm'")
-            return 2u8
-        }
-        if emit_spa && use_stdin {
-            std.sys.Stdio.eprintln("tautc build: '--spa' requires a <project-root> directory (not '--stdin')")
-            return 2u8
-        }
-        if locked_flag && update_lock_flag {
-            std.sys.Stdio.eprintln("tautc build: cannot combine '--locked' and '--update-lock'")
-            return 2u8
-        }
-        if use_stdin && locked_flag {
-            std.sys.Stdio.eprintln("tautc build: '--locked' requires a <project-root> directory (not '--stdin')")
-            return 1u8
-        }
-        if root_path.len() == 0u64 && !use_stdin && std.sys.Fs.exists("taut.toml")? {
-            root_path = "."
-        }
-        if !use_stdin && root_path.len() > 0u64 {
-            if !validate_target_path_exists("build", root_path, emit_json)? {
-                return 1u8
-            }
-        }
-        let build_manifest: TautManifest = TautManifest.defaults()
-        if !use_stdin && root_path.len() > 0u64 && !root_path.ends_with(".tt") {
-            let bm: TautManifest = match load_manifest_cli("build", root_path)? {
-                .Some(m) => m,
-                .None => return 1u8,
-            }
-            if !enforce_pkg_lockfile_for_cmd("build", root_path, bm, locked_flag, update_lock_flag, emit_json)? {
-                return 1u8
-            }
-            if bm.has_file {
-                if !has_opt_flag && bm.opt { opt_flag = true }
-                if !has_verified_flag && bm.verified { verified = true }
-                if !has_z3_only_flag && bm.z3_only { z3_only = true }
-                if !has_sourcemap_flag { emit_sourcemap = bm.sourcemap }
-                if !has_emit_pkg_json_flag && bm.emit_package_json { emit_pkg_json = true }
-                if bm.name.len() > 0u64 { manifest_pkg_name = bm.name.clone() }
-                if bm.src_dir.len() > 0u64 { manifest_src_dir = bm.src_dir.clone() }
-                if !has_seed && bm.seed > 0u64 { seed = bm.seed }
-                if !has_rlimit && bm.rlimit > 0u64 { rlimit = bm.rlimit }
-                if cache_dir.len() == 0u64 && bm.cache_dir.len() > 0u64 {
-                    cache_dir = if bm.cache_dir.starts_with("/") { bm.cache_dir.clone() } else { "${root_path}/${bm.cache_dir}" }
-                }
-                if out_dir.len() == 0u64 && bm.out_dir.len() > 0u64 {
-                    out_dir = if bm.out_dir.starts_with("/") { bm.out_dir.clone() } else { "${root_path}/${bm.out_dir}" }
-                }
-            }
-            build_manifest = bm
-        }
-        if erase_flag && !verified {
-            std.sys.Stdio.eprintln("tautc build: --erase-proved-checks requires --verified")
-            return 2u8
-        }
-        if out_dir.len() == 0u64 {
-            if emit_wasm {
-                out_dir = "./dist-wasm"
-            } else {
-                std.sys.Stdio.eprintln("tautc build: '--out <dir>' is required")
-                return 2u8
-            }
-        }
-        let (ok_bs, std_snap_opt) = resolve_std_or_report(std_args, ci_mode, emit_json)?
-        if !ok_bs { return 1u8 }
-        let active_std_sha: str = active_std_cache_key(std_snap_opt, "")
-        if emit_wasm || emit_c {
-            let eff_cache_enabled_cw: bool = !no_cache
-            let (in_p, in_s, eff_cd, use_c) = if use_stdin {
-                match read_stdin_single_tt("src/Main.tt")? {
-                    .Some((p, s)) => (p, s, "", false),
-                    .None => {
-                        std.sys.Stdio.eprintln("tautc build: invalid UTF-8 on stdin")
-                        return 1u8
-                    },
-                }
-            } else {
-                if root_path.len() == 0u64 {
-                    std.sys.Stdio.eprintln(if emit_wasm { "tautc build --wasm: specify '--stdin' or <project-or-file>" } else { "tautc build: specify '--stdin' or <project-root>" })
-                    return 2u8
-                }
-                let loaded_cw = load_project_inputs_with_deps(root_path, manifest_src_dir, build_manifest, std_snap_opt)?
-                if !loaded_cw.ok {
-                    std.sys.Stdio.eprintln(if emit_wasm { "tautc build --wasm: ${loaded_cw.err_msg}" } else { "tautc build: ${loaded_cw.err_msg}" })
-                    return 1u8
-                }
-                let cd: str = if cache_dir.len() > 0u64 {
-                    cache_dir
-                } else if emit_wasm && root_path.ends_with(".tt") {
-                    "${parent_dir_of(root_path)}/.taut-cache"
-                } else {
-                    "${root_path}/.taut-cache"
-                }
-                (loaded_cw.combined_paths, loaded_cw.combined_contents, cd, eff_cache_enabled_cw)
-            }
-            if !check_missing_std_imports(in_p, in_s, std_snap_opt, emit_json)? {
-                return 1u8
-            }
-            if emit_wasm {
-                return run_wasm_build(in_p, in_s, out_dir, verified, opt_flag, ci_mode, z3_only, seed, rlimit, eff_cd, use_c, active_std_sha, std_snap_opt, emit_json)?
-            }
-            return run_c_build(in_p, in_s, out_dir, emit_native, verified, opt_flag, ci_mode, z3_only, seed, rlimit, eff_cd, use_c, active_std_sha, std_snap_opt, emit_json)?
-        }
-        if use_stdin {
-            let (paths, srcs) = match read_stdin_single_tt("src/Main.tt")? {
-                .Some(pair) => pair,
-                .None => {
-                    std.sys.Stdio.eprintln("tautc build: invalid UTF-8 on stdin")
-                    return 1u8
-                },
-            }
-            if !check_missing_std_imports(paths, srcs, std_snap_opt, emit_json)? {
-                return 1u8
-            }
-            let stdin_opt: taut_js.JsOptConfig = if opt_flag && !verified {
-                taut_js.JsOptConfig.opt_only()
-            } else {
-                taut_js.JsOptConfig.none()
-            }
-            if verified {
-                let vopts = taut_verify.VerifyOptions {
-                    z3_only: z3_only || ci_mode,
-                    ci_mode,
-                    random_seed: seed,
-                    rlimit,
-                    z3_path: "",
-                    replay_counterexamples: true,
-                }
-                let vres = verify_project_with_std_snap(paths.clone(), srcs.clone(), vopts, std_snap_opt)?
-                if !vres.all_proved {
-                    if emit_json {
-                        std.sys.Stdio.write_out("${taut_verify.dump_project_verify_json(vres)}\n")?
-                    } else {
-                        print_verify_human(vres, 0u64)?
-                    }
-                    return 1u8
-                }
-                if opt_flag {
-                    let es = taut_verify.filter_erasure_set_pure_sync(taut_verify.extract_bare_proved_fns(vres), srcs.view_of())
-                    stdin_opt = taut_js.JsOptConfig {
-                        enable_opt: true,
-                        erase_proved_checks: true,
-                        proved_fns: es.proved_fns,
-                    }
-                }
-            }
-            let (stdin_all_p, stdin_all_s, _stdin_std) = augment_with_reachable_std(paths, srcs, std_snap_opt)
-            let empty_only: std.Set<str> = std.Set.new()
-            let res: taut_js.JsBuildResult = taut_js.build_js_files_only_ex_opt_sm(
-                stdin_all_p,
-                stdin_all_s,
-                runtime_check_specs,
-                empty_only,
-                false,
-                false,
-                stdin_opt,
-                emit_sourcemap,
-            )
-            if res.ok {
-                write_emitted_js_bundle_ex(
-                    res,
-                    out_dir,
-                    runtime_check_specs,
-                    emit_sourcemap,
-                    emit_pkg_json,
-                    manifest_pkg_name,
-                    std_snap_opt,
-                    link_runtime,
-                )?
-            }
-            if emit_json {
-                write_out_ln(taut_js.dump_js_build_json(res, out_dir, runtime_check_specs))?
-            } else if !res.ok {
-                eprint_decl_diags(res.diagnostics)
-            }
-            return if res.ok { 0u8 } else { 1u8 }
-        }
-        if root_path.len() == 0u64 {
-            std.sys.Stdio.eprintln("tautc build: specify '--stdin' or <project-root>")
-            return 2u8
-        }
-        let eff_cache_enabled: bool = !no_cache
-        let eff_cache_dir: str = if cache_dir.len() > 0u64 { cache_dir } else { "${root_path}/.taut-cache" }
-        let saved_verify: Option<CachedVerifyResult> = .None
-        let proj_opt: taut_js.JsOptConfig = if opt_flag && !verified {
-            taut_js.JsOptConfig.opt_only()
-        } else {
-            taut_js.JsOptConfig.none()
-        }
-        let es_hash: str = ""
-        let opt_mode_label: str = if opt_flag && !verified { "opt" } else { "none" }
-        let erased_fns_json: str = "[]"
-        let skipped_modulo_count: u64 = 0u64
-        let loaded_proj = load_project_inputs_with_deps(root_path, manifest_src_dir, build_manifest, std_snap_opt)?
-        if !loaded_proj.ok {
-            std.sys.Stdio.eprintln("tautc build: ${loaded_proj.err_msg}")
-            return 1u8
-        }
-        if !check_missing_std_imports(loaded_proj.combined_paths, loaded_proj.combined_contents, std_snap_opt, emit_json)? {
-            return 1u8
-        }
-        if emit_spa {
-            let spa_f: SpaRealmFilter = spa_check_and_filter_realms(
-                loaded_proj.combined_paths.clone(),
-                loaded_proj.combined_contents.clone(),
-            )
-            if !spa_f.ok {
-                if emit_json {
-                    let eb = std.bytes.Bytes.new()
-                    eb.push_str("{\"ok\":false,\"mode\":\"spa\",\"error\":")
-                    taut_audit.push_json_str(mut eb, spa_f.err_code)
-                    eb.push_str(",\"diagnostics\":[{\"code\":")
-                    taut_audit.push_json_str(mut eb, spa_f.err_code)
-                    eb.push_str(",\"file\":\"\",\"line\":1,\"col\":1,\"message\":")
-                    taut_audit.push_json_str(mut eb, spa_f.err_msg)
-                    eb.push_str("}]}\n")
-                    let es_j: str = try { std.bytes.Bytes.into_str(move eb)? } catch { std.Malformed { .. } => "{\"ok\":false}\n" }
-                    std.sys.Stdio.write_out(es_j)?
-                } else {
-                    std.sys.Stdio.eprintln("[${spa_f.err_code}] ${spa_f.err_msg}")
-                }
-                return 1u8
-            }
-            let spa_opt: taut_js.JsOptConfig = if opt_flag && !verified {
-                taut_js.JsOptConfig.opt_only()
-            } else {
-                taut_js.JsOptConfig.none()
-            }
-            if verified {
-                let (v_ok, es_s, saved_s) = c_maybe_verify(
-                    spa_f.paths, spa_f.contents, true, opt_flag, ci_mode, z3_only, seed, rlimit,
-                    eff_cache_dir, eff_cache_enabled, active_std_sha, std_snap_opt, emit_json,
-                )?
-                if !v_ok { return 1u8 }
-                if opt_flag {
-                    spa_opt = taut_js.JsOptConfig {
-                        enable_opt: true,
-                        erase_proved_checks: true,
-                        proved_fns: es_s.proved_fns,
-                    }
-                }
-                c_maybe_persist_fp7(true, eff_cache_enabled, ci_mode, z3_only, eff_cache_dir, saved_s)?
-            }
-            let (spa_all_p, spa_all_s, _spa_std) = augment_with_reachable_std(spa_f.paths, spa_f.contents, std_snap_opt)
-            let empty_only_spa: std.Set<str> = std.Set.new()
-            let js_spa: taut_js.JsBuildResult = taut_js.build_js_files_only_ex_opt_sm(
-                spa_all_p,
-                spa_all_s,
-                runtime_check_specs,
-                empty_only_spa,
-                false,
-                false,
-                spa_opt,
-                emit_sourcemap,
-            )
-            if !js_spa.ok {
-                if emit_json {
-                    write_out_ln(taut_js.dump_js_build_json(js_spa, out_dir, runtime_check_specs))?
-                } else {
-                    eprint_decl_diags(js_spa.diagnostics)
-                }
-                return 1u8
-            }
-            let spa_summary_json: str = write_spa_bundle_and_manifest(
-                js_spa,
-                root_path,
-                out_dir,
-                manifest_pkg_name,
-                spa_f.entry_mod,
-                spa_f.entry_app,
-                spa_f.entry_is_app,
-                opt_flag,
-                runtime_check_specs,
-                emit_sourcemap,
-                std_snap_opt,
-            )?
-            if emit_json {
-                std.sys.Stdio.write_out(spa_summary_json)?
-            }
-            return 0u8
-        }
-        if verified {
-            let (v_ok, es, saved_v) = c_maybe_verify(
-                loaded_proj.combined_paths, loaded_proj.combined_contents, true, opt_flag, ci_mode, z3_only, seed, rlimit,
-                eff_cache_dir, eff_cache_enabled, active_std_sha, std_snap_opt, emit_json,
-            )?
-            if !v_ok { return 1u8 }
-            if opt_flag {
-                es_hash = taut_verify.format_erasure_set_hash(es)
-                erased_fns_json = taut_verify.format_erasure_set_json_array(es)
-                skipped_modulo_count = es.skipped_modulo_count
-                opt_mode_label = "verified-opt"
-                proj_opt = taut_js.JsOptConfig {
-                    enable_opt: true,
-                    erase_proved_checks: true,
-                    proved_fns: es.proved_fns,
-                }
-            }
-            saved_verify = saved_v
-        }
-        let (proj_all_p, proj_all_s, _proj_std_pairs) = augment_with_reachable_std(
-            loaded_proj.combined_paths,
-            loaded_proj.combined_contents,
-            std_snap_opt,
-        )
-        let shim_pkg_roots: Vec<taut_cache.ShimPackageRoot> = Vec.new()
-        if build_manifest.dependencies.len() > 0u64 {
-            let dep_res_sh = resolve_manifest_dependencies(root_path, build_manifest)?
-            if dep_res_sh.ok {
-                let sdi: u64 = 0u64
-                while sdi < dep_res_sh.deps.len() && sdi < loaded_proj.dep_roots.len() {
-                    let dr: view ResolvedDepRoot = dep_res_sh.deps[sdi]
-                    let dpairs: view Vec<(str, str)> = loaded_proj.dep_roots[sdi]
-                    let d_paths: Vec<str> = Vec.with_capacity(dpairs.len())
-                    let d_srcs: Vec<str> = Vec.with_capacity(dpairs.len())
-                    let dpi: u64 = 0u64
-                    while dpi < dpairs.len() {
-                        d_paths.push(dpairs[dpi].0.clone())
-                        d_srcs.push(dpairs[dpi].1.clone())
-                        dpi = dpi + 1u64
-                    }
-                    shim_pkg_roots.push(taut_cache.ShimPackageRoot {
-                        pkg_name: dr.name.clone(),
-                        root_dir: dr.root_dir.clone(),
-                        src_dir: dr.src_dir.clone(),
-                        is_dep: true,
-                        mod_rel_paths: d_paths,
-                        mod_contents: d_srcs,
-                    })
-                    sdi = sdi + 1u64
-                }
-            }
-        }
-        let eff_shim_root: str = if root_path.ends_with(".tt") { parent_dir_of(root_path) } else { root_path.clone() }
-        let r_paths: Vec<str> = Vec.with_capacity(loaded_proj.project_pairs.len())
-        let r_srcs: Vec<str> = Vec.with_capacity(loaded_proj.project_pairs.len())
-        let rpi: u64 = 0u64
-        while rpi < loaded_proj.project_pairs.len() {
-            r_paths.push(loaded_proj.project_pairs[rpi].0.clone())
-            r_srcs.push(loaded_proj.project_pairs[rpi].1.clone())
-            rpi = rpi + 1u64
-        }
-        shim_pkg_roots.push(taut_cache.ShimPackageRoot {
-            pkg_name: manifest_pkg_name.clone(),
-            root_dir: eff_shim_root,
-            src_dir: manifest_src_dir.clone(),
-            is_dep: false,
-            mod_rel_paths: r_paths,
-            mod_contents: r_srcs,
-        })
-        let inc_res: taut_cache.IncrementalBuildResult = taut_cache.build_project_incremental_linked_with_shims(
-            root_path,
-            proj_all_p,
-            proj_all_s,
-            out_dir,
-            eff_cache_dir,
-            eff_cache_enabled && !ci_mode,
-            runtime_check_specs,
-            proj_opt,
-            es_hash,
-            emit_sourcemap,
-            emit_pkg_json,
-            manifest_pkg_name,
-            manifest_src_dir,
-            std_snap_opt,
-            link_runtime,
-            shim_pkg_roots,
-        )?
-        if inc_res.ok {
-            c_maybe_persist_fp7(verified, eff_cache_enabled, ci_mode, z3_only, eff_cache_dir, saved_verify)?
-        }
-        if emit_json {
-            let json: str = if opt_flag {
-                taut_cache.dump_incremental_build_json_opt(inc_res, out_dir, runtime_check_specs, true, opt_mode_label, erased_fns_json, skipped_modulo_count)
-            } else {
-                taut_cache.dump_incremental_build_json(inc_res, out_dir, runtime_check_specs)
-            }
-            write_out_ln(json)?
-        } else if !inc_res.ok {
-            eprint_decl_diags(inc_res.diagnostics)
-        }
-        return if inc_res.ok { 0u8 } else { 1u8 }
+        return run_cmd_build(args, std_args)?
     }
     std.sys.Stdio.eprintln("tautc: unknown command '${cmd}'")
     2u8

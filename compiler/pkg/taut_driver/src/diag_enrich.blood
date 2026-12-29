@@ -1,0 +1,863 @@
+namespace taut_driver
+
+// Wave 2 — Driver-layer Teaching Diagnostics & `<error>` Cascade Suppression.
+//
+// Strictly OUTSIDE `taut_typecheck` so `__diff-typecheck` and Phase 0 differential
+// parity remain 100% untouched. Used only by user-facing `check` / `build` / `test`
+// diagnostic reporting (human stderr and additive optional JSON fields).
+//
+// Never auto-installs packages, never widens capabilities, never weakens contracts.
+
+pub struct EnrichedDiag {
+    pub code: str,
+    pub file: str,
+    pub line: u32,
+    pub col: u32,
+    pub message: str,
+    pub help: str,
+    pub docs: str,
+    pub suggestions: Vec<str>,
+}
+
+struct DiagHint {
+    ok: bool,
+    help: str,
+    docs: str,
+    suggestions: Vec<str>,
+}
+
+@inline(never)
+fn de_no_hint() -> DiagHint {
+    DiagHint { ok: false, help: "", docs: "", suggestions: Vec.new() }
+}
+
+@inline(never)
+fn de_mk_hint1(help: view str, docs: view str, s1: view str) -> DiagHint {
+    let sugs: Vec<str> = Vec.new()
+    if s1.len() > 0u64 { sugs.push(s1.to_owned()) }
+    DiagHint { ok: true, help: help.to_owned(), docs: docs.to_owned(), suggestions: sugs }
+}
+
+@inline(never)
+fn de_mk_hint2(help: view str, docs: view str, s1: view str, s2: view str) -> DiagHint {
+    let sugs: Vec<str> = Vec.new()
+    sugs.push(s1.to_owned())
+    sugs.push(s2.to_owned())
+    DiagHint { ok: true, help: help.to_owned(), docs: docs.to_owned(), suggestions: sugs }
+}
+
+@inline(never)
+fn de_mk_hint3(help: view str, docs: view str, s1: view str, s2: view str, s3: view str) -> DiagHint {
+    let sugs: Vec<str> = Vec.new()
+    sugs.push(s1.to_owned())
+    sugs.push(s2.to_owned())
+    sugs.push(s3.to_owned())
+    DiagHint { ok: true, help: help.to_owned(), docs: docs.to_owned(), suggestions: sugs }
+}
+
+@inline(never)
+fn de_ascii_lower(s: view str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        out.push_byte(if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b })
+        i = i + 1u64
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch { _ => s.to_owned() }
+}
+
+@inline(never)
+fn de_squash_alnum(s: view str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else if (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) {
+            out.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch { _ => "" }
+}
+
+/// Converts `camelCase` / `PascalCase` into `snake_case` (e.g. `findIndex` -> `find_index`).
+@inline(never)
+fn de_camel_to_snake(s: view str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 4u64)
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            if i > 0u64 {
+                let prev: u8 = s.byte(i - 1u64)
+                if (prev >= 97u8 && prev <= 122u8) || (prev >= 48u8 && prev <= 57u8) {
+                    out.push_byte(95u8)
+                }
+            }
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch { _ => de_ascii_lower(s) }
+}
+
+/// Computes bounded Damerau-Levenshtein distance (OSA) capped at `max_d + 1`.
+@inline(never)
+pub fn dl_distance_capped(a: view str, b: view str, max_d: u64) -> u64 {
+    let la: u64 = a.len()
+    let lb: u64 = b.len()
+    if a == b { return 0u64 }
+    let diff: u64 = if la > lb { la - lb } else { lb - la }
+    if diff > max_d { return max_d + 1u64 }
+    if la == 0u64 { return lb }
+    if lb == 0u64 { return la }
+
+    let cols: u64 = lb + 1u64
+    let prev2: Vec<u64> = Vec.with_capacity(cols)
+    let prev1: Vec<u64> = Vec.with_capacity(cols)
+    let curr: Vec<u64> = Vec.with_capacity(cols)
+    let j0: u64 = 0u64
+    while j0 <= lb {
+        prev2.push(j0)
+        prev1.push(j0)
+        curr.push(0u64)
+        j0 = j0 + 1u64
+    }
+
+    let i: u64 = 1u64
+    while i <= la {
+        curr[0u64] = i
+        let row_min: u64 = i
+        let ca: u8 = a.byte(i - 1u64)
+        let j: u64 = 1u64
+        while j <= lb {
+            let cb: u8 = b.byte(j - 1u64)
+            let cost: u64 = if ca == cb { 0u64 } else { 1u64 }
+            let del_c: u64 = prev1[j] + 1u64
+            let ins_c: u64 = curr[j - 1u64] + 1u64
+            let sub_c: u64 = prev1[j - 1u64] + cost
+            let best: u64 = if del_c < ins_c { del_c } else { ins_c }
+            if sub_c < best { best = sub_c }
+            if i > 1u64 && j > 1u64 && ca == b.byte(j - 2u64) && a.byte(i - 2u64) == cb {
+                let tr_c: u64 = prev2[j - 2u64] + 1u64
+                if tr_c < best { best = tr_c }
+            }
+            curr[j] = best
+            if best < row_min { row_min = best }
+            j = j + 1u64
+        }
+        if row_min > max_d + 1u64 {
+            return max_d + 1u64
+        }
+        let k: u64 = 0u64
+        while k <= lb {
+            prev2[k] = prev1[k]
+            prev1[k] = curr[k]
+            k = k + 1u64
+        }
+        i = i + 1u64
+    }
+    let ans: u64 = prev1[lb]
+    if ans > max_d { max_d + 1u64 } else { ans }
+}
+
+/// Extracts all single-quoted `'...'` tokens from a diagnostic message.
+@inline(never)
+fn de_extract_single_quoted(msg: view str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let b: [u8] = msg
+    let n: u64 = b.len()
+    let i: u64 = 0u64
+    while i < n {
+        if b[i] == 39u8 {
+            let start: u64 = i + 1u64
+            let j: u64 = start
+            while j < n && b[j] != 39u8 { j = j + 1u64 }
+            if j < n && j > start {
+                out.push(msg[start..j].clone())
+                i = j + 1u64
+                continue
+            }
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+fn de_strip_core_prefix(m: view str) -> view str {
+    if m.starts_with("Core.") && m.len() > 5u64 { m[5u64..m.len()] } else { m }
+}
+
+fn de_is_core_intrinsic_module(m: view str) -> bool {
+    m == "Array" || m == "Text" || m == "Int" || m == "Decimal"
+        || m == "Float64" || m == "Outcome" || m == "WrapInt32"
+}
+
+@inline(never)
+fn de_docs_id_for_intrinsic(mod_name: view str, mem: view str) -> str {
+    if de_is_core_intrinsic_module(mod_name) { "Core.${mod_name}.${mem}" } else { "${mod_name}.${mem}" }
+}
+
+@inline(never)
+fn de_split_qual_member(qpath: view str, mut out_m: str, mut out_f: str) -> bool {
+    let stripped: view str = de_strip_core_prefix(qpath)
+    let dot_idx: i64 = -1i64
+    let i: u64 = 0u64
+    while i < stripped.len() {
+        if stripped.byte(i) == 46u8 { dot_idx = i.to_i64() }
+        i = i + 1u64
+    }
+    if dot_idx <= 0i64 { return false }
+    let du: u64 = dot_idx.to_u64()
+    if du + 1u64 >= stripped.len() { return false }
+    out_m = stripped[0u64..du].clone()
+    out_f = stripped[(du + 1u64)..stripped.len()].clone()
+    true
+}
+
+@inline(never)
+fn de_push_unique_max3(mut out: Vec<str>, item: view str) {
+    if item.len() == 0u64 || out.len() >= 3u64 { return }
+    let i: u64 = 0u64
+    while i < out.len() {
+        if out[i] == item { return }
+        i = i + 1u64
+    }
+    out.push(item.to_owned())
+}
+
+@inline(never)
+fn de_join_comma(xs: view Vec<str>) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if i > 0u64 { out.push_str(", ") }
+        out.push_str(xs[i])
+        i = i + 1u64
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch { _ => "" }
+}
+
+/// Optional best-effort read of `<share/taut/catalog>/aliases.tsv` (never fails `check`/`build`).
+@inline(never)
+pub fn load_catalog_aliases_best_effort() -> Vec<taut_core.CatalogAlias> needs { std.sys.Fs, std.sys.Env } {
+    let cat_dir: str = match resolve_catalog_dir() {
+        Option.Some(d) => d,
+        Option.None => return Vec.new(),
+    }
+    let raw: str = try { std.sys.Fs.read_text("${cat_dir}/aliases.tsv")? } catch { _ => return Vec.new() }
+    let (err_opt, aliases) = taut_core.parse_aliases_tsv(raw)
+    match err_opt {
+        Option.Some(_) => Vec.new(),
+        Option.None => aliases,
+    }
+}
+
+@inline(never)
+fn de_format_alias_target(target: view str) -> str {
+    if target.starts_with("pkg.") && target.len() > 4u64 {
+        return "tautc add ${target[4u64..target.len()]}"
+    }
+    if target.starts_with("Core.") && target.len() > 5u64 {
+        return target[5u64..target.len()]
+    }
+    if target.starts_with("topic.") || target.starts_with("recipe.") || target.starts_with("cmd.") {
+        return ""
+    }
+    target.to_owned()
+}
+
+@inline(never)
+fn de_lookup_alias_enrichment(
+    key_raw: view str,
+    aliases: view Vec<taut_core.CatalogAlias>,
+) -> DiagHint {
+    let k_lo: str = de_ascii_lower(key_raw)
+    let k_sq: str = de_squash_alnum(k_lo)
+    let i: u64 = 0u64
+    while i < aliases.len() {
+        let al: view taut_core.CatalogAlias = aliases[i]
+        let a_lo: str = de_ascii_lower(al.alias)
+        if a_lo == k_lo || (k_sq.len() >= 4u64 && de_squash_alnum(a_lo) == k_sq) {
+            let sugs: Vec<str> = Vec.new()
+            let docs_target: str = ""
+            let pkg_cmd: str = ""
+            let ti0: u64 = 0u64
+            while ti0 < al.targets.len() {
+                let t: view str = al.targets[ti0]
+                if t.starts_with("pkg.") && t.len() > 4u64 {
+                    pkg_cmd = "tautc add ${t[4u64..t.len()]}"
+                    de_push_unique_max3(mut sugs, pkg_cmd)
+                    if docs_target.len() == 0u64 { docs_target = t.to_owned() }
+                }
+                ti0 = ti0 + 1u64
+            }
+            let ti: u64 = 0u64
+            while ti < al.targets.len() {
+                let t: view str = al.targets[ti]
+                if docs_target.len() == 0u64 { docs_target = t.to_owned() }
+                let s: str = de_format_alias_target(t)
+                if s.len() > 0u64 { de_push_unique_max3(mut sugs, s) }
+                ti = ti + 1u64
+            }
+            let help_s: str = if pkg_cmd.len() > 0u64 && !al.note.contains("tautc add") {
+                "${al.note} (install with '${pkg_cmd}')"
+            } else {
+                al.note.clone()
+            }
+            let docs_s: str = if docs_target.len() > 0u64 { "tautc docs ${docs_target}" } else { "" }
+            return DiagHint { ok: true, help: help_s, docs: docs_s, suggestions: sugs }
+        }
+        i = i + 1u64
+    }
+    de_no_hint()
+}
+
+/// Built-in high-signal teaching hints for common TS/JS -> Taut idioms and official UI packages,
+/// ensuring consistent guidance even when `share/taut/catalog/aliases.tsv` is unavailable.
+@inline(never)
+fn de_builtin_qual_hint(mod_name: view str, mem: view str) -> DiagHint {
+    let m_lo: str = de_ascii_lower(mod_name)
+    let f_lo: str = de_ascii_lower(mem)
+    if m_lo == "array" {
+        if f_lo == "size" || f_lo == "length" || f_lo == "count" {
+            return de_mk_hint1("Taut uses Array.len(xs) (no xs.length or Array.size).", "tautc docs Core.Array.len", "Array.len(xs)")
+        }
+        if f_lo == "reduce" || f_lo == "fold_left" || f_lo == "foldl" {
+            return de_mk_hint1("Taut uses Array.fold(xs, init: acc, step: fn(a, x) => ...).", "tautc docs Core.Array.fold", "Array.fold(xs, init: acc, step: fn(a, x) => ...)")
+        }
+        if f_lo == "findindex" || f_lo == "find_idx" {
+            return de_mk_hint1("Taut uses snake_case Array.find_index(xs, pred) -> Option(Int).", "tautc docs Core.Array.find_index", "Array.find_index(xs, pred)")
+        }
+        if f_lo == "includes" || f_lo == "has" {
+            return de_mk_hint1("Taut uses Array.contains(xs, x) -> Bool.", "tautc docs Core.Array.contains", "Array.contains(xs, x)")
+        }
+        if f_lo == "every" {
+            return de_mk_hint1("Taut uses Array.all(xs, pred) -> Bool.", "tautc docs Core.Array.all", "Array.all(xs, pred)")
+        }
+        if f_lo == "some" {
+            return de_mk_hint1("Taut uses Array.any(xs, pred) -> Bool.", "tautc docs Core.Array.any", "Array.any(xs, pred)")
+        }
+        if f_lo == "append" {
+            return de_mk_hint1("Taut uses Array.push(xs, x) (returns a new array).", "tautc docs Core.Array.push", "Array.push(xs, x)")
+        }
+    }
+    if m_lo == "text" {
+        if f_lo == "len" || f_lo == "length" || f_lo == "size" {
+            return de_mk_hint3(
+                "Text length requires an explicit unit: choose Text.scalar_count(s), Text.utf16_len(s), or Text.utf8_byte_len(s).",
+                "tautc docs Core.Text.utf16_len",
+                "Text.scalar_count",
+                "Text.utf16_len",
+                "Text.utf8_byte_len",
+            )
+        }
+        if f_lo == "includes" {
+            return de_mk_hint1("Taut uses Text.contains(s, needle) -> Bool.", "tautc docs Core.Text.contains", "Text.contains(s, needle)")
+        }
+        if f_lo == "tolowercase" || f_lo == "lower" {
+            return de_mk_hint1("Taut uses Text.to_lower_ascii(s) for ASCII lowercasing.", "tautc docs Core.Text.to_lower_ascii", "Text.to_lower_ascii(s)")
+        }
+        if f_lo == "touppercase" || f_lo == "upper" {
+            return de_mk_hint1("Taut uses Text.to_upper_ascii(s) for ASCII uppercasing.", "tautc docs Core.Text.to_upper_ascii", "Text.to_upper_ascii(s)")
+        }
+    }
+    de_no_hint()
+}
+
+@inline(never)
+fn de_builtin_symbol_or_module_hint(sym: view str) -> DiagHint {
+    let lo: str = de_ascii_lower(sym)
+    if lo == "dialog" || lo == "modal" || lo == "dialogstate" || sym.starts_with("UiKit.Dialog") {
+        return de_mk_hint2(
+            "Dialog/Modal components are in the official 'taut-ui-kit' package; vendor offline with 'tautc add taut-ui-kit' and import UiKit.Dialog.",
+            "tautc docs pkg.taut-ui-kit",
+            "tautc add taut-ui-kit",
+            "UiKit.Dialog.DialogState",
+        )
+    }
+    if lo == "toast" || lo == "toastqueue" || sym.starts_with("UiKit.Toast") {
+        return de_mk_hint2(
+            "Toast notifications are in the official 'taut-ui-kit' package; vendor offline with 'tautc add taut-ui-kit' and import UiKit.Toast.",
+            "tautc docs pkg.taut-ui-kit",
+            "tautc add taut-ui-kit",
+            "UiKit.Toast.ToastQueue",
+        )
+    }
+    if lo == "popover" || lo == "tabs" || lo == "menu" || lo == "dropdown" || sym.starts_with("UiKit.") {
+        return de_mk_hint1(
+            "UI statecharts and Baseline HTML helpers are in 'taut-ui-kit'; vendor offline with 'tautc add taut-ui-kit'.",
+            "tautc docs pkg.taut-ui-kit",
+            "tautc add taut-ui-kit",
+        )
+    }
+    if sym.starts_with("Money.") {
+        return de_mk_hint1("Money allocation and ledger helpers are in 'taut-money'; vendor offline with 'tautc add taut-money'.", "tautc docs pkg.taut-money", "tautc add taut-money")
+    }
+    if sym.starts_with("Regex.") {
+        return de_mk_hint1("Linear-time NFA regex matching is in 'taut-regex'; vendor offline with 'tautc add taut-regex'.", "tautc docs pkg.taut-regex", "tautc add taut-regex")
+    }
+    if sym.starts_with("Local.") {
+        return de_mk_hint1("Offline-first sync and multi-tab helpers are in 'taut-local'; vendor offline with 'tautc add taut-local'.", "tautc docs pkg.taut-local", "tautc add taut-local")
+    }
+    if sym.starts_with("TautMcp.") {
+        return de_mk_hint1("Typed MCP server/client helpers are in 'taut-mcp'; vendor offline with 'tautc add taut-mcp'.", "tautc docs pkg.taut-mcp", "tautc add taut-mcp")
+    }
+    if sym.starts_with("TautAi.") {
+        return de_mk_hint1("Sandboxed AI agent helpers are in 'taut-ai'; vendor offline with 'tautc add taut-ai'.", "tautc docs pkg.taut-ai", "tautc add taut-ai")
+    }
+    de_no_hint()
+}
+
+/// Searches `taut_core.module_intrinsic_members(mod_name)` for up to 3 closest matches
+/// using camelCase->snake_case normalization and bounded Damerau-Levenshtein distance <= 2.
+@inline(never)
+fn de_suggest_intrinsic_members(mod_name: view str, mem: view str) -> DiagHint {
+    let members: Vec<str> = taut_core.module_intrinsic_members(mod_name)
+    if members.len() == 0u64 { return de_no_hint() }
+    let snake: str = de_camel_to_snake(mem)
+    let lo: str = de_ascii_lower(mem)
+    let sq: str = de_squash_alnum(mem)
+    let max_d: u64 = if lo.len() >= 4u64 { 2u64 } else { 1u64 }
+
+    let scores: Vec<u64> = Vec.new()
+    let names: Vec<str> = Vec.new()
+    let i: u64 = 0u64
+    while i < members.len() {
+        let cand: view str = members[i]
+        let c_lo: str = de_ascii_lower(cand)
+        let score: u64 = 99u64
+        if c_lo == snake || c_lo == lo || (sq.len() >= 3u64 && de_squash_alnum(cand) == sq) {
+            score = 0u64
+        } else {
+            let d1: u64 = dl_distance_capped(snake, c_lo, max_d)
+            let d2: u64 = dl_distance_capped(lo, c_lo, max_d)
+            let d: u64 = if d1 < d2 { d1 } else { d2 }
+            if d <= max_d { score = d }
+        }
+        if score <= max_d {
+            scores.push(score)
+            names.push(cand.to_owned())
+        }
+        i = i + 1u64
+    }
+    if names.len() == 0u64 { return de_no_hint() }
+    let si: u64 = 1u64
+    while si < names.len() {
+        let cur_s: u64 = scores[si]
+        let cur_n: str = names[si].clone()
+        let j: u64 = si
+        while j > 0u64 && (scores[j - 1u64] > cur_s || (scores[j - 1u64] == cur_s && names[j - 1u64] > cur_n)) {
+            scores[j] = scores[j - 1u64]
+            names[j] = names[j - 1u64].clone()
+            j = j - 1u64
+        }
+        scores[j] = cur_s
+        names[j] = cur_n
+        si = si + 1u64
+    }
+    let out: Vec<str> = Vec.new()
+    let best_doc: str = ""
+    let ci: u64 = 0u64
+    while ci < names.len() && out.len() < 3u64 {
+        let nm: view str = names[ci]
+        if best_doc.len() == 0u64 {
+            best_doc = "tautc docs ${de_docs_id_for_intrinsic(mod_name, nm)}"
+        }
+        de_push_unique_max3(mut out, "${mod_name}.${nm}")
+        ci = ci + 1u64
+    }
+    let joined: str = de_join_comma(out)
+    DiagHint { ok: true, help: "Did you mean ${joined}?", docs: best_doc, suggestions: out }
+}
+
+@inline(never)
+fn de_enrich_qual_member(
+    mod_name: view str,
+    mem: view str,
+    is_method_syntax: bool,
+    missing_core_import: bool,
+    aliases: view Vec<taut_core.CatalogAlias>,
+) -> DiagHint {
+    let m: view str = de_strip_core_prefix(mod_name)
+    if !is_method_syntax && missing_core_import && taut_core.lookup_intrinsic(m, mem).is_some() {
+        return de_mk_hint1(
+            "Add 'import Core.${m}' at the top of this module to use ${m}.${mem}.",
+            "tautc docs ${de_docs_id_for_intrinsic(m, mem)}",
+            "import Core.${m}",
+        )
+    }
+
+    let h1: DiagHint = de_builtin_qual_hint(m, mem)
+    if h1.ok {
+        let eff_h: str = if missing_core_import && de_is_core_intrinsic_module(m) {
+            "${h1.help} (Also add 'import Core.${m}'.)"
+        } else {
+            h1.help
+        }
+        return DiagHint { ok: true, help: eff_h, docs: h1.docs, suggestions: h1.suggestions }
+    }
+
+    let h2: DiagHint = de_lookup_alias_enrichment("${m}.${mem}", aliases)
+    if h2.ok {
+        let eff_h: str = if missing_core_import && de_is_core_intrinsic_module(m) {
+            "${h2.help} (Also add 'import Core.${m}'.)"
+        } else {
+            h2.help
+        }
+        return DiagHint { ok: true, help: eff_h, docs: h2.docs, suggestions: h2.suggestions }
+    }
+
+    if is_method_syntax {
+        let snake: str = de_camel_to_snake(mem)
+        if taut_core.lookup_intrinsic(m, mem).is_some() {
+            return de_mk_hint1(
+                "Taut does not use method call syntax on ${m}; call ${m}.${mem}(...) instead.",
+                "tautc docs ${de_docs_id_for_intrinsic(m, mem)}",
+                "${m}.${mem}(...)",
+            )
+        }
+        if taut_core.lookup_intrinsic(m, snake).is_some() {
+            return de_mk_hint1(
+                "Taut uses module-qualified snake_case functions; call ${m}.${snake}(...) instead.",
+                "tautc docs ${de_docs_id_for_intrinsic(m, snake)}",
+                "${m}.${snake}(...)",
+            )
+        }
+    }
+
+    let h3: DiagHint = de_suggest_intrinsic_members(m, mem)
+    if h3.ok {
+        let eff_h: str = if missing_core_import && de_is_core_intrinsic_module(m) {
+            "${h3.help} (Also add 'import Core.${m}'.)"
+        } else {
+            h3.help
+        }
+        return DiagHint { ok: true, help: eff_h, docs: h3.docs, suggestions: h3.suggestions }
+    }
+    de_no_hint()
+}
+
+@inline(never)
+fn de_compute_hint(
+    d: view taut_typecheck.DeclDiag,
+    aliases: view Vec<taut_core.CatalogAlias>,
+) -> DiagHint {
+    let code: view str = d.code
+    let msg: view str = d.message
+    let quoted: Vec<str> = de_extract_single_quoted(msg)
+    let qm: str = ""
+    let qf: str = ""
+
+    if code == "UnknownField" {
+        if msg.starts_with("Unknown function '") && quoted.len() >= 1u64 {
+            if de_split_qual_member(quoted[0u64], mut qm, mut qf) {
+                return de_enrich_qual_member(qm, qf, false, false, aliases)
+            }
+        } else if msg.starts_with("Module '") && quoted.len() >= 2u64 {
+            return de_enrich_qual_member(quoted[0u64], quoted[1u64], false, false, aliases)
+        } else if msg.starts_with("Type '") && quoted.len() >= 2u64 {
+            let ty_s: view str = quoted[0u64]
+            if ty_s == "Array" || ty_s.starts_with("Array(") {
+                return de_enrich_qual_member("Array", quoted[1u64], true, false, aliases)
+            } else if ty_s == "Text" {
+                return de_enrich_qual_member("Text", quoted[1u64], true, false, aliases)
+            }
+        }
+    } else if code == "UnknownConstructor" && quoted.len() >= 1u64 {
+        let q0: view str = quoted[0u64]
+        let missing_core: bool = msg.contains("add 'import Core.")
+        if de_split_qual_member(q0, mut qm, mut qf) {
+            return de_enrich_qual_member(qm, qf, false, missing_core, aliases)
+        }
+        let hb: DiagHint = de_builtin_symbol_or_module_hint(q0)
+        if hb.ok { return hb }
+        return de_lookup_alias_enrichment(q0, aliases)
+    } else if (code == "UnknownType" || code == "UnknownIdentifier" || code == "UnknownViewElement" || code == "UnknownModule" || code == "ModuleNotFound") && quoted.len() >= 1u64 {
+        let sym: view str = quoted[0u64]
+        let hb: DiagHint = de_builtin_symbol_or_module_hint(sym)
+        if hb.ok { return hb }
+        let ha: DiagHint = de_lookup_alias_enrichment(sym, aliases)
+        if ha.ok { return ha }
+        if de_split_qual_member(sym, mut qm, mut qf) {
+            return de_enrich_qual_member(qm, qf, false, false, aliases)
+        }
+    }
+    de_no_hint()
+}
+
+@inline(never)
+fn de_files_with_primary(diags: view Vec<taut_typecheck.DeclDiag>) -> std.Set<str> {
+    let files_with_primary: std.Set<str> = std.Set.new()
+    let i: u64 = 0u64
+    while i < diags.len() {
+        if !diags[i].message.contains("<error>") {
+            let _ = files_with_primary.insert(diags[i].file.clone())
+        }
+        i = i + 1u64
+    }
+    files_with_primary
+}
+
+/// Core pure pipeline:
+/// 1. Suppresses cascading `<error>` diagnostics for any file that already has at least
+///    one primary (non-`<error>`) diagnostic, keeping all primary diagnostics intact.
+/// 2. Enriches kept diagnostics with context-aware suggestions (max 3), help, and docs.
+@inline(never)
+pub fn enrich_diagnostics_with_aliases(
+    diags: view Vec<taut_typecheck.DeclDiag>,
+    aliases: view Vec<taut_core.CatalogAlias>,
+) -> Vec<EnrichedDiag> {
+    let primary_files: std.Set<str> = de_files_with_primary(diags)
+    let out: Vec<EnrichedDiag> = Vec.with_capacity(diags.len())
+    let j: u64 = 0u64
+    while j < diags.len() {
+        let d: view taut_typecheck.DeclDiag = diags[j]
+        if !(d.message.contains("<error>") && primary_files.contains(d.file.clone())) {
+            let h: DiagHint = de_compute_hint(d, aliases)
+            out.push(EnrichedDiag {
+                code: d.code.clone(),
+                file: d.file.clone(),
+                line: d.line,
+                col: d.col,
+                message: d.message.clone(),
+                help: h.help,
+                docs: h.docs,
+                suggestions: h.suggestions,
+            })
+        }
+        j = j + 1u64
+    }
+    out
+}
+
+@inline(never)
+fn eprint_enriched_with_aliases(
+    diags: view Vec<taut_typecheck.DeclDiag>,
+    aliases: view Vec<taut_core.CatalogAlias>,
+) needs { std.sys.Stdio } {
+    if diags.len() == 0u64 { return }
+    let primary_files: std.Set<str> = de_files_with_primary(diags)
+    let i: u64 = 0u64
+    while i < diags.len() {
+        let d: view taut_typecheck.DeclDiag = diags[i]
+        if !(d.message.contains("<error>") && primary_files.contains(d.file.clone())) {
+            let h: DiagHint = de_compute_hint(d, aliases)
+            std.sys.Stdio.eprintln("[${d.code}] ${d.file}:${d.line}:${d.col}: ${d.message}")
+            if h.help.len() > 0u64 {
+                std.sys.Stdio.eprintln("  help: ${h.help}")
+            }
+            if h.suggestions.len() > 0u64 {
+                std.sys.Stdio.eprintln("  suggestions: ${de_join_comma(h.suggestions)}")
+            }
+            if h.docs.len() > 0u64 {
+                std.sys.Stdio.eprintln("  docs: ${h.docs}")
+            }
+        }
+        i = i + 1u64
+    }
+}
+
+/// Convenience helper for `check`/`build`/`test` human error output.
+@inline(never)
+pub fn eprint_enriched_diags(
+    diags: view Vec<taut_typecheck.DeclDiag>,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    if diags.len() == 0u64 { return }
+    let aliases: Vec<taut_core.CatalogAlias> = load_catalog_aliases_best_effort()
+    eprint_enriched_with_aliases(diags, aliases)
+}
+
+/// Pure convenience helper (built-in aliases + intrinsics, no Fs/Env needed).
+@inline(never)
+pub fn eprint_enriched_diags_pure(
+    diags: view Vec<taut_typecheck.DeclDiag>,
+) needs { std.sys.Stdio } {
+    if diags.len() == 0u64 { return }
+    let empty_al: Vec<taut_core.CatalogAlias> = Vec.new()
+    eprint_enriched_with_aliases(diags, empty_al)
+}
+
+@inline(never)
+fn push_enriched_diags_from_decl(
+    mut buf: std.bytes.Bytes,
+    diags: view Vec<taut_typecheck.DeclDiag>,
+    aliases: view Vec<taut_core.CatalogAlias>,
+) {
+    let primary_files: std.Set<str> = de_files_with_primary(diags)
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < diags.len() {
+        let d: view taut_typecheck.DeclDiag = diags[i]
+        if !(d.message.contains("<error>") && primary_files.contains(d.file.clone())) {
+            if count > 0u64 { buf.push_byte(44u8) }
+            let h: DiagHint = de_compute_hint(d, aliases)
+            buf.push_str("{\"code\":")
+            taut_audit.push_json_str(mut buf, d.code)
+            buf.push_str(",\"file\":")
+            taut_audit.push_json_str(mut buf, d.file)
+            buf.push_str(",\"line\":")
+            buf.push_u64(d.line.to_u64())
+            buf.push_str(",\"col\":")
+            buf.push_u64(d.col.to_u64())
+            buf.push_str(",\"message\":")
+            taut_audit.push_json_str(mut buf, d.message)
+            if h.help.len() > 0u64 {
+                buf.push_str(",\"help\":")
+                taut_audit.push_json_str(mut buf, h.help)
+            }
+            if h.docs.len() > 0u64 {
+                buf.push_str(",\"docs\":")
+                taut_audit.push_json_str(mut buf, h.docs)
+            }
+            if h.suggestions.len() > 0u64 {
+                buf.push_str(",\"suggestions\":[")
+                let si: u64 = 0u64
+                while si < h.suggestions.len() {
+                    if si > 0u64 { buf.push_byte(44u8) }
+                    taut_audit.push_json_str(mut buf, h.suggestions[si])
+                    si = si + 1u64
+                }
+                buf.push_byte(93u8)
+            }
+            buf.push_byte(125u8)
+            count = count + 1u64
+        }
+        i = i + 1u64
+    }
+}
+
+/// Replaces the top-level `"diagnostics":[...]` array inside a JSON object string
+/// with the enriched & cascade-suppressed diagnostic entries.
+@inline(never)
+pub fn splice_enriched_diagnostics_json_raw(
+    base_json: view str,
+    diags: view Vec<taut_typecheck.DeclDiag>,
+    aliases: view Vec<taut_core.CatalogAlias>,
+) -> str {
+    let b: [u8] = base_json
+    let n: u64 = b.len()
+    let depth: i32 = 0i32
+    let in_str: bool = false
+    let esc: bool = false
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = b[i]
+        if in_str {
+            if esc { esc = false }
+            else if c == 92u8 { esc = true }
+            else if c == 34u8 { in_str = false }
+            i = i + 1u64
+            continue
+        }
+        if c == 123u8 || c == 91u8 { depth = depth + 1i32; i = i + 1u64; continue }
+        if c == 125u8 || c == 93u8 { depth = depth - 1i32; i = i + 1u64; continue }
+        if c == 34u8 {
+            if depth == 1i32 && i + 14u64 <= n && base_json[i..(i + 14u64)] == "\"diagnostics\":" {
+                let arr_start: u64 = i + 14u64
+                while arr_start < n && (b[arr_start] == 32u8 || b[arr_start] == 9u8 || b[arr_start] == 10u8 || b[arr_start] == 13u8) {
+                    arr_start = arr_start + 1u64
+                }
+                if arr_start < n && b[arr_start] == 91u8 {
+                    let k: u64 = arr_start + 1u64
+                    let adepth: i32 = 1i32
+                    let astr: bool = false
+                    let aesc: bool = false
+                    while k < n && adepth > 0i32 {
+                        let ac: u8 = b[k]
+                        if astr {
+                            if aesc { aesc = false }
+                            else if ac == 92u8 { aesc = true }
+                            else if ac == 34u8 { astr = false }
+                        } else {
+                            if ac == 34u8 { astr = true }
+                            else if ac == 91u8 { adepth = adepth + 1i32 }
+                            else if ac == 93u8 { adepth = adepth - 1i32 }
+                        }
+                        k = k + 1u64
+                    }
+                    if adepth == 0i32 {
+                        let out = std.bytes.Bytes.with_capacity(n + 256u64)
+                        out.push_str(base_json[0u64..(arr_start + 1u64)])
+                        push_enriched_diags_from_decl(mut out, diags, aliases)
+                        out.push_str(base_json[(k - 1u64)..n])
+                        return try { std.bytes.Bytes.into_str(move out)? } catch { _ => base_json.to_owned() }
+                    }
+                }
+            }
+            in_str = true
+            i = i + 1u64
+            continue
+        }
+        i = i + 1u64
+    }
+    base_json.to_owned()
+}
+
+/// Live helper: enriches `diags` and splices them into `base_json` if `diags` is non-empty.
+@inline(never)
+pub fn enrich_report_json_live(
+    base_json: view str,
+    diags: view Vec<taut_typecheck.DeclDiag>,
+) -> str needs { std.sys.Fs, std.sys.Env } {
+    if diags.len() == 0u64 {
+        return base_json.to_owned()
+    }
+    let aliases: Vec<taut_core.CatalogAlias> = load_catalog_aliases_best_effort()
+    splice_enriched_diagnostics_json_raw(base_json, diags, aliases)
+}
+
+test "w2 diag_enrich teaching suggestions, edit-distance, and <error> cascade suppression" {
+    assert dl_distance_capped("find_indx", "find_index", 2u64) == 1u64
+    assert dl_distance_capped("fliter", "filter", 2u64) == 1u64
+    assert dl_distance_capped("abcdef", "xyz", 2u64) == 3u64
+    assert de_camel_to_snake("findIndex") == "find_index"
+    assert de_camel_to_snake("toLowerAscii") == "to_lower_ascii"
+
+    let diags: Vec<taut_typecheck.DeclDiag> = Vec.new()
+    diags.push(taut_typecheck.DeclDiag.new("UnknownField", "src/A.tt", 5u32, 3u32, "Unknown function 'Array.size' in module 'Core.Array'"))
+    diags.push(taut_typecheck.DeclDiag.new("TypeMismatch", "src/A.tt", 6u32, 3u32, "Expected Int, got <error>"))
+    diags.push(taut_typecheck.DeclDiag.new("UnknownField", "src/A.tt", 7u32, 3u32, "Unknown function 'Array.reduce' in module 'Core.Array'"))
+    diags.push(taut_typecheck.DeclDiag.new("UnknownField", "src/A.tt", 8u32, 3u32, "Unknown function 'Array.findIndex' in module 'Core.Array'"))
+    diags.push(taut_typecheck.DeclDiag.new("UnknownField", "src/A.tt", 9u32, 3u32, "Unknown function 'Array.includes' in module 'Core.Array'"))
+    diags.push(taut_typecheck.DeclDiag.new("UnknownField", "src/A.tt", 10u32, 3u32, "Unknown function 'Text.len' in module 'Core.Text'"))
+    diags.push(taut_typecheck.DeclDiag.new("UnknownType", "src/B.tt", 3u32, 1u32, "Unknown type 'Dialog'"))
+    diags.push(taut_typecheck.DeclDiag.new("UnknownViewElement", "src/B.tt", 8u32, 3u32, "Unknown HTML element or view component 'Toast'"))
+    diags.push(taut_typecheck.DeclDiag.new("UnknownField", "src/C.tt", 4u32, 3u32, "Unknown function 'Array.fliter' in module 'Core.Array'"))
+    diags.push(taut_typecheck.DeclDiag.new("TypeMismatch", "src/OnlyErr.tt", 1u32, 1u32, "Got <error>"))
+
+    let empty_al: Vec<taut_core.CatalogAlias> = Vec.new()
+    let out: Vec<EnrichedDiag> = enrich_diagnostics_with_aliases(diags, empty_al)
+    assert out.len() == 9u64
+    assert out[0u64].suggestions[0u64] == "Array.len(xs)"
+    assert out[0u64].docs == "tautc docs Core.Array.len"
+    assert out[1u64].suggestions[0u64].contains("Array.fold")
+    assert out[1u64].docs == "tautc docs Core.Array.fold"
+    assert out[2u64].suggestions[0u64].contains("Array.find_index")
+    assert out[2u64].docs == "tautc docs Core.Array.find_index"
+    assert out[3u64].suggestions[0u64].contains("Array.contains")
+    assert out[3u64].docs == "tautc docs Core.Array.contains"
+    assert out[4u64].suggestions.len() == 3u64
+    assert out[4u64].suggestions[0u64] == "Text.scalar_count"
+    assert out[4u64].suggestions[1u64] == "Text.utf16_len"
+    assert out[4u64].suggestions[2u64] == "Text.utf8_byte_len"
+    assert out[5u64].suggestions[0u64] == "tautc add taut-ui-kit"
+    assert out[6u64].suggestions[0u64] == "tautc add taut-ui-kit"
+    assert out[7u64].suggestions[0u64] == "Array.filter"
+    assert out[7u64].docs == "tautc docs Core.Array.filter"
+    assert out[8u64].file == "src/OnlyErr.tt"
+
+    let base: str = "{\"ok\":false,\"fix\":false,\"diagnostics\":[{\"code\":\"UnknownField\",\"file\":\"src/A.tt\",\"line\":5,\"col\":3,\"message\":\"Unknown function 'Array.size' in module 'Core.Array'\"}]}"
+    let single: Vec<taut_typecheck.DeclDiag> = Vec.new()
+    single.push(taut_typecheck.DeclDiag.new("UnknownField", "src/A.tt", 5u32, 3u32, "Unknown function 'Array.size' in module 'Core.Array'"))
+    let spliced: str = splice_enriched_diagnostics_json_raw(base, single, empty_al)
+    assert spliced.contains("\"ok\":false,\"fix\":false")
+    assert spliced.contains("\"help\":")
+    assert spliced.contains("\"docs\":\"tautc docs Core.Array.len\"")
+    assert spliced.contains("\"suggestions\":[\"Array.len(xs)\"]")
+}
