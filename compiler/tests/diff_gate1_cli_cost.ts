@@ -205,12 +205,15 @@ async function main(): Promise<void> {
     const spaDir = join(tmp, "my_spa");
     {
       const help = runBin(bin, ["--help"]);
+      const initHelp = runBin(bin, ["init", "--help"]);
       check(
         help.status === 0 &&
-          help.stdout.includes("--template <core|async|ui|spa>") &&
+          help.stdout.includes("--template <core|async|ui|spa|fullstack>") &&
           help.stdout.includes("--spa") &&
-          help.stdout.includes("--cost"),
-        `--help must advertise --template spa, --spa, and --cost`,
+          help.stdout.includes("--cost") &&
+          initHelp.status === 0 &&
+          initHelp.stdout.includes("--template <core|async|ui|spa|fullstack>"),
+        `--help / init --help must advertise --template spa, --spa, and --cost`,
       );
 
       const initRes = runBin(bin, ["init", spaDir, "--template", "spa", "--json"]);
