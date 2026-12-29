@@ -675,6 +675,25 @@ pub export app EcosystemSpa {
   const chkApp = runTautc(bin, ["check", consumerDir]);
   check(chkApp.status === 0, `§2a consumer SPA check failed:\n${chkApp.stdout}\n${chkApp.stderr}`);
 
+  // 2a-verify. Direct `tautc verify --ci --no-cache` on consumer project resolving `taut.toml [dependencies]`
+  const verLogic = runTautc(bin, ["verify", "--ci", "--no-cache", "--json", logicDir]);
+  check(verLogic.status === 0, `§2a-verify consumer direct verify --ci failed:\n${verLogic.stdout}\n${verLogic.stderr}`);
+  const verLogicRep = JSON.parse(verLogic.stdout.trim()) as VerifyJson;
+  const verLogicSum = summarizeVerify(verLogicRep);
+  check(verLogicRep.allProved === true, `§2a-verify consumer verify --ci allProved must be true`);
+  check(verLogicSum.unproven === 0, `§2a-verify consumer verify --ci must have 0 unproven VCs, got ${verLogicSum.unproven}`);
+  check(
+    verLogicRep.modules.length === 11 && verLogicRep.modules.some((m) => m.module === "Consumer.Logic"),
+    `§2a-verify consumer verify --ci must verify Consumer.Logic + all 10 dep modules (11 total), got ${verLogicRep.modules.length}`,
+  );
+  check(
+    verLogicSum.vcs > totalPkgVcs,
+    `§2a-verify consumer verify --ci must prove consumer + dep VCs (${verLogicSum.vcs} > ${totalPkgVcs})`,
+  );
+  console.log(
+    `  [§2] Consumer L3 project direct verify --ci (taut.toml [dependencies]): PROVED (${verLogicSum.modules} mods, ${verLogicSum.fns} fns, ${verLogicSum.vcs} VCs, 0 unproven)`,
+  );
+
   // 2b. `tautc build --js --verified --ci --opt` on L3 consumer project (verifies Consumer.Logic + all 3 dep packages via Z3!)
   const bldJs = runTautc(bin, ["build", "--js", "--verified", "--ci", "--opt", "--no-sourcemap", "--out", jsDistDir, logicDir]);
   check(bldJs.status === 0, `§2b consumer L3 build --js --verified --ci failed:\n${bldJs.stdout}\n${bldJs.stderr}`);

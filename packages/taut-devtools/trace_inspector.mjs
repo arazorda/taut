@@ -704,7 +704,7 @@ export function renderInspectorHtml({
 
   const bootScript = scriptUrl
     ? `<script type="module">
-import { createTraceInspector } from ${JSON.stringify(String(scriptUrl))};
+import { createTraceInspector } from ${escapeScriptJson(String(scriptUrl))};
 const dataEl = document.getElementById("taut-devtools-data");
 const data = dataEl ? JSON.parse(dataEl.textContent || "{}") : {};
 const rootEl = document.getElementById("taut-devtools-root");
