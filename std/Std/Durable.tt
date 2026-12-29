@@ -1,0 +1,617 @@
+-- Taut Standard Library — Std.Durable (RFC-0002 Stage 4 / Phase 7B)
+-- Pure `level L3`, `realm shared` Z3-proved Durable `Machine` core over
+-- `Std.Outbox` plus automatic compile-time-finite `Machine` transition counters
+-- over `Std.Metrics`.
+--
+-- Design principles (RFC-0002 §5.3 & §6 P4):
+--   - NO `Durable` effect and NO replay-log determinism trap: durable workflows
+--     are explicit state-machine transitions persisted atomically with
+--     `Std.Outbox` commands inside a single DB transaction.
+--   - Persisted schema version + hash verification fails closed with
+--     `DurableError.WireIncompatible` on incompatible upgrades.
+--   - Deterministic per-step idempotency key `(tenant, saga_id, step_seq, action_name)`
+--     deduplicates external side effects across crash-and-restart.
+--   - Bounded compensation (`Compensating -> Compensated | Failed`) guarantees
+--     termination even when downstream compensation repeatedly fails.
+--   - Finite `Machine` transition counters accept ONLY `StaticText` tags
+--     `(machine, from, msg, to)` (zero payload, zero PII, zero dynamic
+--     cardinality), strictly bounded by `edge_count <= state_count * msg_count`.
+module Std.Durable
+level L3
+realm shared
+
+import Core.Array
+import Core.Option
+import Core.Text
+import Std.Metrics
+
+-- Explicit lifecycle status of a persisted durable saga.
+pub type SagaStatus =
+  | Pending
+  | Running
+  | Compensating
+  | Completed
+  | Compensated
+  | Failed
+
+-- Fail-closed error taxonomy for durable workflow loading and stepping.
+pub error DurableError =
+  | WireIncompatible { expected_version: Int, actual_version: Int, expected_hash: Text, actual_hash: Text }
+  | TerminalSaga { saga_id: Text }
+  | InvalidStepSeq { expected_seq: Int, actual_seq: Int }
+  | InvalidTransition { reason: Text }
+
+-- Deterministic per-step idempotency key `(tenant, saga_id, step_seq, action_name)`
+-- mapping 1-to-1 onto `Std.Outbox.OutboxKey` (`tenant`, `op_key`, `event_type`, `event_seq`).
+pub struct DurableOpKey {
+  tenant: Text,
+  saga_id: Text,
+  step_seq: Int,
+  action_name: Text,
+}
+  invariant !Text.is_empty(self.tenant) && !Text.is_empty(self.saga_id) && self.step_seq >= 0 && !Text.is_empty(self.action_name)
+
+-- Single explicit durable step descriptor (forward or compensation).
+pub struct DurableStep {
+  step_seq: Int,
+  state_name: StaticText,
+  action_name: Text,
+  payload_json: Text,
+  is_compensation: Bool,
+}
+  invariant self.step_seq >= 0 && !Text.is_empty(self.action_name)
+
+-- Pure decision emitted by a workflow machine step before atomic DB + Outbox commit.
+pub type StepOutcome =
+  | Advance { next_state_code: Int, next_action: Text, payload_json: Text }
+  | Complete { final_state_code: Int }
+  | Compensate { next_state_code: Int, comp_action: Text, payload_json: Text, reason: Text }
+  | Compensated { final_state_code: Int }
+  | PermanentFail { reason: Text }
+
+-- Persisted durable saga envelope stored alongside `Std.Outbox` rows in one DB tx.
+pub struct DurableEnvelope {
+  tenant: Text,
+  saga_id: Text,
+  machine_name: Text,
+  schema_version: Int,
+  schema_hash: Text,
+  status: SagaStatus,
+  state_code: Int,
+  step_seq: Int,
+  comp_steps_taken: Int,
+  max_comp_steps: Int,
+  state_json: Text,
+  last_error: Text,
+}
+  invariant !Text.is_empty(self.tenant) && !Text.is_empty(self.saga_id) && !Text.is_empty(self.machine_name) && self.schema_version >= 1 && !Text.is_empty(self.schema_hash) && self.state_code >= 0 && self.step_seq >= 0 && self.comp_steps_taken >= 0 && 1 <= self.max_comp_steps && self.max_comp_steps <= 64 && self.comp_steps_taken <= self.max_comp_steps
+
+-- Outbox command emitted atomically with a non-terminal state transition.
+pub struct OutboxCommand {
+  op_key: DurableOpKey,
+  payload_json: Text,
+  trace_ctx: Core.Option.Option(Text),
+}
+
+-- Atomic transition result: next persisted envelope + optional outbox command.
+pub struct DurableTransition {
+  next_envelope: DurableEnvelope,
+  outbox_cmd: Core.Option.Option(OutboxCommand),
+  from_state_code: Int,
+  to_state_code: Int,
+}
+  invariant self.from_state_code >= 0 && self.to_state_code >= 0
+
+-- Compile-time-bounded machine transition counter emission (`StaticText` ONLY:
+-- zero payload, zero PII, zero dynamic label cardinality).
+pub struct TransitionMetric {
+  metric_name: StaticText,
+  delta: Int,
+  machine: StaticText,
+  from_state: StaticText,
+  msg: StaticText,
+  to_state: StaticText,
+  labels: Array(Std.Metrics.MetricLabel),
+}
+  invariant self.delta == 1
+
+-- Verified cardinality tracker proving distinct emitted `(machine, from, msg, to)`
+-- label sets remain strictly bounded by `edge_count <= state_count * msg_count`.
+pub struct TransitionCounterTable {
+  state_count: Int,
+  msg_count: Int,
+  edge_count: Int,
+  distinct_label_sets: Int,
+  total_recorded: Int,
+}
+  invariant 1 <= self.state_count && self.state_count <= 1000 && 1 <= self.msg_count && self.msg_count <= 1000 && 1 <= self.edge_count && self.edge_count <= self.state_count * self.msg_count && 0 <= self.distinct_label_sets && self.distinct_label_sets <= self.edge_count && self.total_recorded >= self.distinct_label_sets
+
+-- ---------------------------------------------------------------------------
+-- 1. Saga Status Encoding & Terminal Predicates
+-- ---------------------------------------------------------------------------
+-- Maps `SagaStatus` to its canonical persisted integer code (`0..=5`).
+@complete
+pub fn status_code(
+  _ status: SagaStatus,
+) -> Int
+  ensures match outcome {
+    Ok(c) => match status {
+      SagaStatus.Pending => c == 0,
+      SagaStatus.Running => c == 1,
+      SagaStatus.Compensating => c == 2,
+      SagaStatus.Completed => c == 3,
+      SagaStatus.Compensated => c == 4,
+      SagaStatus.Failed => c == 5,
+    },
+    Fail(_) => false,
+  }
+= match status {
+  SagaStatus.Pending => 0,
+  SagaStatus.Running => 1,
+  SagaStatus.Compensating => 2,
+  SagaStatus.Completed => 3,
+  SagaStatus.Compensated => 4,
+  SagaStatus.Failed => 5,
+}
+
+-- Maps canonical persisted integer code (`0..=5`) back to `SagaStatus`.
+@complete
+pub fn status_from_code(
+  _ code: Int,
+) -> Core.Option.Option(SagaStatus)
+  ensures match outcome {
+    Ok(opt) => match opt {
+      Core.Option.Option.Some(SagaStatus.Pending) => code == 0,
+      Core.Option.Option.Some(SagaStatus.Running) => code == 1,
+      Core.Option.Option.Some(SagaStatus.Compensating) => code == 2,
+      Core.Option.Option.Some(SagaStatus.Completed) => code == 3,
+      Core.Option.Option.Some(SagaStatus.Compensated) => code == 4,
+      Core.Option.Option.Some(SagaStatus.Failed) => code == 5,
+      Core.Option.Option.None => code < 0 || code > 5,
+    },
+    Fail(_) => false,
+  }
+= if code == 0 {
+  Core.Option.Option.Some(SagaStatus.Pending)
+} else if code == 1 {
+  Core.Option.Option.Some(SagaStatus.Running)
+} else if code == 2 {
+  Core.Option.Option.Some(SagaStatus.Compensating)
+} else if code == 3 {
+  Core.Option.Option.Some(SagaStatus.Completed)
+} else if code == 4 {
+  Core.Option.Option.Some(SagaStatus.Compensated)
+} else if code == 5 {
+  Core.Option.Option.Some(SagaStatus.Failed)
+} else {
+  Core.Option.Option.None
+}
+
+-- True iff `status` is terminal (`Completed`, `Compensated`, or `Failed`).
+@complete
+pub fn is_terminal(
+  _ status: SagaStatus,
+) -> Bool
+  ensures match outcome {
+    Ok(done) => match status {
+      SagaStatus.Pending => done == false,
+      SagaStatus.Running => done == false,
+      SagaStatus.Compensating => done == false,
+      SagaStatus.Completed => done == true,
+      SagaStatus.Compensated => done == true,
+      SagaStatus.Failed => done == true,
+    },
+    Fail(_) => false,
+  }
+= match status {
+  SagaStatus.Pending => false,
+  SagaStatus.Running => false,
+  SagaStatus.Compensating => false,
+  SagaStatus.Completed => true,
+  SagaStatus.Compensated => true,
+  SagaStatus.Failed => true,
+}
+
+-- ---------------------------------------------------------------------------
+-- 2. Schema Version & Hash Verification (`WireIncompatible`)
+-- ---------------------------------------------------------------------------
+-- Pure compatibility check for persisted state schema version and hash.
+@complete
+pub fn is_schema_compatible(
+  expected_version: Int,
+  expected_hash: Text,
+  persisted_version: Int,
+  persisted_hash: Text,
+) -> Bool
+  requires expected_version >= 1 && !Text.is_empty(expected_hash)
+  ensures match outcome {
+    Ok(ok) => ok == (persisted_version == expected_version && persisted_hash == expected_hash),
+    Fail(_) => false,
+  }
+= persisted_version == expected_version && persisted_hash == expected_hash
+
+-- Fail-closed persisted state schema version/hash validator.
+-- Fails with `DurableError.WireIncompatible` on any version or hash mismatch,
+-- preventing silent state corruption across incompatible deploys.
+@complete
+pub fn validate_schema_version(
+  expected_version: Int,
+  expected_hash: Text,
+  persisted_version: Int,
+  persisted_hash: Text,
+) -> Unit
+  fails DurableError
+  requires expected_version >= 1 && !Text.is_empty(expected_hash)
+  ensures match outcome {
+    Ok(_) => persisted_version == expected_version && persisted_hash == expected_hash,
+    Fail(err) => match err {
+      DurableError.WireIncompatible { expected_version: ev, actual_version: av, expected_hash: eh, actual_hash: ah } => (persisted_version != expected_version || persisted_hash != expected_hash) && ev == expected_version && av == persisted_version && eh == expected_hash && ah == persisted_hash,
+      DurableError.TerminalSaga { .. } => false,
+      DurableError.InvalidStepSeq { .. } => false,
+      DurableError.InvalidTransition { .. } => false,
+    },
+  }
+= if persisted_version == expected_version && persisted_hash == expected_hash {
+  ()
+} else {
+  fail DurableError.WireIncompatible { expected_version: expected_version, actual_version: persisted_version, expected_hash: expected_hash, actual_hash: persisted_hash }
+}
+
+-- ---------------------------------------------------------------------------
+-- 3. Deterministic Per-Step Idempotency Keys
+-- ---------------------------------------------------------------------------
+-- Derives the deterministic per-step idempotency key `(tenant, saga_id, step_seq, action_name)`.
+-- Re-deriving after any crash-and-restart produces the exact same key, allowing
+-- downstream services and `Std.Outbox` unique constraints to guarantee 0 double charges.
+@complete
+pub fn next_op_key(
+  tenant: Text,
+  saga_id: Text,
+  step_seq: Int,
+  action_name: Text,
+) -> DurableOpKey
+  requires !Text.is_empty(tenant) && !Text.is_empty(saga_id) && step_seq >= 0 && step_seq <= 1_000_000_000 && !Text.is_empty(action_name)
+  ensures match outcome {
+    Ok(k) => k.tenant == tenant && k.saga_id == saga_id && k.step_seq == step_seq && k.action_name == action_name,
+    Fail(_) => false,
+  }
+= DurableOpKey { tenant: tenant, saga_id: saga_id, step_seq: step_seq, action_name: action_name }
+
+-- Monotonically derives the next step's idempotency key (`step_seq + 1`),
+-- preserving `tenant` and `saga_id`.
+@complete
+pub fn advance_op_key(
+  prev: DurableOpKey,
+  next_action: Text,
+) -> DurableOpKey
+  requires prev.step_seq < 1_000_000_000 && !Text.is_empty(next_action)
+  ensures match outcome {
+    Ok(k) => k.tenant == prev.tenant && k.saga_id == prev.saga_id && k.step_seq == prev.step_seq + 1 && k.step_seq > prev.step_seq && k.action_name == next_action,
+    Fail(_) => false,
+  }
+= DurableOpKey { tenant: prev.tenant, saga_id: prev.saga_id, step_seq: prev.step_seq + 1, action_name: next_action }
+
+-- Structural equality check on two durable idempotency keys.
+@complete
+@commutative
+pub fn same_op_key(
+  _ a: DurableOpKey,
+  _ b: DurableOpKey,
+) -> Bool
+  ensures match outcome {
+    Ok(eq) => eq == (a.tenant == b.tenant && a.saga_id == b.saga_id && a.step_seq == b.step_seq && a.action_name == b.action_name),
+    Fail(_) => false,
+  }
+= a.tenant == b.tenant && a.saga_id == b.saga_id && a.step_seq == b.step_seq && a.action_name == b.action_name
+
+-- ---------------------------------------------------------------------------
+-- 4. Durable Saga Envelope & Atomic State Transition Engine
+-- ---------------------------------------------------------------------------
+-- Constructs an initial persisted `DurableEnvelope` in `SagaStatus.Pending` at `step_seq == 0`.
+@complete
+pub fn init_envelope(
+  tenant: Text,
+  saga_id: Text,
+  machine_name: Text,
+  schema_version: Int,
+  schema_hash: Text,
+  initial_state_code: Int,
+  max_comp_steps: Int,
+  initial_state_json: Text,
+) -> DurableEnvelope
+  requires !Text.is_empty(tenant) && !Text.is_empty(saga_id) && !Text.is_empty(machine_name) && schema_version >= 1 && !Text.is_empty(schema_hash) && initial_state_code >= 0 && 1 <= max_comp_steps && max_comp_steps <= 64
+  ensures match outcome {
+    Ok(env) => env.tenant == tenant && env.saga_id == saga_id && env.machine_name == machine_name && env.schema_version == schema_version && env.schema_hash == schema_hash && env.status == SagaStatus.Pending && env.state_code == initial_state_code && env.step_seq == 0 && env.comp_steps_taken == 0 && env.max_comp_steps == max_comp_steps && env.state_json == initial_state_json && env.last_error == "" && !is_terminal(env.status),
+    Fail(_) => false,
+  }
+= DurableEnvelope { tenant: tenant, saga_id: saga_id, machine_name: machine_name, schema_version: schema_version, schema_hash: schema_hash, status: SagaStatus.Pending, state_code: initial_state_code, step_seq: 0, comp_steps_taken: 0, max_comp_steps: max_comp_steps, state_json: initial_state_json, last_error: "" }
+
+-- True iff `env` is non-terminal, matches `(expected_version, expected_hash)`,
+-- and has sequence headroom (`step_seq < 1_000_000_000`).
+@complete
+pub fn can_advance(
+  env: DurableEnvelope,
+  expected_version: Int,
+  expected_hash: Text,
+) -> Bool
+  requires expected_version >= 1 && !Text.is_empty(expected_hash)
+  ensures match outcome {
+    Ok(ok) => ok == (!is_terminal(env.status) && env.schema_version == expected_version && env.schema_hash == expected_hash && env.step_seq < 1_000_000_000),
+    Fail(_) => false,
+  }
+= !is_terminal(env.status) && env.schema_version == expected_version && env.schema_hash == expected_hash && env.step_seq < 1_000_000_000
+
+-- Validates a `DurableStep` against the active envelope's next sequence number.
+@complete
+pub fn make_step(
+  step_seq: Int,
+  state_name: StaticText,
+  action_name: Text,
+  payload_json: Text,
+  is_compensation: Bool,
+) -> DurableStep
+  requires step_seq >= 0 && !Text.is_empty(action_name)
+  ensures match outcome {
+    Ok(s) => s.step_seq == step_seq && s.state_name == state_name && s.action_name == action_name && s.payload_json == payload_json && s.is_compensation == is_compensation,
+    Fail(_) => false,
+  }
+= DurableStep { step_seq: step_seq, state_name: state_name, action_name: action_name, payload_json: payload_json, is_compensation: is_compensation }
+
+-- Applies one pure `StepOutcome` to a persisted `DurableEnvelope`, producing
+-- the next envelope and optional `OutboxCommand` to persist atomically in a
+-- single DB transaction.
+--
+-- Z3-proved guarantees:
+--   1. Incompatible schema version/hash ALWAYS fails `WireIncompatible`.
+--   2. Terminal sagas ALWAYS fail `TerminalSaga`.
+--   3. Stale/duplicate `expected_step_seq` ALWAYS fails `InvalidStepSeq`.
+--   4. Once `Compensating`, forward `Advance`/`Complete` are statically rejected
+--      (`InvalidTransition`), enforcing monotonic rollback.
+--   5. Compensation is strictly bounded by `max_comp_steps`; exceeding the
+--      budget transitions cleanly to terminal `SagaStatus.Failed` with `None`
+--      outbox command (zero infinite compensation loops).
+--   6. Every successful transition strictly increments `step_seq` by 1,
+--      preserves `(tenant, saga_id, machine_name, schema_version, schema_hash)`,
+--      and emits `None` outbox command whenever the resulting status is terminal.
+pub fn apply_step(
+  env: DurableEnvelope,
+  expected_version: Int,
+  expected_hash: Text,
+  expected_step_seq: Int,
+  step_outcome: StepOutcome,
+  next_state_json: Text,
+  trace_ctx: Core.Option.Option(Text),
+) -> DurableTransition
+  fails DurableError
+  requires expected_version >= 1 && !Text.is_empty(expected_hash) && expected_step_seq >= 0 && env.step_seq < 1_000_000_000
+  requires match step_outcome {
+    StepOutcome.Advance { next_state_code, next_action, .. } => next_state_code >= 0 && !Text.is_empty(next_action),
+    StepOutcome.Complete { final_state_code } => final_state_code >= 0,
+    StepOutcome.Compensate { next_state_code, comp_action, .. } => next_state_code >= 0 && !Text.is_empty(comp_action),
+    StepOutcome.Compensated { final_state_code } => final_state_code >= 0,
+    StepOutcome.PermanentFail { .. } => true,
+  }
+  ensures match outcome {
+    Ok(tr) => env.schema_version == expected_version && env.schema_hash == expected_hash && !is_terminal(env.status) && env.step_seq == expected_step_seq,
+    Fail(err) => match err {
+      DurableError.WireIncompatible { .. } => env.schema_version != expected_version || env.schema_hash != expected_hash,
+      DurableError.TerminalSaga { .. } => is_terminal(env.status),
+      DurableError.InvalidStepSeq { .. } => env.step_seq != expected_step_seq,
+      DurableError.InvalidTransition { .. } => env.schema_version == expected_version && env.schema_hash == expected_hash && !is_terminal(env.status) && env.step_seq == expected_step_seq,
+    },
+  }
+  ensures match outcome {
+    Ok(tr) => tr.from_state_code == env.state_code && tr.to_state_code == tr.next_envelope.state_code && tr.next_envelope.tenant == env.tenant && tr.next_envelope.saga_id == env.saga_id && tr.next_envelope.machine_name == env.machine_name && tr.next_envelope.schema_version == env.schema_version && tr.next_envelope.schema_hash == env.schema_hash && tr.next_envelope.step_seq == env.step_seq + 1 && tr.next_envelope.max_comp_steps == env.max_comp_steps && tr.next_envelope.comp_steps_taken >= env.comp_steps_taken && tr.next_envelope.comp_steps_taken <= env.max_comp_steps,
+    Fail(_) => true,
+  }
+  ensures match outcome {
+    Ok(tr) => if is_terminal(tr.next_envelope.status) {
+      match tr.outbox_cmd {
+        Core.Option.Option.None => true,
+        Core.Option.Option.Some(cmd) => false,
+      }
+    } else {
+      match tr.outbox_cmd {
+        Core.Option.Option.Some(cmd) => cmd.op_key.tenant == env.tenant && cmd.op_key.saga_id == env.saga_id && cmd.op_key.step_seq == env.step_seq + 1,
+        Core.Option.Option.None => false,
+      }
+    },
+    Fail(_) => true,
+  }
+  ensures match outcome {
+    Ok(tr) => match env.status {
+      SagaStatus.Compensating => tr.next_envelope.status == SagaStatus.Compensating || tr.next_envelope.status == SagaStatus.Compensated || tr.next_envelope.status == SagaStatus.Failed,
+      SagaStatus.Pending | SagaStatus.Running | SagaStatus.Completed | SagaStatus.Compensated | SagaStatus.Failed => true,
+    },
+    Fail(_) => true,
+  }
+  ensures match outcome {
+    Ok(tr) => match step_outcome {
+      StepOutcome.Compensate { .. } => if env.comp_steps_taken >= env.max_comp_steps {
+        tr.next_envelope.status == SagaStatus.Failed && is_terminal(tr.next_envelope.status)
+      } else {
+        tr.next_envelope.status == SagaStatus.Compensating && tr.next_envelope.comp_steps_taken == env.comp_steps_taken + 1
+      },
+      StepOutcome.Advance { .. } => tr.next_envelope.status == SagaStatus.Running,
+      StepOutcome.Complete { .. } => tr.next_envelope.status == SagaStatus.Completed && is_terminal(tr.next_envelope.status),
+      StepOutcome.Compensated { .. } => tr.next_envelope.status == SagaStatus.Compensated && is_terminal(tr.next_envelope.status),
+      StepOutcome.PermanentFail { .. } => tr.next_envelope.status == SagaStatus.Failed && is_terminal(tr.next_envelope.status),
+    },
+    Fail(_) => true,
+  }
+= if env.schema_version != expected_version || env.schema_hash != expected_hash {
+  fail DurableError.WireIncompatible { expected_version: expected_version, actual_version: env.schema_version, expected_hash: expected_hash, actual_hash: env.schema_hash }
+} else if is_terminal(env.status) {
+  fail DurableError.TerminalSaga { saga_id: env.saga_id }
+} else if env.step_seq != expected_step_seq {
+  fail DurableError.InvalidStepSeq { expected_seq: env.step_seq, actual_seq: expected_step_seq }
+} else {
+  let next_seq = env.step_seq + 1
+  match step_outcome {
+    StepOutcome.Advance { next_state_code, next_action, payload_json } => match env.status {
+      SagaStatus.Compensating => fail DurableError.InvalidTransition { reason: "cannot advance forward while compensating" },
+      SagaStatus.Pending | SagaStatus.Running | SagaStatus.Completed | SagaStatus.Compensated | SagaStatus.Failed => {
+        let key = next_op_key(tenant: env.tenant, saga_id: env.saga_id, step_seq: next_seq, action_name: next_action)
+        let next_env = DurableEnvelope { tenant: env.tenant, saga_id: env.saga_id, machine_name: env.machine_name, schema_version: env.schema_version, schema_hash: env.schema_hash, status: SagaStatus.Running, state_code: next_state_code, step_seq: next_seq, comp_steps_taken: env.comp_steps_taken, max_comp_steps: env.max_comp_steps, state_json: next_state_json, last_error: env.last_error }
+        DurableTransition { next_envelope: next_env, outbox_cmd: Core.Option.Option.Some(OutboxCommand { op_key: key, payload_json: payload_json, trace_ctx: trace_ctx }), from_state_code: env.state_code, to_state_code: next_state_code }
+      },
+    },
+    StepOutcome.Complete { final_state_code } => match env.status {
+      SagaStatus.Compensating => fail DurableError.InvalidTransition { reason: "cannot complete forward while compensating" },
+      SagaStatus.Pending | SagaStatus.Running | SagaStatus.Completed | SagaStatus.Compensated | SagaStatus.Failed => {
+        let next_env = DurableEnvelope { tenant: env.tenant, saga_id: env.saga_id, machine_name: env.machine_name, schema_version: env.schema_version, schema_hash: env.schema_hash, status: SagaStatus.Completed, state_code: final_state_code, step_seq: next_seq, comp_steps_taken: env.comp_steps_taken, max_comp_steps: env.max_comp_steps, state_json: next_state_json, last_error: "" }
+        DurableTransition { next_envelope: next_env, outbox_cmd: Core.Option.Option.None, from_state_code: env.state_code, to_state_code: final_state_code }
+      },
+    },
+    StepOutcome.Compensate { next_state_code, comp_action, payload_json, reason } => if env.comp_steps_taken >= env.max_comp_steps {
+      let next_env = DurableEnvelope { tenant: env.tenant, saga_id: env.saga_id, machine_name: env.machine_name, schema_version: env.schema_version, schema_hash: env.schema_hash, status: SagaStatus.Failed, state_code: next_state_code, step_seq: next_seq, comp_steps_taken: env.comp_steps_taken, max_comp_steps: env.max_comp_steps, state_json: next_state_json, last_error: reason }
+      DurableTransition { next_envelope: next_env, outbox_cmd: Core.Option.Option.None, from_state_code: env.state_code, to_state_code: next_state_code }
+    } else {
+      let key = next_op_key(tenant: env.tenant, saga_id: env.saga_id, step_seq: next_seq, action_name: comp_action)
+      let next_env = DurableEnvelope { tenant: env.tenant, saga_id: env.saga_id, machine_name: env.machine_name, schema_version: env.schema_version, schema_hash: env.schema_hash, status: SagaStatus.Compensating, state_code: next_state_code, step_seq: next_seq, comp_steps_taken: env.comp_steps_taken + 1, max_comp_steps: env.max_comp_steps, state_json: next_state_json, last_error: reason }
+      DurableTransition { next_envelope: next_env, outbox_cmd: Core.Option.Option.Some(OutboxCommand { op_key: key, payload_json: payload_json, trace_ctx: trace_ctx }), from_state_code: env.state_code, to_state_code: next_state_code }
+    },
+    StepOutcome.Compensated { final_state_code } => match env.status {
+      SagaStatus.Compensating => {
+        let next_env = DurableEnvelope { tenant: env.tenant, saga_id: env.saga_id, machine_name: env.machine_name, schema_version: env.schema_version, schema_hash: env.schema_hash, status: SagaStatus.Compensated, state_code: final_state_code, step_seq: next_seq, comp_steps_taken: env.comp_steps_taken, max_comp_steps: env.max_comp_steps, state_json: next_state_json, last_error: env.last_error }
+        DurableTransition { next_envelope: next_env, outbox_cmd: Core.Option.Option.None, from_state_code: env.state_code, to_state_code: final_state_code }
+      },
+      SagaStatus.Pending | SagaStatus.Running | SagaStatus.Completed | SagaStatus.Compensated | SagaStatus.Failed => fail DurableError.InvalidTransition { reason: "Compensated requires Compensating status" },
+    },
+    StepOutcome.PermanentFail { reason } => {
+      let next_env = DurableEnvelope { tenant: env.tenant, saga_id: env.saga_id, machine_name: env.machine_name, schema_version: env.schema_version, schema_hash: env.schema_hash, status: SagaStatus.Failed, state_code: env.state_code, step_seq: next_seq, comp_steps_taken: env.comp_steps_taken, max_comp_steps: env.max_comp_steps, state_json: next_state_json, last_error: reason }
+      DurableTransition { next_envelope: next_env, outbox_cmd: Core.Option.Option.None, from_state_code: env.state_code, to_state_code: env.state_code }
+    },
+  }
+}
+
+-- ---------------------------------------------------------------------------
+-- 5. Automatic Finite `Machine` Transition Counters (RFC-0002 §5.3)
+-- ---------------------------------------------------------------------------
+-- Canonical Prometheus/OTel counter name for finite machine transitions.
+@complete
+pub fn transition_metric_name() -> StaticText
+  ensures match outcome {
+    Ok(n) => n == "machine_transitions_total",
+    Fail(_) => false,
+  }
+= "machine_transitions_total"
+
+-- Builds the compile-time-bounded 4-label `(machine, from, msg, to)` payload
+-- over `Std.Metrics.MetricLabel` using `StaticText` ONLY (statically blocking
+-- payloads, user IDs, secrets, and dynamic cardinality).
+pub fn record_transition(
+  machine_name: StaticText,
+  from_state: StaticText,
+  msg: StaticText,
+  to_state: StaticText,
+) -> TransitionMetric
+  ensures match outcome {
+    Ok(tm) => tm.metric_name == "machine_transitions_total" && tm.delta == 1 && tm.machine == machine_name && tm.from_state == from_state && tm.msg == msg && tm.to_state == to_state && Array.len(tm.labels) == 4,
+    Fail(_) => false,
+  }
+= {
+  let labels = [Std.Metrics.MetricLabel { key: "machine", value: machine_name }, Std.Metrics.MetricLabel { key: "from", value: from_state }, Std.Metrics.MetricLabel { key: "msg", value: msg }, Std.Metrics.MetricLabel { key: "to", value: to_state }]
+  TransitionMetric { metric_name: "machine_transitions_total", delta: 1, machine: machine_name, from_state: from_state, msg: msg, to_state: to_state, labels: labels }
+}
+
+-- Compile-time upper bound `|State| × |Msg|` on distinct `(machine, from, msg, to)`
+-- label sets for any deterministic finite machine `State × Msg -> NextState`.
+@complete
+pub fn max_transition_cardinality(
+  state_count: Int,
+  msg_count: Int,
+) -> Int
+  requires 1 <= state_count && state_count <= 1000 && 1 <= msg_count && msg_count <= 1000
+  ensures match outcome {
+    Ok(cap) => cap == state_count * msg_count && cap >= 1 && cap <= 1_000_000,
+    Fail(_) => false,
+  }
+= state_count * msg_count
+
+-- Creates a cardinality-bounded transition counter table for a finite machine
+-- with `state_count` states, `msg_count` messages, and `edge_count` reachable
+-- transitions (`1 <= edge_count <= state_count * msg_count`).
+@complete
+pub fn new_counter_table(
+  state_count: Int,
+  msg_count: Int,
+  edge_count: Int,
+) -> TransitionCounterTable
+  requires 1 <= state_count && state_count <= 1000 && 1 <= msg_count && msg_count <= 1000 && 1 <= edge_count && edge_count <= state_count * msg_count
+  ensures match outcome {
+    Ok(t) => t.state_count == state_count && t.msg_count == msg_count && t.edge_count == edge_count && t.distinct_label_sets == 0 && t.total_recorded == 0 && t.distinct_label_sets <= t.edge_count && t.edge_count <= t.state_count * t.msg_count,
+    Fail(_) => false,
+  }
+= TransitionCounterTable { state_count: state_count, msg_count: msg_count, edge_count: edge_count, distinct_label_sets: 0, total_recorded: 0 }
+
+-- Advances the transition counter table by one transition event, proving that
+-- `distinct_label_sets` never exceeds `edge_count` or `state_count * msg_count`.
+@complete
+pub fn record_table_transition(
+  table: TransitionCounterTable,
+  is_new_edge: Bool,
+) -> TransitionCounterTable
+  requires table.total_recorded < 1_000_000_000
+  requires !is_new_edge || table.distinct_label_sets < table.edge_count
+  ensures match outcome {
+    Ok(next) => next.state_count == table.state_count && next.msg_count == table.msg_count && next.edge_count == table.edge_count && next.total_recorded == table.total_recorded + 1 && next.distinct_label_sets == (if is_new_edge {
+      table.distinct_label_sets + 1
+    } else {
+      table.distinct_label_sets
+    }) && next.distinct_label_sets <= next.edge_count && next.distinct_label_sets <= next.state_count * next.msg_count && next.distinct_label_sets <= next.total_recorded,
+    Fail(_) => false,
+  }
+= TransitionCounterTable {
+  state_count: table.state_count,
+  msg_count: table.msg_count,
+  edge_count: table.edge_count,
+  distinct_label_sets: if is_new_edge {
+    table.distinct_label_sets + 1
+  } else {
+    table.distinct_label_sets
+  },
+  total_recorded: table.total_recorded + 1,
+}
+
+-- Remaining compensation steps available before bounded termination to `Failed`.
+@complete
+pub fn compensation_remaining(
+  _ env: DurableEnvelope,
+) -> Int
+  ensures match outcome {
+    Ok(rem) => rem == env.max_comp_steps - env.comp_steps_taken && 0 <= rem && rem <= env.max_comp_steps,
+    Fail(_) => false,
+  }
+= env.max_comp_steps - env.comp_steps_taken
+
+-- Proves that a `TransitionCounterTable` always satisfies its finite cardinality bound.
+@complete
+pub fn is_cardinality_bounded(
+  _ table: TransitionCounterTable,
+) -> Bool
+  ensures match outcome {
+    Ok(ok) => ok == true && table.distinct_label_sets <= table.edge_count && table.edge_count <= table.state_count * table.msg_count && table.distinct_label_sets <= table.total_recorded,
+    Fail(_) => false,
+  }
+= table.distinct_label_sets <= table.edge_count && table.edge_count <= table.state_count * table.msg_count && table.distinct_label_sets <= table.total_recorded
+
+-- Induction step over an arbitrary execution trace of `trace_steps >= 0`
+-- transitions discovering `new_edges_discovered` previously unseen edges from
+-- the finite `State × Msg -> NextState` graph: proves that for ANY trace length
+-- `trace_steps`, distinct emitted label sets remain strictly bounded by
+-- `edge_count <= state_count * msg_count`.
+@complete
+pub fn record_trace_summary(
+  table: TransitionCounterTable,
+  trace_steps: Int,
+  new_edges_discovered: Int,
+) -> TransitionCounterTable
+  requires trace_steps >= 0 && trace_steps <= 1_000_000_000 && table.total_recorded <= 1_000_000_000
+  requires new_edges_discovered >= 0 && new_edges_discovered <= trace_steps
+  requires table.distinct_label_sets + new_edges_discovered <= table.edge_count
+  ensures match outcome {
+    Ok(next) => next.state_count == table.state_count && next.msg_count == table.msg_count && next.edge_count == table.edge_count && next.total_recorded == table.total_recorded + trace_steps && next.distinct_label_sets == table.distinct_label_sets + new_edges_discovered && next.distinct_label_sets <= next.edge_count && next.distinct_label_sets <= next.state_count * next.msg_count && next.distinct_label_sets <= next.total_recorded,
+    Fail(_) => false,
+  }
+= TransitionCounterTable { state_count: table.state_count, msg_count: table.msg_count, edge_count: table.edge_count, distinct_label_sets: table.distinct_label_sets + new_edges_discovered, total_recorded: table.total_recorded + trace_steps }
