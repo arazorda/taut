@@ -2563,3 +2563,59 @@ pub fn run_async() -> Text uses { Async } =
     assert js_int.contains("_wCaps(")
     assert js_int.contains("_opCtx(")
 }
+
+test "js_rfc2_m1_jdec_catch_and_core_bytes_ingress_norm" {
+    // 1. P1-7: TryCatch & fallible functions/lambdas emit `_jdecCatch` so Json.decode_string inside
+    //    `Array.map` lambdas and non-`fails` helpers is caught cleanly instead of escaping as `_TautTrap`.
+    let src_jdec = r#"module M1JdecJs
+level L1
+realm server
+import Core.Array
+
+pub struct User { id: Int }
+pub error ParseErr = | Bad
+
+fn decode_helper(raw: Text) -> User = Json.decode_string(User.schema, raw)
+
+pub export fn try_map_decode(raws: Array(Text)) -> Array(User) = {
+  try {
+    Array.map(raws, fn(r) => Json.decode_string(User.schema, r))
+  } catch {
+    _ => [],
+  }
+}
+
+pub export fn try_helper_decode(raw: Text) -> Int = {
+  try {
+    decode_helper(raw: raw).id
+  } catch {
+    _ => -1,
+  }
+}
+
+pub export fn fails_map_decode(raws: Array(Text)) -> Array(User) fails ParseErr =
+  Array.map(raws, fn(r) => Json.decode_string(User.schema, r))
+"#
+    let b_jd = build_js_files(["src/M1JdecJs.tt"], [src_jdec], false)
+    assert b_jd.ok && b_jd.diagnostics.len() == 0u64
+    let jd_int = bytes_to_str_lossy(b_jd.files[0].internal_js)
+    assert jd_int.contains("function _jdecCatch(e)")
+    assert jd_int.contains("} catch (_je) { return _jdecCatch(_je); }")
+
+    // Pure module without try/catch or fails emits zero `_jdecCatch` overhead
+    let pure_b = build_js_files(["src/M1PureJs.tt"], ["module M1PureJs\nlevel L1\npub export fn inc(x: Int) -> Int = x + 1\n"], false)
+    assert pure_b.ok
+    assert !bytes_to_str_lossy(pure_b.files[0].internal_js).contains("_jdecCatch")
+
+    // 2. P0-9: `patch_core_bytes_u8_ingress` injects Uint8Array fast ingress ONLY into
+    //    `Core.Bytes.Bytes` ingress validators (preserving zero added newlines & leaving other structs untouched).
+    let sample_fac: str = "function _in$$App$$S$$0(raw, d, b, secret) {\n  if (raw === null || typeof raw !== \"object\") return _bfType(\"Bytes\", secret);\n  const _st = new _M$$Core_DBytes._S$$Core_DBytes$$Bytes(_f0);\n  try { return _M$$Core_DBytes._checkStruct$$Core_DBytes$$Bytes(_st); } catch { return _bfInv(\"Bytes\", secret); }\n}\nfunction _in$$App$$S$$1(raw, d, b, secret) {\n  if (raw === null || typeof raw !== \"object\") return _bfType(\"Bytes\", secret);\n  const _st = new _S$$App$$Bytes(_f0);\n  return _st;\n}\n"
+    let patched_fac: str = patch_core_bytes_u8_ingress(sample_fac, false)
+    assert patched_fac.contains("if (raw instanceof Uint8Array) { try { return _M$$Core_DBytes._checkStruct$$Core_DBytes$$Bytes(raw); } catch { return _bfInv(\"Bytes\", secret); } } if (raw === null")
+    // Verify second unrelated struct named Bytes was NOT patched
+    let first_idx: i64 = find_bytes_from(patched_fac, "instanceof Uint8Array", 0u64)
+    assert first_idx > 0i64
+    assert find_bytes_from(patched_fac, "instanceof Uint8Array", first_idx.to_u64() + 1u64) < 0i64
+    // Verify zero newlines added (exact public facade sourcemap line preservation)
+    assert count_newlines_u32(patched_fac) == count_newlines_u32(sample_fac)
+}

@@ -619,6 +619,16 @@ fn ensure_jdec_fail_helper(mut ctx: JsEmitCtx) {
 }
 
 @inline(never)
+pub fn ensure_jdec_catch_helper(mut ctx: JsEmitCtx) {
+    ensure_jdec_fail_helper(mut ctx)
+    if ctx.narrow_helper_ids.contains("__jdec_catch") { return }
+    ctx.narrow_helper_ids.insert("__jdec_catch", 1u32)
+    ctx.narrow_helpers_out.push_str(
+        "function _jdecCatch(e) { if (e && e.name === \"TautTrap\" && e.kind === \"JsonDecodeError\" && e.decodeError) return _jdecFail(e.decodeError.kind, e.decodeError.message, e.decodeError.path); throw e; }\n"
+    )
+}
+
+@inline(never)
 fn layer_info_is_async_js(env: taut_typecheck.TypeEnv, mod_idx: u32, ast: taut_syntax.Ast, linfo: view taut_typecheck.LayerInfo) -> bool {
     if uses_has_async(linfo.uses_names.view_of()) { return true }
     if linfo.mod_idx == mod_idx {
@@ -5050,7 +5060,17 @@ pub fn emit_block_as_body(mut ctx: JsEmitCtx, expr_id: u32, ret_is_tail: bool) {
             ctx.cur_expected_ty = saved_exp_tc
             ctx.defer_compound_narrow = cur_defer_bb
             ctx.in_hint_only = cur_ho_bb
+            let wrap_jdec_tc: bool = !ctx.in_contract
+            if wrap_jdec_tc {
+                ensure_jdec_catch_helper(mut ctx)
+                ctx.writeln("try {")
+                ctx.indent = ctx.indent + 1u32
+            }
             emit_block_as_body(mut ctx, body, true)
+            if wrap_jdec_tc {
+                ctx.indent = ctx.indent - 1u32
+                ctx.writeln("} catch (_je) { return _jdecCatch(_je); }")
+            }
             ctx.box_async_return = saved_tc_box
             ctx.in_async_fn = saved_tc_async
             ctx.indent = ctx.indent - 1u32
@@ -7171,7 +7191,9 @@ fn emit_expr_js_inner(mut ctx: JsEmitCtx, expr_id: u32) {
                     let mn: str = mod_name_of_idx(ctx.type_env, s.mod_idx).to_owned()
                     // Astra Contracts.tt:7: enforce struct invariants inside contracts too!
                     // R1: skip own invariant recursion when constructing `self`'s struct inside its own invariant!
-                    let mk = if ctx.erase_proved_active() || (ctx.in_contract && ctx.self_struct_def == s.def.raw) {
+                    // Opus P0-9: never bypass `_mk$Core_DBytes$Bytes` so `Core.Bytes.Bytes { data: [...] }` always normalizes to `TautBytes`.
+                    let is_core_bytes_lit: bool = mn == "Core.Bytes" && s.name == "Bytes"
+                    let mk = if !is_core_bytes_lit && (ctx.erase_proved_active() || (ctx.in_contract && ctx.self_struct_def == s.def.raw)) {
                         let cls = qualify_mod_sym(ctx, s.mod_idx, "_S$$${mangle_mod_prefix(mn)}$$${s.name}")
                         "new ${cls}"
                     } else {
@@ -9160,6 +9182,12 @@ fn emit_expr_js_inner(mut ctx: JsEmitCtx, expr_id: u32) {
                 .None
             }
             let need_ret_narrow: bool = need_ret_ty_narrow || !(ret_dom_fallback is .None) || !(ret_op_fallback is .None)
+            let wrap_jdec_lam: bool = ctx.cur_fn_has_fails && !ctx.in_contract
+            if wrap_jdec_lam {
+                ensure_jdec_catch_helper(mut ctx)
+                ctx.writeln("try {")
+                ctx.indent = ctx.indent + 1u32
+            }
             ctx.record_expr_span(body, "")
             if need_ret_narrow {
                 let lres = ctx.fresh_tmp()
@@ -9211,6 +9239,10 @@ fn emit_expr_js_inner(mut ctx: JsEmitCtx, expr_id: u32) {
                 ctx.writeln("return ${lres};")
             } else {
                 emit_block_as_body(mut ctx, body, true)
+            }
+            if wrap_jdec_lam {
+                ctx.indent = ctx.indent - 1u32
+                ctx.writeln("} catch (_je) { return _jdecCatch(_je); }")
             }
             ctx.indent = ctx.indent - 1u32
             ctx.write_indent()

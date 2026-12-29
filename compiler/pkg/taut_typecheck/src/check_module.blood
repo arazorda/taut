@@ -3082,11 +3082,14 @@ fn check_module_bodies(mut ctx: CheckCtx) {
                 ctx.current_fails_defs = Vec.new()
                 let vty: TypeId = check_expr(mut ctx, l.value, hint)
                 ctx.in_top_level_let = prev_tll
+                let vty_res: TypeId = ctx.resolve_infer_deep(vty, 0u32)
                 if ctx.env.diagnostics.len() == diags_before_let {
-                    if ty_contains_ref(ctx.env.pool, ctx.env.payloads, vty)
+                    if ty_contains_ref(ctx.env.pool, ctx.env.payloads, vty_res)
                         || (hint.raw != NO_TYPE && ty_contains_ref(ctx.env.pool, ctx.env.payloads, hint))
                     {
                         ctx.diag("MissingCapability", l.span, "Module-level top-level 'let ${lname}' cannot store a mutable 'Ref' value (mutable module globals are disallowed)")
+                    } else {
+                        let _ = check_top_level_let_init_purity(mut ctx, lname, l.value, false)
                     }
                 }
                 if hint.raw != NO_TYPE {
@@ -6141,6 +6144,8 @@ fn ty_contains_ref_rec(
     match pool.kind(ty) {
         TypeKind.Ref { .. } => true,
         TypeKind.Array { elem } => ty_contains_ref_rec(pool, payloads, elem, mut seen_defs, mut seen_tys),
+        TypeKind.ArrayBuilder { elem, .. } => ty_contains_ref_rec(pool, payloads, elem, mut seen_defs, mut seen_tys),
+        TypeKind.Task { elem, .. } => ty_contains_ref_rec(pool, payloads, elem, mut seen_defs, mut seen_tys),
         TypeKind.Secret { inner } => ty_contains_ref_rec(pool, payloads, inner, mut seen_defs, mut seen_tys),
         TypeKind.Tuple { elems } => {
             let i: u32 = 0u32
@@ -6214,6 +6219,305 @@ fn ty_contains_ref_rec(
                 .None => false,
             }
         },
+        _ => false,
+    }
+}
+
+/// Returns true iff `ty` is or structurally contains a function/closure value (`TypeKind.Fn`).
+/// Used by RFC-0002 R0-4 (Opus P0-7 / Astra) to prevent module-level `let` initializers from
+/// hiding a mutable `Ref` inside a closure returned by a call or allocated at module init time.
+pub fn ty_contains_fn(
+    pool: TypePool,
+    payloads: NominalPayloadTable,
+    ty: TypeId,
+) -> bool {
+    if ty.raw == NO_TYPE {
+        return false
+    }
+    let seen_defs: std.Set<u64> = std.Set.new()
+    let seen_tys: std.Set<u32> = std.Set.new()
+    ty_contains_fn_rec(pool, payloads, ty, mut seen_defs, mut seen_tys)
+}
+
+fn ty_contains_fn_rec(
+    pool: TypePool,
+    payloads: NominalPayloadTable,
+    ty: TypeId,
+    mut seen_defs: std.Set<u64>,
+    mut seen_tys: std.Set<u32>,
+) -> bool {
+    if ty.raw == NO_TYPE || seen_tys.contains(ty.raw) {
+        return false
+    }
+    let _ = seen_tys.insert(ty.raw)
+    match pool.kind(ty) {
+        TypeKind.Fn { .. } => true,
+        TypeKind.Ref { elem } => ty_contains_fn_rec(pool, payloads, elem, mut seen_defs, mut seen_tys),
+        TypeKind.Array { elem } => ty_contains_fn_rec(pool, payloads, elem, mut seen_defs, mut seen_tys),
+        TypeKind.ArrayBuilder { elem, .. } => ty_contains_fn_rec(pool, payloads, elem, mut seen_defs, mut seen_tys),
+        TypeKind.Task { elem, .. } => ty_contains_fn_rec(pool, payloads, elem, mut seen_defs, mut seen_tys),
+        TypeKind.Secret { inner } => ty_contains_fn_rec(pool, payloads, inner, mut seen_defs, mut seen_tys),
+        TypeKind.Tuple { elems } => {
+            let i: u32 = 0u32
+            while i < elems.len {
+                if ty_contains_fn_rec(pool, payloads, pool.id_at(elems, i), mut seen_defs, mut seen_tys) { return true }
+                i = i + 1u32
+            }
+            false
+        },
+        TypeKind.Record { fields } => {
+            let i: u32 = 0u32
+            while i < fields.len {
+                if ty_contains_fn_rec(pool, payloads, pool.field_at(fields, i).ty, mut seen_defs, mut seen_tys) { return true }
+                i = i + 1u32
+            }
+            false
+        },
+        TypeKind.Struct { def, args } => {
+            let i: u32 = 0u32
+            while i < args.len {
+                if ty_contains_fn_rec(pool, payloads, pool.id_at(args, i), mut seen_defs, mut seen_tys) { return true }
+                i = i + 1u32
+            }
+            let dk: u64 = (1u64 << 32u64) | def.raw.to_u64()
+            if seen_defs.contains(dk) { return false }
+            let _ = seen_defs.insert(dk)
+            match payloads.struct_fields.get_view(def.raw) {
+                .Some(fs) => {
+                    let j: u64 = 0u64
+                    while j < fs.len() {
+                        if ty_contains_fn_rec(pool, payloads, fs[j], mut seen_defs, mut seen_tys) { return true }
+                        j = j + 1u64
+                    }
+                },
+                .None => {},
+            }
+            false
+        },
+        TypeKind.Adt { def, args, .. } => {
+            let i: u32 = 0u32
+            while i < args.len {
+                if ty_contains_fn_rec(pool, payloads, pool.id_at(args, i), mut seen_defs, mut seen_tys) { return true }
+                i = i + 1u32
+            }
+            let dk: u64 = (2u64 << 32u64) | def.raw.to_u64()
+            if seen_defs.contains(dk) { return false }
+            let _ = seen_defs.insert(dk)
+            match payloads.adt_payloads.get_view(def.raw) {
+                .Some(ps) => {
+                    let j: u64 = 0u64
+                    while j < ps.len() {
+                        if ty_contains_fn_rec(pool, payloads, ps[j], mut seen_defs, mut seen_tys) { return true }
+                        j = j + 1u64
+                    }
+                },
+                .None => {},
+            }
+            false
+        },
+        TypeKind.Opaque { def, args } => {
+            let i: u32 = 0u32
+            while i < args.len {
+                if ty_contains_fn_rec(pool, payloads, pool.id_at(args, i), mut seen_defs, mut seen_tys) { return true }
+                i = i + 1u32
+            }
+            let dk: u64 = (4u64 << 32u64) | def.raw.to_u64()
+            if seen_defs.contains(dk) { return false }
+            let _ = seen_defs.insert(dk)
+            match payloads.opaque_bases.get_view(def.raw) {
+                .Some(base) => ty_contains_fn_rec(pool, payloads, base.to_owned(), mut seen_defs, mut seen_tys),
+                .None => false,
+            }
+        },
+        _ => false,
+    }
+}
+
+fn collect_callee_path_segs(ast: taut_syntax.Ast, eid: u32, mut out: Vec<str>) -> bool {
+    if eid == taut_syntax.NO_ID || eid.to_u64() >= ast.exprs.len() { return false }
+    match ast.exprs[eid.to_u64()].kind {
+        taut_syntax.ExprKind.Paren { inner } => collect_callee_path_segs(ast, inner, mut out),
+        taut_syntax.ExprKind.Var { name } => {
+            out.push(ast.idents[name.to_u64()].name.clone())
+            true
+        },
+        taut_syntax.ExprKind.PathExpr { path } => {
+            let p: view taut_syntax.Path = ast.paths[path.to_u64()]
+            let i: u32 = 0u32
+            while i < p.segs.len {
+                out.push(ast.idents[(p.segs.start + i).to_u64()].name.clone())
+                i = i + 1u32
+            }
+            p.segs.len > 0u32
+        },
+        taut_syntax.ExprKind.Field { target, field } => {
+            if !collect_callee_path_segs(ast, target, mut out) { return false }
+            out.push(ast.idents[field.to_u64()].name.clone())
+            true
+        },
+        _ => false,
+    }
+}
+
+fn is_ref_new_expr(ast: taut_syntax.Ast, eid: u32) -> bool {
+    if eid == taut_syntax.NO_ID || eid.to_u64() >= ast.exprs.len() { return false }
+    match ast.exprs[eid.to_u64()].kind {
+        taut_syntax.ExprKind.Field { .. } | taut_syntax.ExprKind.PathExpr { .. } => {
+            let segs: Vec<str> = Vec.new()
+            if !collect_callee_path_segs(ast, eid, mut segs) { return false }
+            let n: u64 = segs.len()
+            n >= 2u64 && segs[n - 2u64] == "Ref" && segs[n - 1u64] == "new"
+        },
+        _ => false,
+    }
+}
+
+fn is_pure_ctor_callee(env: TypeEnv, mod_idx: u32, ast: taut_syntax.Ast, callee: u32) -> bool {
+    let segs: Vec<str> = Vec.new()
+    if !collect_callee_path_segs(ast, callee, mut segs) || segs.len() == 0u64 {
+        return false
+    }
+    let lk: SymbolLookup = resolve_symbol_path(env, mod_idx, segs)
+    if lk.found && (lk.kind == DECL_KIND_FN || lk.kind == DECL_KIND_FOREIGN_FN || lk.kind == DECL_KIND_LET || lk.kind == DECL_KIND_CAP) {
+        return false
+    }
+    let last: view str = segs[segs.len() - 1u64]
+    if last.len() > 0u64 && last.byte(0u64) >= 65u8 && last.byte(0u64) <= 90u8 {
+        return true
+    }
+    segs.len() == 2u64 && segs[0u64] == "Secret" && segs[1u64] == "wrap"
+}
+
+@inline(never)
+fn check_top_level_let_init_purity(
+    mut ctx: CheckCtx,
+    lname: view str,
+    eid: u32,
+    in_lambda: bool,
+) -> bool {
+    if eid == taut_syntax.NO_ID || eid.to_u64() >= ctx.ast.exprs.len() {
+        return false
+    }
+    let sp: taut_syntax.NodeSpan = ctx.ast.exprs[eid.to_u64()].span
+    if is_ref_new_expr(ctx.ast, eid) {
+        ctx.diag("MissingCapability", sp, "Module-level top-level 'let ${lname}' initializer cannot allocate 'Ref.new' (mutable module globals are disallowed)")
+        return true
+    }
+    if !in_lambda && eid.to_u64() < ctx.expr_types.len() {
+        let raw_ty: TypeId = ctx.expr_types[eid.to_u64()]
+        if raw_ty.raw != NO_TYPE {
+            let ety: TypeId = ctx.resolve_infer_deep(raw_ty, 0u32)
+            if ty_contains_ref(ctx.env.pool, ctx.env.payloads, ety) {
+                ctx.diag("MissingCapability", sp, "Module-level top-level 'let ${lname}' cannot evaluate or capture a mutable 'Ref' value (mutable module globals are disallowed)")
+                return true
+            }
+            match ctx.ast.exprs[eid.to_u64()].kind {
+                taut_syntax.ExprKind.Call { callee, .. } => {
+                    if !is_pure_ctor_callee(ctx.env, ctx.mod_idx, ctx.ast, callee)
+                        && ty_contains_fn(ctx.env.pool, ctx.env.payloads, ety)
+                    {
+                        ctx.diag("MissingCapability", sp, "Module-level top-level 'let ${lname}' cannot call a function returning a closure/function value (closures may capture mutable 'Ref' state)")
+                        return true
+                    }
+                },
+                taut_syntax.ExprKind.Pipe { right, .. } => {
+                    if !is_pure_ctor_callee(ctx.env, ctx.mod_idx, ctx.ast, right)
+                        && ty_contains_fn(ctx.env.pool, ctx.env.payloads, ety)
+                    {
+                        ctx.diag("MissingCapability", sp, "Module-level top-level 'let ${lname}' cannot pipe into a call returning a closure/function value (closures may capture mutable 'Ref' state)")
+                        return true
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+    match ctx.ast.exprs[eid.to_u64()].kind {
+        taut_syntax.ExprKind.Paren { inner } => check_top_level_let_init_purity(mut ctx, lname, inner, in_lambda),
+        taut_syntax.ExprKind.Tuple { elems } | taut_syntax.ExprKind.Array { elems } => {
+            let i: u32 = 0u32
+            while i < elems.len {
+                if check_top_level_let_init_purity(mut ctx, lname, ctx.ast.id_pool[(elems.start + i).to_u64()], in_lambda) { return true }
+                i = i + 1u32
+            }
+            false
+        },
+        taut_syntax.ExprKind.RecordLit { spread, fields } | taut_syntax.ExprKind.StructLit { spread, fields, .. } => {
+            if check_top_level_let_init_purity(mut ctx, lname, spread, in_lambda) { return true }
+            let i: u32 = 0u32
+            while i < fields.len {
+                if check_top_level_let_init_purity(mut ctx, lname, ctx.ast.field_inits[(fields.start + i).to_u64()].value, in_lambda) { return true }
+                i = i + 1u32
+            }
+            false
+        },
+        taut_syntax.ExprKind.Unary { operand, .. } => check_top_level_let_init_purity(mut ctx, lname, operand, in_lambda),
+        taut_syntax.ExprKind.Binary { left, right, .. } | taut_syntax.ExprKind.Pipe { left, right } => {
+            if check_top_level_let_init_purity(mut ctx, lname, left, in_lambda) { return true }
+            check_top_level_let_init_purity(mut ctx, lname, right, in_lambda)
+        },
+        taut_syntax.ExprKind.Field { target, .. } | taut_syntax.ExprKind.TupleIndex { target, .. } | taut_syntax.ExprKind.Await { target } | taut_syntax.ExprKind.TryProp { target } => {
+            check_top_level_let_init_purity(mut ctx, lname, target, in_lambda)
+        },
+        taut_syntax.ExprKind.Index { target, index } => {
+            if check_top_level_let_init_purity(mut ctx, lname, target, in_lambda) { return true }
+            check_top_level_let_init_purity(mut ctx, lname, index, in_lambda)
+        },
+        taut_syntax.ExprKind.Call { callee, args, trailing_block } => {
+            if check_top_level_let_init_purity(mut ctx, lname, callee, in_lambda) { return true }
+            let i: u32 = 0u32
+            while i < args.len {
+                if check_top_level_let_init_purity(mut ctx, lname, ctx.ast.call_args[(args.start + i).to_u64()].value, in_lambda) { return true }
+                i = i + 1u32
+            }
+            check_top_level_let_init_purity(mut ctx, lname, trailing_block, in_lambda)
+        },
+        taut_syntax.ExprKind.Fail { error } => check_top_level_let_init_purity(mut ctx, lname, error, in_lambda),
+        taut_syntax.ExprKind.Assume { body, .. } => check_top_level_let_init_purity(mut ctx, lname, body, in_lambda),
+        taut_syntax.ExprKind.Block { stmts, tail, .. } => {
+            let i: u32 = 0u32
+            while i < stmts.len {
+                match ctx.ast.stmts[(stmts.start + i).to_u64()].kind {
+                    taut_syntax.StmtKind.Let { value, .. } => {
+                        if check_top_level_let_init_purity(mut ctx, lname, value, in_lambda) { return true }
+                    },
+                    taut_syntax.StmtKind.Expr { expr } => {
+                        if check_top_level_let_init_purity(mut ctx, lname, expr, in_lambda) { return true }
+                    },
+                }
+                i = i + 1u32
+            }
+            check_top_level_let_init_purity(mut ctx, lname, tail, in_lambda)
+        },
+        taut_syntax.ExprKind.If { cond, then_blk, else_expr } => {
+            if check_top_level_let_init_purity(mut ctx, lname, cond, in_lambda) { return true }
+            if check_top_level_let_init_purity(mut ctx, lname, then_blk, in_lambda) { return true }
+            check_top_level_let_init_purity(mut ctx, lname, else_expr, in_lambda)
+        },
+        taut_syntax.ExprKind.Match { scrutinee, arms } => {
+            if check_top_level_let_init_purity(mut ctx, lname, scrutinee, in_lambda) { return true }
+            let i: u32 = 0u32
+            while i < arms.len {
+                if check_top_level_let_init_purity(mut ctx, lname, ctx.ast.match_arms[(arms.start + i).to_u64()].body, in_lambda) { return true }
+                i = i + 1u32
+            }
+            false
+        },
+        taut_syntax.ExprKind.For { iter, key, body, .. } => {
+            if check_top_level_let_init_purity(mut ctx, lname, iter, in_lambda) { return true }
+            if check_top_level_let_init_purity(mut ctx, lname, key, in_lambda) { return true }
+            check_top_level_let_init_purity(mut ctx, lname, body, in_lambda)
+        },
+        taut_syntax.ExprKind.TryCatch { body, arms } => {
+            if check_top_level_let_init_purity(mut ctx, lname, body, in_lambda) { return true }
+            let i: u32 = 0u32
+            while i < arms.len {
+                if check_top_level_let_init_purity(mut ctx, lname, ctx.ast.match_arms[(arms.start + i).to_u64()].body, in_lambda) { return true }
+                i = i + 1u32
+            }
+            false
+        },
+        taut_syntax.ExprKind.Lambda { body, .. } => check_top_level_let_init_purity(mut ctx, lname, body, true),
         _ => false,
     }
 }

@@ -1049,17 +1049,35 @@ fn emit_module_js_opt_sm_reach(
     while si < m.struct_ids.len() {
         let sinfo: view taut_typecheck.StructInfo = env.structs[m.struct_ids[si].to_u64()]
         let cls_sym: str = "_S$$${mprefix}$$${sinfo.name}"
+        let is_core_bytes_struct: bool = mname == "Core.Bytes" && sinfo.name == "Bytes" && foreign_npm_bindings.contains("BytesRt")
         let has_inv: bool = false
         let st_decl_idx: u64 = 0u64
         match st_decl_map.get_view(sinfo.name) {
             Option.Some(decl_iv) => match ast.decls[decl_iv] {
                 taut_syntax.TopDecl.Struct(sd) => {
-                    emit_struct_check_fn(mut ctx, sinfo, sd, mprefix)
-                    if sd.invariants.len > 0u32 {
-                        internal_exports.push("_checkStruct$$${mprefix}$$${sinfo.name}")
-                        internal_exports.push("_cInv$$${mprefix}$$${sinfo.name}")
+                    if is_core_bytes_struct {
+                        // Opus P0-9: normalize `{ data: [...] }` / `Uint8Array` into canonical `TautBytes`
+                        // so JS boundary ingress, JSON decode, and struct literals match `Bytes.from_utf8` in `_tautEq`.
+                        let chk_sym_cb: str = "_checkStruct$$${mprefix}$$${sinfo.name}"
+                        let cinv_sym_cb: str = "_cInv$$${mprefix}$$${sinfo.name}"
+                        ctx.emit_str("export function ")
+                        ctx.emit_str(chk_sym_cb)
+                        ctx.emit_str("(self) {\n  if (self instanceof _ffi$$BytesRt.TautBytes) return self;\n  if (self instanceof Uint8Array) return _ffi$$BytesRt.from_u8_copy(self);\n  const _d = self && self.data;\n  if (!Array.isArray(_d)) _trapInvariant(\"Struct invariant violated: Bytes\");\n  for (let _i = 0; _i < _d.length; _i++) {\n    const _b = _d[_i];\n    if (typeof _b !== \"number\" || !Number.isInteger(_b) || _b < 0 || _b > 255) _trapInvariant(\"Struct invariant violated: Bytes\");\n  }\n  return _ffi$$BytesRt.from_array(_d);\n}\n\n")
+                        ctx.emit_str("export function ")
+                        ctx.emit_str(cinv_sym_cb)
+                        ctx.emit_str("(self) {\n  if (self instanceof _ffi$$BytesRt.TautBytes) return self;\n  if (self instanceof Uint8Array) return _ffi$$BytesRt.from_u8_copy(self);\n  const _d = self && self.data;\n  if (!Array.isArray(_d)) _trapInvariant(\"Struct invariant violated: Bytes\");\n  const _arr = new Array(_d.length);\n  for (let _i = 0; _i < _d.length; _i++) {\n    const _b = _d[_i];\n    if (typeof _b === \"bigint\") {\n      if (_b < 0n || _b > 255n) _trapInvariant(\"Struct invariant violated: Bytes\");\n      _arr[_i] = Number(_b);\n    } else if (typeof _b !== \"number\" || !Number.isInteger(_b) || _b < 0 || _b > 255) {\n      _trapInvariant(\"Struct invariant violated: Bytes\");\n    } else {\n      _arr[_i] = _b;\n    }\n  }\n  return _ffi$$BytesRt.from_array(_arr);\n}\n\n")
+                        internal_exports.push(chk_sym_cb)
+                        internal_exports.push(cinv_sym_cb)
                         has_inv = true
                         st_decl_idx = decl_iv
+                    } else {
+                        emit_struct_check_fn(mut ctx, sinfo, sd, mprefix)
+                        if sd.invariants.len > 0u32 {
+                            internal_exports.push("_checkStruct$$${mprefix}$$${sinfo.name}")
+                            internal_exports.push("_cInv$$${mprefix}$$${sinfo.name}")
+                            has_inv = true
+                            st_decl_idx = decl_iv
+                        }
                     }
                 },
                 _ => {},
@@ -1123,24 +1141,26 @@ fn emit_module_js_opt_sm_reach(
         ctx.emit_str(");\n")
         if has_inv {
             let inlined_inv: bool = false
-            match ast.decls[st_decl_idx] {
-                taut_syntax.TopDecl.Struct(sd) => {
-                    if sd.invariants.len == 1u32 {
-                        let inv_id: u32 = ctx.ast.id_pool[sd.invariants.start.to_u64()]
-                        match try_emit_fast_i53_struct_inv(mut ctx, sinfo, inv_id) {
-                            Option.Some(fast_js) => {
-                                ctx.emit_str("  if (!(")
-                                ctx.out.push_bytes(fast_js.view_of())
-                                ctx.emit_str(")) _trapInvariant(\"Struct invariant violated: ")
-                                ctx.emit_str(sinfo.name)
-                                ctx.emit_str("\");\n  return self;\n")
-                                inlined_inv = true
-                            },
-                            Option.None => {},
+            if !is_core_bytes_struct {
+                match ast.decls[st_decl_idx] {
+                    taut_syntax.TopDecl.Struct(sd) => {
+                        if sd.invariants.len == 1u32 {
+                            let inv_id: u32 = ctx.ast.id_pool[sd.invariants.start.to_u64()]
+                            match try_emit_fast_i53_struct_inv(mut ctx, sinfo, inv_id) {
+                                Option.Some(fast_js) => {
+                                    ctx.emit_str("  if (!(")
+                                    ctx.out.push_bytes(fast_js.view_of())
+                                    ctx.emit_str(")) _trapInvariant(\"Struct invariant violated: ")
+                                    ctx.emit_str(sinfo.name)
+                                    ctx.emit_str("\");\n  return self;\n")
+                                    inlined_inv = true
+                                },
+                                Option.None => {},
+                            }
                         }
-                    }
-                },
-                _ => {},
+                    },
+                    _ => {},
+                }
             }
             if !inlined_inv {
                 ctx.emit_str("  return _checkStruct$")
@@ -1520,7 +1540,16 @@ fn emit_module_js_opt_sm_reach(
                                 }
                                 emit_require_checks(mut ctx, fd, finfo.name)
                                 ctx.cur_expected_ty = finfo.ret_type
+                                if has_fails_s {
+                                    ensure_jdec_catch_helper(mut ctx)
+                                    ctx.emit_str("  try {\n")
+                                    ctx.indent = ctx.indent + 1u32
+                                }
                                 emit_block_as_body(mut ctx, fd.body, true)
+                                if has_fails_s {
+                                    ctx.indent = ctx.indent - 1u32
+                                    ctx.emit_str("  } catch (_je) { return _jdecCatch(_je); }\n")
+                                }
                                 ctx.cur_expected_ty = js_no_type()
                                 ctx.pop_scope()
                                 ctx.indent = 0u32
@@ -1601,6 +1630,11 @@ fn emit_module_js_opt_sm_reach(
                             pi = pi + 1u64
                         }
                         ctx.indent = 1u32
+                        let wrap_jdec_fn: bool = ctx.cur_fn_has_fails
+                        if wrap_jdec_fn {
+                            ensure_jdec_catch_helper(mut ctx)
+                            ctx.emit_str("  try {\n")
+                        }
                         let ret_is_dom: bool = ty_needs_raw_domain_check(env, finfo.ret_type, 0u32)
                         let need_ens_wrap: bool = ctx.runtime_check_specs && fd.ens_clauses.len > 0u32
                         let need_ret_wrap: bool = ret_is_dom || need_ens_wrap
@@ -1796,6 +1830,9 @@ fn emit_module_js_opt_sm_reach(
                                 emit_block_as_body(mut ctx, fd.body, true)
                                 ctx.cur_expected_ty = js_no_type()
                             }
+                        }
+                        if wrap_jdec_fn {
+                            ctx.emit_str("  } catch (_je) { return _jdecCatch(_je); }\n")
                         }
                         ctx.loop_active = prev_loop_active
                         ctx.loop_tail_used = prev_loop_used
@@ -2554,7 +2591,8 @@ fn emit_module_js_opt_sm_reach(
     }
     fac_out.push_str("\n")
     let hdr_lines: u32 = count_newlines_u32(fac_out.view_of())
-    fac_out.push_bytes(pub_ctx.out.view_of())
+    let patched_pub_out: str = patch_core_bytes_u8_ingress(pub_ctx.out.view_of(), mname == "Core.Bytes")
+    fac_out.push_str(patched_pub_out)
     if pub_ctx.narrow_helpers_out.len() > 0u64 {
         fac_out.push_str("\n")
         fac_out.push_bytes(pub_ctx.narrow_helpers_out.view_of())
@@ -2792,6 +2830,78 @@ pub fn build_js_files_opt(
     opt: JsOptConfig,
 ) -> JsBuildResult {
     build_js_files_only_opt(rel_paths, contents, runtime_check_specs, std.Set.new(), false, opt)
+}
+
+fn find_bytes_from(hay: [u8], needle: [u8], start: u64) -> i64 {
+    let nlen: u64 = needle.len()
+    if nlen == 0u64 || start + nlen > hay.len() { return -1i64 }
+    let limit: u64 = hay.len() - nlen
+    let i: u64 = start
+    while i <= limit {
+        if hay[i] == needle[0u64] {
+            let j: u64 = 1u64
+            let ok: bool = true
+            while j < nlen {
+                if hay[i + j] != needle[j] { ok = false; break }
+                j = j + 1u64
+            }
+            if ok { return i.to_i64() }
+        }
+        i = i + 1u64
+    }
+    -1i64
+}
+
+/// Opus P0-9: Allows `Core.Bytes.Bytes` facade ingress functions (those invoking
+/// `_checkStruct$Core_DBytes$Bytes(_st)`) to also accept raw `Uint8Array` / `TautBytes`
+/// values directly and normalize them via `_checkStruct$Core_DBytes$Bytes(raw)` (defensive copy),
+/// adding zero newlines so public facade sourcemaps stay line-exact.
+@inline(never)
+fn patch_core_bytes_u8_ingress(raw: [u8], is_core_bytes_mod: bool) -> str {
+    let chk_call: str = if is_core_bytes_mod {
+        "_checkStruct$$Core_DBytes$$Bytes"
+    } else {
+        "_M$$Core_DBytes._checkStruct$$Core_DBytes$$Bytes"
+    }
+    let chk_needle_s: str = "${chk_call}(_st)"
+    let chk_needle: [u8] = chk_needle_s
+    let first_hit: i64 = find_bytes_from(raw, chk_needle, 0u64)
+    if first_hit < 0i64 {
+        let copy_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len())
+        copy_b.push_bytes(raw)
+        return try { std.bytes.Bytes.into_str(move copy_b)? } catch { _ => "" }
+    }
+    let obj_guard_s: str = "if (raw === null || typeof raw !== \"object\") return _bfType(\"Bytes\", secret);"
+    let obj_guard: [u8] = obj_guard_s
+    let fn_hdr: [u8] = "function _in$$"
+    let inject_s: str = "if (raw instanceof Uint8Array) { try { return ${chk_call}(raw); } catch { return _bfInv(\"Bytes\", secret); } } "
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len() + 256u64)
+    let cursor: u64 = 0u64
+    let hit: i64 = first_hit
+    while hit >= 0i64 {
+        let hit_u: u64 = hit.to_u64()
+        // Locate the start of this `_in$` function prior to `hit_u`.
+        let fn_start: i64 = -1i64
+        let scan: u64 = cursor
+        while true {
+            let nxt: i64 = find_bytes_from(raw, fn_hdr, scan)
+            if nxt < 0i64 || nxt.to_u64() >= hit_u { break }
+            fn_start = nxt
+            scan = nxt.to_u64() + 1u64
+        }
+        if fn_start >= 0i64 {
+            let gpos: i64 = find_bytes_from(raw, obj_guard, fn_start.to_u64())
+            if gpos >= 0i64 && gpos.to_u64() < hit_u {
+                let gpos_u: u64 = gpos.to_u64()
+                out.push_bytes(raw[cursor..gpos_u])
+                out.push_str(inject_s)
+                cursor = gpos_u
+            }
+        }
+        hit = find_bytes_from(raw, chk_needle, hit_u + chk_needle.len())
+    }
+    out.push_bytes(raw[cursor..raw.len()])
+    try { std.bytes.Bytes.into_str(move out)? } catch { _ => "" }
 }
 
 pub fn build_js_files_only(
