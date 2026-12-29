@@ -2,7 +2,7 @@
 import { CdpBrowser, startTestServer } from "./helpers/browser_cdp.ts";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { cpSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { brotliDecompressSync, gunzipSync } from "node:zlib";
@@ -172,6 +172,30 @@ try {
     assert.equal(await (await get("gzip")).text(), "changed");
     console.log(app, report.js_requests, report.js_raw_bytes, report.js_gzip_bytes, report.js_brotli_bytes);
   }
+
+  // A retained public view can still hydrate. App.mjs and the generated
+  // app.mjs must not overwrite each other on a case-insensitive volume.
+  const exposed = join(tmp, "exposed");
+  cpSync(join(fixture, "counter"), exposed, { recursive: true });
+  const file = join(exposed, "src/App.tt");
+  writeFileSync(file, readFileSync(file, "utf8").replace("view screen(", "pub view screen("));
+  const out = join(tmp, "public");
+  execFileSync(bin, [
+    "--std-dir",
+    resolve(import.meta.dirname, "../../std"),
+    "build",
+    "--spa",
+    "--opt",
+    "--no-sourcemap",
+    "--out",
+    out,
+    exposed,
+  ]);
+  const entry = await import(join(out, "app.mjs"));
+  const api = await import(join(out, "App.mjs"));
+  assert.equal(typeof entry.mountSpa, "function");
+  assert.equal(entry.appSpec, api.CounterApp);
+  assert.equal(typeof api.screenBlock({ n: 1 }).hydrate, "function");
 } finally {
   rmSync(tmp, { recursive: true, force: true });
 }
