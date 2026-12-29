@@ -175,8 +175,8 @@ function main(): void {
         allCallable.push(f);
       }
     }
-    check(allCallable.length === 112, `§1 expected exactly 112 callable builtins, got ${allCallable.length}`);
-    check(new Set(allCallable).size === 112, `§1 duplicate callable builtin detected`);
+    check(allCallable.length === 113, `§1 expected exactly 113 callable builtins, got ${allCallable.length}`);
+    check(new Set(allCallable).size === 113, `§1 duplicate callable builtin detected`);
     check(!spec.builtins.ImgAlt.includes("ImgAlt.Decorative"), `§1 ImgAlt.Decorative must not appear in callable builtins`);
 
     // Verify `spec.std_sha256` matches actual SHA-256 of `std/manifest.json`
@@ -193,29 +193,50 @@ function main(): void {
     const bmCheck = runCmd(process.execPath, [BUILD_MANIFEST_SCRIPT, "--check"]);
     check(bmCheck.status === 0, `§1 build_manifest.ts --check failed on ${engine}: ${bmCheck.stdout}\n${bmCheck.stderr}`);
 
-    // Verify every file in `std/manifest.json` (13 Core/*.tt + 29 Std/**/*.tt + 28 runtime/* = 70 files)
+    // Verify every file in `std/manifest.json` (13 Core/*.tt + 41 Std/**/*.tt + 44 runtime/* = 98 files)
     const manifest = JSON.parse(manifestBytes.toString("utf8")) as {
       format_version: number;
       taut_spec_version: string;
       files: Array<{ path: string; sha256: string; bytes: number }>;
+      runtime_units?: Array<{ id: string; path: string; specifier: string; is_sim: boolean; deps: string[]; exports: string[] }>;
     };
     check(manifest.format_version === 1, `§1 unexpected manifest format_version: ${manifest.format_version}`);
-    check(manifest.files.length === 70, `§1 expected 70 files in manifest.json (13 Core + 29 Std + 28 runtime), got ${manifest.files.length}`);
+    check(manifest.files.length === 98, `§1 expected 98 files in manifest.json, got ${manifest.files.length}`);
+    check(
+      Array.isArray(manifest.runtime_units) && manifest.runtime_units.length === 25,
+      `§1 expected 25 runtime_units in manifest.json, got ${manifest.runtime_units?.length}`,
+    );
     const expectedRuntimePaths = [
       "runtime/_taut_async.mjs",
+      "runtime/_taut_batch.d.ts",
+      "runtime/_taut_batch.mjs",
+      "runtime/_taut_bytes.d.ts",
+      "runtime/_taut_bytes.mjs",
+      "runtime/_taut_cache.d.ts",
+      "runtime/_taut_cache.mjs",
+      "runtime/_taut_coord.d.ts",
+      "runtime/_taut_coord.mjs",
       "runtime/_taut_dom.d.ts",
       "runtime/_taut_dom.mjs",
       "runtime/_taut_http.d.ts",
       "runtime/_taut_http.mjs",
+      "runtime/_taut_http_client.d.ts",
+      "runtime/_taut_http_client.mjs",
       "runtime/_taut_http_server.d.ts",
       "runtime/_taut_http_server.mjs",
       "runtime/_taut_hydrate.d.ts",
       "runtime/_taut_hydrate.mjs",
+      "runtime/_taut_outbox.d.ts",
+      "runtime/_taut_outbox.mjs",
+      "runtime/_taut_pool.d.ts",
+      "runtime/_taut_pool.mjs",
       "runtime/_taut_router.d.ts",
       "runtime/_taut_router.mjs",
       "runtime/_taut_rpc.d.ts",
       "runtime/_taut_rpc.mjs",
       "runtime/_taut_runtime.mjs",
+      "runtime/_taut_server.d.ts",
+      "runtime/_taut_server.mjs",
       "runtime/_taut_services.mjs",
       "runtime/_taut_sim.mjs",
       "runtime/_taut_sim_e2e.d.ts",
@@ -249,7 +270,7 @@ function main(): void {
       check(fbytes.byteLength === entry.bytes, `§1 byte length mismatch for ${entry.path}`);
       check(sha256Hex(fbytes) === entry.sha256, `§1 sha256 mismatch for ${entry.path}`);
     }
-    console.log(`  [§1] spec --json registry (112 builtins incl. Scope.on_exit) & 70-file pinned std_sha256 (${engine}): OK`);
+    console.log(`  [§1] spec --json registry (113 builtins incl. Scope.on_exit/on_exit_cause) & 98-file pinned std_sha256 (${engine}): OK`);
 
     // -------------------------------------------------------------------------
     // §2. LSP dot-completion wired directly to `taut_core.intrinsics`

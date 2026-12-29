@@ -934,14 +934,17 @@ layer CustomLog provides { TelStd.Log.Log } = provide {
 
 foreign npm "./_custom_trace_sink.mjs" as CustomSink
 
+@pure_foreign
 foreign fn CustomSink.record_start(name: StaticText) -> TelStd.Trace.SpanHandle
   access read
   idempotent true
 
+@pure_foreign
 foreign fn CustomSink.record_end(is_ok: Bool, err_msg: Text) -> Unit
   access read
   idempotent true
 
+@pure_foreign
 foreign fn CustomSink.record_ev(name: StaticText) -> Unit
   access read
   idempotent true
@@ -1076,6 +1079,7 @@ pub export fn test_live_metrics_stats_op() -> TelStd.Metrics.MetricStats uses { 
       assert(bldE2e.status === 0, "Cannot run E2E runtime checks without successful build");
 
       cpSync(join(STD_DIR, "runtime/_taut_services.mjs"), join(e2eOut, "_taut_services.mjs"));
+      cpSync(join(STD_DIR, "runtime/_taut_bytes.mjs"), join(e2eOut, "_taut_bytes.mjs"));
       writeFileSync(
         join(e2eOut, "_internal/_custom_trace_sink.mjs"),
         `export const log = { starts: [], ends: [], events: [] };

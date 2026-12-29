@@ -16,7 +16,7 @@ namespace taut_core
 //   5. `--allow-unpinned-std` (`allow_unpinned: true`) is strictly forbidden under `--ci` and
 //      uses an isolated cache partition key (`unpinned-<sha256>`).
 
-pub const PINNED_STD_SHA256: str = "2ed4f0f8c1853e53c663adf246bee52007ec6da76c156665bce8afcb52e1a30d"
+pub const PINNED_STD_SHA256: str = "be1505e14317e667268ecc754716f9e15bc2d67feb7f7cfe7102a57a71ccde5a"
 pub const STD_MANIFEST_FORMAT_VERSION: u64 = 1u64
 
 pub struct StdLoadOptions {
@@ -56,6 +56,15 @@ pub struct StdFile {
     pub bytes: Vec<u8>,
 }
 
+pub struct StdRuntimeUnit {
+    pub id: str,
+    pub rel_path: str,
+    pub specifier: str,
+    pub is_sim: bool,
+    pub deps: Vec<str>,
+    pub exports: Vec<str>,
+}
+
 pub struct StdSnapshot {
     pub std_dir: str,
     pub manifest_sha256: str,
@@ -64,6 +73,7 @@ pub struct StdSnapshot {
     pub file_index: Map<str, u64>,
     pub tt_modules: Vec<str>,
     pub tt_module_set: Set<str>,
+    pub runtime_units: Vec<StdRuntimeUnit>,
 }
 
 pub enum StdLoadResult {
@@ -80,7 +90,32 @@ pub fn StdSnapshot.empty() -> StdSnapshot {
         file_index: Map.new(),
         tt_modules: Vec.new(),
         tt_module_set: Set.new(),
+        runtime_units: Vec.new(),
     }
+}
+
+/// Finds a verified `StdRuntimeUnit` by its canonical unit id (e.g. `"core"`, `"bytes"`, `"rpc"`).
+pub fn StdSnapshot.find_runtime_unit_by_id(snap: view StdSnapshot, unit_id: view str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < snap.runtime_units.len() {
+        if snap.runtime_units[i].id == unit_id {
+            return Option.Some(i)
+        }
+        i = i + 1u64
+    }
+    Option.None
+}
+
+/// Finds a verified `StdRuntimeUnit` by its emitted filename specifier (e.g. `"_runtime.mjs"`, `"_taut_bytes.mjs"`).
+pub fn StdSnapshot.find_runtime_unit_by_spec(snap: view StdSnapshot, spec: view str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < snap.runtime_units.len() {
+        if snap.runtime_units[i].specifier == spec {
+            return Option.Some(i)
+        }
+        i = i + 1u64
+    }
+    Option.None
 }
 
 /// Returns the isolated cache partition key for this loaded sidecar.
@@ -741,6 +776,99 @@ pub fn load_std_sidecar(opts: StdLoadOptions) -> StdLoadResult needs { std.sys.F
         si = si + 1u64
     }
 
+    // Parse & validate optional `runtime_units` metadata (RFC-0002 Stage 1a Single Runtime Linker).
+    let runtime_units: Vec<StdRuntimeUnit> = Vec.new()
+    match root_node.get("runtime_units") {
+        Option.Some(ru_node) => {
+            if !ru_node.is_array() {
+                return StdLoadResult.Err(StdlibIntegrityError.new(
+                    "manifest.json",
+                    "manifest.json 'runtime_units' must be a JSON array",
+                ))
+            }
+            let ruit: std.json.DocElems = ru_node.elems()
+            loop {
+                let ue: std.json.DocNode = match ruit.next(ru_node) {
+                    Option.Some(n) => n,
+                    Option.None => break,
+                }
+                if !ue.is_object() {
+                    return StdLoadResult.Err(StdlibIntegrityError.new(
+                        "manifest.json",
+                        "manifest.json runtime_units entry must be an object",
+                    ))
+                }
+                let uid: str = match ue.get("id") {
+                    Option.Some(n) => match n.as_str() { Option.Some(s) => s, Option.None => "" },
+                    Option.None => "",
+                }
+                let upath: str = match ue.get("path") {
+                    Option.Some(n) => match n.as_str() { Option.Some(s) => s, Option.None => "" },
+                    Option.None => "",
+                }
+                let uspec: str = match ue.get("specifier") {
+                    Option.Some(n) => match n.as_str() { Option.Some(s) => s, Option.None => "" },
+                    Option.None => "",
+                }
+                let u_is_sim: bool = match ue.get("is_sim") {
+                    Option.Some(n) => match n.as_bool() { Option.Some(b) => b, Option.None => false },
+                    Option.None => false,
+                }
+                if uid.len() == 0u64 || uspec.len() == 0u64 || !manifest_paths.contains(upath.clone()) {
+                    return StdLoadResult.Err(StdlibIntegrityError.new(
+                        upath,
+                        "Invalid runtime_units entry '${uid}' referencing unverified path '${upath}'",
+                    ))
+                }
+                let udeps: Vec<str> = Vec.new()
+                match ue.get("deps") {
+                    Option.Some(dn) => {
+                        if dn.is_array() {
+                            let dit: std.json.DocElems = dn.elems()
+                            loop {
+                                match dit.next(dn) {
+                                    Option.Some(de) => match de.as_str() {
+                                        Option.Some(ds) => udeps.push(ds),
+                                        Option.None => {},
+                                    },
+                                    Option.None => break,
+                                }
+                            }
+                        }
+                    },
+                    Option.None => {},
+                }
+                let uexps: Vec<str> = Vec.new()
+                match ue.get("exports") {
+                    Option.Some(en) => {
+                        if en.is_array() {
+                            let eit: std.json.DocElems = en.elems()
+                            loop {
+                                match eit.next(en) {
+                                    Option.Some(ee) => match ee.as_str() {
+                                        Option.Some(es) => uexps.push(es),
+                                        Option.None => {},
+                                    },
+                                    Option.None => break,
+                                }
+                            }
+                        }
+                    },
+                    Option.None => {},
+                }
+                runtime_units.push(StdRuntimeUnit {
+                    id: uid,
+                    rel_path: upath,
+                    specifier: uspec,
+                    is_sim: u_is_sim,
+                    deps: udeps,
+                    exports: uexps,
+                })
+            }
+        },
+        Option.None => {},
+    }
+
     StdLoadResult.Ok(StdSnapshot {
         std_dir: root,
         manifest_sha256,
@@ -749,5 +877,6 @@ pub fn load_std_sidecar(opts: StdLoadOptions) -> StdLoadResult needs { std.sys.F
         file_index,
         tt_modules,
         tt_module_set,
+        runtime_units,
     })
 }

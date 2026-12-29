@@ -1851,7 +1851,7 @@ fn run_one_pg_saga(
 }
 
 pub export fn test_sim_pg_durable_saga_matrix(pg_key: Text) -> Text
-  uses { Write, Async }
+  uses { Host, Write, Async }
 = {
   TautPg.Driver.sim_reset(key: pg_key)
   with_layer(

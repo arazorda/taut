@@ -696,6 +696,7 @@ pub export fn crypto_verify_jwks(
     assert(bld.status === 0, "Cannot continue without successful JS build");
 
     cpSync(join(STD_DIR, "runtime/_taut_services.mjs"), join(outDir, "_taut_services.mjs"));
+    cpSync(join(STD_DIR, "runtime/_taut_bytes.mjs"), join(outDir, "_taut_bytes.mjs"));
 
     const mod = await import(pathToFileURL(join(outDir, "App.ServicesHarness.mjs")).href);
     const svc = await import(pathToFileURL(join(outDir, "_taut_services.mjs")).href);
