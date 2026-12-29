@@ -1,7 +1,8 @@
 namespace taut_driver
 
-// Phase 6A Wave 2A — CLI `--std-dir` / `--allow-unpinned-std` handling,
-// sidecar auto-discovery, `--ci` enforcement, and `StdlibIntegrityError` reporting.
+// Phase 6A Wave 2A + P0a — CLI `--std-dir` / `--allow-unpinned-std` handling,
+// symlink-safe SDK/sidecar auto-discovery (`TAUT_STD_DIR`, `TAUT_HOME`, `<realpath_exe_dir>`),
+// `StdlibNotFound` & `StdlibIntegrityError` reporting.
 
 pub struct StdCliArgs {
     pub std_dir: str,
@@ -24,7 +25,7 @@ pub struct ExtractedStdArgs {
     pub rest: Vec<str>,
 }
 
-fn takes_flag_value(a: view str) -> bool {
+pub fn cli_flag_takes_value(a: view str) -> bool {
     a == "--args"
         || a == "--args-file"
         || a == "--fn"
@@ -40,6 +41,15 @@ fn takes_flag_value(a: view str) -> bool {
         || a == "--max-mutants"
         || a == "--max-schedules"
         || a == "--runtime"
+        || a == "--emit-sql-manifest"
+        || a == "--runtime-unit"
+        || a == "--project"
+        || a == "--kind"
+        || a == "--realm"
+        || a == "--target"
+        || a == "--limit"
+        || a == "--offset"
+        || a == "--status"
 }
 
 /// Extracts `--std-dir <path>` (or `--std-dir=<path>`) and `--allow-unpinned-std`
@@ -89,7 +99,7 @@ pub fn extract_std_cli_args(raw: Vec<str>) -> ExtractedStdArgs {
             continue
         }
         rest.push(a.to_owned())
-        if takes_flag_value(a) && i + 1u64 < raw.len() {
+        if cli_flag_takes_value(a) && i + 1u64 < raw.len() {
             rest.push(raw[i + 1u64].clone())
             i = i + 2u64
             continue
@@ -108,6 +118,94 @@ pub fn extract_std_cli_args(raw: Vec<str>) -> ExtractedStdArgs {
     }
 }
 
+pub struct ExePaths {
+    pub ok: bool,
+    pub invoked: str,
+    pub realpath: str,
+    pub exe_dir: str,
+}
+
+/// Resolves an arbitrary executable path through symlinks via `std.path.resolve`,
+/// returning `(realpath, parent_dir)`. Falls back to lexical normalization if the
+/// target cannot be resolved on disk (e.g. synthetic test argv0).
+pub fn resolve_realpath_and_dir(path: view str) -> (str, str) needs { std.sys.Fs } {
+    if path.len() == 0u64 {
+        return ("", "")
+    }
+    let resolved: str = try {
+        std.path.resolve(path.to_owned())?
+    } catch {
+        std.sys.IoError { .. } => std.path.normalize(path.to_owned()),
+    }
+    let dir: str = parent_dir_of(resolved)
+    (resolved, dir)
+}
+
+/// Resolves the running `tautc` executable path from `argv[0]`, expanding `PATH`
+/// lookups and following symbolic links so SDK paths resolve relative to the real
+/// binary installation even when invoked through a symlink (e.g. `/usr/local/bin/tautc`).
+@inline(never)
+pub fn resolve_exe_paths() -> ExePaths needs { std.sys.Env, std.sys.Fs } {
+    let raw_opt: Option<std.bytes.Bytes> = std.sys.Env.arg0_bytes()
+    let arg0: str = match raw_opt {
+        Option.Some(b) => try { b.to_str()? } catch { std.Malformed { .. } => {
+            return ExePaths { ok: false, invoked: "", realpath: "", exe_dir: "" }
+        } },
+        Option.None => return ExePaths { ok: false, invoked: "", realpath: "", exe_dir: "" },
+    }
+    if arg0.len() == 0u64 {
+        return ExePaths { ok: false, invoked: "", realpath: "", exe_dir: "" }
+    }
+    let invoked: str = if arg0.contains("/") {
+        arg0
+    } else {
+        match std.sys.which(arg0, std.sys.WhichMode.BinaryOnly) {
+            Option.Some(p) => p,
+            Option.None => return ExePaths { ok: false, invoked: "", realpath: "", exe_dir: "" },
+        }
+    }
+    let (realpath, exe_dir) = resolve_realpath_and_dir(invoked)
+    ExePaths {
+        ok: exe_dir.len() > 0u64,
+        invoked,
+        realpath,
+        exe_dir,
+    }
+}
+
+fn exe_dir_from_arg0() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let ep: ExePaths = resolve_exe_paths()
+    if ep.ok {
+        Option.Some(ep.exe_dir)
+    } else {
+        Option.None
+    }
+}
+
+fn is_existing_dir(path: view str) -> bool needs { std.sys.Fs } {
+    if path.len() == 0u64 { return false }
+    let st_opt: Option<std.sys.Stat> = try {
+        Option.Some(std.sys.Fs.stat(path.to_owned())?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    match st_opt {
+        Option.Some(st) => st.kind == std.sys.FileKind.Dir,
+        Option.None => false,
+    }
+}
+
+fn push_unique_path(mut out: Vec<str>, cand: view str) {
+    if cand.len() == 0u64 { return }
+    let norm: str = std.path.normalize(cand.to_owned())
+    let i: u64 = 0u64
+    while i < out.len() {
+        if out[i] == norm { return }
+        i = i + 1u64
+    }
+    out.push(norm)
+}
+
 fn is_std_sidecar_candidate(dir: view str) -> bool needs { std.sys.Fs } {
     let m1: str = "${dir}/manifest.json"
     if (try { std.sys.Fs.exists(m1)? } catch { std.sys.IoError { .. } => false }) {
@@ -121,57 +219,188 @@ fn is_std_sidecar_candidate(dir: view str) -> bool needs { std.sys.Fs } {
     try { std.sys.Fs.exists(m3)? } catch { std.sys.IoError { .. } => false }
 }
 
-fn exe_dir_from_arg0() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
-    let raw_opt: Option<std.bytes.Bytes> = std.sys.Env.arg0_bytes()
-    let arg0: str = match raw_opt {
-        Option.Some(b) => try { b.to_str()? } catch { std.Malformed { .. } => return Option.None },
-        Option.None => return Option.None,
-    }
-    if arg0.len() == 0u64 {
-        return Option.None
-    }
-    let full_exe: str = if arg0.contains("/") {
-        arg0
-    } else {
-        match std.sys.which(arg0, std.sys.WhichMode.BinaryOnly) {
-            Option.Some(p) => p,
-            Option.None => return Option.None,
-        }
-    }
-    Option.Some(parent_dir_of(full_exe))
-}
-
-/// Auto-discovers the `std/` sidecar directory from `TAUT_STD_DIR`, `<exe_dir>`, or the repository/CWD layout.
+/// Returns the ordered list of candidate directories searched when auto-discovering `std/`.
 @inline(never)
-pub fn discover_std_dir() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+pub fn std_search_paths() -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<str> = Vec.new()
     match std.sys.Env.var("TAUT_STD_DIR") {
         Option.Some(env_dir) => {
-            if env_dir.len() > 0u64 && is_std_sidecar_candidate(env_dir) {
-                return Option.Some(env_dir)
+            if env_dir.len() > 0u64 {
+                push_unique_path(mut out, env_dir)
+            }
+        },
+        Option.None => {},
+    }
+    match std.sys.Env.var("TAUT_HOME") {
+        Option.Some(home) => {
+            if home.len() > 0u64 {
+                push_unique_path(mut out, "${home}/std")
+                push_unique_path(mut out, "${home}/share/taut/std")
+                push_unique_path(mut out, home)
             }
         },
         Option.None => {},
     }
     match exe_dir_from_arg0() {
         Option.Some(ed) => {
-            let c1: str = "${ed}/std"
-            if is_std_sidecar_candidate(c1) { return Option.Some(c1) }
-            let c2: str = "${ed}/../std"
-            if is_std_sidecar_candidate(c2) { return Option.Some(c2) }
-            let c3: str = "${ed}/../../std"
-            if is_std_sidecar_candidate(c3) { return Option.Some(c3) }
-            let c4: str = "${ed}/../../../std"
-            if is_std_sidecar_candidate(c4) { return Option.Some(c4) }
+            push_unique_path(mut out, "${ed}/std")
+            push_unique_path(mut out, "${ed}/../std")
+            push_unique_path(mut out, "${ed}/../share/taut/std")
+            push_unique_path(mut out, "${ed}/../../std")
+            push_unique_path(mut out, "${ed}/../../../std")
+            push_unique_path(mut out, "${ed}/../../../../std")
         },
         Option.None => {},
     }
-    if is_std_sidecar_candidate("std") {
-        return Option.Some("std")
-    }
-    if is_std_sidecar_candidate("../std") {
-        return Option.Some("../std")
+    push_unique_path(mut out, "std")
+    push_unique_path(mut out, "../std")
+    out
+}
+
+/// Auto-discovers the `std/` sidecar directory from `TAUT_STD_DIR`, `TAUT_HOME`,
+/// `<realpath_exe_dir>`, or the repository/CWD layout.
+@inline(never)
+pub fn discover_std_dir() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let cands: Vec<str> = std_search_paths()
+    let i: u64 = 0u64
+    while i < cands.len() {
+        if is_std_sidecar_candidate(cands[i]) {
+            return Option.Some(cands[i].clone())
+        }
+        i = i + 1u64
     }
     Option.None
+}
+
+/// Returns the ordered list of candidate `share/taut` directories searched for
+/// SDK assets (`catalog`, `packages`, `skill`, `templates`).
+@inline(never)
+pub fn share_taut_search_paths() -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<str> = Vec.new()
+    match std.sys.Env.var("TAUT_HOME") {
+        Option.Some(home) => {
+            if home.len() > 0u64 {
+                push_unique_path(mut out, "${home}/share/taut")
+                push_unique_path(mut out, home)
+            }
+        },
+        Option.None => {},
+    }
+    match exe_dir_from_arg0() {
+        Option.Some(ed) => {
+            push_unique_path(mut out, "${ed}/../share/taut")
+            push_unique_path(mut out, "${ed}/share/taut")
+            push_unique_path(mut out, "${ed}/../../share/taut")
+            push_unique_path(mut out, "${ed}/../../../share/taut")
+            push_unique_path(mut out, "${ed}/../../../../share/taut")
+        },
+        Option.None => {},
+    }
+    push_unique_path(mut out, "share/taut")
+    push_unique_path(mut out, "../share/taut")
+    out
+}
+
+fn has_any_share_asset(dir: view str) -> bool needs { std.sys.Fs } {
+    is_existing_dir("${dir}/catalog")
+        || is_existing_dir("${dir}/packages")
+        || is_existing_dir("${dir}/skill")
+        || is_existing_dir("${dir}/templates")
+}
+
+/// Resolves the `share/taut` SDK directory from `TAUT_HOME`, `<realpath_exe_dir>/../share/taut`,
+/// or a dev checkout `<repo>/share/taut`.
+@inline(never)
+pub fn resolve_taut_share_dir() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let cands: Vec<str> = share_taut_search_paths()
+    let i: u64 = 0u64
+    while i < cands.len() {
+        let c: view str = cands[i]
+        if is_existing_dir(c) {
+            if c.ends_with("/share/taut") || c == "share/taut" || c.ends_with("../share/taut") || has_any_share_asset(c) {
+                return Option.Some(c.to_owned())
+            }
+        }
+        i = i + 1u64
+    }
+    Option.None
+}
+
+fn resolve_share_subdir(sub: view str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let cands: Vec<str> = share_taut_search_paths()
+    let i: u64 = 0u64
+    while i < cands.len() {
+        let p: str = std.path.normalize("${cands[i]}/${sub}")
+        if is_existing_dir(p) {
+            return Option.Some(p)
+        }
+        i = i + 1u64
+    }
+    Option.None
+}
+
+/// Resolves `share/taut/catalog` from `TAUT_HOME`, `<realpath_exe_dir>/../share/taut/catalog`,
+/// or dev checkout `<repo>/share/taut/catalog`.
+@inline(never)
+pub fn resolve_catalog_dir() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    resolve_share_subdir("catalog")
+}
+
+/// Resolves `share/taut/packages` from `TAUT_HOME`, `<realpath_exe_dir>/../share/taut/packages`,
+/// or dev checkout `<repo>/packages` (verified alongside `<repo>/std/manifest.json`).
+@inline(never)
+pub fn resolve_packages_dir() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    match resolve_share_subdir("packages") {
+        Option.Some(p) => return Option.Some(p),
+        Option.None => {},
+    }
+    // Dev checkout fallback: `<repo>/packages` only when `<repo>/std/manifest.json` exists alongside it.
+    let dev_roots: Vec<str> = Vec.new()
+    match std.sys.Env.var("TAUT_HOME") {
+        Option.Some(home) => {
+            if home.len() > 0u64 {
+                push_unique_path(mut dev_roots, home)
+            }
+        },
+        Option.None => {},
+    }
+    match exe_dir_from_arg0() {
+        Option.Some(ed) => {
+            push_unique_path(mut dev_roots, "${ed}/..")
+            push_unique_path(mut dev_roots, "${ed}/../..")
+            push_unique_path(mut dev_roots, "${ed}/../../..")
+            push_unique_path(mut dev_roots, "${ed}/../../../..")
+        },
+        Option.None => {},
+    }
+    push_unique_path(mut dev_roots, ".")
+    push_unique_path(mut dev_roots, "..")
+    let i: u64 = 0u64
+    while i < dev_roots.len() {
+        let r: view str = dev_roots[i]
+        let pkgs: str = std.path.normalize("${r}/packages")
+        let std_m: str = std.path.normalize("${r}/std/manifest.json")
+        let has_std_m: bool = try { std.sys.Fs.exists(std_m)? } catch { std.sys.IoError { .. } => false }
+        if has_std_m && is_existing_dir(pkgs) {
+            return Option.Some(pkgs)
+        }
+        i = i + 1u64
+    }
+    Option.None
+}
+
+/// Resolves `share/taut/skill` from `TAUT_HOME`, `<realpath_exe_dir>/../share/taut/skill`,
+/// or dev checkout `<repo>/share/taut/skill`.
+@inline(never)
+pub fn resolve_skill_dir() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    resolve_share_subdir("skill")
+}
+
+/// Resolves `share/taut/templates` from `TAUT_HOME`, `<realpath_exe_dir>/../share/taut/templates`,
+/// or dev checkout `<repo>/share/taut/templates`.
+@inline(never)
+pub fn resolve_templates_dir() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    resolve_share_subdir("templates")
 }
 
 pub enum StdResolveResult {
@@ -182,7 +411,7 @@ pub enum StdResolveResult {
 /// Resolves and hash-verifies the active `StdSnapshot` in memory.
 /// - Always hard-rejects `--allow-unpinned-std` under `--ci` with `StdlibIntegrityError`.
 /// - When `--std-dir` is explicit, verifies it strictly (never falls back).
-/// - When omitted, auto-discovers `<exe_dir>/std` or repo `std/` and verifies it strictly.
+/// - When omitted, auto-discovers `TAUT_STD_DIR`, `TAUT_HOME`, `<realpath_exe_dir>`, or repo `std/` and verifies it strictly.
 /// - Only returns `Ok(None)` when `--std-dir` is omitted and no sidecar exists on disk.
 @inline(never)
 pub fn resolve_active_std(
@@ -217,16 +446,21 @@ pub fn resolve_active_std(
     }
 }
 
-/// Emits a clear `StdlibIntegrityError` diagnostic to stderr (and JSON to stdout when `--json`).
+/// Emits a clear `StdlibIntegrityError` diagnostic to stderr (and JSON to stdout when `--json`),
+/// directing users to `tautc doctor` (never recommending `--allow-unpinned-std`).
 pub fn report_std_integrity_error(
     err: view taut_core.StdlibIntegrityError,
     emit_json: bool,
 ) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let hint: view str = "Run 'tautc doctor' to inspect your toolchain and stdlib installation, or reinstall a matching Taut SDK."
     std.sys.Stdio.eprintln("[${err.code}] ${err.path}: ${err.message}")
+    std.sys.Stdio.eprintln("  hint: ${hint}")
     if emit_json {
         let buf = std.bytes.Bytes.new()
         buf.push_str("{\"ok\":false,\"error\":")
         taut_audit.push_json_str(mut buf, err.code)
+        buf.push_str(",\"hint\":")
+        taut_audit.push_json_str(mut buf, hint)
         buf.push_str(",\"diagnostics\":[{\"code\":")
         taut_audit.push_json_str(mut buf, err.code)
         buf.push_str(",\"file\":")
@@ -236,6 +470,141 @@ pub fn report_std_integrity_error(
         buf.push_str("}]}\n")
         let s: str = try { std.bytes.Bytes.into_str(move buf)? } catch { std.Malformed { .. } => "{\"ok\":false,\"error\":\"StdlibIntegrityError\"}\n" }
         std.sys.Stdio.write_out(s)?
+    }
+}
+
+pub struct MissingStdImport {
+    pub file: str,
+    pub module_name: str,
+    pub line: u32,
+    pub col: u32,
+}
+
+fn offset_to_line_col(src: view str, byte_off: u32) -> (u32, u32) {
+    let b: [u8] = src
+    let target: u64 = byte_off.to_u64()
+    let lim: u64 = if target < b.len() { target } else { b.len() }
+    let line: u32 = 1u32
+    let col: u32 = 1u32
+    let i: u64 = 0u64
+    while i < lim {
+        if b[i] == 10u8 {
+            line = line + 1u32
+            col = 1u32
+        } else {
+            col = col + 1u32
+        }
+        i = i + 1u64
+    }
+    (line, col)
+}
+
+/// Scans project `.tt` sources for `import Std.*` or `import Core.*` when no stdlib sidecar
+/// is loaded (`std_snap_opt` is `None`). Returns the first unresolved stdlib import so callers
+/// can emit an actionable `StdlibNotFound` error instead of a generic `ModuleNotFound`.
+@inline(never)
+pub fn find_missing_std_import(
+    paths: view Vec<str>,
+    contents: view Vec<str>,
+    std_snap_opt: view Option<taut_core.StdSnapshot>,
+) -> Option<MissingStdImport> {
+    if std_snap_opt.is_some() {
+        return Option.None
+    }
+    let i: u64 = 0u64
+    while i < paths.len() && i < contents.len() {
+        let src: view str = contents[i]
+        if !src.contains("Std.") && !src.contains("Core.") {
+            i = i + 1u64
+            continue
+        }
+        let ast_opt: Option<taut_syntax.Ast> = try {
+            Option.Some(taut_syntax.parse_module(src, false)?)
+        } catch {
+            taut_syntax.SyntaxDiag { .. } => Option.None,
+        }
+        match ast_opt {
+            Option.Some(ast) => {
+                let ii: u64 = 0u64
+                while ii < ast.imports.len() {
+                    let mname: str = taut_syntax.Ast.path_str(ast, ast.imports[ii].path)
+                    if taut_core.is_std_namespace(mname) {
+                        let (line, col) = offset_to_line_col(src, ast.imports[ii].span.start)
+                        return Option.Some(MissingStdImport {
+                            file: paths[i].clone(),
+                            module_name: mname,
+                            line,
+                            col,
+                        })
+                    }
+                    ii = ii + 1u64
+                }
+            },
+            Option.None => {},
+        }
+        i = i + 1u64
+    }
+    Option.None
+}
+
+/// Emits an explicit actionable `StdlibNotFound` diagnostic listing all searched paths
+/// and how to install/configure `TAUT_STD_DIR` or `TAUT_HOME`.
+@inline(never)
+pub fn report_std_not_found(
+    miss: view MissingStdImport,
+    emit_json: bool,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let searched: Vec<str> = std_search_paths()
+    let hint: view str = "Install the Taut SDK, set TAUT_STD_DIR=/path/to/std or TAUT_HOME=/path/to/taut, pass --std-dir <dir>, or run 'tautc doctor'."
+    let msg: str = "Cannot resolve standard library import '${miss.module_name}' because no Taut stdlib sidecar was found. ${hint}"
+    std.sys.Stdio.eprintln("[StdlibNotFound] ${miss.file}:${miss.line}:${miss.col}: cannot resolve standard library import '${miss.module_name}' because no Taut stdlib sidecar was found.")
+    std.sys.Stdio.eprintln("  searched paths:")
+    let si: u64 = 0u64
+    while si < searched.len() {
+        std.sys.Stdio.eprintln("    - ${searched[si]}")
+        si = si + 1u64
+    }
+    std.sys.Stdio.eprintln("  hint: ${hint}")
+    if emit_json {
+        let buf = std.bytes.Bytes.new()
+        buf.push_str("{\"ok\":false,\"error\":\"StdlibNotFound\",\"hint\":")
+        taut_audit.push_json_str(mut buf, hint)
+        buf.push_str(",\"searched_paths\":[")
+        let ji: u64 = 0u64
+        while ji < searched.len() {
+            if ji > 0u64 { buf.push_byte(44u8) }
+            taut_audit.push_json_str(mut buf, searched[ji])
+            ji = ji + 1u64
+        }
+        buf.push_str("],\"diagnostics\":[{\"code\":\"StdlibNotFound\",\"file\":")
+        taut_audit.push_json_str(mut buf, miss.file)
+        buf.push_str(",\"line\":")
+        buf.push_u64(miss.line.to_u64())
+        buf.push_str(",\"col\":")
+        buf.push_u64(miss.col.to_u64())
+        buf.push_str(",\"message\":")
+        taut_audit.push_json_str(mut buf, msg)
+        buf.push_str("}]}\n")
+        let s: str = try { std.bytes.Bytes.into_str(move buf)? } catch { std.Malformed { .. } => "{\"ok\":false,\"error\":\"StdlibNotFound\"}\n" }
+        std.sys.Stdio.write_out(s)?
+    }
+}
+
+/// Checks if project sources import `Std.*`/`Core.*` without an active stdlib sidecar.
+/// Returns `true` if OK to proceed, or `false` after reporting `StdlibNotFound`.
+@inline(never)
+pub fn check_missing_std_imports(
+    paths: view Vec<str>,
+    contents: view Vec<str>,
+    std_snap_opt: view Option<taut_core.StdSnapshot>,
+    emit_json: bool,
+) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    match find_missing_std_import(paths, contents, std_snap_opt) {
+        Option.Some(miss) => {
+            report_std_not_found(miss, emit_json)?
+            false
+        },
+        Option.None => true,
     }
 }
 
@@ -253,4 +622,28 @@ pub fn active_std_cache_key(
         Option.Some(snap) => taut_core.StdSnapshot.cache_partition_key(snap),
         Option.None => taut_core.PINNED_STD_SHA256.clone(),
     }
+}
+
+test "p0a find_missing_std_import detects Std.* and Core.* imports only when snap is None" {
+    let paths: Vec<str> = Vec.new()
+    let srcs: Vec<str> = Vec.new()
+    paths.push("src/App/Main.tt")
+    srcs.push("module App.Main\nlevel L2\nrealm server\nimport Std.Clock\npub fn f() -> Int = { 1 }\n")
+    let none_snap: Option<taut_core.StdSnapshot> = Option.None
+    match find_missing_std_import(paths, srcs, none_snap) {
+        Option.Some(m) => {
+            assert m.module_name == "Std.Clock"
+            assert m.file == "src/App/Main.tt"
+            assert m.line == 4u32
+        },
+        Option.None => assert false,
+    }
+    let some_snap: Option<taut_core.StdSnapshot> = Option.Some(taut_core.StdSnapshot.empty())
+    assert find_missing_std_import(paths, srcs, some_snap).is_none()
+
+    let pure_p: Vec<str> = Vec.new()
+    let pure_s: Vec<str> = Vec.new()
+    pure_p.push("src/App/Pure.tt")
+    pure_s.push("module App.Pure\nlevel L3\nrealm shared\npub fn f() -> Int = { 42 }\n")
+    assert find_missing_std_import(pure_p, pure_s, none_snap).is_none()
 }
