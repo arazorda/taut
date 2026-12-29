@@ -1,0 +1,201 @@
+-- Recoverable Full-Stack Checkout — Native Direct Block-DOM Client App (`Checkout.App`)
+-- 0 B React! Zero JS-FFI facade in `--spa --opt --no-sourcemap`!
+-- Delegates all payment transitions to L3-proved `Checkout.Payment.on_ui` / `on_server`
+-- and boots/reloads authoritative order & durable SQLite recovery state via `Std.Http`.
+module Checkout.App
+level L1
+realm client
+
+import Core.Array
+import Core.Decimal
+import Core.Option
+import Core.Outcome
+import Std.Http
+import Std.Host.ClientHttp
+import Std.Ui.OpKey
+import Checkout.Domain
+import Checkout.Payment
+import Checkout.View
+
+pub error CheckoutHttpErr =
+  | Unauthorized
+  | OrderConflict
+  | BadRequest
+
+pub type AppServerMsg =
+  | OrderBooted(Checkout.Domain.OrderBootstrapWire)
+  | PaymentReply(Checkout.Payment.ServerMsg)
+  | BootFailed
+
+pub type AppCmd =
+  | FetchOrder
+  | RunPayment(Checkout.Payment.Cmd)
+
+fn map_http_status(
+  code: Int,
+) -> Core.Option.Option(CheckoutHttpErr)
+= if code == 401 {
+  Core.Option.Option.Some(CheckoutHttpErr.Unauthorized)
+} else if code == 409 {
+  Core.Option.Option.Some(CheckoutHttpErr.OrderConflict)
+} else if code == 400 {
+  Core.Option.Option.Some(CheckoutHttpErr.BadRequest)
+} else {
+  Core.Option.Option.None
+}
+
+fn wire_to_server_msg(
+  fallback_intent: Checkout.Domain.Intent,
+  wire: Checkout.Domain.PaymentWireReply,
+) -> Checkout.Payment.ServerMsg
+= {
+  let reply = if wire.status == "Accepted" {
+    try {
+      let r = Checkout.Domain.make_receipt(raw: wire.receipt)?
+      Checkout.Payment.Reply.Accepted(r)
+    } catch {
+      Checkout.Domain.DomainError.InvalidOrderId => Checkout.Payment.Reply.StillUnknown,
+      Checkout.Domain.DomainError.InvalidOrderVersion => Checkout.Payment.Reply.StillUnknown,
+      Checkout.Domain.DomainError.EmptyReceipt => Checkout.Payment.Reply.StillUnknown,
+      Checkout.Domain.DomainError.EmptyDeclineReason => Checkout.Payment.Reply.StillUnknown,
+    }
+  } else if wire.status == "Refused" {
+    try {
+      let rsn = Checkout.Domain.make_decline_reason(raw: wire.reason)?
+      Checkout.Payment.Reply.Refused(rsn)
+    } catch {
+      Checkout.Domain.DomainError.InvalidOrderId => Checkout.Payment.Reply.StillUnknown,
+      Checkout.Domain.DomainError.InvalidOrderVersion => Checkout.Payment.Reply.StillUnknown,
+      Checkout.Domain.DomainError.EmptyReceipt => Checkout.Payment.Reply.StillUnknown,
+      Checkout.Domain.DomainError.EmptyDeclineReason => Checkout.Payment.Reply.StillUnknown,
+    }
+  } else {
+    Checkout.Payment.Reply.StillUnknown
+  }
+  Checkout.Payment.ServerMsg { intent: fallback_intent, reply: reply }
+}
+
+fn boot_state_from_wire(
+  w: Checkout.Domain.OrderBootstrapWire,
+) -> Checkout.Payment.State
+= {
+  let amt = match Decimal.parse(w.amount_text, scale: 2) {
+    Core.Option.Option.Some(d) => Checkout.Domain.Usd.from_decimal(d),
+    Core.Option.Option.None => 0.00d,
+  }
+  let restored_uncertain = w.attempt_status == "Uncertain" || w.attempt_status == "Pending"
+  let flags = Checkout.Payment.Flags { order_id: w.order_id, order_version: w.order_version, install_id: w.install_id, op_seq: w.op_seq, amount: amt, restored_uncertain: restored_uncertain }
+  let (st, _cmds) = Checkout.Payment.init(flags: flags)
+  st
+}
+
+fn init_app() -> (Checkout.Payment.State, Array(AppCmd))
+= (Checkout.Payment.State.Ready(Checkout.Domain.fallback_defect_intent()), [AppCmd.FetchOrder])
+
+fn wrap_cmds(
+  cmds: Array(Checkout.Payment.Cmd),
+) -> Array(AppCmd)
+= Array.map(cmds, fn(c) => AppCmd.RunPayment(c))
+
+fn on_app_ui(
+  state: Checkout.Payment.State,
+  msg: Checkout.Payment.UiMsg,
+) -> (Checkout.Payment.State, Array(AppCmd))
+= {
+  let (next, cmds) = Checkout.Payment.on_ui(state: state, msg: msg)
+  (next, wrap_cmds(cmds: cmds))
+}
+
+fn on_app_server(
+  state: Checkout.Payment.State,
+  msg: AppServerMsg,
+) -> (Checkout.Payment.State, Array(AppCmd))
+= match msg {
+  AppServerMsg.OrderBooted(w) => (boot_state_from_wire(w: w), []),
+  AppServerMsg.PaymentReply(pmsg) => {
+    let (next, cmds) = Checkout.Payment.on_server(state: state, msg: pmsg)
+    (next, wrap_cmds(cmds: cmds))
+  },
+  AppServerMsg.BootFailed => (state, []),
+}
+
+fn perform_cmd(
+  cmd: AppCmd,
+) -> AppServerMsg
+  uses { Host, Async }
+= match cmd {
+  AppCmd.FetchOrder => {
+    let out = with_layer(Std.Host.ClientHttp.LiveHttp, fn() => Std.Http.get(url: "/api/orders/current", headers: [], timeout_ms: 2500, decode: Checkout.Domain.OrderBootstrapWire.schema, status_err: map_http_status).await)
+    match out {
+      Outcome.Ok(w) => AppServerMsg.OrderBooted(w),
+      Outcome.Fail(Std.Http.HttpError.Transport(_)) => AppServerMsg.BootFailed,
+      Outcome.Fail(Std.Http.HttpError.Timeout) => AppServerMsg.BootFailed,
+      Outcome.Fail(Std.Http.HttpError.Status { .. }) => AppServerMsg.BootFailed,
+      Outcome.Fail(Std.Http.HttpError.UnexpectedStatus(_)) => AppServerMsg.BootFailed,
+      Outcome.Fail(Std.Http.HttpError.MalformedJson(_)) => AppServerMsg.BootFailed,
+      Outcome.Fail(Std.Http.HttpError.SchemaMismatch(_)) => AppServerMsg.BootFailed,
+    }
+  },
+  AppCmd.RunPayment(pcmd) => match pcmd {
+    Checkout.Payment.Cmd.Submit(intent) => {
+      let req = Checkout.Domain.SubmitPaymentReq { customer_id: "cust-42", order_id: intent.order_id, order_version: intent.order_version, install_id: intent.attempt.install_id, op_seq: intent.attempt.seq, amount_text: Decimal.to_text(intent.amount), client_version: 2 }
+      let out = with_layer(
+        Std.Host.ClientHttp.LiveHttp,
+        fn() => {
+          let body = Std.Http.encode_json(schema: Checkout.Domain.SubmitPaymentReq.schema, value: req)
+          Std.Http.post(url: "/api/payments/submit", headers: [("content-type", "application/json")], body: Core.Option.Option.Some(body), idempotency_key: Core.Option.Option.Some(intent.attempt), timeout_ms: 1500, decode: Checkout.Domain.PaymentWireReply.schema, status_err: map_http_status).await
+        },
+      )
+      match out {
+        Outcome.Ok(wire) => AppServerMsg.PaymentReply(wire_to_server_msg(fallback_intent: intent, wire: wire)),
+        Outcome.Fail(Std.Http.HttpError.Transport(_)) => AppServerMsg.PaymentReply(Checkout.Payment.ServerMsg { intent: intent, reply: Checkout.Payment.Reply.StillUnknown }),
+        Outcome.Fail(Std.Http.HttpError.Timeout) => AppServerMsg.PaymentReply(Checkout.Payment.ServerMsg { intent: intent, reply: Checkout.Payment.Reply.StillUnknown }),
+        Outcome.Fail(Std.Http.HttpError.Status { .. }) => AppServerMsg.PaymentReply(Checkout.Payment.ServerMsg { intent: intent, reply: Checkout.Payment.Reply.StillUnknown }),
+        Outcome.Fail(Std.Http.HttpError.UnexpectedStatus(_)) => AppServerMsg.PaymentReply(Checkout.Payment.ServerMsg { intent: intent, reply: Checkout.Payment.Reply.StillUnknown }),
+        Outcome.Fail(Std.Http.HttpError.MalformedJson(_)) => AppServerMsg.PaymentReply(Checkout.Payment.ServerMsg { intent: intent, reply: Checkout.Payment.Reply.StillUnknown }),
+        Outcome.Fail(Std.Http.HttpError.SchemaMismatch(_)) => AppServerMsg.PaymentReply(Checkout.Payment.ServerMsg { intent: intent, reply: Checkout.Payment.Reply.StillUnknown }),
+      }
+    },
+    Checkout.Payment.Cmd.LookUp(intent) => {
+      let req = Checkout.Domain.LookUpPaymentReq { customer_id: "cust-42", order_id: intent.order_id, order_version: intent.order_version, install_id: intent.attempt.install_id, op_seq: intent.attempt.seq }
+      let out = with_layer(
+        Std.Host.ClientHttp.LiveHttp,
+        fn() => {
+          let body = Std.Http.encode_json(schema: Checkout.Domain.LookUpPaymentReq.schema, value: req)
+          Std.Http.post(url: "/api/payments/lookup", headers: [("content-type", "application/json")], body: Core.Option.Option.Some(body), idempotency_key: Core.Option.Option.Some(intent.attempt), timeout_ms: 2500, decode: Checkout.Domain.PaymentWireReply.schema, status_err: map_http_status).await
+        },
+      )
+      match out {
+        Outcome.Ok(wire) => AppServerMsg.PaymentReply(wire_to_server_msg(fallback_intent: intent, wire: wire)),
+        Outcome.Fail(Std.Http.HttpError.Transport(_)) => AppServerMsg.PaymentReply(Checkout.Payment.ServerMsg { intent: intent, reply: Checkout.Payment.Reply.StillUnknown }),
+        Outcome.Fail(Std.Http.HttpError.Timeout) => AppServerMsg.PaymentReply(Checkout.Payment.ServerMsg { intent: intent, reply: Checkout.Payment.Reply.StillUnknown }),
+        Outcome.Fail(Std.Http.HttpError.Status { .. }) => AppServerMsg.PaymentReply(Checkout.Payment.ServerMsg { intent: intent, reply: Checkout.Payment.Reply.StillUnknown }),
+        Outcome.Fail(Std.Http.HttpError.UnexpectedStatus(_)) => AppServerMsg.PaymentReply(Checkout.Payment.ServerMsg { intent: intent, reply: Checkout.Payment.Reply.StillUnknown }),
+        Outcome.Fail(Std.Http.HttpError.MalformedJson(_)) => AppServerMsg.PaymentReply(Checkout.Payment.ServerMsg { intent: intent, reply: Checkout.Payment.Reply.StillUnknown }),
+        Outcome.Fail(Std.Http.HttpError.SchemaMismatch(_)) => AppServerMsg.PaymentReply(Checkout.Payment.ServerMsg { intent: intent, reply: Checkout.Payment.Reply.StillUnknown }),
+      }
+    },
+  },
+}
+
+machine CheckoutClientMach {
+  state: Checkout.Payment.State,
+  ui_msg: Checkout.Payment.UiMsg,
+  server_msg: AppServerMsg,
+  cmd: AppCmd,
+  init: init_app,
+  on_ui: on_app_ui,
+  on_server: on_app_server,
+}
+
+fn on_def(
+  _err: Text,
+) -> AppServerMsg
+= AppServerMsg.BootFailed
+
+pub export app CheckoutApp {
+  machine: CheckoutClientMach,
+  view: Checkout.View.checkout_view,
+  perform: perform_cmd,
+  on_defect: on_def,
+}

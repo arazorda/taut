@@ -1,0 +1,216 @@
+-- Phase 6G Native Workshop UI — Native Direct Block-DOM Client App (`Workshop.UiApp`)
+-- 0 B React! Wires L3-proved `Workshop.UiMachine` + `Workshop.UiView` + exhaustive
+-- `Std.Http` (`Std.Host.ClientHttp.LiveHttp`) with `OpKey` `Idempotency-Key` headers.
+module Workshop.UiApp
+level L1
+realm client
+
+import Core.Array
+import Core.Option
+import Core.Outcome
+import Std.Http
+import Std.Host.ClientHttp
+import Std.Ui.OpKey
+import Workshop.Polling
+import Workshop.Room
+import Workshop.UiMachine
+import Workshop.UiView
+
+pub error WorkshopHttpErr =
+  | BadRequest
+  | Conflict
+  | NotFound
+
+pub struct OptionWire {
+  id: Int,
+  label: Text,
+  votes: Int,
+}
+
+pub struct SnapshotWire {
+  presentation_id: Int,
+  room_title: Text,
+  join_code: Text,
+  join_code_version: Int,
+  revision: Int,
+  has_poll: Bool,
+  poll_id: Int,
+  poll_presentation_id: Int,
+  question: Text,
+  status: Text,
+  visibility: Text,
+  total_responses: Int,
+  options: Array(OptionWire),
+}
+
+pub struct CreateRoomReq {
+  title: Text,
+}
+
+pub struct CreatePollReq {
+  presentation_id: Workshop.UiMachine.EntityId,
+  question: Text,
+  options: Array(Text),
+}
+
+pub struct PollIdReq {
+  poll_id: Workshop.UiMachine.EntityId,
+}
+
+pub struct SubmitVoteReq {
+  poll_id: Workshop.UiMachine.EntityId,
+  participant_id: Text,
+  join_code_version: Workshop.Room.JoinCodeVersion,
+  option_id: Workshop.UiMachine.EntityId,
+}
+
+fn map_status(
+  code: Int,
+) -> Core.Option.Option(WorkshopHttpErr)
+= if code == 400 {
+  Core.Option.Option.Some(WorkshopHttpErr.BadRequest)
+} else if code == 409 {
+  Core.Option.Option.Some(WorkshopHttpErr.Conflict)
+} else if code == 404 {
+  Core.Option.Option.Some(WorkshopHttpErr.NotFound)
+} else {
+  Core.Option.Option.None
+}
+
+fn parse_poll_status(
+  s: Text,
+) -> Workshop.Polling.PollStatus
+= if s == "Active" {
+  Workshop.Polling.PollStatus.Active
+} else if s == "Closed" {
+  Workshop.Polling.PollStatus.Closed
+} else {
+  Workshop.Polling.PollStatus.Draft
+}
+
+fn parse_visibility(
+  s: Text,
+) -> Workshop.Polling.ResultsVisibility
+= if s == "Hidden" {
+  Workshop.Polling.ResultsVisibility.Hidden
+} else if s == "Revealed" {
+  Workshop.Polling.ResultsVisibility.Revealed
+} else {
+  Workshop.Polling.ResultsVisibility.Shown
+}
+
+fn wire_to_snapshot(
+  w: SnapshotWire,
+) -> Workshop.UiMachine.RoomSnapshot
+= {
+  let opt_ids = Array.map(w.options, fn(o) => o.id)
+  let opt_labels = Array.map(w.options, fn(o) => o.label)
+  let opt_votes = Array.map(w.options, fn(o) => o.votes)
+  let poll_v = Workshop.UiMachine.ActivePollView { poll_id: Workshop.UiMachine.EntityId.from_int(w.poll_id), presentation_id: Workshop.UiMachine.EntityId.from_int(w.poll_presentation_id), question: w.question, status: parse_poll_status(s: w.status), visibility: parse_visibility(s: w.visibility), total_responses: Workshop.Polling.ResponseCount.from_int(w.total_responses), option_ids: opt_ids, option_labels: opt_labels, option_votes: opt_votes }
+  let jcv = Workshop.Room.JoinCodeVersion.from_int(w.join_code_version)
+  let rev = Workshop.Polling.Revision.from_int(w.revision)
+  Workshop.UiMachine.RoomSnapshot { presentation_id: Workshop.UiMachine.EntityId.from_int(w.presentation_id), room_title: w.room_title, join_code: w.join_code, join_code_version: jcv, revision: rev, has_poll: w.has_poll, active_poll: poll_v }
+}
+
+fn http_err_msg(
+  err: Std.Http.HttpError(WorkshopHttpErr),
+) -> Text
+= match err {
+  Std.Http.HttpError.Transport(m) => "transport: " ++ m,
+  Std.Http.HttpError.Timeout => "timeout",
+  Std.Http.HttpError.Status { code, .. } => "status " ++ Debug.show(code),
+  Std.Http.HttpError.UnexpectedStatus(code) => "http " ++ Debug.show(code),
+  Std.Http.HttpError.MalformedJson(m) => "json: " ++ m,
+  Std.Http.HttpError.SchemaMismatch(m) => "schema: " ++ m,
+}
+
+fn perform_cmd(
+  cmd: Workshop.UiMachine.Cmd,
+) -> Workshop.UiMachine.ServerMsg
+  uses { Host, Async }
+= match cmd {
+  Workshop.UiMachine.Cmd.FetchSnapshot => {
+    let out = with_layer(Std.Host.ClientHttp.LiveHttp, fn() => Std.Http.get(url: "/api/workshop/snapshot", headers: [], timeout_ms: 4000, decode: SnapshotWire.schema, status_err: map_status).await)
+    match out {
+      Outcome.Ok(w) => Workshop.UiMachine.ServerMsg.SnapshotReceived(wire_to_snapshot(w: w)),
+      Outcome.Fail(e) => Workshop.UiMachine.ServerMsg.ServerFailed(http_err_msg(err: e)),
+    }
+  },
+  Workshop.UiMachine.Cmd.CreateRoom(title) => {
+    let out = with_layer(
+      Std.Host.ClientHttp.LiveHttp,
+      fn() => {
+        let body = Std.Http.encode_json(schema: CreateRoomReq.schema, value: CreateRoomReq { title: title })
+        Std.Http.post(url: "/api/workshop/rooms", headers: [("content-type", "application/json")], body: Core.Option.Option.Some(body), idempotency_key: Core.Option.Option.None, timeout_ms: 4000, decode: SnapshotWire.schema, status_err: map_status).await
+      },
+    )
+    match out {
+      Outcome.Ok(w) => Workshop.UiMachine.ServerMsg.SnapshotReceived(wire_to_snapshot(w: w)),
+      Outcome.Fail(e) => Workshop.UiMachine.ServerMsg.ServerFailed(http_err_msg(err: e)),
+    }
+  },
+  Workshop.UiMachine.Cmd.CreatePoll { presentation_id, question, opt_a, opt_b } => {
+    let out = with_layer(
+      Std.Host.ClientHttp.LiveHttp,
+      fn() => {
+        let body = Std.Http.encode_json(schema: CreatePollReq.schema, value: CreatePollReq { presentation_id: presentation_id, question: question, options: [opt_a, opt_b] })
+        Std.Http.post(url: "/api/workshop/polls", headers: [("content-type", "application/json")], body: Core.Option.Option.Some(body), idempotency_key: Core.Option.Option.None, timeout_ms: 4000, decode: SnapshotWire.schema, status_err: map_status).await
+      },
+    )
+    match out {
+      Outcome.Ok(w) => Workshop.UiMachine.ServerMsg.SnapshotReceived(wire_to_snapshot(w: w)),
+      Outcome.Fail(e) => Workshop.UiMachine.ServerMsg.ServerFailed(http_err_msg(err: e)),
+    }
+  },
+  Workshop.UiMachine.Cmd.ActivatePoll(poll_id) => {
+    let out = with_layer(
+      Std.Host.ClientHttp.LiveHttp,
+      fn() => {
+        let body = Std.Http.encode_json(schema: PollIdReq.schema, value: PollIdReq { poll_id: poll_id })
+        Std.Http.post(url: "/api/workshop/polls/activate", headers: [("content-type", "application/json")], body: Core.Option.Option.Some(body), idempotency_key: Core.Option.Option.None, timeout_ms: 4000, decode: SnapshotWire.schema, status_err: map_status).await
+      },
+    )
+    match out {
+      Outcome.Ok(w) => Workshop.UiMachine.ServerMsg.SnapshotReceived(wire_to_snapshot(w: w)),
+      Outcome.Fail(e) => Workshop.UiMachine.ServerMsg.ServerFailed(http_err_msg(err: e)),
+    }
+  },
+  Workshop.UiMachine.Cmd.ClosePoll(poll_id) => {
+    let out = with_layer(
+      Std.Host.ClientHttp.LiveHttp,
+      fn() => {
+        let body = Std.Http.encode_json(schema: PollIdReq.schema, value: PollIdReq { poll_id: poll_id })
+        Std.Http.post(url: "/api/workshop/polls/close", headers: [("content-type", "application/json")], body: Core.Option.Option.Some(body), idempotency_key: Core.Option.Option.None, timeout_ms: 4000, decode: SnapshotWire.schema, status_err: map_status).await
+      },
+    )
+    match out {
+      Outcome.Ok(w) => Workshop.UiMachine.ServerMsg.SnapshotReceived(wire_to_snapshot(w: w)),
+      Outcome.Fail(e) => Workshop.UiMachine.ServerMsg.ServerFailed(http_err_msg(err: e)),
+    }
+  },
+  Workshop.UiMachine.Cmd.SubmitVote { poll_id, participant_id, join_code_version, option_id, key } => {
+    let out = with_layer(
+      Std.Host.ClientHttp.LiveHttp,
+      fn() => {
+        let body = Std.Http.encode_json(schema: SubmitVoteReq.schema, value: SubmitVoteReq { poll_id: poll_id, participant_id: participant_id, join_code_version: join_code_version, option_id: option_id })
+        Std.Http.post(url: "/api/workshop/votes", headers: [("content-type", "application/json")], body: Core.Option.Option.Some(body), idempotency_key: Core.Option.Option.Some(key), timeout_ms: 4000, decode: SnapshotWire.schema, status_err: map_status).await
+      },
+    )
+    match out {
+      Outcome.Ok(w) => Workshop.UiMachine.ServerMsg.VoteAcked { seq: key.seq, snapshot: wire_to_snapshot(w: w) },
+      Outcome.Fail(e) => Workshop.UiMachine.ServerMsg.VoteRefused { seq: key.seq, reason: http_err_msg(err: e) },
+    }
+  },
+}
+
+fn on_def(
+  err: Text,
+) -> Workshop.UiMachine.ServerMsg
+= Workshop.UiMachine.ServerMsg.ServerFailed(err)
+
+pub export app WorkshopApp {
+  machine: Workshop.UiMachine.WorkshopUi,
+  view: Workshop.UiView.workshop_view,
+  perform: perform_cmd,
+  on_defect: on_def,
+}

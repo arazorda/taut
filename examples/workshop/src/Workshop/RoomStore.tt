@@ -1331,3 +1331,217 @@ pub export fn scenario_presenter_tokens_and_jwt(
   fails { Std.Sql.SqlError, StoreError }
   uses { Write, Async }
 = with_layer(Std.Clock.SimClock, fn() => with_layer(Std.Random.SimRandom, fn() => with_layer(Std.Crypto.SimCrypto, fn() => with_scoped_layer(Std.Sql.MemoryDb, fn() => scenario_tokens_impl(jwt_secret: jwt_secret, valid_payload_json: valid_payload_json, expired_payload_json: expired_payload_json, alg_none_token: alg_none_token).await?)?)))
+
+-- =============================================================================
+-- Phase 6G Persistent SQLite HTTP/SSE API Entrypoints (`Std.Sql.FileDb`)
+-- =============================================================================
+pub struct LiveOptionTally {
+  id: Int,
+  label: Text,
+  votes: Int,
+}
+
+pub struct LiveRoomSnapshot {
+  presentation_id: Int,
+  room_title: Text,
+  join_code: Text,
+  join_code_version: Int,
+  revision: Int,
+  has_poll: Bool,
+  poll_id: Int,
+  poll_presentation_id: Int,
+  question: Text,
+  status: Text,
+  visibility: Text,
+  total_responses: Int,
+  options: Array(LiveOptionTally),
+}
+
+fn find_option_votes_loop(
+  counts: Array(OptionCountRow),
+  option_id: Int,
+  idx: Int,
+) -> Int
+= if idx >= Array.len(counts) {
+  0
+} else if counts[idx].option_id == option_id {
+  counts[idx].votes
+} else {
+  find_option_votes_loop(counts: counts, option_id: option_id, idx: idx + 1)
+}
+
+fn build_live_options_loop(
+  opts: Array(PollOptionRow),
+  counts: Array(OptionCountRow),
+  idx: Int,
+  acc: Array(LiveOptionTally),
+) -> Array(LiveOptionTally)
+= if idx >= Array.len(opts) {
+  acc
+} else {
+  let o = opts[idx]
+  let v = find_option_votes_loop(counts: counts, option_id: o.id, idx: 0)
+  build_live_options_loop(opts: opts, counts: counts, idx: idx + 1, acc: Array.push(acc, value: LiveOptionTally { id: o.id, label: o.label, votes: v }))
+}
+
+fn close_poll_tx(
+  poll_id: Int,
+  outbox: Ref(Array(RoomFeedEvent)),
+) -> PollRow
+  fails StoreError
+  uses { Std.Sql.Db, Write }
+= run_tx(
+  body: fn(tx) => {
+    let target = get_poll(poll_id: poll_id)?
+    if target.status != "Active" {
+      target
+    } else {
+      let rev = bump_room_revision()?
+      let rows = sql_all_writing(q: Std.Sql.write(sql: "UPDATE polls SET status = 'Closed', revision = ? WHERE id = ? RETURNING id, presentation_id, kind, question, status, results_visibility, response_count, revision", params: [Std.Sql.SqlParam.Int(rev), Std.Sql.SqlParam.Int(poll_id)]), row: PollRow.schema)?
+      Std.Sql.after_commit(tx: tx, f: fn() => Ref.set(outbox, Array.push(Ref.get(outbox), value: RoomFeedEvent { kind: "ActivePollChanged", poll_id: poll_id, revision: rev })))
+      rows[0]
+    }
+  },
+)?
+
+fn load_live_room_snapshot_impl() -> LiveRoomSnapshot
+  fails StoreError
+  uses { Std.Sql.Db }
+= {
+  let meta = read_room_meta()?
+  let presentations = list_presentations()?
+  let (pres_id, room_title) = if Array.len(presentations) > 0 {
+    let last_pres = presentations[Array.len(presentations) - 1]
+    (last_pres.id, last_pres.title)
+  } else {
+    (0, "")
+  }
+  let maybe_active = sql_maybe_one(q: Std.Sql.read(sql: "SELECT id, presentation_id, kind, question, status, results_visibility, response_count, revision FROM polls WHERE status = 'Active'", params: []), row: PollRow.schema)?
+  let maybe_poll = match maybe_active {
+    Core.Option.Option.Some(p) => Core.Option.Option.Some(p),
+    Core.Option.Option.None => sql_maybe_one(q: Std.Sql.read(sql: "SELECT id, presentation_id, kind, question, status, results_visibility, response_count, revision FROM polls ORDER BY id DESC LIMIT 1", params: []), row: PollRow.schema)?,
+  }
+  match maybe_poll {
+    Core.Option.Option.None => LiveRoomSnapshot { presentation_id: pres_id, room_title: room_title, join_code: meta.join_code, join_code_version: meta.join_code_version, revision: meta.revision, has_poll: false, poll_id: 0, poll_presentation_id: 0, question: "", status: "Draft", visibility: "Shown", total_responses: 0, options: [] },
+    Core.Option.Option.Some(poll) => {
+      let opts = list_poll_options(poll_id: poll.id)?
+      let res = get_poll_results(poll_id: poll.id)?
+      let live_opts = build_live_options_loop(opts: opts, counts: res.visible_counts, idx: 0, acc: [])
+      LiveRoomSnapshot { presentation_id: pres_id, room_title: room_title, join_code: meta.join_code, join_code_version: meta.join_code_version, revision: meta.revision, has_poll: true, poll_id: poll.id, poll_presentation_id: poll.presentation_id, question: poll.question, status: poll.status, visibility: poll.results_visibility, total_responses: res.total_responses, options: live_opts }
+    },
+  }
+}
+
+pub export fn api_init_db(
+  db_path: Text,
+) -> Unit
+  fails { Std.Sql.SqlError, StoreError }
+  uses { Host, Write }
+= {
+  Std.Sql.configure_file_path(path: db_path)
+  with_scoped_layer(Std.Sql.FileDb, fn() => sql_migrate(migrations: workshop_migrations())?)?
+}
+
+pub export fn api_get_room_snapshot(
+  db_path: Text,
+) -> LiveRoomSnapshot
+  fails { Std.Sql.SqlError, StoreError }
+  uses { Host }
+= {
+  Std.Sql.configure_file_path(path: db_path)
+  with_scoped_layer(Std.Sql.FileDb, fn() => load_live_room_snapshot_impl()?)?
+}
+
+pub export fn api_create_room(
+  db_path: Text,
+  title: Text,
+) -> LiveRoomSnapshot
+  fails { Std.Sql.SqlError, StoreError }
+  uses { Host, Write }
+= {
+  Std.Sql.configure_file_path(path: db_path)
+  with_scoped_layer(
+    Std.Sql.FileDb,
+    fn() => {
+      let _ = create_presentation(title: title)?
+      let _ = bump_room_revision()?
+      load_live_room_snapshot_impl()?
+    },
+  )?
+}
+
+pub export fn api_create_poll(
+  db_path: Text,
+  presentation_id: Int,
+  question: Text,
+  options: Array(Text),
+) -> LiveRoomSnapshot
+  fails { Std.Sql.SqlError, StoreError }
+  uses { Host, Write }
+= {
+  Std.Sql.configure_file_path(path: db_path)
+  with_scoped_layer(
+    Std.Sql.FileDb,
+    fn() => {
+      let _ = create_mc_poll(presentation_id: presentation_id, question: question, options: options)?
+      load_live_room_snapshot_impl()?
+    },
+  )?
+}
+
+pub export fn api_activate_poll(
+  db_path: Text,
+  poll_id: Int,
+) -> LiveRoomSnapshot
+  fails { Std.Sql.SqlError, StoreError }
+  uses { Host, Write }
+= {
+  Std.Sql.configure_file_path(path: db_path)
+  with_scoped_layer(
+    Std.Sql.FileDb,
+    fn() => {
+      let outbox: Ref(Array(RoomFeedEvent)) = Ref.new([])
+      let _ = activate_poll_tx(poll_id: poll_id, outbox: outbox)?
+      load_live_room_snapshot_impl()?
+    },
+  )?
+}
+
+pub export fn api_close_poll(
+  db_path: Text,
+  poll_id: Int,
+) -> LiveRoomSnapshot
+  fails { Std.Sql.SqlError, StoreError }
+  uses { Host, Write }
+= {
+  Std.Sql.configure_file_path(path: db_path)
+  with_scoped_layer(
+    Std.Sql.FileDb,
+    fn() => {
+      let outbox: Ref(Array(RoomFeedEvent)) = Ref.new([])
+      let _ = close_poll_tx(poll_id: poll_id, outbox: outbox)?
+      load_live_room_snapshot_impl()?
+    },
+  )?
+}
+
+pub export fn api_submit_vote(
+  db_path: Text,
+  poll_id: Int,
+  participant_id: Text,
+  join_code_version: Int,
+  option_id: Int,
+) -> LiveRoomSnapshot
+  fails { Std.Sql.SqlError, StoreError }
+  uses { Host, Write }
+= {
+  Std.Sql.configure_file_path(path: db_path)
+  with_scoped_layer(
+    Std.Sql.FileDb,
+    fn() => {
+      let outbox: Ref(Array(RoomFeedEvent)) = Ref.new([])
+      let _ = submit_response_tx(poll_id: poll_id, participant_id: participant_id, join_code_version: join_code_version, option_id: option_id, entry_text: "", outbox: outbox)?
+      load_live_room_snapshot_impl()?
+    },
+  )?
+}

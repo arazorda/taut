@@ -1,0 +1,542 @@
+-- Phase 6G Native Workshop UI — L3 Split-Channel UI Machine (`Workshop.UiMachine`)
+-- 100% Z3-proved (`tautc verify --ci`) over `Workshop.Polling`, `Workshop.Room`,
+-- `Std.Ui.Resource`, `Std.Ui.Pending`, `Std.Ui.Form`, and `Std.Ui.OpKey`:
+--   1. Split-channel authority: `UiMsg` CANNOT fabricate authoritative server tallies or
+--      poll statuses (`SnapshotReceived` / `VoteAcked` arrive strictly via `ServerMsg`).
+--   2. Role separation: `Participant` NEVER emits Facilitator commands (`CreateRoom`,
+--      `CreatePoll`, `ActivatePoll`, `ClosePoll`) or opens the Facilitator create `<dialog>`.
+--   3. Mandatory principal-switch flush: `SwitchRole` ALWAYS flushes `room` to
+--      `Std.Ui.Resource.Resource.Loading` and clears pending optimistic votes.
+--   4. Active-poll voting guard: `CastVotePressed` ONLY emits `SubmitVote` when the
+--      room is `Available` and the active poll's status is `PollStatus.Active`.
+--   5. Monotonic revision guard: `SnapshotReceived` ignores stale/out-of-order SSE/HTTP
+--      revisions (`snap.revision < current_revision`).
+module Workshop.UiMachine
+level L3
+realm shared
+
+import Core.Array
+import Core.Text
+import Std.Ui.Form
+import Std.Ui.OpKey
+import Std.Ui.Pending
+import Std.Ui.Resource
+import Workshop.Polling
+import Workshop.Room
+
+pub domain EntityId = Int in 0..=1_000_000_000
+
+pub type Role =
+  | Facilitator
+  | Participant
+
+pub struct ActivePollView {
+  poll_id: EntityId,
+  presentation_id: EntityId,
+  question: Text,
+  status: Workshop.Polling.PollStatus,
+  visibility: Workshop.Polling.ResultsVisibility,
+  total_responses: Workshop.Polling.ResponseCount,
+  option_ids: Array(Int),
+  option_labels: Array(Text),
+  option_votes: Array(Int),
+}
+
+pub struct RoomSnapshot {
+  presentation_id: EntityId,
+  room_title: Text,
+  join_code: Text,
+  join_code_version: Workshop.Room.JoinCodeVersion,
+  revision: Workshop.Polling.Revision,
+  has_poll: Bool,
+  active_poll: ActivePollView,
+}
+
+pub struct State {
+  role: Role,
+  participant_id: Text,
+  room: Std.Ui.Resource.Resource(RoomSnapshot, Text),
+  next_vote_key: Std.Ui.OpKey.OpKey,
+  pending_votes: Workshop.Polling.ResponseCount,
+  last_ack_seq: Int,
+  room_title_draft: Std.Ui.Form.DraftField,
+  room_title_raw: Text,
+  poll_question_raw: Text,
+  poll_opt_a_raw: Text,
+  poll_opt_b_raw: Text,
+  create_dialog_open: Bool,
+  status_banner: Text,
+}
+
+pub type UiMsg =
+  | SwitchRole(Role)
+  | EditRoomTitle(Text)
+  | SubmitCreateRoom
+  | OpenCreatePollDialog
+  | CloseCreatePollDialog
+  | EditPollQuestion(Text)
+  | EditPollOptA(Text)
+  | EditPollOptB(Text)
+  | SubmitCreatePoll
+  | OpenPollPressed(EntityId)
+  | ClosePollPressed(EntityId)
+  | CastVotePressed(EntityId, EntityId)
+  | RefreshPressed
+
+pub type ServerMsg =
+  | SnapshotReceived(RoomSnapshot)
+  | VoteAcked { seq: Int, snapshot: RoomSnapshot }
+  | VoteRefused { seq: Int, reason: Text }
+  | ServerFailed(Text)
+
+pub type Cmd =
+  | FetchSnapshot
+  | CreateRoom(Text)
+  | CreatePoll { presentation_id: EntityId, question: Text, opt_a: Text, opt_b: Text }
+  | ActivatePoll(EntityId)
+  | ClosePoll(EntityId)
+  | SubmitVote { poll_id: EntityId, participant_id: Text, join_code_version: Workshop.Room.JoinCodeVersion, option_id: EntityId, key: Std.Ui.OpKey.OpKey }
+
+@complete
+pub export fn is_facilitator(
+  role: Role,
+) -> Bool
+  uses {}
+  ensures match outcome {
+    Ok(b) => b == match role {
+      Role.Facilitator => true,
+      Role.Participant => false,
+    },
+    Fail(_) => false,
+  }
+= match role {
+  Role.Facilitator => true,
+  Role.Participant => false,
+}
+
+@complete
+pub export fn is_facilitator_cmd(
+  cmd: Cmd,
+) -> Bool
+  uses {}
+  ensures match outcome {
+    Ok(b) => b == match cmd {
+      Cmd.CreateRoom(_) => true,
+      Cmd.CreatePoll { .. } => true,
+      Cmd.ActivatePoll(_) => true,
+      Cmd.ClosePoll(_) => true,
+      Cmd.FetchSnapshot => false,
+      Cmd.SubmitVote { .. } => false,
+    },
+    Fail(_) => false,
+  }
+= match cmd {
+  Cmd.CreateRoom(_) => true,
+  Cmd.CreatePoll { .. } => true,
+  Cmd.ActivatePoll(_) => true,
+  Cmd.ClosePoll(_) => true,
+  Cmd.FetchSnapshot => false,
+  Cmd.SubmitVote { .. } => false,
+}
+
+@complete
+pub export fn can_vote(
+  state: State,
+) -> Bool
+  uses {}
+  ensures match outcome {
+    Ok(b) => b == match state.room {
+      Std.Ui.Resource.Resource.Available { value, .. } => value.has_poll && value.active_poll.status == Workshop.Polling.PollStatus.Active,
+      Std.Ui.Resource.Resource.Loading => false,
+      Std.Ui.Resource.Resource.Unavailable(_) => false,
+    },
+    Fail(_) => false,
+  }
+= match state.room {
+  Std.Ui.Resource.Resource.Available { value, .. } => value.has_poll && value.active_poll.status == Workshop.Polling.PollStatus.Active,
+  Std.Ui.Resource.Resource.Loading => false,
+  Std.Ui.Resource.Resource.Unavailable(_) => false,
+}
+
+@complete
+pub export fn current_revision(
+  room: Std.Ui.Resource.Resource(RoomSnapshot, Text),
+) -> Workshop.Polling.Revision
+  uses {}
+  ensures match outcome {
+    Ok(r) => r == match room {
+      Std.Ui.Resource.Resource.Available { value, .. } => value.revision,
+      Std.Ui.Resource.Resource.Loading => 0,
+      Std.Ui.Resource.Resource.Unavailable(_) => 0,
+    },
+    Fail(_) => false,
+  }
+= match room {
+  Std.Ui.Resource.Resource.Available { value, .. } => value.revision,
+  Std.Ui.Resource.Resource.Loading => 0,
+  Std.Ui.Resource.Resource.Unavailable(_) => 0,
+}
+
+@complete
+pub export fn room_is_loading(
+  room: Std.Ui.Resource.Resource(RoomSnapshot, Text),
+) -> Bool
+  uses {}
+  ensures match outcome {
+    Ok(b) => b == match room {
+      Std.Ui.Resource.Resource.Loading => true,
+      Std.Ui.Resource.Resource.Available { .. } => false,
+      Std.Ui.Resource.Resource.Unavailable(_) => false,
+    },
+    Fail(_) => false,
+  }
+= match room {
+  Std.Ui.Resource.Resource.Loading => true,
+  Std.Ui.Resource.Resource.Available { .. } => false,
+  Std.Ui.Resource.Resource.Unavailable(_) => false,
+}
+
+@complete
+pub export fn pending_vote_count(
+  state: State,
+) -> Workshop.Polling.ResponseCount
+  uses {}
+  ensures match outcome {
+    Ok(n) => n == state.pending_votes && n >= 0,
+    Fail(_) => false,
+  }
+= state.pending_votes
+
+pub export fn room_start_refresh(
+  r: Std.Ui.Resource.Resource(RoomSnapshot, Text),
+) -> Std.Ui.Resource.Resource(RoomSnapshot, Text)
+  uses {}
+  ensures match outcome {
+    Ok(next) => match r {
+      Std.Ui.Resource.Resource.Available { value, .. } => match next {
+        Std.Ui.Resource.Resource.Available { value: nv, .. } => nv == value,
+        Std.Ui.Resource.Resource.Loading => false,
+        Std.Ui.Resource.Resource.Unavailable(_) => false,
+      },
+      Std.Ui.Resource.Resource.Loading => match next {
+        Std.Ui.Resource.Resource.Loading => true,
+        Std.Ui.Resource.Resource.Available { .. } => false,
+        Std.Ui.Resource.Resource.Unavailable(_) => false,
+      },
+      Std.Ui.Resource.Resource.Unavailable(_) => match next {
+        Std.Ui.Resource.Resource.Loading => true,
+        Std.Ui.Resource.Resource.Available { .. } => false,
+        Std.Ui.Resource.Resource.Unavailable(_) => false,
+      },
+    },
+    Fail(_) => false,
+  }
+= match r {
+  Std.Ui.Resource.Resource.Available { value, .. } => Std.Ui.Resource.Resource.Available { value: value, refresh: Std.Ui.Resource.Refresh.Refreshing },
+  Std.Ui.Resource.Resource.Loading => Std.Ui.Resource.Resource.Loading,
+  Std.Ui.Resource.Resource.Unavailable(_) => Std.Ui.Resource.Resource.Loading,
+}
+
+pub export fn room_flush_on_role_change(
+  r: Std.Ui.Resource.Resource(RoomSnapshot, Text),
+) -> Std.Ui.Resource.Resource(RoomSnapshot, Text)
+  uses {}
+  ensures match outcome {
+    Ok(next) => match next {
+      Std.Ui.Resource.Resource.Loading => true,
+      Std.Ui.Resource.Resource.Available { .. } => false,
+      Std.Ui.Resource.Resource.Unavailable(_) => false,
+    },
+    Fail(_) => false,
+  }
+= {
+  let _ = r
+  Std.Ui.Resource.Resource.Loading
+}
+
+pub export fn init_state() -> (State, Array(Cmd))
+  uses {}
+  ensures match outcome {
+    Ok(res) => is_facilitator(role: res.0.role) && !res.0.create_dialog_open && pending_vote_count(state: res.0) == 0 && Array.len(res.1) == 1 && room_is_loading(room: res.0.room),
+    Fail(_) => false,
+  }
+= (State { role: Role.Facilitator, participant_id: "participant-1", room: Std.Ui.Resource.loading(), next_vote_key: Std.Ui.OpKey.initial("workshop-browser-1"), pending_votes: 0, last_ack_seq: -1, room_title_draft: Std.Ui.Form.init_draft("Taut Gate 2 Live Workshop"), room_title_raw: "Taut Gate 2 Live Workshop", poll_question_raw: "Which Taut guarantee matters most?", poll_opt_a_raw: "Zero-React Block-DOM", poll_opt_b_raw: "Z3-Proved Contracts", create_dialog_open: false, status_banner: "Connecting to Workshop room..." }, [Cmd.FetchSnapshot])
+
+fn handle_create_room(
+  state: State,
+) -> (State, Array(Cmd))
+  uses {}
+  ensures match outcome {
+    Ok(res) => if !is_facilitator(role: state.role) {
+      Array.len(res.1) == 0
+    } else {
+      Array.len(res.1) <= 1
+    },
+    Fail(_) => false,
+  }
+= if !is_facilitator(role: state.role) {
+  (State { ..state, status_banner: "Only Facilitator can create a room." }, [])
+} else if Text.is_empty(state.room_title_raw) {
+  (State { ..state, status_banner: "Room title cannot be empty." }, [])
+} else {
+  let next_draft = if state.room_title_draft.reset_rev < 9_007_199_254_740_991 {
+    Std.Ui.Form.reset(state.room_title_draft, next_initial: "")
+  } else {
+    state.room_title_draft
+  }
+  (State { ..state, room: room_start_refresh(r: state.room), room_title_draft: next_draft, status_banner: "Creating room..." }, [Cmd.CreateRoom(state.room_title_raw)])
+}
+
+fn handle_create_poll(
+  state: State,
+) -> (State, Array(Cmd))
+  uses {}
+  ensures match outcome {
+    Ok(res) => if !is_facilitator(role: state.role) {
+      Array.len(res.1) == 0
+    } else {
+      Array.len(res.1) <= 1
+    },
+    Fail(_) => false,
+  }
+= if !is_facilitator(role: state.role) {
+  (State { ..state, create_dialog_open: false, status_banner: "Only Facilitator can create polls." }, [])
+} else {
+  match state.room {
+    Std.Ui.Resource.Resource.Available { value, .. } => if value.presentation_id < 1 || Text.is_empty(state.poll_question_raw) || Text.is_empty(state.poll_opt_a_raw) || Text.is_empty(state.poll_opt_b_raw) {
+      (State { ..state, status_banner: "Create a room first and fill question + 2 options." }, [])
+    } else {
+      (State { ..state, room: room_start_refresh(r: state.room), create_dialog_open: false, status_banner: "Creating poll..." }, [Cmd.CreatePoll { presentation_id: value.presentation_id, question: state.poll_question_raw, opt_a: state.poll_opt_a_raw, opt_b: state.poll_opt_b_raw }])
+    },
+    Std.Ui.Resource.Resource.Loading => (State { ..state, status_banner: "Wait for room to load." }, []),
+    Std.Ui.Resource.Resource.Unavailable(_) => (State { ..state, status_banner: "Room unavailable." }, []),
+  }
+}
+
+fn handle_cast_vote(
+  state: State,
+  poll_id: EntityId,
+  option_id: EntityId,
+) -> (State, Array(Cmd))
+  uses {}
+  ensures match outcome {
+    Ok(res) => if !can_vote(state: state) {
+      Array.len(res.1) == 0
+    } else {
+      Array.len(res.1) <= 1
+    },
+    Fail(_) => false,
+  }
+= if !can_vote(state: state) || poll_id < 1 || option_id < 1 {
+  (State { ..state, status_banner: "Poll is not currently active for voting." }, [])
+} else if state.next_vote_key.seq >= 9_007_199_254_740_991 || state.pending_votes >= Workshop.Polling.ResponseCount.max {
+  (state, [])
+} else {
+  match state.room {
+    Std.Ui.Resource.Resource.Available { value, .. } => {
+      let key = state.next_vote_key
+      (State { ..state, next_vote_key: Std.Ui.OpKey.next(key), pending_votes: state.pending_votes + 1, status_banner: "Vote submitted — awaiting live tally..." }, [Cmd.SubmitVote { poll_id: poll_id, participant_id: state.participant_id, join_code_version: value.join_code_version, option_id: option_id, key: key }])
+    },
+    Std.Ui.Resource.Resource.Loading => (state, []),
+    Std.Ui.Resource.Resource.Unavailable(_) => (state, []),
+  }
+}
+
+fn handle_switch_role(
+  state: State,
+  next_role: Role,
+) -> (State, Array(Cmd))
+  uses {}
+  ensures match outcome {
+    Ok(res) => res.0.role == next_role && !res.0.create_dialog_open && pending_vote_count(state: res.0) == 0 && room_is_loading(room: res.0.room) && Array.len(res.1) == 1,
+    Fail(_) => false,
+  }
+= {
+  let next_banner = if is_facilitator(role: next_role) {
+    "Switched to Facilitator view; reloading room..."
+  } else {
+    "Switched to Participant view; reloading room..."
+  }
+  (State { ..state, role: next_role, room: room_flush_on_role_change(r: state.room), next_vote_key: Std.Ui.OpKey.initial("workshop-browser-1"), pending_votes: 0, last_ack_seq: -1, create_dialog_open: false, status_banner: next_banner }, [Cmd.FetchSnapshot])
+}
+
+fn handle_open_poll(
+  state: State,
+  pid: EntityId,
+) -> (State, Array(Cmd))
+  uses {}
+  ensures match outcome {
+    Ok(res) => if !is_facilitator(role: state.role) {
+      Array.len(res.1) == 0
+    } else {
+      Array.len(res.1) <= 1
+    },
+    Fail(_) => false,
+  }
+= if !is_facilitator(role: state.role) || pid < 1 {
+  (state, [])
+} else {
+  (State { ..state, room: room_start_refresh(r: state.room), status_banner: "Opening poll..." }, [Cmd.ActivatePoll(pid)])
+}
+
+fn handle_close_poll(
+  state: State,
+  pid: EntityId,
+) -> (State, Array(Cmd))
+  uses {}
+  ensures match outcome {
+    Ok(res) => if !is_facilitator(role: state.role) {
+      Array.len(res.1) == 0
+    } else {
+      Array.len(res.1) <= 1
+    },
+    Fail(_) => false,
+  }
+= if !is_facilitator(role: state.role) || pid < 1 {
+  (state, [])
+} else {
+  (State { ..state, room: room_start_refresh(r: state.room), status_banner: "Closing poll..." }, [Cmd.ClosePoll(pid)])
+}
+
+fn handle_refresh(
+  state: State,
+) -> (State, Array(Cmd))
+  uses {}
+  ensures match outcome {
+    Ok(res) => Array.len(res.1) == 1 && !is_facilitator_cmd(cmd: res.1[0]),
+    Fail(_) => false,
+  }
+= (State { ..state, room: room_start_refresh(r: state.room) }, [Cmd.FetchSnapshot])
+
+-- Split-channel UI handler (100% total, ZERO `requires`, Z3-proved):
+--   * SwitchRole flushes protected room state & clears pending votes
+--   * Participant NEVER emits Facilitator commands or opens create dialog
+--   * CastVotePressed ONLY emits SubmitVote when can_vote(state) holds
+pub export fn on_ui(
+  state: State,
+  msg: UiMsg,
+) -> (State, Array(Cmd))
+  uses {}
+  ensures match outcome {
+    Ok(res) => match msg {
+      UiMsg.SwitchRole(next_role) => res.0.role == next_role && !res.0.create_dialog_open && pending_vote_count(state: res.0) == 0 && room_is_loading(room: res.0.room) && Array.len(res.1) == 1,
+      UiMsg.OpenCreatePollDialog => res.0.create_dialog_open == is_facilitator(role: state.role) && Array.len(res.1) == 0,
+      UiMsg.CloseCreatePollDialog => !res.0.create_dialog_open && Array.len(res.1) == 0,
+      UiMsg.EditRoomTitle(_) | UiMsg.EditPollQuestion(_) | UiMsg.EditPollOptA(_) | UiMsg.EditPollOptB(_) => Array.len(res.1) == 0,
+      UiMsg.SubmitCreateRoom | UiMsg.SubmitCreatePoll | UiMsg.OpenPollPressed(_) | UiMsg.ClosePollPressed(_) => if !is_facilitator(role: state.role) {
+        Array.len(res.1) == 0
+      } else {
+        Array.len(res.1) <= 1
+      },
+      UiMsg.CastVotePressed(_, _) => if !can_vote(state: state) {
+        Array.len(res.1) == 0
+      } else {
+        Array.len(res.1) <= 1
+      },
+      UiMsg.RefreshPressed => Array.len(res.1) == 1,
+    },
+    Fail(_) => false,
+  }
+= match msg {
+  UiMsg.SwitchRole(next_role) => handle_switch_role(state: state, next_role: next_role),
+  UiMsg.EditRoomTitle(raw) => (State { ..state, room_title_raw: raw }, []),
+  UiMsg.SubmitCreateRoom => handle_create_room(state: state),
+  UiMsg.OpenCreatePollDialog => if is_facilitator(role: state.role) {
+    (State { ..state, create_dialog_open: true, status_banner: "Create a new poll." }, [])
+  } else {
+    (State { ..state, create_dialog_open: false }, [])
+  },
+  UiMsg.CloseCreatePollDialog => (State { ..state, create_dialog_open: false }, []),
+  UiMsg.EditPollQuestion(raw) => (State { ..state, poll_question_raw: raw }, []),
+  UiMsg.EditPollOptA(raw) => (State { ..state, poll_opt_a_raw: raw }, []),
+  UiMsg.EditPollOptB(raw) => (State { ..state, poll_opt_b_raw: raw }, []),
+  UiMsg.SubmitCreatePoll => handle_create_poll(state: state),
+  UiMsg.OpenPollPressed(pid) => handle_open_poll(state: state, pid: pid),
+  UiMsg.ClosePollPressed(pid) => handle_close_poll(state: state, pid: pid),
+  UiMsg.CastVotePressed(poll_id, option_id) => handle_cast_vote(state: state, poll_id: poll_id, option_id: option_id),
+  UiMsg.RefreshPressed => handle_refresh(state: state),
+}
+
+-- Split-channel server handler (Z3-proved):
+--   * Never emits commands (`Array.len(res.1) == 0`)
+--   * Ignores stale snapshots (`snap.revision < current_revision`)
+--   * Acknowledges/drops optimistic pending votes cleanly via `OpKey` watermark
+pub export fn on_server(
+  state: State,
+  msg: ServerMsg,
+) -> (State, Array(Cmd))
+  uses {}
+  ensures match outcome {
+    Ok(res) => Array.len(res.1) == 0 && match msg {
+      ServerMsg.SnapshotReceived(snap) => current_revision(room: res.0.room) >= current_revision(room: state.room) && current_revision(room: res.0.room) >= snap.revision,
+      ServerMsg.VoteAcked { .. } => pending_vote_count(state: res.0) <= pending_vote_count(state: state),
+      ServerMsg.VoteRefused { .. } => pending_vote_count(state: res.0) <= pending_vote_count(state: state),
+      ServerMsg.ServerFailed(_) => true,
+    },
+    Fail(_) => false,
+  }
+= match msg {
+  ServerMsg.SnapshotReceived(snap) => {
+    let cur_rev = current_revision(room: state.room)
+    if snap.revision < cur_rev {
+      (state, [])
+    } else {
+      let banner = if snap.has_poll {
+        match snap.active_poll.status {
+          Workshop.Polling.PollStatus.Draft => "Poll draft ready.",
+          Workshop.Polling.PollStatus.Active => "Poll is live.",
+          Workshop.Polling.PollStatus.Closed => "Poll closed.",
+        }
+      } else if snap.presentation_id > 0 {
+        "Room ready."
+      } else {
+        "Workshop room ready. Create a room to begin."
+      }
+      (State { ..state, room: Std.Ui.Resource.Resource.Available { value: snap, refresh: Std.Ui.Resource.Refresh.Idle }, status_banner: banner }, [])
+    }
+  },
+  ServerMsg.VoteAcked { seq, snapshot } => {
+    let next_pending = if state.pending_votes > 0 {
+      state.pending_votes - 1
+    } else {
+      0
+    }
+    let next_ack = if seq > state.last_ack_seq {
+      seq
+    } else {
+      state.last_ack_seq
+    }
+    let next_room = if snapshot.revision >= current_revision(room: state.room) {
+      Std.Ui.Resource.Resource.Available { value: snapshot, refresh: Std.Ui.Resource.Refresh.Idle }
+    } else {
+      state.room
+    }
+    (State { ..state, room: next_room, pending_votes: next_pending, last_ack_seq: next_ack, status_banner: "Vote confirmed in live tally." }, [])
+  },
+  ServerMsg.VoteRefused { .. } => {
+    let next_pending = if state.pending_votes > 0 {
+      state.pending_votes - 1
+    } else {
+      0
+    }
+    (State { ..state, pending_votes: next_pending, status_banner: "Vote refused by server." }, [])
+  },
+  ServerMsg.ServerFailed(err) => {
+    let next_room = match state.room {
+      Std.Ui.Resource.Resource.Available { value, .. } => Std.Ui.Resource.Resource.Available { value: value, refresh: Std.Ui.Resource.Refresh.RefreshFailed(err) },
+      Std.Ui.Resource.Resource.Loading => Std.Ui.Resource.Resource.Unavailable(err),
+      Std.Ui.Resource.Resource.Unavailable(_) => Std.Ui.Resource.Resource.Unavailable(err),
+    }
+    (State { ..state, room: next_room, status_banner: "Workshop sync error." }, [])
+  },
+}
+
+pub export machine WorkshopUi {
+  state: State,
+  ui_msg: UiMsg,
+  server_msg: ServerMsg,
+  cmd: Cmd,
+  init: init_state,
+  on_ui: fn(s: State, m: UiMsg) => on_ui(state: s, msg: m),
+  on_server: fn(s: State, m: ServerMsg) => on_server(state: s, msg: m),
+}

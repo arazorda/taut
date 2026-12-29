@@ -1,0 +1,605 @@
+-- Recoverable Full-Stack Checkout — Server Authority & Durable SQLite Store (`Checkout.Server`)
+-- Enforces RFC-0001 §8.1 & §8.3:
+--   1. Opaque server permit `AuthorizedOrder` (ZERO wire decoder — cannot be forged over HTTP!).
+--   2. Authoritative server pricing via Z3-proved `Checkout.Pricing.total(..., round: HalfEven)`.
+--   3. Real SQLite (`Std.Sql`) durable `payment_attempts` table with `UNIQUE(order_id, order_version)`.
+--   4. Atomic two-tab-safe `reserve_or_resume` persisting intent BEFORE calling payment provider
+--      so two concurrent tabs with DISTINCT `OpKey`s NEVER create two provider charges!
+--   5. Clean timeout reconciliation via `lookup_attempt` + `record_provider_outcome`, and
+--      safe previous-client-vs-new-server deploy-skew handling (`protocol_version`).
+module Checkout.Server
+level L1
+realm server
+
+import Core.Array
+import Core.Decimal
+import Core.Option
+import Core.Text
+import Std.Sql
+import Checkout.Domain
+import Checkout.Pricing
+
+pub error ServerError =
+  | Unauthorized
+  | OrderNotFound
+  | OrderVersionConflict
+  | AmountMismatch
+  | InvalidAmount
+  | InvalidOpKey
+  | AttemptNotFound
+  | UnsupportedClientVersion
+  | SqlFailure(Text)
+
+-- Opaque server-only authorization permit (NO `@derive(Schema)` -> zero wire decoder!).
+-- Only `authorize_payment` can mint an `AuthorizedOrder` after verifying customer ownership.
+struct AuthorizedOrderInner {
+  order_id: Checkout.Domain.OrderId,
+  customer_id: Text,
+  order_version: Checkout.Domain.OrderVersion,
+  tax_rate: Checkout.Domain.TaxRate,
+  items: Array(Checkout.Domain.LineItem),
+  status: Text,
+}
+
+pub opaque type AuthorizedOrder = AuthorizedOrderInner
+
+struct OrderRow {
+  id: Int,
+  customer_id: Text,
+  order_version: Int,
+  tax_rate_text: Text,
+  status: Text,
+}
+
+struct OrderItemRow {
+  id: Int,
+  order_id: Int,
+  sku: Text,
+  name: Text,
+  unit_price_text: Text,
+  qty: Int,
+}
+
+struct AttemptRow {
+  id: Int,
+  order_id: Int,
+  order_version: Int,
+  op_key: Text,
+  install_id: Text,
+  op_seq: Int,
+  amount_text: Text,
+  status: Text,
+  receipt: Text,
+  decline_reason: Text,
+  provider_tx_id: Text,
+}
+
+pub struct ReserveDecision {
+  action: Text,
+  order_id: Int,
+  order_version: Int,
+  canonical_op_key: Text,
+  canonical_install_id: Text,
+  canonical_op_seq: Int,
+  authoritative_amount_text: Text,
+  status: Text,
+  receipt: Text,
+  decline_reason: Text,
+  provider_tx_id: Text,
+  protocol_version: Int,
+}
+
+pub struct OrderStateSnapshot {
+  order_id: Int,
+  customer_id: Text,
+  order_version: Int,
+  authoritative_amount_text: Text,
+  order_status: Text,
+  has_attempt: Bool,
+  attempt_op_key: Text,
+  attempt_install_id: Text,
+  attempt_op_seq: Int,
+  attempt_status: Text,
+  receipt: Text,
+  decline_reason: Text,
+  provider_tx_id: Text,
+}
+
+pub struct SeedItemInput {
+  sku: Text,
+  name: Text,
+  unit_price_text: Text,
+  qty: Int,
+}
+
+pub fn checkout_migrations() -> Array(Std.Sql.Migration)
+= [Std.Sql.Migration { version: 1, name: "checkout_core_schema", sql: "CREATE TABLE orders (id INTEGER PRIMARY KEY, customer_id TEXT NOT NULL, order_version INTEGER NOT NULL, tax_rate_text TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'Open'); CREATE TABLE order_items (id INTEGER PRIMARY KEY AUTOINCREMENT, order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE, sku TEXT NOT NULL, name TEXT NOT NULL, unit_price_text TEXT NOT NULL, qty INTEGER NOT NULL); CREATE TABLE payment_attempts (id INTEGER PRIMARY KEY AUTOINCREMENT, order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE, order_version INTEGER NOT NULL, op_key TEXT NOT NULL, install_id TEXT NOT NULL, op_seq INTEGER NOT NULL, amount_text TEXT NOT NULL, status TEXT NOT NULL, receipt TEXT NOT NULL DEFAULT '', decline_reason TEXT NOT NULL DEFAULT '', provider_tx_id TEXT NOT NULL DEFAULT '', UNIQUE(order_id, order_version));" }]
+
+fn sql_migrate(
+  migrations: Array(Std.Sql.Migration),
+) -> Unit
+  fails ServerError
+  uses { Std.Sql.Db, Write }
+= try {
+  Std.Sql.migrate(migrations: migrations)?
+} catch {
+  Std.Sql.SqlError.ReadOnlyViolation(m) => fail ServerError.SqlFailure(m),
+  Std.Sql.SqlError.SyntaxError(m) => fail ServerError.SqlFailure(m),
+  Std.Sql.SqlError.ConstraintViolation(m) => fail ServerError.SqlFailure(m),
+  Std.Sql.SqlError.Decode(m) => fail ServerError.SqlFailure(m),
+  Std.Sql.SqlError.NotFound => fail ServerError.SqlFailure("NotFound"),
+  Std.Sql.SqlError.MultipleRows(_) => fail ServerError.SqlFailure("MultipleRows"),
+  Std.Sql.SqlError.TransactionError(m) => fail ServerError.SqlFailure(m),
+  Std.Sql.SqlError.MigrationTampered(_, m) => fail ServerError.SqlFailure(m),
+  Std.Sql.SqlError.MigrationMissing(_, m) => fail ServerError.SqlFailure(m),
+  Std.Sql.SqlError.MigrationError(m) => fail ServerError.SqlFailure(m),
+  Std.Sql.SqlError.DriverError(m) => fail ServerError.SqlFailure(m),
+}
+
+fn sql_exec(
+  q: Std.Sql.Sql(Std.Sql.SqlWrite),
+) -> Int
+  fails ServerError
+  uses { Std.Sql.Db, Write }
+= try {
+  Std.Sql.execute(q: q)?
+} catch {
+  Std.Sql.SqlError.ReadOnlyViolation(m) => fail ServerError.SqlFailure(m),
+  Std.Sql.SqlError.SyntaxError(m) => fail ServerError.SqlFailure(m),
+  Std.Sql.SqlError.ConstraintViolation(m) => fail ServerError.SqlFailure(m),
+  Std.Sql.SqlError.Decode(m) => fail ServerError.SqlFailure(m),
+  Std.Sql.SqlError.NotFound => fail ServerError.SqlFailure("NotFound"),
+  Std.Sql.SqlError.MultipleRows(_) => fail ServerError.SqlFailure("MultipleRows"),
+  Std.Sql.SqlError.TransactionError(m) => fail ServerError.SqlFailure(m),
+  Std.Sql.SqlError.MigrationTampered(_, m) => fail ServerError.SqlFailure(m),
+  Std.Sql.SqlError.MigrationMissing(_, m) => fail ServerError.SqlFailure(m),
+  Std.Sql.SqlError.MigrationError(m) => fail ServerError.SqlFailure(m),
+  Std.Sql.SqlError.DriverError(m) => fail ServerError.SqlFailure(m),
+}
+
+fn sql_maybe_one(
+  q: Std.Sql.Sql(Std.Sql.SqlRead),
+  row: Schema(a, rd, re),
+) -> Core.Option.Option(a)
+  fails ServerError
+  uses { Std.Sql.Db }
+= try {
+  Std.Sql.maybe_one(q: q, row: row)?
+} catch {
+  Std.Sql.SqlError.ReadOnlyViolation(m) => fail ServerError.SqlFailure(m),
+  Std.Sql.SqlError.SyntaxError(m) => fail ServerError.SqlFailure(m),
+  Std.Sql.SqlError.ConstraintViolation(m) => fail ServerError.SqlFailure(m),
+  Std.Sql.SqlError.Decode(m) => fail ServerError.SqlFailure(m),
+  Std.Sql.SqlError.NotFound => fail ServerError.SqlFailure("NotFound"),
+  Std.Sql.SqlError.MultipleRows(_) => fail ServerError.SqlFailure("MultipleRows"),
+  Std.Sql.SqlError.TransactionError(m) => fail ServerError.SqlFailure(m),
+  Std.Sql.SqlError.MigrationTampered(_, m) => fail ServerError.SqlFailure(m),
+  Std.Sql.SqlError.MigrationMissing(_, m) => fail ServerError.SqlFailure(m),
+  Std.Sql.SqlError.MigrationError(m) => fail ServerError.SqlFailure(m),
+  Std.Sql.SqlError.DriverError(m) => fail ServerError.SqlFailure(m),
+}
+
+fn sql_all(
+  q: Std.Sql.Sql(Std.Sql.SqlRead),
+  row: Schema(a, rd, re),
+) -> Array(a)
+  fails ServerError
+  uses { Std.Sql.Db }
+= try {
+  Std.Sql.all(q: q, row: row)?
+} catch {
+  Std.Sql.SqlError.ReadOnlyViolation(m) => fail ServerError.SqlFailure(m),
+  Std.Sql.SqlError.SyntaxError(m) => fail ServerError.SqlFailure(m),
+  Std.Sql.SqlError.ConstraintViolation(m) => fail ServerError.SqlFailure(m),
+  Std.Sql.SqlError.Decode(m) => fail ServerError.SqlFailure(m),
+  Std.Sql.SqlError.NotFound => fail ServerError.SqlFailure("NotFound"),
+  Std.Sql.SqlError.MultipleRows(_) => fail ServerError.SqlFailure("MultipleRows"),
+  Std.Sql.SqlError.TransactionError(m) => fail ServerError.SqlFailure(m),
+  Std.Sql.SqlError.MigrationTampered(_, m) => fail ServerError.SqlFailure(m),
+  Std.Sql.SqlError.MigrationMissing(_, m) => fail ServerError.SqlFailure(m),
+  Std.Sql.SqlError.MigrationError(m) => fail ServerError.SqlFailure(m),
+  Std.Sql.SqlError.DriverError(m) => fail ServerError.SqlFailure(m),
+}
+
+fn run_tx(
+  body: fn(Std.Sql.Tx(Std.Sql.TxScope)) -> a fails ServerError uses { Std.Sql.Db, Write },
+) -> a
+  fails ServerError
+  uses { Std.Sql.Db, Write }
+= try {
+  Std.Sql.transaction(body: body)?
+} catch {
+  Std.Sql.SqlError.ReadOnlyViolation(m) => fail ServerError.SqlFailure(m),
+  Std.Sql.SqlError.SyntaxError(m) => fail ServerError.SqlFailure(m),
+  Std.Sql.SqlError.ConstraintViolation(m) => fail ServerError.SqlFailure(m),
+  Std.Sql.SqlError.Decode(m) => fail ServerError.SqlFailure(m),
+  Std.Sql.SqlError.NotFound => fail ServerError.SqlFailure("NotFound"),
+  Std.Sql.SqlError.MultipleRows(_) => fail ServerError.SqlFailure("MultipleRows"),
+  Std.Sql.SqlError.TransactionError(m) => fail ServerError.SqlFailure(m),
+  Std.Sql.SqlError.MigrationTampered(_, m) => fail ServerError.SqlFailure(m),
+  Std.Sql.SqlError.MigrationMissing(_, m) => fail ServerError.SqlFailure(m),
+  Std.Sql.SqlError.MigrationError(m) => fail ServerError.SqlFailure(m),
+  Std.Sql.SqlError.DriverError(m) => fail ServerError.SqlFailure(m),
+  ServerError.Unauthorized => fail ServerError.Unauthorized,
+  ServerError.OrderNotFound => fail ServerError.OrderNotFound,
+  ServerError.OrderVersionConflict => fail ServerError.OrderVersionConflict,
+  ServerError.AmountMismatch => fail ServerError.AmountMismatch,
+  ServerError.InvalidAmount => fail ServerError.InvalidAmount,
+  ServerError.InvalidOpKey => fail ServerError.InvalidOpKey,
+  ServerError.AttemptNotFound => fail ServerError.AttemptNotFound,
+  ServerError.UnsupportedClientVersion => fail ServerError.UnsupportedClientVersion,
+  ServerError.SqlFailure(m) => fail ServerError.SqlFailure(m),
+}
+
+fn parse_order_id(
+  raw: Int,
+) -> Checkout.Domain.OrderId
+  fails ServerError
+= try {
+  Checkout.Domain.make_order_id(raw: raw)?
+} catch {
+  Checkout.Domain.DomainError.InvalidOrderId => fail ServerError.OrderNotFound,
+  Checkout.Domain.DomainError.InvalidOrderVersion => fail ServerError.OrderVersionConflict,
+  Checkout.Domain.DomainError.EmptyReceipt => fail ServerError.InvalidAmount,
+  Checkout.Domain.DomainError.EmptyDeclineReason => fail ServerError.InvalidAmount,
+}
+
+fn parse_order_version(
+  raw: Int,
+) -> Checkout.Domain.OrderVersion
+  fails ServerError
+= try {
+  Checkout.Domain.make_order_version(raw: raw)?
+} catch {
+  Checkout.Domain.DomainError.InvalidOrderId => fail ServerError.OrderNotFound,
+  Checkout.Domain.DomainError.InvalidOrderVersion => fail ServerError.OrderVersionConflict,
+  Checkout.Domain.DomainError.EmptyReceipt => fail ServerError.InvalidAmount,
+  Checkout.Domain.DomainError.EmptyDeclineReason => fail ServerError.InvalidAmount,
+}
+
+fn parse_line_items_loop(
+  rows: Array(OrderItemRow),
+  idx: Int,
+  acc: Array(Checkout.Domain.LineItem),
+) -> Array(Checkout.Domain.LineItem)
+  fails ServerError
+= if idx >= Array.len(rows) {
+  acc
+} else {
+  let r = rows[idx]
+  let up = match Decimal.parse(r.unit_price_text, scale: 2) {
+    Core.Option.Option.Some(d) => d,
+    Core.Option.Option.None => fail ServerError.InvalidAmount,
+  }
+  let qty = Checkout.Domain.Qty.from_int(r.qty)
+  let item = Checkout.Domain.LineItem { sku: r.sku, name: r.name, unit_price: up, qty: qty }
+  parse_line_items_loop(rows: rows, idx: idx + 1, acc: Array.push(acc, value: item))?
+}
+
+-- Authorizes customer ownership and mints the opaque `AuthorizedOrder` permit.
+fn authorize_payment(
+  customer_id: Text,
+  order_id: Checkout.Domain.OrderId,
+) -> AuthorizedOrder
+  fails ServerError
+  uses { Std.Sql.Db }
+= {
+  let oid_raw = Checkout.Domain.order_id_int(id: order_id)
+  let maybe_order = sql_maybe_one(q: Std.Sql.read(sql: "SELECT id, customer_id, order_version, tax_rate_text, status FROM orders WHERE id = ?", params: [Std.Sql.SqlParam.Int(oid_raw)]), row: OrderRow.schema)?
+  let order = match maybe_order {
+    Core.Option.Option.None => fail ServerError.OrderNotFound,
+    Core.Option.Option.Some(o) => o,
+  }
+  if order.customer_id != customer_id {
+    fail ServerError.Unauthorized
+  }
+  let item_rows = sql_all(q: Std.Sql.read(sql: "SELECT id, order_id, sku, name, unit_price_text, qty FROM order_items WHERE order_id = ? ORDER BY id ASC", params: [Std.Sql.SqlParam.Int(oid_raw)]), row: OrderItemRow.schema)?
+  let items = parse_line_items_loop(rows: item_rows, idx: 0, acc: [])?
+  let tr = match Decimal.parse(order.tax_rate_text, scale: 4) {
+    Core.Option.Option.Some(d) => Checkout.Domain.TaxRate.from_decimal(d),
+    Core.Option.Option.None => fail ServerError.InvalidAmount,
+  }
+  let ov = parse_order_version(raw: order.order_version)?
+  AuthorizedOrderInner { order_id: order_id, customer_id: order.customer_id, order_version: ov, tax_rate: tr, items: items, status: order.status }
+}
+
+fn unwrap_permit(
+  permit: AuthorizedOrder,
+) -> AuthorizedOrderInner
+= permit
+
+-- Authoritative server total computed strictly from the opaque `AuthorizedOrder`
+-- permit via Z3-proved `Checkout.Pricing.total(..., round: HalfEven)`.
+fn authoritative_total(
+  permit: AuthorizedOrder,
+) -> Checkout.Domain.Usd
+= {
+  let inner = unwrap_permit(permit: permit)
+  Checkout.Pricing.total(items: inner.items, tax_rate: inner.tax_rate, round: HalfEven)
+}
+
+-- Atomic two-tab-safe `reserve_or_resume`:
+-- Enforces UNIQUE active/settled attempt per `(order_id, order_version)` inside a
+-- `BEGIN IMMEDIATE` SQLite transaction BEFORE any external payment provider call!
+-- Even if two tabs race with DISTINCT `OpKey`s, the second tab sees the persisted
+-- attempt and returns `ReconcileExisting` / `AlreadyAccepted` instead of charging twice!
+fn reserve_or_resume_tx(
+  permit: AuthorizedOrder,
+  requested_order_version: Int,
+  install_id: Text,
+  op_seq: Int,
+  requested_amount_text: Text,
+  client_version: Int,
+) -> ReserveDecision
+  fails ServerError
+  uses { Std.Sql.Db, Write }
+= {
+  if client_version < 1 || client_version > 2 {
+    fail ServerError.UnsupportedClientVersion
+  }
+  if Text.is_empty(install_id) || op_seq < 0 {
+    fail ServerError.InvalidOpKey
+  }
+  let inner = unwrap_permit(permit: permit)
+  let oid_int = Checkout.Domain.order_id_int(id: inner.order_id)
+  let ov_int = Checkout.Domain.order_version_int(v: inner.order_version)
+  if requested_order_version != ov_int {
+    fail ServerError.OrderVersionConflict
+  }
+  let total = authoritative_total(permit: permit)
+  let total_text = Decimal.to_text(total)
+  let req_dec = match Decimal.parse(requested_amount_text, scale: 2) {
+    Core.Option.Option.Some(d) => d,
+    Core.Option.Option.None => fail ServerError.InvalidAmount,
+  }
+  if Decimal.to_text(req_dec) != total_text {
+    fail ServerError.AmountMismatch
+  }
+  let op_key = install_id ++ ":" ++ Debug.show(op_seq)
+  run_tx(
+    body: fn(_tx) => {
+      let existing = sql_maybe_one(q: Std.Sql.read(sql: "SELECT id, order_id, order_version, op_key, install_id, op_seq, amount_text, status, receipt, decline_reason, provider_tx_id FROM payment_attempts WHERE order_id = ? AND order_version = ?", params: [Std.Sql.SqlParam.Int(oid_int), Std.Sql.SqlParam.Int(ov_int)]), row: AttemptRow.schema)?
+      match existing {
+        Core.Option.Option.Some(att) => {
+          let action = if att.status == "Accepted" {
+            "AlreadyAccepted"
+          } else if att.status == "Refused" {
+            "AlreadyRefused"
+          } else {
+            "ReconcileExisting"
+          }
+          ReserveDecision { action: action, order_id: att.order_id, order_version: att.order_version, canonical_op_key: att.op_key, canonical_install_id: att.install_id, canonical_op_seq: att.op_seq, authoritative_amount_text: att.amount_text, status: att.status, receipt: att.receipt, decline_reason: att.decline_reason, provider_tx_id: att.provider_tx_id, protocol_version: 2 }
+        },
+        Core.Option.Option.None => {
+          let _ = sql_exec(q: Std.Sql.write(sql: "INSERT INTO payment_attempts (order_id, order_version, op_key, install_id, op_seq, amount_text, status, receipt, decline_reason, provider_tx_id) VALUES (?, ?, ?, ?, ?, ?, 'Pending', '', '', '')", params: [Std.Sql.SqlParam.Int(oid_int), Std.Sql.SqlParam.Int(ov_int), Std.Sql.SqlParam.Text(op_key), Std.Sql.SqlParam.Text(install_id), Std.Sql.SqlParam.Int(op_seq), Std.Sql.SqlParam.Text(total_text)]))?
+          ReserveDecision { action: "CallProvider", order_id: oid_int, order_version: ov_int, canonical_op_key: op_key, canonical_install_id: install_id, canonical_op_seq: op_seq, authoritative_amount_text: total_text, status: "Pending", receipt: "", decline_reason: "", provider_tx_id: "", protocol_version: 2 }
+        },
+      }
+    },
+  )?
+}
+
+fn insert_seed_items_loop(
+  order_id: Int,
+  items: Array(SeedItemInput),
+  idx: Int,
+) -> Unit
+  fails ServerError
+  uses { Std.Sql.Db, Write }
+= if idx >= Array.len(items) {
+  ()
+} else {
+  let it = items[idx]
+  let _ = sql_exec(q: Std.Sql.write(sql: "INSERT INTO order_items (order_id, sku, name, unit_price_text, qty) VALUES (?, ?, ?, ?, ?)", params: [Std.Sql.SqlParam.Int(order_id), Std.Sql.SqlParam.Text(it.sku), Std.Sql.SqlParam.Text(it.name), Std.Sql.SqlParam.Text(it.unit_price_text), Std.Sql.SqlParam.Int(it.qty)]))?
+  insert_seed_items_loop(order_id: order_id, items: items, idx: idx + 1)?
+}
+
+fn init_db_impl() -> Unit
+  fails ServerError
+  uses { Std.Sql.Db, Write }
+= sql_migrate(migrations: checkout_migrations())?
+
+fn seed_order_impl(
+  order_id: Int,
+  customer_id: Text,
+  order_version: Int,
+  tax_rate_text: Text,
+  items: Array(SeedItemInput),
+) -> Text
+  fails ServerError
+  uses { Std.Sql.Db, Write }
+= {
+  run_tx(
+    body: fn(_tx) => {
+      let _ = sql_exec(q: Std.Sql.write(sql: "INSERT INTO orders (id, customer_id, order_version, tax_rate_text, status) VALUES (?, ?, ?, ?, 'Open')", params: [Std.Sql.SqlParam.Int(order_id), Std.Sql.SqlParam.Text(customer_id), Std.Sql.SqlParam.Int(order_version), Std.Sql.SqlParam.Text(tax_rate_text)]))?
+      insert_seed_items_loop(order_id: order_id, items: items, idx: 0)?
+    },
+  )?
+  let oid = parse_order_id(raw: order_id)?
+  let permit = authorize_payment(customer_id: customer_id, order_id: oid)?
+  Decimal.to_text(authoritative_total(permit: permit))
+}
+
+fn reserve_or_resume_impl(
+  customer_id: Text,
+  order_id: Int,
+  order_version: Int,
+  install_id: Text,
+  op_seq: Int,
+  requested_amount_text: Text,
+  client_version: Int,
+) -> ReserveDecision
+  fails ServerError
+  uses { Std.Sql.Db, Write }
+= {
+  let oid = parse_order_id(raw: order_id)?
+  let permit = authorize_payment(customer_id: customer_id, order_id: oid)?
+  reserve_or_resume_tx(permit: permit, requested_order_version: order_version, install_id: install_id, op_seq: op_seq, requested_amount_text: requested_amount_text, client_version: client_version)?
+}
+
+fn record_provider_outcome_impl(
+  order_id: Int,
+  order_version: Int,
+  status: Text,
+  receipt: Text,
+  decline_reason: Text,
+  provider_tx_id: Text,
+) -> ReserveDecision
+  fails ServerError
+  uses { Std.Sql.Db, Write }
+= run_tx(
+  body: fn(_tx) => {
+    let existing = sql_maybe_one(q: Std.Sql.read(sql: "SELECT id, order_id, order_version, op_key, install_id, op_seq, amount_text, status, receipt, decline_reason, provider_tx_id FROM payment_attempts WHERE order_id = ? AND order_version = ?", params: [Std.Sql.SqlParam.Int(order_id), Std.Sql.SqlParam.Int(order_version)]), row: AttemptRow.schema)?
+    let att = match existing {
+      Core.Option.Option.None => fail ServerError.AttemptNotFound,
+      Core.Option.Option.Some(a) => a,
+    }
+    -- Never downgrade an already-Accepted payment attempt!
+    if att.status == "Accepted" {
+      ReserveDecision { action: "AlreadyAccepted", order_id: att.order_id, order_version: att.order_version, canonical_op_key: att.op_key, canonical_install_id: att.install_id, canonical_op_seq: att.op_seq, authoritative_amount_text: att.amount_text, status: att.status, receipt: att.receipt, decline_reason: att.decline_reason, provider_tx_id: att.provider_tx_id, protocol_version: 2 }
+    } else {
+      let _ = sql_exec(q: Std.Sql.write(sql: "UPDATE payment_attempts SET status = ?, receipt = ?, decline_reason = ?, provider_tx_id = ? WHERE order_id = ? AND order_version = ?", params: [Std.Sql.SqlParam.Text(status), Std.Sql.SqlParam.Text(receipt), Std.Sql.SqlParam.Text(decline_reason), Std.Sql.SqlParam.Text(provider_tx_id), Std.Sql.SqlParam.Int(order_id), Std.Sql.SqlParam.Int(order_version)]))?
+      if status == "Accepted" {
+        let _ = sql_exec(q: Std.Sql.write(sql: "UPDATE orders SET status = 'Paid' WHERE id = ?", params: [Std.Sql.SqlParam.Int(order_id)]))?
+      }
+      ReserveDecision { action: "Recorded", order_id: att.order_id, order_version: att.order_version, canonical_op_key: att.op_key, canonical_install_id: att.install_id, canonical_op_seq: att.op_seq, authoritative_amount_text: att.amount_text, status: status, receipt: receipt, decline_reason: decline_reason, provider_tx_id: provider_tx_id, protocol_version: 2 }
+    }
+  },
+)?
+
+fn lookup_attempt_impl(
+  customer_id: Text,
+  order_id: Int,
+  order_version: Int,
+) -> ReserveDecision
+  fails ServerError
+  uses { Std.Sql.Db }
+= {
+  let oid = parse_order_id(raw: order_id)?
+  let permit = authorize_payment(customer_id: customer_id, order_id: oid)?
+  let inner = unwrap_permit(permit: permit)
+  let ov_int = Checkout.Domain.order_version_int(v: inner.order_version)
+  if order_version != ov_int {
+    fail ServerError.OrderVersionConflict
+  }
+  let existing = sql_maybe_one(q: Std.Sql.read(sql: "SELECT id, order_id, order_version, op_key, install_id, op_seq, amount_text, status, receipt, decline_reason, provider_tx_id FROM payment_attempts WHERE order_id = ? AND order_version = ?", params: [Std.Sql.SqlParam.Int(order_id), Std.Sql.SqlParam.Int(order_version)]), row: AttemptRow.schema)?
+  match existing {
+    Core.Option.Option.None => fail ServerError.AttemptNotFound,
+    Core.Option.Option.Some(att) => {
+      let action = if att.status == "Accepted" {
+        "AlreadyAccepted"
+      } else if att.status == "Refused" {
+        "AlreadyRefused"
+      } else {
+        "ReconcileExisting"
+      }
+      ReserveDecision { action: action, order_id: att.order_id, order_version: att.order_version, canonical_op_key: att.op_key, canonical_install_id: att.install_id, canonical_op_seq: att.op_seq, authoritative_amount_text: att.amount_text, status: att.status, receipt: att.receipt, decline_reason: att.decline_reason, provider_tx_id: att.provider_tx_id, protocol_version: 2 }
+    },
+  }
+}
+
+fn get_order_state_impl(
+  customer_id: Text,
+  order_id: Int,
+) -> OrderStateSnapshot
+  fails ServerError
+  uses { Std.Sql.Db }
+= {
+  let oid = parse_order_id(raw: order_id)?
+  let permit = authorize_payment(customer_id: customer_id, order_id: oid)?
+  let inner = unwrap_permit(permit: permit)
+  let oid_int = Checkout.Domain.order_id_int(id: inner.order_id)
+  let ov_int = Checkout.Domain.order_version_int(v: inner.order_version)
+  let total_text = Decimal.to_text(authoritative_total(permit: permit))
+  let existing = sql_maybe_one(q: Std.Sql.read(sql: "SELECT id, order_id, order_version, op_key, install_id, op_seq, amount_text, status, receipt, decline_reason, provider_tx_id FROM payment_attempts WHERE order_id = ? AND order_version = ?", params: [Std.Sql.SqlParam.Int(oid_int), Std.Sql.SqlParam.Int(ov_int)]), row: AttemptRow.schema)?
+  match existing {
+    Core.Option.Option.None => OrderStateSnapshot { order_id: oid_int, customer_id: inner.customer_id, order_version: ov_int, authoritative_amount_text: total_text, order_status: inner.status, has_attempt: false, attempt_op_key: "", attempt_install_id: "", attempt_op_seq: 0, attempt_status: "", receipt: "", decline_reason: "", provider_tx_id: "" },
+    Core.Option.Option.Some(att) => OrderStateSnapshot { order_id: oid_int, customer_id: inner.customer_id, order_version: ov_int, authoritative_amount_text: total_text, order_status: inner.status, has_attempt: true, attempt_op_key: att.op_key, attempt_install_id: att.install_id, attempt_op_seq: att.op_seq, attempt_status: att.status, receipt: att.receipt, decline_reason: att.decline_reason, provider_tx_id: att.provider_tx_id },
+  }
+}
+
+-- =============================================================================
+-- Public Exported SQLite-Backed Server Entrypoints (`Std.Sql.FileDb`)
+-- =============================================================================
+pub export fn init_db(
+  db_path: Text,
+) -> Unit
+  fails { Std.Sql.SqlError, ServerError }
+  uses { Host, Write }
+= {
+  Std.Sql.configure_file_path(path: db_path)
+  with_scoped_layer(Std.Sql.FileDb, fn() => init_db_impl()?)?
+}
+
+pub export fn seed_order(
+  db_path: Text,
+  order_id: Int,
+  customer_id: Text,
+  order_version: Int,
+  tax_rate_text: Text,
+  items: Array(SeedItemInput),
+) -> Text
+  fails { Std.Sql.SqlError, ServerError }
+  uses { Host, Write }
+= {
+  Std.Sql.configure_file_path(path: db_path)
+  with_scoped_layer(Std.Sql.FileDb, fn() => seed_order_impl(order_id: order_id, customer_id: customer_id, order_version: order_version, tax_rate_text: tax_rate_text, items: items)?)?
+}
+
+pub export fn reserve_or_resume(
+  db_path: Text,
+  customer_id: Text,
+  order_id: Int,
+  order_version: Int,
+  install_id: Text,
+  op_seq: Int,
+  requested_amount_text: Text,
+  client_version: Int,
+) -> ReserveDecision
+  fails { Std.Sql.SqlError, ServerError }
+  uses { Host, Write }
+= {
+  Std.Sql.configure_file_path(path: db_path)
+  with_scoped_layer(Std.Sql.FileDb, fn() => reserve_or_resume_impl(customer_id: customer_id, order_id: order_id, order_version: order_version, install_id: install_id, op_seq: op_seq, requested_amount_text: requested_amount_text, client_version: client_version)?)?
+}
+
+pub export fn record_provider_outcome(
+  db_path: Text,
+  order_id: Int,
+  order_version: Int,
+  status: Text,
+  receipt: Text,
+  decline_reason: Text,
+  provider_tx_id: Text,
+) -> ReserveDecision
+  fails { Std.Sql.SqlError, ServerError }
+  uses { Host, Write }
+= {
+  Std.Sql.configure_file_path(path: db_path)
+  with_scoped_layer(Std.Sql.FileDb, fn() => record_provider_outcome_impl(order_id: order_id, order_version: order_version, status: status, receipt: receipt, decline_reason: decline_reason, provider_tx_id: provider_tx_id)?)?
+}
+
+pub export fn lookup_attempt(
+  db_path: Text,
+  customer_id: Text,
+  order_id: Int,
+  order_version: Int,
+) -> ReserveDecision
+  fails { Std.Sql.SqlError, ServerError }
+  uses { Host }
+= {
+  Std.Sql.configure_file_path(path: db_path)
+  with_scoped_layer(Std.Sql.FileDb, fn() => lookup_attempt_impl(customer_id: customer_id, order_id: order_id, order_version: order_version)?)?
+}
+
+pub export fn get_order_state(
+  db_path: Text,
+  customer_id: Text,
+  order_id: Int,
+) -> OrderStateSnapshot
+  fails { Std.Sql.SqlError, ServerError }
+  uses { Host }
+= {
+  Std.Sql.configure_file_path(path: db_path)
+  with_scoped_layer(Std.Sql.FileDb, fn() => get_order_state_impl(customer_id: customer_id, order_id: order_id)?)?
+}
