@@ -524,6 +524,14 @@ fn ty_key_pool_rec(
             dom_pc(mut b, 93u8)
             try { std.bytes.Bytes.into_str(move b)? } catch { _ => "A[]" }
         }
+        taut_typecheck.TypeKind.Error { def } => {
+            let nm = pool.def_name(def)
+            let b = std.bytes.Bytes.new()
+            jw(mut b, "E[")
+            jwu(mut b, nm.len())
+            jw3(mut b, ":", nm, "]")
+            try { std.bytes.Bytes.into_str(move b)? } catch { _ => "E[]" }
+        }
         _ => "X[${ty.raw}]",
     }
     let _ = visiting.remove(ty.raw)
@@ -640,6 +648,7 @@ fn fg_is_container_ty(env: taut_typecheck.TypeEnv, pool: taut_typecheck.TypePool
         taut_typecheck.TypeKind.Record { .. } => true,
         taut_typecheck.TypeKind.Struct { .. } => true,
         taut_typecheck.TypeKind.Adt { .. } => true,
+        taut_typecheck.TypeKind.Error { .. } => true,
         _ => false,
     }
 }
@@ -757,6 +766,41 @@ fn fg_is_recursive_ty_rec(
             }
             false
         }
+        taut_typecheck.TypeKind.Error { def } => {
+            if visiting.contains(def.raw) {
+                return true
+            }
+            match fg_find_error_idx(env, def) {
+                .Some(ei) => {
+                    visiting.insert(def.raw)
+                    let e = env.errors[ei]
+                    let vi: u64 = 0u64
+                    while vi < e.variants.len() {
+                        let v = e.variants[vi]
+                        let ti: u64 = 0u64
+                        while ti < v.tuple_types.len() {
+                            if fg_is_recursive_ty_rec(env, v.tuple_types[ti], mut visiting, depth + 1u32) {
+                                let _ = visiting.remove(def.raw)
+                                return true
+                            }
+                            ti = ti + 1u64
+                        }
+                        let fi: u64 = 0u64
+                        while fi < v.field_types.len() {
+                            if fg_is_recursive_ty_rec(env, v.field_types[fi], mut visiting, depth + 1u32) {
+                                let _ = visiting.remove(def.raw)
+                                return true
+                            }
+                            fi = fi + 1u64
+                        }
+                        vi = vi + 1u64
+                    }
+                    let _ = visiting.remove(def.raw)
+                }
+                .None => {}
+            }
+            false
+        }
         taut_typecheck.TypeKind.Array { elem } => fg_is_recursive_ty_rec(env, elem, mut visiting, depth + 1u32),
         taut_typecheck.TypeKind.Tuple { elems } => {
             let i: u32 = 0u32
@@ -835,6 +879,7 @@ fn fg_ty_statically_flat_rec(
         | taut_typecheck.TypeKind.View { .. }
         | taut_typecheck.TypeKind.Fn { .. }
         | taut_typecheck.TypeKind.Adt { .. }
+        | taut_typecheck.TypeKind.Error { .. }
         | taut_typecheck.TypeKind.DecimalBig { .. } => false,
         taut_typecheck.TypeKind.Secret { inner } => {
             fg_ty_statically_flat_rec(env, inner, depth + 1u32, mut visiting, mut leaves, mut max_bytes)
@@ -1018,6 +1063,7 @@ fn fg_needs_budget(env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId, depth
         taut_typecheck.TypeKind.View { msg, .. } => fg_needs_budget(env, msg, depth + 1u32),
         taut_typecheck.TypeKind.Secret { inner } => fg_needs_budget(env, inner, depth + 1u32),
         taut_typecheck.TypeKind.Adt { .. } => true,
+        taut_typecheck.TypeKind.Error { .. } => true,
         _ => false,
     }
 }
@@ -1232,6 +1278,16 @@ fn fg_emit_ingress_call(
                 .None => "_bfType(\"Adt\", ${secret_js})",
             }
         }
+        taut_typecheck.TypeKind.Error { def } => {
+            match fg_find_error_idx(env, def) {
+                .Some(ei) => {
+                    let e = env.errors[ei]
+                    let fn_nm = ensure_error_ingress(mut fg, env, e, ty)
+                    "${fn_nm}(${raw_js}, ${depth_js}, ${budget_js}, ${secret_js})"
+                }
+                .None => "_bfType(\"Error\", ${secret_js})",
+            }
+        }
         taut_typecheck.TypeKind.Tuple { elems } => {
             let fn_nm = ensure_tuple_ingress(mut fg, env, elems, ty)
             "${fn_nm}(${raw_js}, ${depth_js}, ${budget_js}, ${secret_js})"
@@ -1273,6 +1329,10 @@ fn fg_schema_expected(env: taut_typecheck.TypeEnv, pool: taut_typecheck.TypePool
         },
         taut_typecheck.TypeKind.Adt { def, .. } => match fg_find_adt_idx(env, def) {
             .Some(ai) => (fg_json_str(env.adts[ai].name), "null"),
+            .None => ("null", "null"),
+        },
+        taut_typecheck.TypeKind.Error { def } => match fg_find_error_idx(env, def) {
+            .Some(ei) => (fg_json_str(env.errors[ei].name), "null"),
             .None => ("null", "null"),
         },
         taut_typecheck.TypeKind.Domain { def, .. } => match env.domain_by_def.get_view(def.raw) {
@@ -1692,6 +1752,19 @@ fn ensure_adt_ingress(
         if a.variants[vi].is_tuple || a.variants[vi].is_record { all_nullary = false; break }
         vi = vi + 1u64
     }
+    let is_opt_adt: bool = match fg.pool.kind(ty) {
+        taut_typecheck.TypeKind.Adt { def: od, args: oa, .. } => taut_typecheck.is_option_adt(env, od, oa),
+        _ => false,
+    }
+    let is_builtin_synth_opt: bool = is_opt_adt
+        && env.pool.def_name(a.def) == "Core.Option.Option"
+        && (mod_name_of_idx(env, a.mod_idx) != "Core.Option" || !sc_mod_is_reachable(env, fg.mod_idx, a.mod_idx))
+    if fg.http && is_opt_adt && !is_builtin_synth_opt && mn == "Core.Option" && a.name == "Option" && arg_tys.len() == 1u64 {
+        let field = http_field(mut fg, env, arg_tys[0], "value")
+        let none = if a.mod_idx == fg.mod_idx { "_V$$${mp}$$Option$$None" } else { "_M$$${mp}._V$$${mp}$$Option$$None" }
+        let some = if a.mod_idx == fg.mod_idx { "_A$$${mp}$$Option$$Some" } else { "_M$$${mp}._A$$${mp}$$Option$$Some" }
+        return http_plan(mut fg, fn_nm, a.name, 3u64, field, some, none)
+    }
     if fg.http && all_nullary {
         let fields = std.bytes.Bytes.new()
         vi = 0u64
@@ -1702,12 +1775,6 @@ fn ensure_adt_ingress(
         }
         let labels = try { fields.to_str()? } catch { _ => "" }
         return http_plan(mut fg, fn_nm, a.name, 2u64, labels, "null", "null")
-    }
-    if fg.http && mn == "Core.Option" && a.name == "Option" && arg_tys.len() == 1u64 {
-        let field = http_field(mut fg, env, arg_tys[0], "value")
-        let none = if a.mod_idx == fg.mod_idx { "_V$$${mp}$$Option$$None" } else { "_M$$${mp}._V$$${mp}$$Option$$None" }
-        let some = if a.mod_idx == fg.mod_idx { "_A$$${mp}$$Option$$Some" } else { "_M$$${mp}._A$$${mp}$$Option$$Some" }
-        return http_plan(mut fg, fn_nm, a.name, 3u64, field, some, none)
     }
     let b = std.bytes.Bytes.new()
     jw3(mut b, "function ", fn_nm, "(raw, d, b, secret) {\n")
@@ -1738,24 +1805,30 @@ fn ensure_adt_ingress(
         return fn_nm
     }
     // Phase 6A §E.3: In JSON mode, `Option(T)` uses JSON `null` / bare `T` when `!option_inner_can_be_null(T)`.
-    if fg.json_mode && arg_tys.len() == 1u64 {
-        let is_opt_adt: bool = match fg.pool.kind(ty) {
-            taut_typecheck.TypeKind.Adt { def: od, args: oa, .. } => taut_typecheck.is_option_adt(env, od, oa),
-            _ => false,
+    if fg.json_mode && arg_tys.len() == 1u64 && is_opt_adt && !taut_typecheck.option_inner_can_be_null(env, arg_tys[0]) {
+        let none_expr: str = if is_builtin_synth_opt {
+            "Object.freeze({ _tag: 0 })"
+        } else if a.mod_idx == fg.mod_idx {
+            "_V$$${mp}$$${a.name}$$None"
+        } else {
+            "_M$$${mp}._V$$${mp}$$${a.name}$$None"
         }
-        if is_opt_adt && !taut_typecheck.option_inner_can_be_null(env, arg_tys[0]) {
-            let none_sym: str = if a.mod_idx == fg.mod_idx { "_V$$${mp}$$${a.name}$$None" } else { "_M$$${mp}._V$$${mp}$$${a.name}$$None" }
-            let some_cls: str = if a.mod_idx == fg.mod_idx { "_A$$${mp}$$${a.name}$$Some" } else { "_M$$${mp}._A$$${mp}$$${a.name}$$Some" }
-            let inner_vt: taut_typecheck.TypeId = arg_tys[0]
-            let cs = fg_emit_ingress_call(mut fg, env, inner_vt, "raw", "d + 1", "b", "secret")
-            let gd = fg_ingress_fail_guard(env, fg.pool, inner_vt, "_dv")
-            jw3(mut b, "  if (raw === null) return ", none_sym, ";\n")
-            jw3(mut b, "  const _dv = ", cs, ";\n")
-            jw3(mut b, "  if (", gd, ") return _dv;\n")
-            jw3(mut b, "  return new ", some_cls, "(_dv);\n}\n")
-            fg.ingress_fns.push(try { std.bytes.Bytes.into_str(move b)? } catch { _ => "" })
-            return fn_nm
+        let some_expr: str = if is_builtin_synth_opt {
+            "Object.freeze({ _tag: 1, _0: _dv })"
+        } else if a.mod_idx == fg.mod_idx {
+            "new _A$$${mp}$$${a.name}$$Some(_dv)"
+        } else {
+            "new _M$$${mp}._A$$${mp}$$${a.name}$$Some(_dv)"
         }
+        let inner_vt: taut_typecheck.TypeId = arg_tys[0]
+        let cs = fg_emit_ingress_call(mut fg, env, inner_vt, "raw", "d + 1", "b", "secret")
+        let gd = fg_ingress_fail_guard(env, fg.pool, inner_vt, "_dv")
+        jw3(mut b, "  if (raw === null) return ", none_expr, ";\n")
+        jw3(mut b, "  const _dv = ", cs, ";\n")
+        jw3(mut b, "  if (", gd, ") return _dv;\n")
+        jw3(mut b, "  return ", some_expr, ";\n}\n")
+        fg.ingress_fns.push(try { std.bytes.Bytes.into_str(move b)? } catch { _ => "" })
+        return fn_nm
     }
     let any_ctor_field: bool = false
     let any_proto_field: bool = false
@@ -1800,7 +1873,11 @@ fn ensure_adt_ingress(
             if fg.json_mode {
                 jw5(mut b, "    if (Object.keys(raw).length !== 1) return _bfCap(\"Taut.Boundary.UnknownField\", \"Unexpected fields on variant ", v.name, "\", ", fg_json_str(a.name), ", secret);\n")
             }
-            jw3(mut b, "    return ", vsing, ";\n")
+            if is_builtin_synth_opt && v.name == "None" {
+                jw(mut b, "    return Object.freeze({ _tag: 0 });\n")
+            } else {
+                jw3(mut b, "    return ", vsing, ";\n")
+            }
         } else if v.is_tuple {
             if any_ctor_field {
                 jw3(mut b, "    if (Object.hasOwn(raw, \"constructor\")) return _bfProto(", fg_json_str(a.name), ", secret);\n")
@@ -1825,7 +1902,11 @@ fn ensure_adt_ingress(
                 let gd = fg_ingress_fail_guard(env, fg.pool, inner_vt, "_dv")
                 jw3(mut b, "    const _dv = ", cs, ";\n")
                 jw3(mut b, "    if (", gd, ") return _dv.field(\"value\");\n")
-                jw3(mut b, "    return new ", vcls, "(_dv);\n")
+                if is_builtin_synth_opt && v.name == "Some" {
+                    jw(mut b, "    return Object.freeze({ _tag: 1, _0: _dv });\n")
+                } else {
+                    jw3(mut b, "    return new ", vcls, "(_dv);\n")
+                }
             } else {
                 jw3(mut b, "    if (!Object.hasOwn(raw, \"values\")) return _bfMiss(\"values\", ", fg_json_str(v.name), ", secret);\n")
                 if fg.json_mode {
@@ -2575,6 +2656,16 @@ fn fg_emit_egress_call(
                 .Some(ai) => {
                     let a = env.adts[ai]
                     let fn_nm = ensure_adt_egress(mut fg, env, a, ty)
+                    "${fn_nm}(${val_js})"
+                }
+                .None => val_js.to_owned(),
+            }
+        }
+        taut_typecheck.TypeKind.Error { def } => {
+            match fg_find_error_idx(env, def) {
+                .Some(ei) => {
+                    let e = env.errors[ei]
+                    let fn_nm = ensure_error_egress(mut fg, env, e, ty)
                     "${fn_nm}(${val_js})"
                 }
                 .None => val_js.to_owned(),
@@ -4230,6 +4321,216 @@ fn emit_iter_case(
     jw(mut local, "    return;\n  }\n")
     dom_pb(mut cases_out, local)
     tid
+}
+
+@inline(never)
+fn ensure_error_ingress(
+    mut fg: FacadeGen,
+    env: taut_typecheck.TypeEnv,
+    e: taut_typecheck.ErrorInfo,
+    ty: taut_typecheck.TypeId,
+) -> str {
+    let key = "E:${fg_ty_key(fg, env, ty)}"
+    let id = fg.ty_key_id(key)
+    let fn_nm = "_in$$${fg.helper_ns}$$E$$${id}"
+    if fg.generated_ingress.contains(key) { return fn_nm }
+    fg.generated_ingress.insert(key)
+    let mn = mod_name_of_idx(env, e.mod_idx)
+    let mp = mangle_mod_prefix(mn)
+    let pp_fn = ensure_fg_plain_proto_fn(mut fg)
+    let b = std.bytes.Bytes.new()
+    jw3(mut b, "function ", fn_nm, "(raw, d, b, secret) {\n")
+    jw(mut b, "  if (d >= ")
+    jwu(mut b, (MAX_BOUNDARY_DEPTH).to_u64())
+    jw3(mut b, ") return _bfCap(\"Taut.Boundary.DepthLimitExceeded\", \"Maximum nesting depth (32) exceeded\", ", fg_json_str(e.name), ", secret);\n")
+    jw(mut b, "  if (b !== null && ++b.nodes > ")
+    jwu(mut b, (MAX_BOUNDARY_NODES).to_u64())
+    jw3(mut b, ") return _bfCap(\"Taut.Boundary.NodeLimitExceeded\", \"Maximum node count (250000) exceeded\", ", fg_json_str(e.name), ", secret);\n")
+    jw3(mut b, "  if (raw === null || typeof raw !== \"object\") return _bfType(", fg_json_str(e.name), ", secret);\n")
+    jw(mut b, "  const _pr = Object.getPrototypeOf(raw);\n")
+    jw5(mut b, "  if (_pr !== Object.prototype && _pr !== null && !", pp_fn, "(raw, _pr)) return _bfType(", fg_json_str(e.name), ", secret);\n")
+    jw3(mut b, "  if (Object.hasOwn(raw, \"__proto__\") || Object.hasOwn(raw, \"constructor\") || Object.hasOwn(raw, \"prototype\")) return _bfProto(", fg_json_str(e.name), ", secret);\n")
+    jw3(mut b, "  if (!Object.hasOwn(raw, \"kind\") || typeof raw.kind !== \"string\") return _bfMiss(\"kind\", ", fg_json_str(e.name), ", secret);\n")
+    jw(mut b, "  const _ek = raw.kind;\n")
+    let vi: u64 = 0u64
+    while vi < e.variants.len() {
+        let v = e.variants[vi]
+        let qkind = "${mn}.${e.name}.${v.name}"
+        let skind = "${e.name}.${v.name}"
+        let ecls = if e.mod_idx == fg.mod_idx { "_E$$${mp}$$${e.name}$$${v.name}" } else { "_M$$${mp}._E$$${mp}$$${e.name}$$${v.name}" }
+        let esing = if e.mod_idx == fg.mod_idx { "_EV$$${mp}$$${e.name}$$${v.name}" } else { "_M$$${mp}._EV$$${mp}$$${e.name}$$${v.name}" }
+        jw5(mut b, "  if (_ek === ", fg_json_str(qkind), " || _ek === ", fg_json_str(skind), " || _ek === ")
+        jw2(mut b, fg_json_str(v.name), ") {\n")
+        if !v.is_tuple && !v.is_record {
+            jw3(mut b, "    return ", esing, ";\n")
+        } else if v.is_record {
+            jw3(mut b, "    if (!Object.hasOwn(raw, \"details\")) return _bfMiss(\"details\", ", fg_json_str(v.name), ", secret);\n")
+            jw(mut b, "    const _ed = raw.details;\n")
+            jw3(mut b, "    if (_ed === null || typeof _ed !== \"object\" || Array.isArray(_ed)) return _bfType(", fg_json_str(v.name), ", secret).field(\"details\");\n")
+            jw(mut b, "    const _epr = Object.getPrototypeOf(_ed);\n")
+            jw5(mut b, "    if (_epr !== Object.prototype && _epr !== null && !", pp_fn, "(_ed, _epr)) return _bfType(", fg_json_str(v.name), ", secret).field(\"details\");\n")
+            jw3(mut b, "    if (Object.hasOwn(_ed, \"__proto__\")) return _bfProto(", fg_json_str(v.name), ", secret).field(\"details\");\n")
+            let fi: u64 = 0u64
+            while fi < v.field_names.len() {
+                let fk = fg_json_str(v.field_names[fi])
+                let ft = v.field_types[fi]
+                let is_sec = fg.pool.kind(ft) is taut_typecheck.TypeKind.Secret { .. }
+                let sub_sec = if is_sec { "true" } else { "secret" }
+                let inner_ft = match fg.pool.kind(ft) {
+                    taut_typecheck.TypeKind.Secret { inner } => inner,
+                    _ => ft,
+                }
+                jw5(mut b, "    if (!Object.hasOwn(_ed, ", fk, ")) return _bfMiss(", fk, ", ")
+                jw4(mut b, fg_json_str(v.name), ", ", sub_sec, ").field(\"details\");\n")
+                let in_c = fg_emit_ingress_call(mut fg, env, inner_ft, "_ed[${fk}]", "d + 1", "b", sub_sec)
+                let gd = fg_ingress_fail_guard(env, fg.pool, inner_ft, "_ef${fi}")
+                jw(mut b, "    const _ef")
+                jwu(mut b, fi)
+                jw3(mut b, " = ", in_c, ";\n")
+                jw(mut b, "    if (")
+                jw2(mut b, gd, ") return _ef")
+                jwu(mut b, fi)
+                jw3(mut b, ".field(", fk, ").field(\"details\");\n")
+                fi = fi + 1u64
+            }
+            jw3(mut b, "    return new ", ecls, "(")
+            fi = 0u64
+            while fi < v.field_names.len() {
+                if fi > 0u64 { jw(mut b, ", ") }
+                jw(mut b, "_ef")
+                jwu(mut b, fi)
+                fi = fi + 1u64
+            }
+            jw(mut b, ");\n")
+        } else {
+            jw3(mut b, "    if (!Object.hasOwn(raw, \"details\")) return _bfMiss(\"details\", ", fg_json_str(v.name), ", secret);\n")
+            jw(mut b, "    const _ed = raw.details;\n    if (!Array.isArray(_ed) || _ed.length !== ")
+            jwu(mut b, v.tuple_types.len())
+            jw3(mut b, ") return _bfType(", fg_json_str(v.name), ", secret).field(\"details\");\n")
+            let ti: u64 = 0u64
+            while ti < v.tuple_types.len() {
+                let tt = v.tuple_types[ti]
+                let is_sec = fg.pool.kind(tt) is taut_typecheck.TypeKind.Secret { .. }
+                let sub_sec = if is_sec { "true" } else { "secret" }
+                let inner_tt = match fg.pool.kind(tt) {
+                    taut_typecheck.TypeKind.Secret { inner } => inner,
+                    _ => tt,
+                }
+                jw(mut b, "    if (!Object.hasOwn(_ed, ")
+                jwu(mut b, ti)
+                jw(mut b, ")) return _bfSparse(")
+                jwu(mut b, ti)
+                jw5(mut b, ", ", fg_json_str(v.name), ", ", sub_sec, ").field(\"details\");\n")
+                let in_c = fg_emit_ingress_call(mut fg, env, inner_tt, "_ed[${ti}]", "d + 1", "b", sub_sec)
+                let gd = fg_ingress_fail_guard(env, fg.pool, inner_tt, "_et${ti}")
+                jw(mut b, "    const _et")
+                jwu(mut b, ti)
+                jw3(mut b, " = ", in_c, ";\n")
+                jw(mut b, "    if (")
+                jw2(mut b, gd, ") return _et")
+                jwu(mut b, ti)
+                jw(mut b, ".idx(")
+                jwu(mut b, ti)
+                jw(mut b, ").field(\"details\");\n")
+                ti = ti + 1u64
+            }
+            jw3(mut b, "    return new ", ecls, "(")
+            ti = 0u64
+            while ti < v.tuple_types.len() {
+                if ti > 0u64 { jw(mut b, ", ") }
+                jw(mut b, "_et")
+                jwu(mut b, ti)
+                ti = ti + 1u64
+            }
+            jw(mut b, ");\n")
+        }
+        jw(mut b, "  }\n")
+        vi = vi + 1u64
+    }
+    jw3(mut b, "  return _bfEnum(", fg_json_str(e.name), ", secret, [")
+    vi = 0u64
+    while vi < e.variants.len() {
+        if vi > 0u64 { jw(mut b, ", ") }
+        jw(mut b, fg_json_str(e.variants[vi].name))
+        vi = vi + 1u64
+    }
+    jw(mut b, "]).field(\"kind\");\n}\n")
+    fg.ingress_fns.push(try { std.bytes.Bytes.into_str(move b)? } catch { _ => "" })
+    fn_nm
+}
+
+@inline(never)
+fn ensure_error_egress(
+    mut fg: FacadeGen,
+    env: taut_typecheck.TypeEnv,
+    e: taut_typecheck.ErrorInfo,
+    ty: taut_typecheck.TypeId,
+) -> str {
+    let key = "E:${fg_ty_key(fg, env, ty)}"
+    let id = fg.ty_key_id(key)
+    let fn_nm = "_out$$${fg.helper_ns}$$E$$${id}"
+    if fg.generated_egress.contains(key) { return fn_nm }
+    fg.generated_egress.insert(key)
+    let mn = mod_name_of_idx(env, e.mod_idx)
+    let mp = mangle_mod_prefix(mn)
+    let b = std.bytes.Bytes.new()
+    jw3(mut b, "function ", fn_nm, "(v) {\n")
+    let vi: u64 = 0u64
+    while vi < e.variants.len() {
+        let v = e.variants[vi]
+        let qkind = "${mn}.${e.name}.${v.name}"
+        let ecls = if e.mod_idx == fg.mod_idx { "_E$$${mp}$$${e.name}$$${v.name}" } else { "_M$$${mp}._E$$${mp}$$${e.name}$$${v.name}" }
+        jw3(mut b, "  if (v instanceof ", ecls, ") {\n")
+        if !v.is_tuple && !v.is_record {
+            jw5(mut b, "    return Object.freeze(new _ErrObj(", fg_json_str(qkind), ", ", fg_json_str(v.name), ", _EMPTY_DETAILS, undefined));\n")
+        } else if v.is_record {
+            let dcls = "_OutED$$${fg.helper_ns}$$E${id}$$${vi}"
+            let has_then: bool = false
+            let cb = std.bytes.Bytes.new()
+            jw3(mut cb, "class ", dcls, " {\n  constructor(")
+            let fi: u64 = 0u64
+            while fi < v.field_names.len() {
+                if fi > 0u64 { jw(mut cb, ", ") }
+                if v.field_names[fi] == "then" { has_then = true }
+                jw(mut cb, "_f")
+                jwu(mut cb, fi)
+                fi = fi + 1u64
+            }
+            jw(mut cb, ") {\n")
+            fi = 0u64
+            while fi < v.field_names.len() {
+                jw(mut cb, fg_assign_own_prop(v.field_names[fi], "_f${fi}", "    ", false))
+                fi = fi + 1u64
+            }
+            jw(mut cb, "  }\n}\n")
+            jw(mut cb, fg_freeze_proto(dcls, has_then))
+            fg.egress_fns.push(try { std.bytes.Bytes.into_str(move cb)? } catch { _ => "" })
+            jw5(mut b, "    return Object.freeze(new _ErrObj(", fg_json_str(qkind), ", ", fg_json_str(v.name), ", Object.freeze(new ")
+            jw2(mut b, dcls, "(")
+            fi = 0u64
+            while fi < v.field_names.len() {
+                if fi > 0u64 { jw(mut b, ", ") }
+                let mf = mangle_js_field(v.field_names[fi])
+                jw(mut b, fg_emit_egress_call(mut fg, env, v.field_types[fi], fg_prop_access("v", mf)))
+                fi = fi + 1u64
+            }
+            jw(mut b, ")), undefined));\n")
+        } else {
+            jw5(mut b, "    return Object.freeze(new _ErrObj(", fg_json_str(qkind), ", ", fg_json_str(v.name), ", Object.freeze([")
+            let ti: u64 = 0u64
+            while ti < v.tuple_types.len() {
+                if ti > 0u64 { jw(mut b, ", ") }
+                jw(mut b, fg_emit_egress_call(mut fg, env, v.tuple_types[ti], "v._${ti}"))
+                ti = ti + 1u64
+            }
+            jw(mut b, "]), undefined));\n")
+        }
+        jw(mut b, "  }\n")
+        vi = vi + 1u64
+    }
+    jw(mut b, "  return Object.freeze(new _ErrObj((v && v._kind) || \"Error\", (v && v._kind) || \"Error\", _EMPTY_DETAILS, undefined));\n}\n")
+    fg.egress_fns.push(try { std.bytes.Bytes.into_str(move b)? } catch { _ => "" })
+    fn_nm
 }
 
 @inline(never)

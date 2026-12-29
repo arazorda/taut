@@ -78,15 +78,60 @@ fn http_unwrap_option_ty(env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId)
 }
 
 @inline(never)
+fn http_collect_route_fail_defs(env: taut_typecheck.TypeEnv, finfo: view taut_typecheck.FnInfo) -> Vec<taut_typecheck.DefId> {
+    let out: Vec<taut_typecheck.DefId> = Vec.new()
+    let seen: std.Set<u32> = std.Set.new()
+    let i: u64 = 0u64
+    while i < finfo.fails_defs.len() {
+        let d = finfo.fails_defs[i]
+        if !seen.contains(d.raw) {
+            let _ = seen.insert(d.raw)
+            out.push(d)
+        }
+        i = i + 1u64
+    }
+    if finfo.has_remote_auth && !finfo.remote_auth_is_public && finfo.remote_auth_policy_idx != taut_typecheck.NO_DEF {
+        let ainfo: view taut_typecheck.AuthInfo = env.auths[finfo.remote_auth_policy_idx.to_u64()]
+        let ai: u64 = 0u64
+        while ai < ainfo.fails_defs.len() {
+            let d = ainfo.fails_defs[ai]
+            if !seen.contains(d.raw) {
+                let _ = seen.insert(d.raw)
+                out.push(d)
+            }
+            ai = ai + 1u64
+        }
+    }
+    out
+}
+
+@inline(never)
 fn emit_http_status_map_obj_js(mut out: std.bytes.Bytes, env: taut_typecheck.TypeEnv, finfo: view taut_typecheck.FnInfo) {
     jw(mut out, "Object.freeze({")
     let emitted: std.Set<str> = std.Set.new()
     let first: bool = true
     // Variant-level entries first (take precedence over type-level).
+    // Emit both qualified `ErrType.Variant` (for disambiguation) and short `Variant`.
     let si: u64 = 0u64
     while si < finfo.remote_status_entries.len() {
         let se: view taut_typecheck.RemoteStatusInfo = finfo.remote_status_entries[si]
         if !se.is_ok && se.variant_name.len() > 0u64 {
+            if se.error_def.raw != taut_typecheck.NO_DEF {
+                match env.error_by_def.get_view(se.error_def.raw) {
+                    Option.Some(eidx_v) => {
+                        let einfo: view taut_typecheck.ErrorInfo = env.errors[eidx_v.to_u64()]
+                        let qk: str = "${einfo.name}.${se.variant_name}"
+                        if !emitted.contains(qk.clone()) {
+                            let _ = emitted.insert(qk.clone())
+                            if !first { jw(mut out, ", ") }
+                            first = false
+                            jw2(mut out, fg_json_str(qk), ": ")
+                            jwu(mut out, (se.code).to_u64())
+                        }
+                    },
+                    Option.None => {},
+                }
+            }
             if !emitted.contains(se.variant_name.clone()) {
                 let _ = emitted.insert(se.variant_name.clone())
                 if !first { jw(mut out, ", ") }
@@ -169,11 +214,13 @@ fn emit_http_url_builder_js(
             match http_unwrap_option_ty(env, finfo.param_types[pidx]) {
                 Option.Some(_) => {
                     jw5(mut out, "  if (", pmang, " !== undefined && ", pmang, " !== null) {\n")
-                    jw5(mut out, "    const _qv = (typeof ", pmang, " === \"object\" && ", pmang, ".tag === \"Some\") ? ")
-                    jw4(mut out, pmang, "._0 : ", pmang, ";\n")
-                    jw5(mut out, "    if (_qv !== undefined && _qv !== null && !(typeof ", pmang, " === \"object\" && ", pmang, ".tag === \"None\")) _qs.set(")
-                    jw2(mut out, fg_json_str(pnm), ", String(_qv));\n")
-                    jw(mut out, "  }\n")
+                    jw3(mut out, "    const _isOpt = typeof ", pmang, " === \"object\";\n")
+                    jw5(mut out, "    if (!(_isOpt && (", pmang, "._tag === 0 || ", pmang, ".tag === \"None\"))) {\n")
+                    jw5(mut out, "      const _qv = (_isOpt && (", pmang, "._tag === 1 || ", pmang, ".tag === \"Some\")) ? (Object.hasOwn(")
+                    jw5(mut out, pmang, ", \"_0\") ? ", pmang, "._0 : ", pmang)
+                    jw3(mut out, ".value) : ", pmang, ";\n")
+                    jw3(mut out, "      if (_qv !== undefined && _qv !== null) _qs.set(", fg_json_str(pnm), ", String(_qv));\n")
+                    jw(mut out, "    }\n  }\n")
                 },
                 Option.None => {
                     jw5(mut out, "  _qs.set(", fg_json_str(pnm), ", String(", pmang, "));\n")
@@ -358,14 +405,14 @@ pub fn emit_http_route_descriptor(
                     let gd: str = fg_ingress_fail_guard(env, fg.pool, inner_t, "_dq${j}")
                     jw5(mut rb, "      if (!Object.hasOwn(_src, ", pk, ") || _src[", pk, "] === undefined || _src[")
                     jw2(mut rb, pk, "] === null) {\n")
-                    jw3(mut rb, "        _out[", pk, "] = Object.freeze({ tag: \"None\" });\n")
+                    jw3(mut rb, "        _out[", pk, "] = Object.freeze(Object.defineProperty({ _tag: 0 }, \"tag\", { value: \"None\", enumerable: false, writable: false, configurable: false }));\n")
                     jw(mut rb, "      } else {\n        const _dq")
                     jwu(mut rb, j)
                     jw3(mut rb, " = ", in_e, ";\n")
                     jw5(mut rb, "        if (", gd, ") return { ok: false, error: { kind: \"DecodeError\", message: \"invalid query param\", path: [", pk, "] } };\n")
-                    jw3(mut rb, "        _out[", pk, "] = Object.freeze({ tag: \"Some\", _0: _dq")
+                    jw3(mut rb, "        _out[", pk, "] = Object.freeze(Object.defineProperty({ _tag: 1, _0: _dq")
                     jwu(mut rb, j)
-                    jw(mut rb, " });\n      }\n")
+                    jw(mut rb, " }, \"tag\", { value: \"Some\", enumerable: false, writable: false, configurable: false }));\n      }\n")
                 },
                 Option.None => {
                     let coerced: str = http_scalar_coerce_js(env, pty, "_src[${pk}]", 0u32)
@@ -445,27 +492,29 @@ pub fn emit_http_route_descriptor(
     jw(mut rb, "  },\n")
 
     // encodeError(err)
+    let all_fail_defs: Vec<taut_typecheck.DefId> = http_collect_route_fail_defs(env, finfo)
     jw(mut rb, "  encodeError(err) {\n")
-    if finfo.fails_defs.len() > 0u64 {
-        let err_eg: str = emit_error_egress_js(mut fg, env, finfo.fails_defs.view_of(), "err")
+    if all_fail_defs.len() > 0u64 {
+        let err_eg: str = emit_error_egress_js(mut fg, env, all_fail_defs.view_of(), "err")
         jw3(mut rb, "    const _ew = (() => {\n", err_eg, "    })();\n")
         jw(mut rb, "    const _eo = _ew.error;\n")
     } else {
         jw(mut rb, "    const _eo = err;\n")
     }
-    jw(mut rb, "    const _rawTag = (err && typeof err === \"object\" && typeof err.tag === \"string\") ? err.tag : (typeof err === \"string\" ? err : \"\");\n    const _tag = (_eo && typeof _eo === \"object\" && typeof _eo.tag === \"string\") ? _eo.tag : (_rawTag || (typeof _eo === \"string\" ? _eo : \"\"));\n    const _msg = (_eo && typeof _eo === \"object\" && typeof _eo.message === \"string\") ? _eo.message : \"\";\n    const _kind = (_eo && typeof _eo === \"object\" && typeof _eo.kind === \"string\") ? _eo.kind : \"\";\n    const _kindShort = _kind.includes(\".\") ? _kind.slice(_kind.lastIndexOf(\".\") + 1) : _kind;\n")
-    jw5(mut rb, "    const _st = ", r_sym, ".statusMap[_tag] ?? ", r_sym, ".statusMap[_msg] ?? ")
-    jw4(mut rb, r_sym, ".statusMap[_kind] ?? ", r_sym, ".statusMap[_kindShort] ?? 400;\n")
+    jw(mut rb, "    const _rawTag = (err && typeof err === \"object\" && typeof err.tag === \"string\") ? err.tag : (typeof err === \"string\" ? err : \"\");\n    const _tag = (_eo && typeof _eo === \"object\" && typeof _eo.tag === \"string\") ? _eo.tag : (_rawTag || (typeof _eo === \"string\" ? _eo : \"\"));\n    const _msg = (_eo && typeof _eo === \"object\" && typeof _eo.message === \"string\") ? _eo.message : \"\";\n    const _kind = (_eo && typeof _eo === \"object\" && typeof _eo.kind === \"string\") ? _eo.kind : \"\";\n    const _lastDot = _kind.lastIndexOf(\".\");\n    const _kindShort = _lastDot >= 0 ? _kind.slice(_lastDot + 1) : _kind;\n    const _kindPref = _lastDot >= 0 ? _kind.slice(0, _lastDot) : \"\";\n    const _prevDot = _kindPref.lastIndexOf(\".\");\n    const _kindErr = _prevDot >= 0 ? _kindPref.slice(_prevDot + 1) : _kindPref;\n    const _kindQual = (_kindErr && _kindShort) ? (_kindErr + \".\" + _kindShort) : \"\";\n")
+    jw5(mut rb, "    const _st = ", r_sym, ".statusMap[_kind] ?? ", r_sym, ".statusMap[_kindQual] ?? ")
+    jw5(mut rb, r_sym, ".statusMap[_tag] ?? ", r_sym, ".statusMap[_msg] ?? ", r_sym)
+    jw3(mut rb, ".statusMap[_kindShort] ?? ", r_sym, ".statusMap[_kindErr] ?? 400;\n")
     jw(mut rb, "    return { status: _st, error: _eo };\n  },\n")
 
     // handler({ params, query, body, principal, ctx, scope, signal })
     jw(mut rb, "  async handler(_rcx = {}) {\n")
     jw3(mut rb, "    const _dp = ", r_sym, ".decodeParams(_rcx.params ?? {});\n")
-    jw(mut rb, "    if (!_dp.ok) return { ok: false, status: 422, error: _dp.error };\n")
+    jw(mut rb, "    if (!_dp.ok) return { ok: false, status: 422, isDecodeError: true, error: _dp.error };\n")
     jw3(mut rb, "    const _dq = ", r_sym, ".decodeQuery(_rcx.query ?? {});\n")
-    jw(mut rb, "    if (!_dq.ok) return { ok: false, status: 422, error: _dq.error };\n")
+    jw(mut rb, "    if (!_dq.ok) return { ok: false, status: 422, isDecodeError: true, error: _dq.error };\n")
     jw3(mut rb, "    const _db = ", r_sym, ".decodeBody(_rcx.body);\n")
-    jw(mut rb, "    if (!_db.ok) return { ok: false, status: 422, error: _db.error };\n")
+    jw(mut rb, "    if (!_db.ok) return { ok: false, status: 422, isDecodeError: true, error: _db.error };\n")
     jw3(mut rb, "    const _res = await ", raw_sym, "(")
     let need_comma: bool = false
     if is_async_fn {
@@ -495,7 +544,7 @@ pub fn emit_http_route_descriptor(
     }
     jw(mut rb, ");\n    if (_res instanceof _Fail) {\n")
     jw3(mut rb, "      const _enc = ", r_sym, ".encodeError(_res.error);\n")
-    jw(mut rb, "      return { ok: false, status: _enc.status, error: _enc.error };\n    }\n")
+    jw(mut rb, "      return { ok: false, status: _enc.status, isDecodeError: false, error: _enc.error };\n    }\n")
     if finfo.remote_is_stream {
         jw3(mut rb, "    return { ok: true, status: 200, isStream: true, stream: _res, encodeEvent: ", r_sym, ".encodeResponse };\n")
     } else if finfo.remote_ok_status == 204u32 {
@@ -601,6 +650,7 @@ pub fn emit_http_client_stub(
     jw(mut meta_b, ",\n});\n")
     let meta_js: str = try { std.bytes.Bytes.into_str(move meta_b)? } catch { _ => "" }
 
+    let all_fail_defs: Vec<taut_typecheck.DefId> = http_collect_route_fail_defs(env, finfo)
     let resp_ty: taut_typecheck.TypeId = if finfo.remote_is_stream { finfo.remote_stream_elem_ty } else { finfo.ret_type }
     let fg_pub = try { readers.pop()? } catch { _ => return }
     let fg = try { readers.pop()? } catch { _ => return }
@@ -629,7 +679,7 @@ pub fn emit_http_client_stub(
 "#)
     }
     internal_exports.push(raw_sym.clone())
-    let needs_budget: bool = fg_needs_budget(env, resp_ty, 0u32) || finfo.fails_defs.len() > 0u64
+    let needs_budget: bool = fg_needs_budget(env, resp_ty, 0u32) || all_fail_defs.len() > 0u64
     let budget_js: view str = if needs_budget { "_b" } else { "null" }
 
     let sb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1536u64)
@@ -692,15 +742,15 @@ pub fn emit_http_client_stub(
             let in_ret = fg_emit_ingress_call(mut fg, env, finfo.ret_type, "_wire", "0", budget_js, "false")
             jw3(mut sb, "(_wire,_b)=>(", in_ret, ")")
         }
-        if finfo.fails_defs.len() > 0u64 {
+        if all_fail_defs.len() > 0u64 {
             // Key by the ordered set of nominal definitions. Short names can
             // overlap; the generated comparisons retain exact alias precedence.
             let key = std.bytes.Bytes.new()
             jw(mut key, "http-errors")
             let di: u64 = 0u64
-            while di < finfo.fails_defs.len() {
+            while di < all_fail_defs.len() {
                 jw(mut key, "/")
-                jwu(mut key, finfo.fails_defs[di].raw.to_u64())
+                jwu(mut key, all_fail_defs[di].raw.to_u64())
                 di = di + 1u64
             }
             let ek = try { key.to_str()? } catch { _ => "" }
@@ -708,7 +758,7 @@ pub fn emit_http_client_stub(
             let decoder = "_httpErrors$$${id}"
             if !fg.generated_ingress.contains(ek.clone()) {
                 fg.generated_ingress.insert(ek)
-                let code = emit_error_ingress_js(mut fg, env, finfo.fails_defs.view_of(), "_errObj", "_b")
+                let code = emit_error_ingress_js(mut fg, env, all_fail_defs.view_of(), "_errObj", "_b")
                 fg.ingress_fns.push("function ${decoder}(_errObj,_b){\n${code}}\n")
             }
             jw2(mut sb, ",", decoder)
