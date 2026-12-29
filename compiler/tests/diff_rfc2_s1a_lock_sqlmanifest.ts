@@ -191,11 +191,19 @@ function runTautc(bin: string, args: string[], cwd?: string) {
 interface SqlManifestJson {
   schema_version: number;
   project: string;
+  migrations: Array<{
+    version: number;
+    name: string;
+    sql: string;
+    module: string;
+    line: number;
+  }>;
   queries: Array<{
     module: string;
     fn: string;
     file: string;
     line: number;
+    is_dependency: boolean;
     mode: string;
     sql: string;
     param_count: number;
@@ -782,6 +790,8 @@ pub fn missing_email(filter: Bool) -> Array(User)
     });
     const badManRes = runTautc(bin, ["check", "--emit-sql-manifest=-", missingColProj]);
     check(badManRes.status === 0, `§2b-1 emit-sql-manifest failed: ${badManRes.stderr}`);
+    const badManParsed = JSON.parse(badManRes.stdout) as SqlManifestJson;
+    const badExpectedId = `Demo.BadQuery.missing_email@line${badManParsed.queries[0].line}`;
     const badPipe = spawnSync(process.execPath, [sqlCheckBin, "-", "--json"], {
       input: badManRes.stdout,
       encoding: "utf8",
@@ -792,19 +802,23 @@ pub fn missing_email(filter: Bool) -> Array(User)
       status: string;
       queries: Array<{
         id: string;
+        mode: string;
         status: string;
         variants_checked: number;
-        variants: Array<{ errors: string[] }>;
+        variants: Array<{ id: string; errors: string[] }>;
       }>;
     };
     check(
       badRep.ok === false &&
         badRep.status === "Error" &&
         badRep.queries.length === 1 &&
-        badRep.queries[0].id === "Demo.BadQuery.missing_email" &&
+        badRep.queries[0].id === badExpectedId &&
+        badRep.queries[0].mode === "read" &&
         badRep.queries[0].variants_checked === 2 &&
+        badRep.queries[0].variants[0].id === `${badExpectedId}[branch=0]` &&
+        badRep.queries[0].variants[1].id === `${badExpectedId}[branch=1]` &&
         badRep.queries[0].variants.every((v) => v.errors.some((e) => e.includes("Missing column 'email'"))),
-      `§2b-1 expected 2 variants catching missing 'email' on Demo.BadQuery.missing_email, got ${JSON.stringify(badRep)}`,
+      `§2b-1 expected 2 variants catching missing 'email' on ${badExpectedId}, got ${JSON.stringify(badRep)}`,
     );
 
     // 2b-2: Valid 1-param query (`SELECT ? AS id, 'a' AS email`) + `Sql.when` -> MUST NOT fail with param mismatch!
@@ -850,17 +864,21 @@ pub fn valid_one_param(uid: Int, extra: Bool) -> Array(User)
       encoding: "utf8",
     });
     check(okPipe.status === 0, `§2b-2 valid 1-param query piped to taut_sql_check must exit 0, got rc=${okPipe.status}\n${okPipe.stdout}\n${okPipe.stderr}`);
+    const okExpectedId = `Demo.GoodQuery.valid_one_param@line${okManParsed.queries[0].line}`;
     const okRep = JSON.parse(okPipe.stdout.trim()) as {
       ok: boolean;
       status: string;
-      queries: Array<{ id: string; variants_checked: number; variants: Array<{ errors: string[] }> }>;
+      queries: Array<{ id: string; mode: string; variants_checked: number; variants: Array<{ id: string; errors: string[] }> }>;
     };
     check(
       okRep.ok === true &&
-        okRep.queries[0].id === "Demo.GoodQuery.valid_one_param" &&
+        okRep.queries[0].id === okExpectedId &&
+        okRep.queries[0].mode === "read" &&
         okRep.queries[0].variants_checked === 2 &&
+        okRep.queries[0].variants[0].id === `${okExpectedId}[branch=0]` &&
+        okRep.queries[0].variants[1].id === `${okExpectedId}[branch=1]` &&
         okRep.queries[0].variants.every((v) => v.errors.length === 0),
-      `§2b-2 expected 2 error-free variants, got ${JSON.stringify(okRep)}`,
+      `§2b-2 expected 2 error-free variants on ${okExpectedId}, got ${JSON.stringify(okRep)}`,
     );
 
     // 2b-3: Real table-backed manifest (from `sqlProj` + migrations) -> 100% `Verified` across all 4 `find_users` variants!
@@ -1101,6 +1119,302 @@ pub fn stream_items(scope: Scope(r)) -> Std.Stream.Stream(Outcome(Item, Std.Sql.
     }
     console.log(
       `  [§2d] M3/M4 SQL-check regressions (paren RIGHT/LEFT JOIN, CTE LEFT JOIN, VIEW w/ LEFT JOIN, view/CTE wildcards -> PartialNullability; controls -> Verified, ${ENGINE}): OK`,
+    );
+
+    // =========================================================================
+    // §2e. GAP-015 Pipe-to-Pipe E2E: `tautc check --emit-sql-manifest` -> `taut_sql_check.mjs`
+    //      (Zero bridge script! Migrations extraction, `is_dependency` scoping,
+    //       `--include-deps`, `row_columns`, `mode: "query"|"exec"`, `SqlAsync.when` variants)
+    // =========================================================================
+    const gap015Ws = mkTmp("taut_gap015_e2e_");
+    const depPkg = join(gap015Ws, "alpha_dep");
+    const appPkg = join(gap015Ws, "zeta_app");
+
+    writeFiles(depPkg, {
+      "taut.toml": `[package]\nname = "alpha_dep"\nversion = "0.1.0"\nedition = "2026"\n`,
+      // Intentionally sorts alphabetically BEFORE `Zeta` to prove scoping does NOT rely on path sorting!
+      "src/AlphaDep/Outbox.tt": `module AlphaDep.Outbox
+level L1
+realm server
+
+import Std.Sql
+import Std.SqlAsync
+
+@derive(Schema)
+pub struct DepRow {
+  id: Int,
+  payload: Text,
+}
+
+pub fn dep_migrations() -> Array(Std.Sql.Migration) = [
+  Std.Sql.Migration {
+    version: 1,
+    name: "dep_outbox_ddl",
+    sql: "CREATE TABLE _dep_only_outbox (id INTEGER PRIMARY KEY NOT NULL, payload TEXT NOT NULL);",
+  },
+]
+
+pub fn list_dep_outbox() -> Array(DepRow)
+  fails Std.Sql.SqlError
+  uses { Std.SqlAsync.AsyncDb, Async }
+= Std.SqlAsync.all(
+  q: Std.SqlAsync.read(sql: "SELECT id, payload FROM _dep_only_outbox ORDER BY id ASC", params: []),
+  row: DepRow.schema,
+).await?
+
+pub fn purge_dep_outbox(max_id: Int) -> Int
+  fails Std.Sql.SqlError
+  uses { Std.SqlAsync.AsyncDb, Write, Async }
+= Std.SqlAsync.execute(
+  q: Std.SqlAsync.write(sql: "DELETE FROM _dep_only_outbox WHERE id < ?", params: [Std.Sql.SqlParam.Int(max_id)]),
+).await?
+`,
+    });
+
+    writeFiles(appPkg, {
+      "taut.toml": `[package]\nname = "my_custom_pkg_name"\nversion = "0.1.0"\nedition = "2026"\n\n[dependencies]\nalpha_dep = { path = "../alpha_dep", version = "0.1.0" }\n`,
+      "src/Zeta/Migrations.tt": `module Zeta.Migrations
+level L1
+realm server
+
+import Std.Sql
+
+let ver_one = 1
+let name_one = "create_accounts"
+let ddl_part_a = "CREATE TABLE accounts (id INTEGER PRIMARY KEY NOT NULL, owner TEXT NOT NULL, "
+let ddl_part_b = "note TEXT, active INTEGER NOT NULL DEFAULT 1);"
+
+pub fn all_migrations() -> Array(Std.Sql.Migration) = {
+  let v2 = 2
+  let m2 = Std.Sql.Migration {
+    version: v2,
+    name: "create_ledger",
+    sql: \\\\CREATE TABLE ledger (
+    \\\\  id INTEGER PRIMARY KEY NOT NULL,
+    \\\\  account_id INTEGER NOT NULL REFERENCES accounts(id),
+    \\\\  amount INTEGER NOT NULL
+    \\\\);
+    \\\\CREATE INDEX idx_ledger_acct ON ledger(account_id);
+    ,
+  }
+  let m1 = Std.Sql.Migration {
+    version: ver_one,
+    name: name_one,
+    sql: ddl_part_a ++ ddl_part_b,
+  }
+  -- Intentionally emit v2 before v1 AND duplicate m1 to test deterministic sort + dedup
+  [m2, m1, Std.Sql.Migration { version: 1, name: "create_accounts", sql: ddl_part_a ++ ddl_part_b }]
+}
+
+test "dummy migration in test block must not pollute manifest" = {
+  let _dummy = Std.Sql.Migration {
+    version: 1,
+    name: "test_only_collision",
+    sql: "CREATE TABLE bogus (id INT);",
+  }
+  ()
+}
+`,
+      "src/Zeta/Repo.tt": `module Zeta.Repo
+level L1
+realm server
+
+import AlphaDep.Outbox
+import Core.Option
+import Std.Sql
+import Std.SqlAsync
+
+@derive(Schema)
+pub struct AccountRow {
+  id: Int,
+  owner: Text,
+  note: Core.Option.Option(Text),
+}
+
+pub fn touch_dep() -> Array(Std.Sql.Migration) = AlphaDep.Outbox.dep_migrations()
+
+pub fn find_accounts(only_active: Bool, owner_filter: Bool, owner_name: Text) -> Array(AccountRow)
+  fails Std.Sql.SqlError
+  uses { Std.SqlAsync.AsyncDb, Async }
+= {
+  let q = Std.SqlAsync.concat(parts: [
+    Std.SqlAsync.read(sql: "SELECT id, owner, note FROM accounts WHERE 1 = 1", params: []),
+    Std.SqlAsync.when(cond: only_active, piece: Std.SqlAsync.read(sql: "AND active = ?", params: [Std.Sql.SqlParam.Int(1)])),
+    Std.SqlAsync.when(cond: owner_filter, piece: Std.SqlAsync.read(sql: "AND owner = ?", params: [Std.Sql.SqlParam.Text(owner_name)])),
+  ])
+  Std.SqlAsync.all(q: q, row: AccountRow.schema).await?
+}
+
+pub fn insert_account(id: Int, owner: Text) -> Int
+  fails Std.Sql.SqlError
+  uses { Std.SqlAsync.AsyncDb, Write, Async }
+= Std.SqlAsync.execute(
+  q: Std.SqlAsync.write(sql: "INSERT INTO accounts (id, owner) VALUES (?, ?)", params: [Std.Sql.SqlParam.Int(id), Std.Sql.SqlParam.Text(owner)]),
+).await?
+`,
+    });
+
+    const gap015ManifestPath = join(gap015Ws, "gap015_manifest.json");
+    const gap015Emit = runTautc(bin, ["check", "--emit-sql-manifest", gap015ManifestPath, appPkg]);
+    check(
+      gap015Emit.status === 0 && existsSync(gap015ManifestPath),
+      `§2e emit-sql-manifest failed: ${gap015Emit.stdout}\n${gap015Emit.stderr}`,
+    );
+    const gap015Json = JSON.parse(readFileSync(gap015ManifestPath, "utf8")) as SqlManifestJson;
+
+    // 1. Migrations extracted strictly from root project, sorted ascending by version, deduped by (version, name, sql)
+    check(
+      gap015Json.migrations.length === 2 &&
+        gap015Json.migrations[0].version === 1 &&
+        gap015Json.migrations[0].name === "create_accounts" &&
+        gap015Json.migrations[0].sql.includes("CREATE TABLE accounts") &&
+        gap015Json.migrations[0].module === "Zeta.Migrations" &&
+        gap015Json.migrations[0].line > 0 &&
+        gap015Json.migrations[1].version === 2 &&
+        gap015Json.migrations[1].name === "create_ledger" &&
+        gap015Json.migrations[1].sql.includes("CREATE TABLE ledger"),
+      `§2e expected 2 root migrations sorted v1, v2 (excluding dep & test migrations), got ${JSON.stringify(gap015Json.migrations)}`,
+    );
+
+    // 2. Dependency queries flagged `is_dependency: true`, root queries flagged `is_dependency: false`
+    const depQs = gap015Json.queries.filter((q) => q.module === "AlphaDep.Outbox");
+    const rootQs = gap015Json.queries.filter((q) => q.module === "Zeta.Repo");
+    check(
+      depQs.length === 2 && depQs.every((q) => q.is_dependency === true),
+      `§2e expected 2 AlphaDep.Outbox queries with is_dependency:true, got ${JSON.stringify(depQs)}`,
+    );
+    check(
+      rootQs.length === 2 && rootQs.every((q) => q.is_dependency === false),
+      `§2e expected 2 Zeta.Repo queries with is_dependency:false, got ${JSON.stringify(rootQs)}`,
+    );
+
+    // 3. Feed manifest DIRECTLY into `taut_sql_check.mjs <path> --json --strict` (ZERO adapter script!)
+    const directCheck = spawnSync(process.execPath, [sqlCheckBin, gap015ManifestPath, "--json", "--strict"], {
+      encoding: "utf8",
+    });
+    check(
+      directCheck.status === 0,
+      `§2e direct taut_sql_check --strict failed (rc=${directCheck.status}):\n${directCheck.stdout}\n${directCheck.stderr}`,
+    );
+    const directRep = JSON.parse(directCheck.stdout.trim()) as {
+      ok: boolean;
+      status: string;
+      migrations_applied: number;
+      skipped_dependency_queries: number;
+      queries: Array<{
+        id: string;
+        mode: string;
+        status: string;
+        variants_checked: number;
+        variants: Array<{ id: string; status: string; errors: string[] }>;
+      }>;
+      summary: {
+        verified: number;
+        partial_nullability: number;
+        errors: number;
+        total_variants: number;
+        skipped_dependency_queries: number;
+      };
+    };
+    check(
+      directRep.ok === true &&
+        directRep.status === "Verified" &&
+        directRep.migrations_applied === 2 &&
+        directRep.skipped_dependency_queries === 2 &&
+        directRep.summary.skipped_dependency_queries === 2 &&
+        directRep.summary.errors === 0 &&
+        directRep.summary.verified === 2 &&
+        directRep.summary.total_variants === 5 &&
+        directRep.queries.length === 2,
+      `§2e direct pipe report mismatch: ${JSON.stringify(directRep)}`,
+    );
+    const repFind = directRep.queries.find((q) => q.id.startsWith("Zeta.Repo.find_accounts@line"));
+    const repIns = directRep.queries.find((q) => q.id.startsWith("Zeta.Repo.insert_account@line"));
+    check(
+      Boolean(
+        repFind &&
+          repFind.mode === "read" &&
+          repFind.variants_checked === 4 &&
+          repFind.variants.map((v) => v.id).every((vid) => vid.startsWith(`${repFind.id}[branch=`)),
+      ),
+      `§2e find_accounts normalized mode=read & 4 branch variant IDs mismatch: ${JSON.stringify(repFind)}`,
+    );
+    check(
+      Boolean(repIns && repIns.mode === "write" && repIns.variants_checked === 1 && repIns.status === "Verified"),
+      `§2e insert_account normalized mode=write mismatch: ${JSON.stringify(repIns)}`,
+    );
+
+    // 4. `--include-deps` includes dependency queries (fails on missing `_dep_only_outbox` table as expected)
+    const inclDeps = spawnSync(process.execPath, [sqlCheckBin, gap015ManifestPath, "--json", "--include-deps"], {
+      encoding: "utf8",
+    });
+    check(inclDeps.status === 1, `§2e --include-deps must include dep queries and catch missing _dep_only_outbox (rc=1), got rc=${inclDeps.status}`);
+    const inclRep = JSON.parse(inclDeps.stdout.trim()) as {
+      ok: boolean;
+      skipped_dependency_queries: number;
+      queries: Array<{ id: string; status: string; variants: Array<{ errors: string[] }> }>;
+      summary: { skipped_dependency_queries: number; errors: number };
+    };
+    check(
+      inclRep.ok === false &&
+        inclRep.skipped_dependency_queries === 0 &&
+        inclRep.summary.skipped_dependency_queries === 0 &&
+        inclRep.queries.length === 4 &&
+        inclRep.summary.errors === 2 &&
+        inclRep.queries
+          .filter((q) => q.id.startsWith("AlphaDep.Outbox."))
+          .every((q) => q.variants[0].errors.some((e) => e.includes("_dep_only_outbox"))),
+      `§2e --include-deps report mismatch: ${JSON.stringify(inclRep)}`,
+    );
+
+    // 5. Direct interop check: `mode: "query"` enforces read-only (`ReadOnlyViolation` on DELETE)
+    //    and `row_columns` works when `row_schema` is absent!
+    const interopCheck = spawnSync(process.execPath, [sqlCheckBin, "-", "--json"], {
+      input: JSON.stringify({
+        migrations: [{ version: 1, name: "init", sql: "CREATE TABLE items (id INTEGER PRIMARY KEY NOT NULL, label TEXT NOT NULL);" }],
+        queries: [
+          {
+            module: "Mod",
+            fn: "illegal_delete_in_query",
+            line: 10,
+            mode: "query",
+            sql: "DELETE FROM items WHERE id = ?",
+            param_count: 1,
+            variants: [{ sql: "DELETE FROM items WHERE id = ?", param_count: 1, branch_bits: "" }],
+          },
+          {
+            module: "Mod",
+            fn: "missing_row_schema_uses_row_columns",
+            line: 20,
+            mode: "query",
+            sql: "SELECT id, label FROM items WHERE id = ?",
+            param_count: 1,
+            row_columns: [
+              { name: "id", type: "Int", nullable: false },
+              { name: "label", type: "Text", nullable: false },
+            ],
+            variants: [{ sql: "SELECT id, label FROM items WHERE id = ?", param_count: 1, branch_bits: "" }],
+          },
+        ],
+      }),
+      encoding: "utf8",
+    });
+    check(interopCheck.status === 1, `§2e interop check must exit 1 on ReadOnlyViolation, got rc=${interopCheck.status}`);
+    const interopRep = JSON.parse(interopCheck.stdout.trim()) as {
+      queries: Array<{ id: string; mode: string; status: string; variants: Array<{ errors: string[] }> }>;
+    };
+    check(
+      interopRep.queries[0].id === "Mod.illegal_delete_in_query@line10" &&
+        interopRep.queries[0].mode === "read" &&
+        interopRep.queries[0].status === "Error" &&
+        interopRep.queries[0].variants[0].errors.some((e) => e.includes("ReadOnlyViolation")) &&
+        interopRep.queries[1].id === "Mod.missing_row_schema_uses_row_columns@line20" &&
+        interopRep.queries[1].status === "Verified",
+      `§2e interop mode=query read-only & absent row_schema check mismatch: ${JSON.stringify(interopRep)}`,
+    );
+
+    console.log(
+      `  [§2e] GAP-015 direct pipe-to-pipe (migrations auto-extracted, dep queries flagged/skipped & --include-deps verified, mode/row_columns/variants/id interop, ${ENGINE}): OK`,
     );
   }
 

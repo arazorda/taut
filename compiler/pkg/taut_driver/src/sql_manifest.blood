@@ -21,11 +21,20 @@ pub struct SqlRowColumn {
     pub nullable: bool,
 }
 
+pub struct SqlManifestMigration {
+    pub version: i64,
+    pub name: str,
+    pub sql: str,
+    pub module_name: str,
+    pub line: u32,
+}
+
 pub struct SqlManifestQuery {
     pub module_name: str,
     pub fn_name: str,
     pub file: str,
     pub line: u32,
+    pub is_dependency: bool,
     pub mode: str,
     pub sql: str,
     pub param_count: u64,
@@ -39,6 +48,7 @@ pub struct SqlManifestQuery {
 pub struct SqlManifestReport {
     pub schema_version: u64,
     pub project: str,
+    pub migrations: Vec<SqlManifestMigration>,
     pub queries: Vec<SqlManifestQuery>,
 }
 
@@ -61,6 +71,8 @@ struct SqlLetEnv {
     frag_vals: Vec<SqlFragVal>,
     str_names: Vec<str>,
     str_vals: Vec<str>,
+    int_names: Vec<str>,
+    int_vals: Vec<i64>,
 }
 
 fn sql_env_empty() -> SqlLetEnv {
@@ -69,6 +81,8 @@ fn sql_env_empty() -> SqlLetEnv {
         frag_vals: Vec.new(),
         str_names: Vec.new(),
         str_vals: Vec.new(),
+        int_names: Vec.new(),
+        int_vals: Vec.new(),
     }
 }
 
@@ -112,11 +126,21 @@ fn clone_sql_env(e: view SqlLetEnv) -> SqlLetEnv {
         svs.push(e.str_vals[j].clone())
         j = j + 1u64
     }
+    let ins: Vec<str> = Vec.with_capacity(e.int_names.len())
+    let ivs: Vec<i64> = Vec.with_capacity(e.int_vals.len())
+    let k: u64 = 0u64
+    while k < e.int_names.len() {
+        ins.push(e.int_names[k].clone())
+        ivs.push(e.int_vals[k])
+        k = k + 1u64
+    }
     SqlLetEnv {
         frag_names: fns,
         frag_vals: fvs,
         str_names: sns,
         str_vals: svs,
+        int_names: ins,
+        int_vals: ivs,
     }
 }
 
@@ -150,6 +174,22 @@ fn sql_env_get_str(e: view SqlLetEnv, name: view str) -> Option<str> {
 fn sql_env_set_str(mut e: SqlLetEnv, name: view str, val: view str) {
     e.str_names.push(name.to_owned())
     e.str_vals.push(val.to_owned())
+}
+
+fn sql_env_get_int(e: view SqlLetEnv, name: view str) -> Option<i64> {
+    let i: u64 = e.int_names.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if e.int_names[i] == name {
+            return .Some(e.int_vals[i])
+        }
+    }
+    .None
+}
+
+fn sql_env_set_int(mut e: SqlLetEnv, name: view str, val: i64) {
+    e.int_names.push(name.to_owned())
+    e.int_vals.push(val)
 }
 
 fn unwrap_sql_expr(ast: view taut_syntax.Ast, eid: u32) -> u32 {
@@ -278,6 +318,117 @@ fn sql_callee_method(ast: view taut_syntax.Ast, callee_id: u32) -> Option<str> {
 }
 
 @inline(never)
+fn parse_static_i64(raw: view str) -> Option<i64> {
+    let n: u64 = raw.len()
+    if n == 0u64 { return .None }
+    let i: u64 = 0u64
+    let is_hex: bool = false
+    if n >= 2u64 && raw.byte(0u64) == 48u8 && (raw.byte(1u64) == 120u8 || raw.byte(1u64) == 88u8) {
+        is_hex = true
+        i = 2u64
+    }
+    let acc: u64 = 0u64
+    let digits: u64 = 0u64
+    let max_i64_u: u64 = 9223372036854775807u64
+    while i < n {
+        let b: u8 = raw.byte(i)
+        if b == 95u8 {
+            i = i + 1u64
+            continue
+        }
+        let d: u64 = if b >= 48u8 && b <= 57u8 {
+            (b - 48u8).to_u64()
+        } else if is_hex && b >= 97u8 && b <= 102u8 {
+            (b - 87u8).to_u64()
+        } else if is_hex && b >= 65u8 && b <= 70u8 {
+            (b - 55u8).to_u64()
+        } else {
+            return .None
+        }
+        let base: u64 = if is_hex { 16u64 } else { 10u64 }
+        if acc > (max_i64_u - d) / base {
+            return .None
+        }
+        acc = acc * base + d
+        digits = digits + 1u64
+        i = i + 1u64
+    }
+    if digits == 0u64 { return .None }
+    .Some(acc.to_i64())
+}
+
+@inline(never)
+fn eval_static_int(ast: view taut_syntax.Ast, eid: u32, env: view SqlLetEnv) -> Option<i64> {
+    let cur: u32 = unwrap_sql_expr(ast, eid)
+    if cur == taut_syntax.NO_ID || cur.to_u64() >= ast.exprs.len() {
+        return .None
+    }
+    match ast.exprs[cur.to_u64()].kind {
+        taut_syntax.ExprKind.IntLit { raw } => parse_static_i64(raw),
+        taut_syntax.ExprKind.Var { name } => sql_env_get_int(env, ast.idents[name.to_u64()].name),
+        taut_syntax.ExprKind.PathExpr { path } => {
+            if ast.paths[path.to_u64()].segs.len == 1u32 {
+                sql_env_get_int(env, taut_syntax.Ast.path_str(ast, path))
+            } else {
+                .None
+            }
+        },
+        taut_syntax.ExprKind.Unary { op, operand } => {
+            if op == taut_syntax.UnOp.Neg {
+                match eval_static_int(ast, operand, env) {
+                    .Some(v) => .Some(0i64 - v),
+                    .None => .None,
+                }
+            } else {
+                .None
+            }
+        },
+        taut_syntax.ExprKind.Binary { op, left, right } => {
+            match (eval_static_int(ast, left, env), eval_static_int(ast, right, env)) {
+                (.Some(l), .Some(r)) => {
+                    if op == taut_syntax.BinOp.Add { .Some(l + r) }
+                    else if op == taut_syntax.BinOp.Sub { .Some(l - r) }
+                    else if op == taut_syntax.BinOp.Mul { .Some(l * r) }
+                    else { .None }
+                },
+                _ => .None,
+            }
+        },
+        taut_syntax.ExprKind.Block { stmts, tail, .. } => {
+            let sub_env: SqlLetEnv = clone_sql_env(env)
+            let si: u32 = 0u32
+            while si < stmts.len {
+                let st: view taut_syntax.StmtNode = ast.stmts[(stmts.start + si).to_u64()]
+                match st.kind {
+                    taut_syntax.StmtKind.Let { pat, value, .. } => {
+                        match ast.pats[pat.to_u64()].kind {
+                            taut_syntax.PatKind.Var { name } => {
+                                let vname: view str = ast.idents[name.to_u64()].name
+                                match eval_static_int(ast, value, sub_env) {
+                                    .Some(iv) => sql_env_set_int(mut sub_env, vname, iv),
+                                    .None => {
+                                        match eval_static_str(ast, value, sub_env) {
+                                            .Some(sv) => sql_env_set_str(mut sub_env, vname, sv),
+                                            .None => {},
+                                        }
+                                    },
+                                }
+                            },
+                            _ => {},
+                        }
+                    },
+                    _ => {},
+                }
+                si = si + 1u32
+            }
+            if tail == taut_syntax.NO_ID { return .None }
+            eval_static_int(ast, tail, sub_env)
+        },
+        _ => .None,
+    }
+}
+
+@inline(never)
 fn eval_static_str(ast: view taut_syntax.Ast, eid: u32, env: view SqlLetEnv) -> Option<str> {
     let cur: u32 = unwrap_sql_expr(ast, eid)
     if cur == taut_syntax.NO_ID || cur.to_u64() >= ast.exprs.len() {
@@ -287,6 +438,13 @@ fn eval_static_str(ast: view taut_syntax.Ast, eid: u32, env: view SqlLetEnv) -> 
         taut_syntax.ExprKind.StrLit { val } => .Some(val.clone()),
         taut_syntax.ExprKind.MultilineStrLit { val, .. } => .Some(val.clone()),
         taut_syntax.ExprKind.Var { name } => sql_env_get_str(env, ast.idents[name.to_u64()].name),
+        taut_syntax.ExprKind.PathExpr { path } => {
+            if ast.paths[path.to_u64()].segs.len == 1u32 {
+                sql_env_get_str(env, taut_syntax.Ast.path_str(ast, path))
+            } else {
+                .None
+            }
+        },
         taut_syntax.ExprKind.Binary { op, left, right } => {
             if op == taut_syntax.BinOp.Concat {
                 match (eval_static_str(ast, left, env), eval_static_str(ast, right, env)) {
@@ -297,7 +455,101 @@ fn eval_static_str(ast: view taut_syntax.Ast, eid: u32, env: view SqlLetEnv) -> 
                 .None
             }
         },
+        taut_syntax.ExprKind.Block { stmts, tail, .. } => {
+            let sub_env: SqlLetEnv = clone_sql_env(env)
+            let si: u32 = 0u32
+            while si < stmts.len {
+                let st: view taut_syntax.StmtNode = ast.stmts[(stmts.start + si).to_u64()]
+                match st.kind {
+                    taut_syntax.StmtKind.Let { pat, value, .. } => {
+                        match ast.pats[pat.to_u64()].kind {
+                            taut_syntax.PatKind.Var { name } => {
+                                let vname: view str = ast.idents[name.to_u64()].name
+                                match eval_static_str(ast, value, sub_env) {
+                                    .Some(sv) => sql_env_set_str(mut sub_env, vname, sv),
+                                    .None => {
+                                        match eval_static_int(ast, value, sub_env) {
+                                            .Some(iv) => sql_env_set_int(mut sub_env, vname, iv),
+                                            .None => {},
+                                        }
+                                    },
+                                }
+                            },
+                            _ => {},
+                        }
+                    },
+                    _ => {},
+                }
+                si = si + 1u32
+            }
+            if tail == taut_syntax.NO_ID { return .None }
+            eval_static_str(ast, tail, sub_env)
+        },
         _ => .None,
+    }
+}
+
+fn is_migration_struct_path(p: view str) -> bool {
+    p == "Migration"
+        || p == "Sql.Migration"
+        || p == "Std.Sql.Migration"
+        || p == "SqlAsync.Migration"
+        || p == "Std.SqlAsync.Migration"
+        || p == "Std.Sql.Async.Migration"
+        || p.ends_with(".Sql.Migration")
+        || p.ends_with(".SqlAsync.Migration")
+}
+
+@inline(never)
+fn try_extract_migration_struct(
+    ast: view taut_syntax.Ast,
+    path_id: u32,
+    fields: taut_syntax.SliceRange,
+    line: u32,
+    mod_name: view str,
+    env: view SqlLetEnv,
+    mut out_migs: Vec<SqlManifestMigration>,
+) {
+    let p: str = taut_syntax.Ast.path_str(ast, path_id)
+    if !is_migration_struct_path(p) {
+        return
+    }
+    let has_ver: bool = false
+    let ver_val: i64 = 0i64
+    let has_name: bool = false
+    let name_val: str = ""
+    let has_sql: bool = false
+    let sql_val: str = ""
+    let fi: u32 = 0u32
+    while fi < fields.len {
+        let finit: view taut_syntax.FieldInit = ast.field_inits[(fields.start + fi).to_u64()]
+        let fname: view str = ast.idents[finit.name.to_u64()].name
+        if fname == "version" {
+            match eval_static_int(ast, finit.value, env) {
+                .Some(v) => { has_ver = true; ver_val = v },
+                .None => {},
+            }
+        } else if fname == "name" {
+            match eval_static_str(ast, finit.value, env) {
+                .Some(s) => { has_name = true; name_val = s },
+                .None => {},
+            }
+        } else if fname == "sql" {
+            match eval_static_str(ast, finit.value, env) {
+                .Some(s) => { has_sql = true; sql_val = s },
+                .None => {},
+            }
+        }
+        fi = fi + 1u32
+    }
+    if has_ver && has_name && has_sql {
+        out_migs.push(SqlManifestMigration {
+            version: ver_val,
+            name: name_val,
+            sql: sql_val,
+            module_name: mod_name.to_owned(),
+            line,
+        })
     }
 }
 
@@ -696,6 +948,7 @@ fn build_manifest_query_record(
     fn_name: view str,
     file: view str,
     line: u32,
+    is_dep: bool,
     mode: view str,
     frag: view SqlFragVal,
     row_schema: Option<str>,
@@ -733,6 +986,7 @@ fn build_manifest_query_record(
         fn_name: fn_name.to_owned(),
         file: file.to_owned(),
         line,
+        is_dependency: is_dep,
         mode: mode.to_owned(),
         sql: rep_sql,
         param_count: rep_params,
@@ -754,6 +1008,7 @@ fn try_extract_exec_call(
     mod_name: view str,
     fn_name: view str,
     file: view str,
+    is_dep: bool,
     env: view SqlLetEnv,
     mut out: Vec<SqlManifestQuery>,
 ) -> bool {
@@ -865,7 +1120,7 @@ fn try_extract_exec_call(
 
     match frag_opt {
         .Some(f) => {
-            out.push(build_manifest_query_record(mod_name, fn_name, file, line, mode, f, row_schema))
+            out.push(build_manifest_query_record(mod_name, fn_name, file, line, is_dep, mode, f, row_schema))
             true
         },
         .None => false,
@@ -879,29 +1134,32 @@ fn walk_expr_for_sql(
     mod_name: view str,
     fn_name: view str,
     file: view str,
+    is_dep: bool,
+    extract_migs: bool,
     env: view SqlLetEnv,
     mut out: Vec<SqlManifestQuery>,
+    mut out_migs: Vec<SqlManifestMigration>,
 ) {
     if eid == taut_syntax.NO_ID || eid.to_u64() >= ast.exprs.len() {
         return
     }
     let node: view taut_syntax.ExprNode = ast.exprs[eid.to_u64()]
     match node.kind {
-        taut_syntax.ExprKind.Paren { inner } => walk_expr_for_sql(ast, inner, mod_name, fn_name, file, env, mut out),
-        taut_syntax.ExprKind.TryProp { target } => walk_expr_for_sql(ast, target, mod_name, fn_name, file, env, mut out),
-        taut_syntax.ExprKind.Await { target } => walk_expr_for_sql(ast, target, mod_name, fn_name, file, env, mut out),
-        taut_syntax.ExprKind.Fail { error } => walk_expr_for_sql(ast, error, mod_name, fn_name, file, env, mut out),
-        taut_syntax.ExprKind.Assume { body, .. } => walk_expr_for_sql(ast, body, mod_name, fn_name, file, env, mut out),
-        taut_syntax.ExprKind.Unary { operand, .. } => walk_expr_for_sql(ast, operand, mod_name, fn_name, file, env, mut out),
-        taut_syntax.ExprKind.Field { target, .. } => walk_expr_for_sql(ast, target, mod_name, fn_name, file, env, mut out),
-        taut_syntax.ExprKind.TupleIndex { target, .. } => walk_expr_for_sql(ast, target, mod_name, fn_name, file, env, mut out),
+        taut_syntax.ExprKind.Paren { inner } => walk_expr_for_sql(ast, inner, mod_name, fn_name, file, is_dep, extract_migs, env, mut out, mut out_migs),
+        taut_syntax.ExprKind.TryProp { target } => walk_expr_for_sql(ast, target, mod_name, fn_name, file, is_dep, extract_migs, env, mut out, mut out_migs),
+        taut_syntax.ExprKind.Await { target } => walk_expr_for_sql(ast, target, mod_name, fn_name, file, is_dep, extract_migs, env, mut out, mut out_migs),
+        taut_syntax.ExprKind.Fail { error } => walk_expr_for_sql(ast, error, mod_name, fn_name, file, is_dep, extract_migs, env, mut out, mut out_migs),
+        taut_syntax.ExprKind.Assume { body, .. } => walk_expr_for_sql(ast, body, mod_name, fn_name, file, is_dep, extract_migs, env, mut out, mut out_migs),
+        taut_syntax.ExprKind.Unary { operand, .. } => walk_expr_for_sql(ast, operand, mod_name, fn_name, file, is_dep, extract_migs, env, mut out, mut out_migs),
+        taut_syntax.ExprKind.Field { target, .. } => walk_expr_for_sql(ast, target, mod_name, fn_name, file, is_dep, extract_migs, env, mut out, mut out_migs),
+        taut_syntax.ExprKind.TupleIndex { target, .. } => walk_expr_for_sql(ast, target, mod_name, fn_name, file, is_dep, extract_migs, env, mut out, mut out_migs),
         taut_syntax.ExprKind.Index { target, index } => {
-            walk_expr_for_sql(ast, target, mod_name, fn_name, file, env, mut out)
-            walk_expr_for_sql(ast, index, mod_name, fn_name, file, env, mut out)
+            walk_expr_for_sql(ast, target, mod_name, fn_name, file, is_dep, extract_migs, env, mut out, mut out_migs)
+            walk_expr_for_sql(ast, index, mod_name, fn_name, file, is_dep, extract_migs, env, mut out, mut out_migs)
         },
         taut_syntax.ExprKind.Binary { left, right, .. } => {
-            walk_expr_for_sql(ast, left, mod_name, fn_name, file, env, mut out)
-            walk_expr_for_sql(ast, right, mod_name, fn_name, file, env, mut out)
+            walk_expr_for_sql(ast, left, mod_name, fn_name, file, is_dep, extract_migs, env, mut out, mut out_migs)
+            walk_expr_for_sql(ast, right, mod_name, fn_name, file, is_dep, extract_migs, env, mut out, mut out_migs)
         },
         taut_syntax.ExprKind.Pipe { left, right } => {
             let r_id: u32 = unwrap_sql_expr(ast, right)
@@ -909,90 +1167,93 @@ fn walk_expr_for_sql(
             if r_id != taut_syntax.NO_ID && r_id.to_u64() < ast.exprs.len() {
                 match ast.exprs[r_id.to_u64()].kind {
                     taut_syntax.ExprKind.Call { callee, args, .. } => {
-                        handled = try_extract_exec_call(ast, callee, args, left, node.span.line, mod_name, fn_name, file, env, mut out)
+                        handled = try_extract_exec_call(ast, callee, args, left, node.span.line, mod_name, fn_name, file, is_dep, env, mut out)
                     },
                     _ => {},
                 }
             }
             if !handled {
-                walk_expr_for_sql(ast, left, mod_name, fn_name, file, env, mut out)
-                walk_expr_for_sql(ast, right, mod_name, fn_name, file, env, mut out)
+                walk_expr_for_sql(ast, left, mod_name, fn_name, file, is_dep, extract_migs, env, mut out, mut out_migs)
+                walk_expr_for_sql(ast, right, mod_name, fn_name, file, is_dep, extract_migs, env, mut out, mut out_migs)
             }
         },
         taut_syntax.ExprKind.Call { callee, args, trailing_block } => {
-            let hit: bool = try_extract_exec_call(ast, callee, args, taut_syntax.NO_ID, node.span.line, mod_name, fn_name, file, env, mut out)
+            let hit: bool = try_extract_exec_call(ast, callee, args, taut_syntax.NO_ID, node.span.line, mod_name, fn_name, file, is_dep, env, mut out)
             if !hit {
-                walk_expr_for_sql(ast, callee, mod_name, fn_name, file, env, mut out)
+                walk_expr_for_sql(ast, callee, mod_name, fn_name, file, is_dep, extract_migs, env, mut out, mut out_migs)
                 let ai: u32 = 0u32
                 while ai < args.len {
                     let arg_v: u32 = ast.call_args[(args.start + ai).to_u64()].value
-                    walk_expr_for_sql(ast, arg_v, mod_name, fn_name, file, env, mut out)
+                    walk_expr_for_sql(ast, arg_v, mod_name, fn_name, file, is_dep, extract_migs, env, mut out, mut out_migs)
                     ai = ai + 1u32
                 }
             }
             if trailing_block != taut_syntax.NO_ID {
-                walk_expr_for_sql(ast, trailing_block, mod_name, fn_name, file, env, mut out)
+                walk_expr_for_sql(ast, trailing_block, mod_name, fn_name, file, is_dep, extract_migs, env, mut out, mut out_migs)
             }
         },
         taut_syntax.ExprKind.Tuple { elems } => {
             let i: u32 = 0u32
             while i < elems.len {
-                walk_expr_for_sql(ast, ast.id_pool[(elems.start + i).to_u64()], mod_name, fn_name, file, env, mut out)
+                walk_expr_for_sql(ast, ast.id_pool[(elems.start + i).to_u64()], mod_name, fn_name, file, is_dep, extract_migs, env, mut out, mut out_migs)
                 i = i + 1u32
             }
         },
         taut_syntax.ExprKind.Array { elems } => {
             let i: u32 = 0u32
             while i < elems.len {
-                walk_expr_for_sql(ast, ast.id_pool[(elems.start + i).to_u64()], mod_name, fn_name, file, env, mut out)
+                walk_expr_for_sql(ast, ast.id_pool[(elems.start + i).to_u64()], mod_name, fn_name, file, is_dep, extract_migs, env, mut out, mut out_migs)
                 i = i + 1u32
             }
         },
         taut_syntax.ExprKind.RecordLit { spread, fields } => {
-            if spread != taut_syntax.NO_ID { walk_expr_for_sql(ast, spread, mod_name, fn_name, file, env, mut out) }
+            if spread != taut_syntax.NO_ID { walk_expr_for_sql(ast, spread, mod_name, fn_name, file, is_dep, extract_migs, env, mut out, mut out_migs) }
             let i: u32 = 0u32
             while i < fields.len {
-                walk_expr_for_sql(ast, ast.field_inits[(fields.start + i).to_u64()].value, mod_name, fn_name, file, env, mut out)
+                walk_expr_for_sql(ast, ast.field_inits[(fields.start + i).to_u64()].value, mod_name, fn_name, file, is_dep, extract_migs, env, mut out, mut out_migs)
                 i = i + 1u32
             }
         },
-        taut_syntax.ExprKind.StructLit { spread, fields, .. } => {
-            if spread != taut_syntax.NO_ID { walk_expr_for_sql(ast, spread, mod_name, fn_name, file, env, mut out) }
+        taut_syntax.ExprKind.StructLit { path, spread, fields } => {
+            if extract_migs {
+                try_extract_migration_struct(ast, path, fields, node.span.line, mod_name, env, mut out_migs)
+            }
+            if spread != taut_syntax.NO_ID { walk_expr_for_sql(ast, spread, mod_name, fn_name, file, is_dep, extract_migs, env, mut out, mut out_migs) }
             let i: u32 = 0u32
             while i < fields.len {
-                walk_expr_for_sql(ast, ast.field_inits[(fields.start + i).to_u64()].value, mod_name, fn_name, file, env, mut out)
+                walk_expr_for_sql(ast, ast.field_inits[(fields.start + i).to_u64()].value, mod_name, fn_name, file, is_dep, extract_migs, env, mut out, mut out_migs)
                 i = i + 1u32
             }
         },
         taut_syntax.ExprKind.If { cond, then_blk, else_expr } => {
-            walk_expr_for_sql(ast, cond, mod_name, fn_name, file, env, mut out)
-            walk_expr_for_sql(ast, then_blk, mod_name, fn_name, file, env, mut out)
+            walk_expr_for_sql(ast, cond, mod_name, fn_name, file, is_dep, extract_migs, env, mut out, mut out_migs)
+            walk_expr_for_sql(ast, then_blk, mod_name, fn_name, file, is_dep, extract_migs, env, mut out, mut out_migs)
             if else_expr != taut_syntax.NO_ID {
-                walk_expr_for_sql(ast, else_expr, mod_name, fn_name, file, env, mut out)
+                walk_expr_for_sql(ast, else_expr, mod_name, fn_name, file, is_dep, extract_migs, env, mut out, mut out_migs)
             }
         },
         taut_syntax.ExprKind.Match { scrutinee, arms } => {
-            walk_expr_for_sql(ast, scrutinee, mod_name, fn_name, file, env, mut out)
+            walk_expr_for_sql(ast, scrutinee, mod_name, fn_name, file, is_dep, extract_migs, env, mut out, mut out_migs)
             let i: u32 = 0u32
             while i < arms.len {
-                walk_expr_for_sql(ast, ast.match_arms[(arms.start + i).to_u64()].body, mod_name, fn_name, file, env, mut out)
+                walk_expr_for_sql(ast, ast.match_arms[(arms.start + i).to_u64()].body, mod_name, fn_name, file, is_dep, extract_migs, env, mut out, mut out_migs)
                 i = i + 1u32
             }
         },
         taut_syntax.ExprKind.For { iter, body, .. } => {
-            walk_expr_for_sql(ast, iter, mod_name, fn_name, file, env, mut out)
-            walk_expr_for_sql(ast, body, mod_name, fn_name, file, env, mut out)
+            walk_expr_for_sql(ast, iter, mod_name, fn_name, file, is_dep, extract_migs, env, mut out, mut out_migs)
+            walk_expr_for_sql(ast, body, mod_name, fn_name, file, is_dep, extract_migs, env, mut out, mut out_migs)
         },
         taut_syntax.ExprKind.TryCatch { body, arms } => {
-            walk_expr_for_sql(ast, body, mod_name, fn_name, file, env, mut out)
+            walk_expr_for_sql(ast, body, mod_name, fn_name, file, is_dep, extract_migs, env, mut out, mut out_migs)
             let i: u32 = 0u32
             while i < arms.len {
-                walk_expr_for_sql(ast, ast.match_arms[(arms.start + i).to_u64()].body, mod_name, fn_name, file, env, mut out)
+                walk_expr_for_sql(ast, ast.match_arms[(arms.start + i).to_u64()].body, mod_name, fn_name, file, is_dep, extract_migs, env, mut out, mut out_migs)
                 i = i + 1u32
             }
         },
         taut_syntax.ExprKind.Lambda { body, .. } => {
-            walk_expr_for_sql(ast, body, mod_name, fn_name, file, env, mut out)
+            walk_expr_for_sql(ast, body, mod_name, fn_name, file, is_dep, extract_migs, env, mut out, mut out_migs)
         },
         taut_syntax.ExprKind.Block { stmts, tail, .. } => {
             let sub_env: SqlLetEnv = clone_sql_env(env)
@@ -1013,7 +1274,12 @@ fn walk_expr_for_sql(
                                     .None => {
                                         match eval_static_str(ast, value, sub_env) {
                                             .Some(sv) => sql_env_set_str(mut sub_env, vname, sv),
-                                            .None => {},
+                                            .None => {
+                                                match eval_static_int(ast, value, sub_env) {
+                                                    .Some(iv) => sql_env_set_int(mut sub_env, vname, iv),
+                                                    .None => {},
+                                                }
+                                            },
                                         }
                                     },
                                 }
@@ -1021,17 +1287,17 @@ fn walk_expr_for_sql(
                             _ => {},
                         }
                         if !bound_frag {
-                            walk_expr_for_sql(ast, value, mod_name, fn_name, file, sub_env, mut out)
+                            walk_expr_for_sql(ast, value, mod_name, fn_name, file, is_dep, extract_migs, sub_env, mut out, mut out_migs)
                         }
                     },
                     taut_syntax.StmtKind.Expr { expr } => {
-                        walk_expr_for_sql(ast, expr, mod_name, fn_name, file, sub_env, mut out)
+                        walk_expr_for_sql(ast, expr, mod_name, fn_name, file, is_dep, extract_migs, sub_env, mut out, mut out_migs)
                     },
                 }
                 si = si + 1u32
             }
             if tail != taut_syntax.NO_ID {
-                walk_expr_for_sql(ast, tail, mod_name, fn_name, file, sub_env, mut out)
+                walk_expr_for_sql(ast, tail, mod_name, fn_name, file, is_dep, extract_migs, sub_env, mut out, mut out_migs)
             }
         },
         _ => {},
@@ -1051,13 +1317,15 @@ fn sql_frag_has_nonempty_variant(f: view SqlFragVal) -> bool {
 fn extract_module_sql_queries(
     ast: view taut_syntax.Ast,
     file: view str,
+    is_dep: bool,
     mut out: Vec<SqlManifestQuery>,
+    mut out_migs: Vec<SqlManifestMigration>,
 ) {
     let mod_name: str = taut_syntax.Ast.path_str(ast, ast.header.name)
     if taut_core.is_std_namespace(mod_name) {
         return
     }
-    // Pass 1: collect top-level `let` SQL fragments / static strings.
+    // Pass 1: collect top-level `let` SQL fragments, static strings, and static ints.
     let top_env: SqlLetEnv = sql_env_empty()
     let di0: u64 = 0u64
     while di0 < ast.decls.len() {
@@ -1069,7 +1337,12 @@ fn extract_module_sql_queries(
                     .None => {
                         match eval_static_str(ast, ld.value, top_env) {
                             .Some(sv) => sql_env_set_str(mut top_env, lname, sv),
-                            .None => {},
+                            .None => {
+                                match eval_static_int(ast, ld.value, top_env) {
+                                    .Some(iv) => sql_env_set_int(mut top_env, lname, iv),
+                                    .None => {},
+                                }
+                            },
                         }
                     },
                 }
@@ -1079,22 +1352,29 @@ fn extract_module_sql_queries(
         di0 = di0 + 1u64
     }
 
-    // Pass 2: walk every function, test, simulate, and layer declaration.
+    // Pass 2: walk every let (for migrations), function, test, simulate, and layer declaration.
+    let extract_migs: bool = !is_dep
     let di: u64 = 0u64
     while di < ast.decls.len() {
         match ast.decls[di] {
+            taut_syntax.TopDecl.Let(ld) => {
+                if extract_migs && ld.value != taut_syntax.NO_ID {
+                    let lname: str = ast.idents[ld.name.to_u64()].name.clone()
+                    walk_expr_for_sql(ast, ld.value, mod_name, "let:${lname}", file, is_dep, true, top_env, mut out, mut out_migs)
+                }
+            },
             taut_syntax.TopDecl.Fn(fd) => {
                 if fd.body != taut_syntax.NO_ID {
                     let fn_name: str = ast.idents[fd.name.to_u64()].name.clone()
                     let before: u64 = out.len()
-                    walk_expr_for_sql(ast, fd.body, mod_name, fn_name, file, top_env, mut out)
+                    walk_expr_for_sql(ast, fd.body, mod_name, fn_name, file, is_dep, extract_migs, top_env, mut out, mut out_migs)
                     if out.len() == before {
                         // Standalone fragment-constructing function (no exec call inside).
                         match eval_sql_frag(ast, fd.body, top_env) {
                             .Some(fv) => {
                                 if sql_frag_has_nonempty_variant(fv) {
                                     let ln: u32 = if fv.line > 0u32 { fv.line } else { fd.span.line }
-                                    out.push(build_manifest_query_record(mod_name, fn_name, file, ln, "frag", fv, .None))
+                                    out.push(build_manifest_query_record(mod_name, fn_name, file, ln, is_dep, "frag", fv, .None))
                                 }
                             },
                             .None => {},
@@ -1103,21 +1383,76 @@ fn extract_module_sql_queries(
                 }
             },
             taut_syntax.TopDecl.Test(td) => {
-                walk_expr_for_sql(ast, td.body, mod_name, "test:${td.name}", file, top_env, mut out)
+                walk_expr_for_sql(ast, td.body, mod_name, "test:${td.name}", file, is_dep, false, top_env, mut out, mut out_migs)
             },
             taut_syntax.TopDecl.Simulate(sd) => {
-                walk_expr_for_sql(ast, sd.body, mod_name, "simulate:${sd.name}", file, top_env, mut out)
+                walk_expr_for_sql(ast, sd.body, mod_name, "simulate:${sd.name}", file, is_dep, false, top_env, mut out, mut out_migs)
             },
             taut_syntax.TopDecl.Layer(ld) => {
                 let lname: str = ast.idents[ld.name.to_u64()].name.clone()
                 if ld.has_body_expr && ld.body_expr != taut_syntax.NO_ID {
-                    walk_expr_for_sql(ast, ld.body_expr, mod_name, "layer:${lname}", file, top_env, mut out)
+                    walk_expr_for_sql(ast, ld.body_expr, mod_name, "layer:${lname}", file, is_dep, extract_migs, top_env, mut out, mut out_migs)
                 }
             },
             _ => {},
         }
         di = di + 1u64
     }
+}
+
+fn sql_mig_lt(a: view SqlManifestMigration, b: view SqlManifestMigration) -> bool {
+    if a.version != b.version { return a.version < b.version }
+    if a.module_name != b.module_name { return a.module_name < b.module_name }
+    if a.line != b.line { return a.line < b.line }
+    if a.name != b.name { return a.name < b.name }
+    a.sql < b.sql
+}
+
+@inline(never)
+fn clone_sql_mig_rec(m: view SqlManifestMigration) -> SqlManifestMigration {
+    SqlManifestMigration {
+        version: m.version,
+        name: m.name.clone(),
+        sql: m.sql.clone(),
+        module_name: m.module_name.clone(),
+        line: m.line,
+    }
+}
+
+@inline(never)
+fn sort_and_dedup_sql_migrations(mut migs: Vec<SqlManifestMigration>) -> Vec<SqlManifestMigration> {
+    let i: u64 = 1u64
+    while i < migs.len() {
+        let cur = clone_sql_mig_rec(migs[i])
+        let j: u64 = i
+        while j > 0u64 && sql_mig_lt(cur, migs[j - 1u64]) {
+            migs[j] = clone_sql_mig_rec(migs[j - 1u64])
+            j = j - 1u64
+        }
+        migs[j] = cur
+        i = i + 1u64
+    }
+    let out: Vec<SqlManifestMigration> = Vec.with_capacity(migs.len())
+    let k: u64 = 0u64
+    while k < migs.len() {
+        let m: view SqlManifestMigration = migs[k]
+        let dup: bool = false
+        let p: u64 = out.len()
+        while p > 0u64 {
+            p = p - 1u64
+            let prev: view SqlManifestMigration = out[p]
+            if prev.version != m.version { break }
+            if prev.name == m.name && prev.sql == m.sql {
+                dup = true
+                break
+            }
+        }
+        if !dup {
+            out.push(clone_sql_mig_rec(m))
+        }
+        k = k + 1u64
+    }
+    out
 }
 
 fn sql_query_lt(a: view SqlManifestQuery, b: view SqlManifestQuery) -> bool {
@@ -1165,6 +1500,7 @@ fn clone_sql_query_rec(q: view SqlManifestQuery) -> SqlManifestQuery {
         fn_name: q.fn_name.clone(),
         file: q.file.clone(),
         line: q.line,
+        is_dependency: q.is_dependency,
         mode: q.mode.clone(),
         sql: q.sql.clone(),
         param_count: q.param_count,
@@ -1429,15 +1765,18 @@ fn sort_sql_manifest_queries(mut qs: Vec<SqlManifestQuery>) {
 }
 
 @inline(never)
-pub fn extract_project_sql_manifest(
+pub fn extract_project_sql_manifest_scoped(
     project_name: view str,
     rel_paths: view Vec<str>,
     contents: view Vec<str>,
+    dep_file_count: u64,
 ) -> SqlManifestReport {
     let queries: Vec<SqlManifestQuery> = Vec.new()
+    let raw_migrations: Vec<SqlManifestMigration> = Vec.new()
     let catalog: SqlSchemaCatalog = sql_schema_catalog_empty()
     let i: u64 = 0u64
     while i < rel_paths.len() && i < contents.len() {
+        let is_dep: bool = i < dep_file_count
         let ast_opt: Option<taut_syntax.Ast> = try {
             Option.Some(taut_syntax.parse_module(contents[i], false)?)
         } catch {
@@ -1446,7 +1785,7 @@ pub fn extract_project_sql_manifest(
         match ast_opt {
             Option.Some(ast) => {
                 collect_module_schemas(ast, mut catalog)
-                extract_module_sql_queries(ast, rel_paths[i], mut queries)
+                extract_module_sql_queries(ast, rel_paths[i], is_dep, mut queries, mut raw_migrations)
             },
             Option.None => {},
         }
@@ -1454,10 +1793,32 @@ pub fn extract_project_sql_manifest(
     }
     populate_query_row_columns(mut queries, catalog)
     sort_sql_manifest_queries(mut queries)
+    let migrations: Vec<SqlManifestMigration> = sort_and_dedup_sql_migrations(mut raw_migrations)
     SqlManifestReport {
         schema_version: SQL_MANIFEST_SCHEMA_VERSION,
         project: project_name.to_owned(),
+        migrations,
         queries,
+    }
+}
+
+@inline(never)
+pub fn extract_project_sql_manifest(
+    project_name: view str,
+    rel_paths: view Vec<str>,
+    contents: view Vec<str>,
+) -> SqlManifestReport {
+    extract_project_sql_manifest_scoped(project_name, rel_paths, contents, 0u64)
+}
+
+fn push_json_i64(mut out: std.bytes.Bytes, v: i64) {
+    if v == -9223372036854775807i64 - 1i64 {
+        out.push_str("-9223372036854775808")
+    } else if v < 0i64 {
+        out.push_str("-")
+        out.push_u64((0i64 - v).to_u64())
+    } else {
+        out.push_u64(v.to_u64())
     }
 }
 
@@ -1468,7 +1829,26 @@ pub fn format_sql_manifest_json(rep: view SqlManifestReport) -> str {
     out.push_u64(rep.schema_version)
     out.push_str(",\n  \"project\": ")
     taut_audit.push_json_str(mut out, rep.project)
-    out.push_str(",\n  \"queries\": [")
+    out.push_str(",\n  \"migrations\": [")
+    let mi: u64 = 0u64
+    while mi < rep.migrations.len() {
+        let m: view SqlManifestMigration = rep.migrations[mi]
+        if mi > 0u64 { out.push_str(",") }
+        out.push_str("\n    {\n      \"version\": ")
+        push_json_i64(mut out, m.version)
+        out.push_str(",\n      \"name\": ")
+        taut_audit.push_json_str(mut out, m.name)
+        out.push_str(",\n      \"sql\": ")
+        taut_audit.push_json_str(mut out, m.sql)
+        out.push_str(",\n      \"module\": ")
+        taut_audit.push_json_str(mut out, m.module_name)
+        out.push_str(",\n      \"line\": ")
+        out.push_u64(m.line.to_u64())
+        out.push_str("\n    }")
+        mi = mi + 1u64
+    }
+    if rep.migrations.len() > 0u64 { out.push_str("\n  ") }
+    out.push_str("],\n  \"queries\": [")
     let i: u64 = 0u64
     while i < rep.queries.len() {
         let q: view SqlManifestQuery = rep.queries[i]
@@ -1481,6 +1861,8 @@ pub fn format_sql_manifest_json(rep: view SqlManifestReport) -> str {
         taut_audit.push_json_str(mut out, q.file)
         out.push_str(",\n      \"line\": ")
         out.push_u64(q.line.to_u64())
+        out.push_str(",\n      \"is_dependency\": ")
+        out.push_str(if q.is_dependency { "true" } else { "false" })
         out.push_str(",\n      \"mode\": ")
         taut_audit.push_json_str(mut out, q.mode)
         out.push_str(",\n      \"sql\": ")

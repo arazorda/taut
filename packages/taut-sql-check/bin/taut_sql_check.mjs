@@ -678,12 +678,17 @@ export function enumerateWhenVariants(query, maxVariants = 64) {
       const expectedParamCount = Number.isSafeInteger(v?.param_count)
         ? v.param_count
         : (Array.isArray(v?.params) ? v.params.length : fallbackParamCount);
+      const params = Array.isArray(v?.params)
+        ? v.params
+        : (Array.isArray(query?.params) && query.params.length === expectedParamCount
+            ? query.params
+            : Array.from({ length: expectedParamCount }, () => "Any"));
       return {
         mask,
         branch_bits: branchBits,
         active_branches: activeNames,
         sql: String(v?.sql ?? "").trim(),
-        params: Array.isArray(v?.params) ? v.params : [],
+        params,
         expected_param_count: expectedParamCount,
       };
     });
@@ -734,20 +739,38 @@ export function enumerateWhenVariants(query, maxVariants = 64) {
   return { variants, truncated, totalPossible: fullCount };
 }
 
-function normalizeRowSchemaColumns(q) {
-  if (Array.isArray(q?.row_columns) && q.row_columns.length > 0) {
-    const cols = q.row_columns
-      .map((c) => ({
-        name: String(c?.name ?? ""),
-        type: String(c?.type ?? "Any"),
-        nullable: Boolean(c?.nullable),
-      }))
-      .filter((c) => c.name.length > 0);
-    return cols.length > 0 ? cols : null;
-  }
+function normalizeQueryMode(rawMode) {
+  const m = String(rawMode ?? "read").toLowerCase();
+  if (m === "query") return "read";
+  if (m === "exec") return "write";
+  return m;
+}
+
+function normalizeQueryRowSchema(q) {
   if (q?.row_schema && typeof q.row_schema === "object" && !Array.isArray(q.row_schema)) {
-    if (Array.isArray(q.row_schema.columns)) {
-      const cols = q.row_schema.columns
+    return q.row_schema;
+  }
+  if (Array.isArray(q?.row_columns) && q.row_columns.length > 0) {
+    const obj = {};
+    for (const c of q.row_columns) {
+      const name = String(c?.name ?? "");
+      if (name.length > 0) {
+        obj[name] = {
+          type: String(c?.type ?? "Any"),
+          nullable: Boolean(c?.nullable),
+        };
+      }
+    }
+    return Object.keys(obj).length > 0 ? obj : null;
+  }
+  return null;
+}
+
+function normalizeRowSchemaColumns(q) {
+  const schema = normalizeQueryRowSchema(q);
+  if (schema && typeof schema === "object" && !Array.isArray(schema)) {
+    if (Array.isArray(schema.columns)) {
+      const cols = schema.columns
         .map((c) => ({
           name: String(c?.name ?? ""),
           type: String(c?.type ?? "Any"),
@@ -757,7 +780,7 @@ function normalizeRowSchemaColumns(q) {
       return cols.length > 0 ? cols : null;
     }
     const cols = [];
-    for (const [fieldName, specRaw] of Object.entries(q.row_schema)) {
+    for (const [fieldName, specRaw] of Object.entries(schema)) {
       const spec = typeof specRaw === "string" ? { type: specRaw, nullable: false } : specRaw;
       cols.push({
         name: fieldName,
@@ -774,9 +797,11 @@ function deriveQueryId(q) {
   if (q?.id != null && String(q.id).length > 0) return String(q.id);
   const mod = q?.module != null ? String(q.module) : "";
   const fn = q?.fn != null ? String(q.fn) : "";
-  if (mod && fn) return `${mod}.${fn}`;
-  if (fn) return fn;
-  if (mod) return mod;
+  const hasLine = Number.isSafeInteger(q?.line) && q.line > 0;
+  const lineSuffix = hasLine ? `@line${q.line}` : "";
+  if (mod && fn) return `${mod}.${fn}${lineSuffix}`;
+  if (fn) return `${fn}${lineSuffix}`;
+  if (mod) return `${mod}${lineSuffix}`;
   return "anonymous_query";
 }
 
@@ -1034,6 +1059,7 @@ function validateReadOnlySql(sql) {
  */
 export function verifySqlManifest(manifest, opts = {}) {
   const maxVariants = Number.isInteger(opts.maxVariants) && opts.maxVariants > 0 ? opts.maxVariants : 64;
+  const includeDeps = Boolean(opts.includeDeps);
   const db = openMemorySqlite();
   const migrationErrors = [];
   let migrationsApplied = 0;
@@ -1074,8 +1100,15 @@ export function verifySqlManifest(manifest, opts = {}) {
         engine: db.engine,
         migrations_applied: migrationsApplied,
         migration_errors: migrationErrors,
+        skipped_dependency_queries: 0,
         queries: [],
-        summary: { verified: 0, partial_nullability: 0, errors: migrationErrors.length, total_variants: 0 },
+        summary: {
+          verified: 0,
+          partial_nullability: 0,
+          errors: migrationErrors.length,
+          total_variants: 0,
+          skipped_dependency_queries: 0,
+        },
       };
     }
 
@@ -1087,10 +1120,15 @@ export function verifySqlManifest(manifest, opts = {}) {
     let countPartial = 0;
     let countErrors = 0;
     let totalVariants = 0;
+    let skippedDependencyQueries = 0;
 
     for (const q of queries) {
+      if (!includeDeps && q?.is_dependency === true) {
+        skippedDependencyQueries++;
+        continue;
+      }
       const qid = deriveQueryId(q);
-      const mode = String(q?.mode ?? "read");
+      const mode = normalizeQueryMode(q?.mode);
       const enforceReadOnly = mode === "read" || mode === "stream";
       const rowCols = normalizeRowSchemaColumns(q);
       const { variants, truncated } = enumerateWhenVariants(q, maxVariants);
@@ -1103,6 +1141,11 @@ export function verifySqlManifest(manifest, opts = {}) {
         const errors = [];
         const uncertainties = [];
         const queryMeta = detectQueryJoinsAndTables(v.sql, views);
+        const branchBits = typeof v.branch_bits === "string" ? v.branch_bits : "";
+        const variantId =
+          variants.length > 1 || branchBits.length > 0
+            ? `${qid}[branch=${branchBits || v.mask}]`
+            : qid;
 
         if (truncated) {
           vStatus = combineStatus(vStatus, "PartialNullability");
@@ -1195,7 +1238,9 @@ export function verifySqlManifest(manifest, opts = {}) {
 
         qStatus = combineStatus(qStatus, vStatus);
         variantReports.push({
+          id: variantId,
           mask: v.mask,
+          branch_bits: branchBits,
           active_branches: v.active_branches,
           sql: v.sql,
           status: vStatus,
@@ -1225,12 +1270,14 @@ export function verifySqlManifest(manifest, opts = {}) {
       engine: db.engine,
       migrations_applied: migrationsApplied,
       migration_errors: [],
+      skipped_dependency_queries: skippedDependencyQueries,
       queries: queryReports,
       summary: {
         verified: countVerified,
         partial_nullability: countPartial,
         errors: countErrors,
         total_variants: totalVariants,
+        skipped_dependency_queries: skippedDependencyQueries,
       },
     };
   } finally {
@@ -1247,19 +1294,21 @@ if (isMain) {
   let manifestPath = "";
   let strict = false;
   let emitJson = true;
+  let includeDeps = false;
   for (let i = 0; i < args.length; i++) {
     if (args[i] === "--strict") strict = true;
     else if (args[i] === "--json") emitJson = true;
+    else if (args[i] === "--include-deps") includeDeps = true;
     else if (args[i] === "-" && !manifestPath) manifestPath = "-";
     else if (!args[i].startsWith("--") && !manifestPath) manifestPath = args[i];
   }
   if (!manifestPath) {
-    console.error("Usage: taut_sql_check.mjs <manifest.json | -> [--json] [--strict]");
+    console.error("Usage: taut_sql_check.mjs <manifest.json | -> [--json] [--strict] [--include-deps]");
     process.exit(2);
   }
   const rawManifest = manifestPath === "-" ? readFileSync(0, "utf8") : readFileSync(resolve(manifestPath), "utf8");
   const manifest = JSON.parse(rawManifest);
-  const report = verifySqlManifest(manifest);
+  const report = verifySqlManifest(manifest, { includeDeps });
   if (emitJson) {
     process.stdout.write(JSON.stringify(report, null, 2) + "\n");
   }
