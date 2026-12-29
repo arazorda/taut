@@ -1,0 +1,275 @@
+-- Taut Optional Ecosystem Package — Otel.Policy (RFC-0002 §5.3)
+-- Pure L3, realm shared Z3-verified policy core for `taut-otel`:
+--   1. Exact 2-path relay allowlist (`POST /v1/traces`, `POST /v1/logs`,
+--      `GET /api/otlp/status`) rejecting `/v1/metrics`, traversal, and query strings.
+--   2. Fail-closed ingest gating (disabled by default, Origin allowlist,
+--      refuse `content-encoding`, hard `64 KiB` body cap, daily byte budget).
+--   3. Batch/attribute caps (`<= 64`), browser keepalive UTF-8 chunk cap (`<= 48 KiB`),
+--      server gzip threshold (`> 1 KiB`), single-flight status cache policy,
+--      non-replaying `partialSuccess` accounting, and client attribute guard.
+module Otel.Policy
+level L3
+realm shared
+
+import Core.Text
+
+pub struct RelayConfig {
+  enabled: Bool,
+  max_body_bytes: Int,
+  max_batch_items: Int,
+  max_attrs: Int,
+  status_ttl_ms: Int,
+  probe_timeout_ms: Int,
+  daily_byte_budget: Int,
+}
+  invariant 1 <= self.max_body_bytes && self.max_body_bytes <= 65536 && 1 <= self.max_batch_items && self.max_batch_items <= 64 && 1 <= self.max_attrs && self.max_attrs <= 64 && 1000 <= self.status_ttl_ms && self.status_ttl_ms <= 300000 && 100 <= self.probe_timeout_ms && self.probe_timeout_ms <= 5000 && self.daily_byte_budget >= 0
+
+pub type RelayRoute =
+  | IngestTraces
+  | IngestLogs
+  | StatusProbe
+  | Rejected
+
+pub type IngestGate =
+  | AdmitIngest
+  | DenyDisabled
+  | DenyOrigin
+  | DenyContentEncoding
+  | DenyPayloadTooLarge
+  | DenyBudgetExceeded
+
+pub type StatusCacheDecision =
+  | ServeCached(Bool)
+  | JoinInFlight
+  | StartProbe
+
+pub struct PartialSummary {
+  accepted: Int,
+  rejected: Int,
+  should_replay: Bool,
+}
+  invariant self.accepted >= 0 && self.rejected >= 0 && !self.should_replay
+
+-- Default relay policy: disabled by default, 64 KiB hard cap, <= 64 items/attrs,
+-- 30 s status cache TTL, 2 s probe timeout, 50 MB daily byte budget.
+@complete
+pub fn default_relay_config() -> RelayConfig
+  ensures match outcome {
+    Ok(c) => c.enabled == false && c.max_body_bytes == 65536 && c.max_batch_items == 64 && c.max_attrs == 64 && c.status_ttl_ms == 30000 && c.probe_timeout_ms == 2000 && c.daily_byte_budget == 50000000,
+    Fail(_) => false,
+  }
+= RelayConfig { enabled: false, max_body_bytes: 65536, max_batch_items: 64, max_attrs: 64, status_ttl_ms: 30000, probe_timeout_ms: 2000, daily_byte_budget: 50000000 }
+
+-- Exact 2-path relay allowlist + status probe classifier.
+-- Rejects disabled relay, any query string, `/v1/metrics`, path traversal, wildcards,
+-- and wrong HTTP methods.
+@complete
+pub fn classify_route(
+  enabled: Bool,
+  method: Text,
+  path: Text,
+  has_query: Bool,
+) -> RelayRoute
+  ensures match outcome {
+    Ok(r) => if !enabled || has_query {
+      r == RelayRoute.Rejected
+    } else if method == "POST" && path == "/v1/traces" {
+      r == RelayRoute.IngestTraces
+    } else if method == "POST" && path == "/v1/logs" {
+      r == RelayRoute.IngestLogs
+    } else if method == "GET" && path == "/api/otlp/status" {
+      r == RelayRoute.StatusProbe
+    } else {
+      r == RelayRoute.Rejected
+    },
+    Fail(_) => false,
+  }
+= if !enabled || has_query {
+  RelayRoute.Rejected
+} else if method == "POST" && path == "/v1/traces" {
+  RelayRoute.IngestTraces
+} else if method == "POST" && path == "/v1/logs" {
+  RelayRoute.IngestLogs
+} else if method == "GET" && path == "/api/otlp/status" {
+  RelayRoute.StatusProbe
+} else {
+  RelayRoute.Rejected
+}
+
+-- Fail-closed relay ingest gate enforcing disabled-by-default, Origin allowlist,
+-- anti-gzip-bomb (`content-encoding` refused), `<= 64 KiB` cap, and daily byte budget.
+@complete
+pub fn check_ingest_request(
+  cfg: RelayConfig,
+  origin_allowed: Bool,
+  has_content_encoding: Bool,
+  body_bytes: Int,
+  daily_bytes_used: Int,
+) -> IngestGate
+  requires body_bytes >= 0 && daily_bytes_used >= 0
+  ensures match outcome {
+    Ok(g) => if !cfg.enabled {
+      g == IngestGate.DenyDisabled
+    } else if !origin_allowed {
+      g == IngestGate.DenyOrigin
+    } else if has_content_encoding {
+      g == IngestGate.DenyContentEncoding
+    } else if body_bytes > cfg.max_body_bytes {
+      g == IngestGate.DenyPayloadTooLarge
+    } else if daily_bytes_used > cfg.daily_byte_budget || body_bytes > cfg.daily_byte_budget - daily_bytes_used {
+      g == IngestGate.DenyBudgetExceeded
+    } else {
+      g == IngestGate.AdmitIngest
+    },
+    Fail(_) => false,
+  }
+= if !cfg.enabled {
+  IngestGate.DenyDisabled
+} else if !origin_allowed {
+  IngestGate.DenyOrigin
+} else if has_content_encoding {
+  IngestGate.DenyContentEncoding
+} else if body_bytes > cfg.max_body_bytes {
+  IngestGate.DenyPayloadTooLarge
+} else if daily_bytes_used > cfg.daily_byte_budget || body_bytes > cfg.daily_byte_budget - daily_bytes_used {
+  IngestGate.DenyBudgetExceeded
+} else {
+  IngestGate.AdmitIngest
+}
+
+-- Caps an untrusted batch item count to `<= cfg.max_batch_items` (`<= 64`).
+@complete
+pub fn cap_batch_items(
+  cfg: RelayConfig,
+  raw_count: Int,
+) -> Int
+  requires raw_count >= 0
+  ensures match outcome {
+    Ok(n) => 0 <= n && n <= cfg.max_batch_items && n <= 64 && n <= raw_count && n == if raw_count > cfg.max_batch_items {
+      cfg.max_batch_items
+    } else {
+      raw_count
+    },
+    Fail(_) => false,
+  }
+= if raw_count > cfg.max_batch_items {
+  cfg.max_batch_items
+} else {
+  raw_count
+}
+
+-- Caps an untrusted attribute count to `<= cfg.max_attrs` (`<= 64`).
+@complete
+pub fn cap_attr_count(
+  cfg: RelayConfig,
+  raw_count: Int,
+) -> Int
+  requires raw_count >= 0
+  ensures match outcome {
+    Ok(n) => 0 <= n && n <= cfg.max_attrs && n <= 64 && n <= raw_count && n == if raw_count > cfg.max_attrs {
+      cfg.max_attrs
+    } else {
+      raw_count
+    },
+    Fail(_) => false,
+  }
+= if raw_count > cfg.max_attrs {
+  cfg.max_attrs
+} else {
+  raw_count
+}
+
+-- True iff a browser `keepalive` UTF-8 chunk fits strictly within the 48 KiB (`49,152 B`) cap.
+@complete
+pub fn is_keepalive_chunk_valid(
+  utf8_bytes: Int,
+) -> Bool
+  requires utf8_bytes >= 0
+  ensures match outcome {
+    Ok(ok) => ok == (utf8_bytes > 0 && utf8_bytes <= 49152),
+    Fail(_) => false,
+  }
+= utf8_bytes > 0 && utf8_bytes <= 49152
+
+-- True iff a server OTLP batch should be gzip-compressed (`gzip_enabled && utf8_bytes > 1024`).
+@complete
+pub fn should_gzip_server_batch(
+  utf8_bytes: Int,
+  gzip_enabled: Bool,
+) -> Bool
+  requires utf8_bytes >= 0
+  ensures match outcome {
+    Ok(ok) => ok == (gzip_enabled && utf8_bytes > 1024),
+    Fail(_) => false,
+  }
+= gzip_enabled && utf8_bytes > 1024
+
+-- Single-flight cached `GET /api/otlp/status` decision rule:
+-- serves cached value while `now_ms < cached_until_ms`, coalesces concurrent
+-- callers onto `JoinInFlight`, and starts a probe only when stale & idle.
+@complete
+pub fn decide_status_cache(
+  now_ms: Int,
+  cached_until_ms: Int,
+  cached_accepting: Bool,
+  has_cached: Bool,
+  in_flight: Bool,
+) -> StatusCacheDecision
+  requires now_ms >= 0 && cached_until_ms >= 0
+  ensures match outcome {
+    Ok(dec) => if has_cached && now_ms < cached_until_ms {
+      match dec {
+        StatusCacheDecision.ServeCached(v) => v == cached_accepting,
+        StatusCacheDecision.JoinInFlight | StatusCacheDecision.StartProbe => false,
+      }
+    } else if in_flight {
+      dec == StatusCacheDecision.JoinInFlight
+    } else {
+      dec == StatusCacheDecision.StartProbe
+    },
+    Fail(_) => false,
+  }
+= if has_cached && now_ms < cached_until_ms {
+  StatusCacheDecision.ServeCached(cached_accepting)
+} else if in_flight {
+  StatusCacheDecision.JoinInFlight
+} else {
+  StatusCacheDecision.StartProbe
+}
+
+-- Accounts for OTLP `partialSuccess`: splits `sent` into `accepted` + `rejected`
+-- and guarantees `should_replay == false` (never replay accepted records).
+@complete
+pub fn reconcile_partial_success(
+  sent: Int,
+  rejected: Int,
+) -> PartialSummary
+  requires sent >= 0 && rejected >= 0
+  ensures match outcome {
+    Ok(s) => s.rejected == if rejected > sent {
+      sent
+    } else {
+      rejected
+    } && s.accepted == sent - s.rejected && s.accepted >= 0 && s.rejected >= 0 && s.accepted + s.rejected == sent && !s.should_replay,
+    Fail(_) => false,
+  }
+= {
+  let clamped = if rejected > sent {
+    sent
+  } else {
+    rejected
+  }
+  PartialSummary { accepted: sent - clamped, rejected: clamped, should_replay: false }
+}
+
+-- Client attribute guard: browser telemetry MUST NEVER emit `taut.lock_sha256`,
+-- `taut.build_id`, `op_key`, `taut.op_key`, `install_id`, or `taut.install_id`.
+@complete
+pub fn is_client_attr_allowed(
+  key: Text,
+) -> Bool
+  ensures match outcome {
+    Ok(ok) => ok == (!Text.is_empty(key) && key != "taut.lock_sha256" && key != "taut.build_id" && key != "op_key" && key != "taut.op_key" && key != "install_id" && key != "taut.install_id"),
+    Fail(_) => false,
+  }
+= !Text.is_empty(key) && key != "taut.lock_sha256" && key != "taut.build_id" && key != "op_key" && key != "taut.op_key" && key != "install_id" && key != "taut.install_id"
