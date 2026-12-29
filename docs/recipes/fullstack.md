@@ -146,9 +146,9 @@ pub export app FullstackApp {
 }
 ```
 
-## 5. Thin JS Host Entrypoints (`server.mjs` & `client.mjs`)
+## 5. Thin JS Host Entrypoints (`server.mjs` & `dist/client.mjs`)
 What is **Taut**: domain logic, state machine, HTTP contract/handlers, view HTML/DOM compilation, and client app wiring.
-What is **JS host glue**: wiring `createTautHttpServer` + `createSsrResponse` on the server (since `serve_modules` handles API/SSE/static/SPA, not `.tt` SSR page routes yet) and mounting the compiled `App.Client` app in the browser.
+What is **JS host glue**: wiring `createTautHttpServer` + `createSsrResponse` on the server (since `serve_modules` handles API/SSE/static/SPA, not `.tt` SSR page routes yet) and mounting the compiled `App.Client` app in the browser from `dist/client.mjs` (served alongside the compiled `.mjs` artifacts under `staticDir: "./dist"`).
 
 ```js
 // server.mjs (Node 24+ or Bun 1.4+)
@@ -187,9 +187,9 @@ console.log(`Listening on ${srv.url}`);
 ```
 
 ```js
-// client.mjs (browser — in-place SSR hydration with clean client-mount fallback)
-import { hydrateDirect } from "./dist/_taut_hydrate.mjs";
-import { hydrateFullstackApp, mountFullstackApp } from "./dist/App.Client.mjs";
+// dist/client.mjs (browser — in-place SSR hydration with clean client-mount fallback)
+import { hydrateDirect } from "./_taut_hydrate.mjs";
+import { hydrateFullstackApp, mountFullstackApp } from "./App.Client.mjs";
 
 export function bootClient(rootEl = typeof document !== "undefined" ? document.getElementById("app") : null) {
   if (!rootEl) return null;

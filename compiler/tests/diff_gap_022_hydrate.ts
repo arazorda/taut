@@ -415,6 +415,35 @@ pub view rich_view(s: RichState) -> View(RichMsg) content { Flow, Sectioning, He
     button(kind: Button, id: "btn-rev", on_click: RichMsg.ReverseItems) { "Reverse" }
   }
 }
+
+pub view top_if(s: RichState) -> View(RichMsg) content { Flow, Phrasing, Interactive } = {
+  if s.active { button(kind: Button, id: "a", on_click: RichMsg.ToggleActive) { "active" } }
+  else { button(kind: Button, id: "b", on_click: RichMsg.ToggleActive) { "inactive" } }
+}
+
+pub view top_match(s: RichState) -> View(RichMsg) content { Flow, Phrasing, Interactive } = {
+  match s.status {
+    Status.Ready(tag) => { span(id: "ready") { text(tag) } },
+    Status.Busy(code) => { span(id: "busy") { text(Int.to_text(code)) } },
+    Status.Done => { span(id: "done") { "Done" } },
+  }
+}
+
+pub view top_for(s: RichState) -> View(RichMsg) content { Flow, Phrasing, Interactive } = {
+  for it in s.items key it.id {
+    button(kind: Button, on_click: RichMsg.SelectItem(it.id)) { text(it.title) }
+  }
+}
+
+pub view top_view(s: RichState) -> View(RichMsg) content { Flow, Phrasing, Interactive } = {
+  badge_view(label: "Count", n: s.count)
+}
+
+pub view top_mix(s: RichState) -> View(RichMsg) content { Flow, Phrasing, Interactive } = {
+  span() { "before" }
+  if s.active { span(id: "m") { "active" } } else { span(id: "o") { "inactive" } }
+  span() { "after" }
+}
 `;
 
 // =============================================================================
@@ -472,7 +501,10 @@ import * as ProbePub from "/proj-js/Probe.App.mjs";
 import * as ProbeInt from "/proj-js/_internal/Probe.App.mjs";
 import * as RichPub from "/proj-js/Rich.App.mjs";
 import * as RichInt from "/proj-js/_internal/Rich.App.mjs";
+import * as RichOptPub from "/proj-opt/Rich.App.mjs";
+import * as RichOptInt from "/proj-opt/_internal/Rich.App.mjs";
 import * as EdgePub from "/proj-js/Edge.App.mjs";
+import * as EdgeInt from "/proj-js/_internal/Edge.App.mjs";
 import { hydrateDirect } from "/std-rt/_taut_hydrate.mjs";
 
 function makeCtrl(initState, stepFn) {
@@ -594,7 +626,7 @@ window.__runGap022 = async function () {
     ssrTa.setSelectionRange(3, 5);
 
     const ctrl = makeCtrl(initState, (s, msg) => RichInt._fn$Rich_DApp$step_rich$raw(s, msg));
-    const res = hydrateDirect(root, ctrl, RichPub.rich_viewBlock, { attachStream: false });
+    const res = hydrateDirect(root, ctrl, RichInt["_dom$Rich_DApp$rich_view"], { attachStream: false });
 
     const identityAfterHyd = {
       adoptedInPlace: res.adoptedInPlace,
@@ -703,7 +735,7 @@ window.__runGap022 = async function () {
     parseSsrInto(RichPub.rich_viewSsr(initState), root);
     const ssrRow1 = root.querySelector("#row-1");
     const ctrl = makeCtrl(initState, (s, msg) => RichInt._fn$Rich_DApp$step_rich$raw(s, msg));
-    const res = hydrateDirect(root, ctrl, RichPub.rich_viewBlock, {
+    const res = hydrateDirect(root, ctrl, RichInt["_dom$Rich_DApp$rich_view"], {
       attachStream: false,
       initialPatch: false,
     });
@@ -882,7 +914,7 @@ window.__runGap022 = async function () {
     for (const [k, mk] of Object.entries(probeVariants)) {
       host.innerHTML = mk;
       const c = makeCtrl(initState, (s, msg) => ProbeInt._fn$Probe_DApp$on_app_ui$raw(s, msg)[0]);
-      const h = hydrateDirect(host, c, ProbePub.probe_viewBlock, {
+      const h = hydrateDirect(host, c, ProbeInt["_dom$Probe_DApp$probe_view"], {
         attachStream: false,
         initialPatch: k !== "failedWithoutPatch",
       });
@@ -902,13 +934,17 @@ window.__runGap022 = async function () {
       results.probeVariants[k].remaining = host.children.length;
     }
 
-    // 5c. Custom duplicating hydrate -> adoptedInPlace must be false
+    // 5c. Custom duplicating hydrate -> adoptedInPlace must be false AND no duplicate <main> left!
     host.innerHTML = probeHtml;
     const cDup = makeCtrl(initState, (s, msg) => ProbeInt._fn$Probe_DApp$on_app_ui$raw(s, msg)[0]);
     const hDup = hydrateDirect(host, cDup, () => ({
       hydrate(r) { r.insertAdjacentHTML("beforeend", probeHtml); },
     }), { attachStream: false });
-    results.customDupHydrate = { adopt: hDup.adoptedInPlace };
+    results.customDupHydrate = {
+      adopt: hDup.adoptedInPlace,
+      mains: host.querySelectorAll("main").length,
+      html: host.innerHTML,
+    };
     hDup.destroy();
 
     // 5d. Keyed for mismatch (lessBefore [1,2,3]->[1,3], dropAll [1,2,3]->[]), <foreignObject>,
@@ -934,7 +970,7 @@ window.__runGap022 = async function () {
         host.querySelector("svg").insertAdjacentHTML("beforeend", "<foreignObject><div>old</div></foreignObject>");
       }
       const c = makeCtrl(clientSt, richStep);
-      const h = hydrateDirect(host, c, RichPub.rich_viewBlock, {
+      const h = hydrateDirect(host, c, RichInt["_dom$Rich_DApp$rich_view"], {
         attachStream: false,
         initialPatch: key !== "noPatch",
       });
@@ -966,12 +1002,13 @@ window.__runGap022 = async function () {
       h.destroy();
     }
 
-    // 5e. Adjacent dynamic text roots (Edge.App: bare & nested, Astra P2-5)
+    // 5e. Adjacent dynamic text roots + choice dynamic root (Edge.App, Astra P2-5 & P1-3)
     results.adjText = [];
-    for (const name of ["bare", "nested"]) {
-      for (const [first, second, flag] of [["A", "B", true], ["", "B", true], ["A", "", true], ["  ", "  ", true]]) {
+    for (const name of ["bare", "choice", "nested"]) {
+      for (const [first, second, flag] of [["A", "B", true], ["", "B", true], ["A", "", true], ["  ", "  ", true], ["A", "B", false]]) {
+        const init0 = { first, second, flag: true };
         const st0 = { first, second, flag };
-        const raw = EdgePub[name + "Ssr"](st0);
+        const raw = EdgePub[name + "Ssr"](init0);
         host.innerHTML = raw;
         const firstNode = host.firstChild;
         const c = makeCtrl(st0, (s) => ({ first: "C", second: "D", flag: !s.flag }));
@@ -979,11 +1016,125 @@ window.__runGap022 = async function () {
         const adopted = h.adoptedInPlace;
         const identity = firstNode === host.firstChild;
         const textBefore = host.textContent;
+        const htmlBefore = host.innerHTML;
         c.dispatch(0);
         const textAfter = host.textContent;
         h.destroy();
-        results.adjText.push({ name, first, second, adopted, identity, textBefore, textAfter, remaining: host.innerHTML });
+        results.adjText.push({ name, first, second, flag, adopted, identity, textBefore, htmlBefore, textAfter, remaining: host.innerHTML });
       }
+    }
+
+    // 5f. Astra Round 2 P1-3: ALL 5 dynamic-root views (top_if, top_match, top_for, top_view, top_mix)
+    //     across BOTH initialPatch: true/false AND BOTH normal (dist) & --opt builds!
+    results.dynamicRoots = [];
+    for (const [modeName, pubMod, intMod] of [["dist", RichPub, RichInt], ["opt", RichOptPub, RichOptInt]]) {
+      for (const name of ["top_if", "top_match", "top_for", "top_view", "top_mix"]) {
+        for (const initialPatch of [true, false]) {
+          const st0 = intMod._fn$Rich_DApp$init_rich$raw();
+          const c = makeCtrl(st0, (s, msg) => intMod._fn$Rich_DApp$step_rich$raw(s, msg));
+          const html = pubMod[name + "Ssr"](st0);
+          host.innerHTML = html;
+          const firstEl = host.firstElementChild;
+          const before = host.textContent;
+          const h = hydrateDirect(host, c, intMod["_dom$Rich_DApp$" + name], {
+            initialPatch,
+            attachStream: false,
+          });
+          const adopt = h.adoptedInPlace;
+          const identity = firstEl === host.firstElementChild;
+          const after = host.textContent;
+          const afterHtml = host.innerHTML;
+          c.dispatch(intMod._V$Rich_DApp$RichMsg$Inc);
+          const inc = host.textContent;
+          let clicked = null;
+          if (name === "top_if") {
+            host.querySelector("button")?.click();
+            clicked = host.textContent;
+          }
+          h.destroy();
+          const residue = host.innerHTML;
+          results.dynamicRoots.push({
+            modeName,
+            name,
+            initialPatch,
+            before,
+            adopt,
+            identity,
+            after,
+            afterHtml,
+            inc,
+            clicked,
+            residue,
+          });
+        }
+      }
+    }
+
+    // 5g. Extra/unowned sibling rejection on dynamic roots (top_if + extra button, top_for lessBefore/dropAll)
+    {
+      const st0 = RichInt._fn$Rich_DApp$init_rich$raw();
+      host.innerHTML = RichPub.top_ifSsr(st0) + '<button id="extra" type="button">stale</button>';
+      const cExtra = makeCtrl(st0, (s, msg) => RichInt._fn$Rich_DApp$step_rich$raw(s, msg));
+      const hExtra = hydrateDirect(host, cExtra, RichInt["_dom$Rich_DApp$top_if"], { attachStream: false });
+      results.dynRootExtra = {
+        adopt: hExtra.adoptedInPlace,
+        buttons: host.querySelectorAll("button").length,
+        text: host.textContent,
+      };
+      hExtra.destroy();
+      results.dynRootExtra.residue = host.innerHTML;
+
+      host.innerHTML = RichPub.top_forSsr(st0);
+      const lessSt = RichInt._fn$Rich_DApp$step_rich$raw(st0, new RichInt._A$Rich_DApp$RichMsg$DropItem(2));
+      const cLess = makeCtrl(lessSt, (s, msg) => RichInt._fn$Rich_DApp$step_rich$raw(s, msg));
+      const hLess = hydrateDirect(host, cLess, RichInt["_dom$Rich_DApp$top_for"], { attachStream: false });
+      results.dynRootForLess = {
+        adopt: hLess.adoptedInPlace,
+        buttons: host.querySelectorAll("button").length,
+        text: host.textContent,
+      };
+      hLess.destroy();
+      results.dynRootForLess.residue = host.innerHTML;
+    }
+
+    // 5h. Astra Round 2 P2-7: Direct public <view>Block() callback delivers public UiMsg ("Inc", "ToggleActive", {tag:"SelectItem",...})!
+    {
+      const state = { count: 1 };
+      host.innerHTML = ProbePub.probe_viewSsr(state);
+      const calls = [];
+      const pubCtrl = {
+        getSnapshot: () => ({ state, revision: 0 }),
+        dispatch(m) { calls.push(m); },
+        subscribe() { return () => {}; },
+      };
+      const hPub = hydrateDirect(host, pubCtrl, ProbePub.probe_viewBlock, { attachStream: false });
+      host.querySelector("button").click();
+      results.publicBlockCallback = {
+        adopted: hPub.adoptedInPlace,
+        calls,
+        typeofMsg: typeof calls[0],
+        passes: calls[0] === "Inc",
+      };
+      hPub.destroy();
+
+      // Also verify payload variant + unit variant via public RichPub.top_ifBlock & RichPub.top_forBlock!
+      const rSt = RichInt._fn$Rich_DApp$init_rich$raw();
+      host.innerHTML = RichPub.top_ifSsr(rSt);
+      const richCalls = [];
+      const rPubCtrl = {
+        getSnapshot: () => ({ state: rSt, revision: 0 }),
+        dispatch(m) { richCalls.push(m); },
+        subscribe() { return () => {}; },
+      };
+      const hRichIf = hydrateDirect(host, rPubCtrl, RichPub.top_ifBlock, { attachStream: false });
+      host.querySelector("button").click();
+      hRichIf.destroy();
+
+      host.innerHTML = RichPub.top_forSsr(rSt);
+      const hRichFor = hydrateDirect(host, rPubCtrl, RichPub.top_forBlock, { attachStream: false });
+      host.querySelector("button").click();
+      hRichFor.destroy();
+      results.publicRichCallbacks = { richCalls };
     }
   }
 
@@ -999,6 +1150,7 @@ async function main(): Promise<void> {
   const root = mkTmp("taut_gap022_hydrate_");
   const projDir = join(root, "proj");
   const outJs = join(root, "dist-js");
+  const outOpt = join(root, "dist-opt");
 
   console.log(`=== GAP-022 Real In-Place Hydration Suite (${engine}, bin=${bin}) ===`);
 
@@ -1015,7 +1167,9 @@ async function main(): Promise<void> {
   check(chk.status === 0, `tautc check failed:\n${chk.stdout}\n${chk.stderr}`);
   const bld = runBin(bin, ["build", "--js", projDir, "--out", outJs]);
   check(bld.status === 0, `tautc build --js failed:\n${bld.stdout}\n${bld.stderr}`);
-  if (chk.status !== 0 || bld.status !== 0) {
+  const bldOpt = runBin(bin, ["build", "--js", "--opt", "--no-cache", projDir, "--out", outOpt]);
+  check(bldOpt.status === 0, `tautc build --js --opt failed:\n${bldOpt.stdout}\n${bldOpt.stderr}`);
+  if (chk.status !== 0 || bld.status !== 0 || bldOpt.status !== 0) {
     throw new Error("Compilation failed");
   }
 
@@ -1037,6 +1191,7 @@ async function main(): Promise<void> {
   const server = await startTestServer(
     {
       "/proj-js/": outJs,
+      "/proj-opt/": outOpt,
       "/std-rt/": STD_RT_DIR,
     },
     async (req, res) => {
@@ -1160,7 +1315,10 @@ async function main(): Promise<void> {
         pv.failedWithoutPatch.btnText === "2",
       `failedWithoutPatch rendered blank or failed: ${JSON.stringify(pv.failedWithoutPatch)}`,
     );
-    check(r.customDupHydrate.adopt === false, `customDupHydrate must report adopt=false: ${JSON.stringify(r.customDupHydrate)}`);
+    check(
+      r.customDupHydrate.adopt === false && r.customDupHydrate.mains === 1,
+      `customDupHydrate must report adopt=false and leave 1 <main> (no duplicate): ${JSON.stringify(r.customDupHydrate)}`,
+    );
 
     const re = r.richEdge;
     check(
@@ -1186,9 +1344,30 @@ async function main(): Promise<void> {
     );
 
     for (const a of r.adjText) {
+      if (a.name === "choice") {
+        if (a.flag === true) {
+          check(
+            a.adopted === true && a.identity === true && a.textBefore === "yes" && a.textAfter === "no" && a.remaining === "",
+            `adjText choice(flag=true) failed: ${JSON.stringify(a)}`,
+          );
+        } else {
+          check(
+            a.adopted === false && a.textBefore === "no" && a.textAfter === "yes" && a.remaining === "",
+            `adjText choice(flag=false) failed: ${JSON.stringify(a)}`,
+          );
+        }
+        continue;
+      }
+      if (a.name === "nested" && a.flag === false) {
+        check(
+          a.adopted === false && a.textBefore === `${a.first}${a.second}no` && a.textAfter === "CDyes" && a.remaining === "",
+          `adjText nested(flag=false) failed: ${JSON.stringify(a)}`,
+        );
+        continue;
+      }
       check(
         a.adopted === true && a.remaining === "",
-        `adjText ${a.name}(${JSON.stringify(a.first)},${JSON.stringify(a.second)}) failed: ${JSON.stringify(a)}`,
+        `adjText ${a.name}(${JSON.stringify(a.first)},${JSON.stringify(a.second)},${a.flag}) failed: ${JSON.stringify(a)}`,
       );
       if (a.name === "nested" || a.first !== "") {
         check(a.identity === true, `adjText ${a.name} lost firstChild identity: ${JSON.stringify(a)}`);
@@ -1196,7 +1375,47 @@ async function main(): Promise<void> {
       const expAfter = a.name === "nested" ? "CDno" : "CD";
       check(a.textAfter === expAfter, `adjText ${a.name} post-dispatch mismatch: ${JSON.stringify(a)}`);
     }
-    console.log(`  [§5] Astra P1-1/P1-3/P2-5/P2-6 & Opus P0-1/P2-9 browser regressions: OK`);
+
+    // Assert 5f: ALL 5 dynamic-root cases across initialPatch: true/false AND dist/opt!
+    for (const row of r.dynamicRoots) {
+      check(
+        row.adopt === true &&
+          row.identity === true &&
+          row.after === row.before &&
+          row.after.length > 0 &&
+          row.residue === "",
+        `dynamicRoot ${row.modeName}/${row.name}(initialPatch=${row.initialPatch}) failed: ${JSON.stringify(row)}`,
+      );
+      if (row.name === "top_if") {
+        check(row.inc === "active" && row.clicked === "inactive", `top_if click/inc failed: ${JSON.stringify(row)}`);
+      } else if (row.name === "top_view") {
+        check(row.inc === "Count: #11", `top_view inc failed: ${JSON.stringify(row)}`);
+      } else {
+        check(row.inc === row.before, `dynamicRoot ${row.name} went blank/corrupt on unrelated Inc: ${JSON.stringify(row)}`);
+      }
+    }
+    check(
+      r.dynRootExtra.adopt === false && r.dynRootExtra.buttons === 1 && r.dynRootExtra.text === "active" && r.dynRootExtra.residue === "",
+      `dynRootExtra must reject trailing sibling cleanly: ${JSON.stringify(r.dynRootExtra)}`,
+    );
+    check(
+      r.dynRootForLess.adopt === false && r.dynRootForLess.buttons === 2 && r.dynRootForLess.text === "FirstThird" && r.dynRootForLess.residue === "",
+      `dynRootForLess must reject truncated keyed root cleanly: ${JSON.stringify(r.dynRootForLess)}`,
+    );
+    check(
+      r.publicBlockCallback.adopted === true &&
+        r.publicBlockCallback.passes === true &&
+        r.publicBlockCallback.typeofMsg === "string" &&
+        r.publicBlockCallback.calls[0] === "Inc",
+      `P2-7 public probe_viewBlock() must dispatch public UiMsg 'Inc': ${JSON.stringify(r.publicBlockCallback)}`,
+    );
+    check(
+      r.publicRichCallbacks.richCalls[0]?.tag === "ToggleActive" &&
+        r.publicRichCallbacks.richCalls[1]?.tag === "SelectItem" &&
+        r.publicRichCallbacks.richCalls[1]?.value === 1,
+      `P2-7 public Rich block callbacks must dispatch public RichMsg: ${JSON.stringify(r.publicRichCallbacks)}`,
+    );
+    console.log(`  [§5] Astra P1-1/P1-3/P2-5/P2-6/P2-7 & dynamic-root (dist+opt, initialPatch T/F) regressions: OK`);
 
     // =========================================================================
     // §6. Fullstack Template E2E in Real Headless Chrome (ordinary & --link-runtime, P1-1 + P1-2)

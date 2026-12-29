@@ -308,6 +308,15 @@ pub remote fn get_protected_page() -> GroupRep
   http GET "/protected/page"
   auth CronAuth
   status { ok: 200, Unauthorized.Disabled: 404, Unauthorized.BadToken: 401, Unauthorized.Locked: 403, }
+
+pub error Denied = | Disabled
+
+pub remote fn collision() -> Rep
+  fails { Unauthorized, Denied }
+  uses { Async }
+  http GET "/api/collision"
+  auth CronAuth
+  status { ok: 200, Denied.Disabled: 422, Unauthorized: 401, }
 `,
     );
 
@@ -412,6 +421,11 @@ pub remote fn get_protected_page(c: P.Api.Cron) -> P.Api.GroupRep
   fails { P.Api.Unauthorized }
   uses { Host, Async }
 = P.Api.GroupRep { id: "sec", name: "SecretPage" }
+
+pub remote fn collision(c: P.Api.Cron) -> P.Api.Rep
+  fails { P.Api.Unauthorized, P.Api.Denied }
+  uses { Host, Async }
+= fail P.Api.Denied.Disabled
 `,
     );
 
@@ -912,6 +926,67 @@ pub export fn call_purge() -> Text
             !tUnmapped.includes('"_kind"') &&
             jUnmapped.error?.kind === "P.Api.Unauthorized.Disabled",
           `GAP-030 unmapped auth error defaults to 401 and encodes cleanly, got ${rUnmapped.status} ${tUnmapped}`,
+        );
+
+        // GAP-030 Astra Round 2 collision repro: `Denied.Disabled: 422, Unauthorized: 401`
+        // Verifier failure `P.Api.Unauthorized.Disabled` MUST return 401 (NOT 422 from Denied.Disabled!),
+        // while handler failure `P.Api.Denied.Disabled` MUST return 422!
+        const colRoute = srvMod.__tautHttpRoutes.find((r: any) => r.path === "/api/collision");
+        check(
+          colRoute?.statusMap?.["Unauthorized.Disabled"] === 401 &&
+            colRoute?.statusMap?.["Unauthorized.BadToken"] === 401 &&
+            colRoute?.statusMap?.["Unauthorized.Locked"] === 401 &&
+            colRoute?.statusMap?.["Denied.Disabled"] === 422,
+          `GAP-030 collision statusMap must emit qualified Unauthorized.*:401 & Denied.Disabled:422, got ${JSON.stringify(colRoute?.statusMap)}`,
+        );
+
+        const rColOff = await fetch(`${started.url}/api/collision`, {
+          headers: { authorization: "Bearer off" },
+        });
+        const tColOff = await rColOff.text();
+        const jColOff = JSON.parse(tColOff);
+        check(
+          rColOff.status === 401 && jColOff.error?.kind === "P.Api.Unauthorized.Disabled",
+          `GAP-030 /api/collision Bearer off MUST return 401 (not 422), got ${rColOff.status} ${tColOff}`,
+        );
+
+        const rColOk = await fetch(`${started.url}/api/collision`, {
+          headers: { authorization: "Bearer ok" },
+        });
+        const tColOk = await rColOk.text();
+        const jColOk = JSON.parse(tColOk);
+        check(
+          rColOk.status === 422 && jColOk.error?.kind === "P.Api.Denied.Disabled",
+          `GAP-030 /api/collision Bearer ok MUST return 422 Denied.Disabled, got ${rColOk.status} ${tColOk}`,
+        );
+
+        const rColLocked = await fetch(`${started.url}/api/collision`, {
+          headers: { authorization: "Bearer locked" },
+        });
+        const tColLocked = await rColLocked.text();
+        const jColLocked = JSON.parse(tColLocked);
+        check(
+          rColLocked.status === 401 && jColLocked.error?.kind === "P.Api.Unauthorized.Locked",
+          `GAP-030 /api/collision Bearer locked MUST return 401 Unauthorized.Locked, got ${rColLocked.status} ${tColLocked}`,
+        );
+
+        // Even with a hand-written statusMap missing `Unauthorized.Disabled`, owning type `Unauthorized: 401`
+        // MUST take precedence over bare `Disabled: 422`!
+        const bareCollisionRoute = {
+          ...colRoute,
+          statusMap: Object.freeze({ "Denied.Disabled": 422, Disabled: 422, Unauthorized: 401 }),
+        };
+        const bareColHandler = httpSrvRt.createTautHttpServer({
+          routes: [bareCollisionRoute],
+          authVerifiers: {
+            CronAuth: async () => cronVerifier("off"),
+          },
+        });
+        const rBareCol = await bareColHandler(new Request("http://127.0.0.1/api/collision"));
+        const tBareCol = await rBareCol.text();
+        check(
+          rBareCol.status === 401 && JSON.parse(tBareCol).error?.kind === "P.Api.Unauthorized.Disabled",
+          `GAP-030 hand-written statusMap must prioritize type Unauthorized:401 over bare Disabled:422, got ${rBareCol.status} ${tBareCol}`,
         );
 
         // Valid token -> 200

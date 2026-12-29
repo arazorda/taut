@@ -489,7 +489,28 @@ export function hydrateDirect(rootEl, controller, blockFactory, opts = {}) {
     block = blockFactory;
   }
 
+  const resetBlockBeforeCreate = () => {
+    if (!block || typeof block !== "object") return;
+    if (typeof block.destroy === "function") {
+      try {
+        block.destroy();
+      } catch {
+        // Ignore partial-hydrate teardown errors before fallback create
+      }
+    }
+    if (typeof block._reset === "function") {
+      try {
+        block._reset();
+      } catch {
+        // Ignore partial-hydrate reset errors before fallback create
+      }
+    }
+  };
+
   const fallbackCreate = () => {
+    if (block && typeof block.create === "function") {
+      resetBlockBeforeCreate();
+    }
     rootEl.textContent = "";
     if (block && typeof block.create === "function") {
       const created = block.create(rootEl, dispatchUi);
@@ -554,8 +575,18 @@ export function hydrateDirect(rootEl, controller, blockFactory, opts = {}) {
       const nodes = rNodes.length > 0 ? rNodes : blockNodes(block);
       if (nodes.length > 0) {
         if (hasExtraUnownedChildren(nodes)) {
-          block?.destroy?.();
-          fallbackCreate();
+          if (typeof block.create === "function") {
+            fallbackCreate();
+          } else {
+            const owned = new Set(nodes);
+            const curKids = rootEl.childNodes ? [...rootEl.childNodes] : [];
+            for (let i = 0; i < curKids.length; i++) {
+              const k = curKids[i];
+              if (!owned.has(k) && !nodes.some((n) => k && typeof k.contains === "function" && k.contains(n))) {
+                k.remove?.();
+              }
+            }
+          }
           adoptedInPlace = false;
         } else {
           const nonComment = nodes.filter((n) => n && n.nodeType !== 8);
@@ -579,13 +610,20 @@ export function hydrateDirect(rootEl, controller, blockFactory, opts = {}) {
       } else {
         const curKids = rootEl.childNodes ? [...rootEl.childNodes].filter((n) => n.nodeType !== 8) : [];
         const insertedNew = curKids.some((n) => !isAdoptedNode(n));
-        if (insertedNew && typeof block.create === "function") {
-          block?.destroy?.();
-          fallbackCreate();
+        if (insertedNew) {
+          if (typeof block.create === "function") {
+            fallbackCreate();
+          } else {
+            const allKids = rootEl.childNodes ? [...rootEl.childNodes] : [];
+            for (let i = 0; i < allKids.length; i++) {
+              if (existingNodes.has(allKids[i])) {
+                allKids[i].remove?.();
+              }
+            }
+          }
           adoptedInPlace = false;
         } else {
           adoptedInPlace =
-            !insertedNew &&
             existingNodes.size > 0 &&
             curKids.length > 0 &&
             curKids.every((n) => isAdoptedNode(n));

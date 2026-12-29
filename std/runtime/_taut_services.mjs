@@ -668,7 +668,6 @@ export function format_uuid_v7(epochMs, rand10) {
 // ---------------------------------------------------------------------------
 
 let _liveEnvBinding = null;
-let _lastEnvSnapshot = null;
 const _configSchemaMetaCache = new WeakMap();
 
 export function setLiveEnv(envObj) {
@@ -692,15 +691,11 @@ export function live_config_snapshot() {
     if (k === "__proto__" || k === "constructor" || k === "prototype") continue;
     if (src[k] !== undefined) out[k] = src[k];
   }
-  const snap = JSON.stringify(out);
-  _lastEnvSnapshot = snap;
-  return snap;
+  return JSON.stringify(out);
 }
 
 export function sim_config_snapshot(ctx) {
-  const snap = JSON.stringify(resolveSimEnv(ctx).config);
-  _lastEnvSnapshot = snap;
-  return snap;
+  return JSON.stringify(resolveSimEnv(ctx).config);
 }
 
 function toUpperSnakeCase(fieldName) {
@@ -982,11 +977,7 @@ function collectPossibleSecretStrings(rawObj) {
 }
 
 function decodeConfigCore(schema, rawJson, opts) {
-  const envMode =
-    opts && typeof opts === "object" && typeof opts.env === "boolean"
-      ? opts.env
-      : typeof rawJson === "string" && _lastEnvSnapshot !== null && rawJson === _lastEnvSnapshot;
-  _lastEnvSnapshot = null;
+  const envMode = Boolean(opts && typeof opts === "object" && opts.env === true);
 
   if (
     !schema ||
@@ -1141,8 +1132,8 @@ function decodeConfigCore(schema, rawJson, opts) {
 let _lastValidatedConfigValue = undefined;
 let _hasValidatedConfigValue = false;
 
-export function config_validate_raw(schema, rawJson) {
-  const r = decodeConfigCore(schema, rawJson);
+export function config_validate_raw(schema, rawJson, envMode = false) {
+  const r = decodeConfigCore(schema, rawJson, { env: envMode === true });
   if (r.ok) {
     _lastValidatedConfigValue = r.value;
     _hasValidatedConfigValue = true;
@@ -1159,14 +1150,14 @@ export function config_validate_raw(schema, rawJson) {
   return { err_code: 3, errors: [] };
 }
 
-export function config_extract_ok(schema, rawJson) {
+export function config_extract_ok(schema, rawJson, envMode = false) {
   if (_hasValidatedConfigValue) {
     const v = _lastValidatedConfigValue;
     _lastValidatedConfigValue = undefined;
     _hasValidatedConfigValue = false;
     return v;
   }
-  const r = decodeConfigCore(schema, rawJson);
+  const r = decodeConfigCore(schema, rawJson, { env: envMode === true });
   if (!r.ok) throw new Error("config_extract_ok called on invalid config");
   return r.value;
 }
