@@ -1,0 +1,278 @@
+-- Taut Standard Library — Std.RateLimiter (RFC-0002 §6 P4)
+-- Pure L3, realm shared exact scaled-tick GCRA rate limiter.
+--
+-- Eliminates integer `period_ms / rate` truncation drift (e.g. 300/s, 700/s,
+-- 2,000/s) by measuring time in exact scaled ticks (`1 tick = 1 / rate_per_period ms`):
+--   - 1 request costs `emission_ticks = period_ms` ticks
+--   - Burst tolerance is `burst_ticks = burst * period_ms` ticks
+--   - `debt_ticks = max(0, tat_ticks - last_ms * rate_per_period)` stays strictly
+--     bounded in `[0, burst * period_ms]`, preventing epoch overflow for 10,000 years
+--   - `evictable_at_ms = last_ms + ceil(debt_ticks / rate_per_period)` provides
+--     exact O(1) lazy eviction (`is_evictable(state, now_ms)`) without `cfg`
+module Std.RateLimiter
+level L3
+realm shared
+
+import Core.Int
+
+pub struct Config {
+  rate_per_period: Int,
+  period_ms: Int,
+  burst: Int,
+}
+  invariant 1 <= self.rate_per_period && self.rate_per_period <= 1_000_000
+  invariant 1 <= self.period_ms && self.period_ms <= 86_400_000
+  invariant 1 <= self.burst && self.burst <= 1_000_000
+  invariant self.burst * self.period_ms <= 8_640_000_000
+
+-- Rebased exact scaled-tick GCRA state:
+--   - `last_ms`: last monotonic update timestamp (ms)
+--   - `debt_ticks`: `max(0, tat_ticks - last_ms * rate_per_period)` in `[0, burst * period_ms]`
+--   - `evictable_at_ms`: exact ceiling ms where `tat_ticks <= now_ms * rate_per_period`
+pub struct State {
+  last_ms: Int,
+  debt_ticks: Int,
+  evictable_at_ms: Int,
+}
+  invariant 0 <= self.last_ms && self.last_ms <= 315_576_000_000_000
+  invariant 0 <= self.debt_ticks && self.debt_ticks <= 8_640_000_000
+  invariant self.last_ms <= self.evictable_at_ms && self.evictable_at_ms <= self.last_ms + 8_640_000_000
+
+pub type LimitDecision =
+  | Allowed
+  | Limited { retry_after_ms: Int }
+
+-- ---------------------------------------------------------------------------
+-- Pure Scalar Arithmetic Core (53-bit Overflow-Free & WASM-Compatible)
+-- ---------------------------------------------------------------------------
+-- Exact integer ceiling division `ceil(num / den)` for non-negative `num` and
+-- positive `den`, provably overflow-free within 53-bit `Int`.
+pub fn ceil_div(
+  num: Int,
+  den: Int,
+) -> Int
+  requires 0 <= num && num <= 8_640_000_000
+  requires 1 <= den && den <= 1_000_000
+  ensures match outcome {
+    Ok(q) => 0 <= q && q <= num && q * den >= num && (q == 0 || (q - 1) * den < num),
+    Fail(_) => false,
+  }
+= if num == 0 {
+  0
+} else {
+  (num + den - 1) / den
+}
+
+-- ---------------------------------------------------------------------------
+-- Constructors & Invariants
+-- ---------------------------------------------------------------------------
+-- Scaled-tick GCRA configuration: `rate_per_period` requests per `period_ms` ms
+-- with burst capacity `burst` (e.g. `config(300, 1000, 30)` for exact 300/s).
+pub fn config(
+  rate_per_period: Int,
+  period_ms: Int,
+  burst: Int,
+) -> Config
+  requires 1 <= rate_per_period && rate_per_period <= 1_000_000
+  requires 1 <= period_ms && period_ms <= 86_400_000
+  requires 1 <= burst && burst <= 1_000_000
+  requires burst * period_ms <= 8_640_000_000
+  ensures match outcome {
+    Ok(c) => c.rate_per_period == rate_per_period && c.period_ms == period_ms && c.burst == burst,
+    Fail(_) => false,
+  }
+= Config { rate_per_period: rate_per_period, period_ms: period_ms, burst: burst }
+
+-- Convenience constructor for exact `rate_per_second` requests per 1,000 ms
+-- (100% exact at 300/s, 700/s, 2,000/s, etc.).
+pub fn per_second(
+  rate_per_second: Int,
+  burst: Int,
+) -> Config
+  requires 1 <= rate_per_second && rate_per_second <= 1_000_000
+  requires 1 <= burst && burst <= 1_000_000
+  ensures match outcome {
+    Ok(c) => c.rate_per_period == rate_per_second && c.period_ms == 1000 && c.burst == burst,
+    Fail(_) => false,
+  }
+= Config { rate_per_period: rate_per_second, period_ms: 1000, burst: burst }
+
+-- Fixed integral emission-interval constructor: 1 request per `interval_ms` ms
+-- with burst capacity `burst`.
+pub fn from_interval_ms(
+  interval_ms: Int,
+  burst: Int,
+) -> Config
+  requires 1 <= interval_ms && interval_ms <= 86_400_000
+  requires 1 <= burst && burst <= 1_000_000
+  requires burst * interval_ms <= 8_640_000_000
+  ensures match outcome {
+    Ok(c) => c.rate_per_period == 1 && c.period_ms == interval_ms && c.burst == burst,
+    Fail(_) => false,
+  }
+= Config { rate_per_period: 1, period_ms: interval_ms, burst: burst }
+
+-- State validity predicate linking `debt_ticks`, `burst * period_ms`, and exact
+-- `evictable_at_ms == last_ms + ceil(debt_ticks / rate_per_period)`.
+pub fn valid_state(
+  _ state: State,
+  cfg: Config,
+) -> Bool
+= state.debt_ticks <= cfg.burst * cfg.period_ms && state.evictable_at_ms - state.last_ms <= state.debt_ticks && (state.evictable_at_ms - state.last_ms) * cfg.rate_per_period >= state.debt_ticks && (state.evictable_at_ms == state.last_ms || (state.evictable_at_ms - state.last_ms - 1) * cfg.rate_per_period < state.debt_ticks)
+
+-- Initializes a fresh, idle (evictable) rate-limiter state at `now_ms`.
+pub fn init(
+  now_ms: Int,
+) -> State
+  requires 0 <= now_ms && now_ms <= 315_576_000_000_000
+  ensures match outcome {
+    Ok(s) => s.last_ms == now_ms && s.debt_ticks == 0 && s.evictable_at_ms == now_ms,
+    Fail(_) => false,
+  }
+= State { last_ms: now_ms, debt_ticks: 0, evictable_at_ms: now_ms }
+
+-- ---------------------------------------------------------------------------
+-- Core GCRA Operations
+-- ---------------------------------------------------------------------------
+-- Attempts to acquire `cost` tokens (`1 <= cost <= cfg.burst`) at monotonic
+-- timestamp `now_ms`.
+--   - `Allowed`: advances `last_ms` to `now_ms` and adds `cost * period_ms` ticks
+--     while keeping `debt_ticks <= cfg.burst * cfg.period_ms`.
+--   - `Limited { retry_after_ms }`: leaves `state` unchanged and returns exact
+--     ceiling `retry_after_ms >= 1` guaranteed to re-admit at `now_ms + retry_after_ms`.
+pub fn try_acquire(
+  _ state: State,
+  cfg: Config,
+  now_ms: Int,
+  cost: Int,
+) -> (State, LimitDecision)
+  requires valid_state(state, cfg: cfg)
+  requires state.last_ms <= now_ms && now_ms <= 315_576_000_000_000
+  requires 1 <= cost && cost <= cfg.burst
+  ensures match outcome {
+    Ok((next, dec)) => valid_state(next, cfg: cfg) && next.last_ms >= state.last_ms && 0 <= next.debt_ticks && next.debt_ticks <= cfg.burst * cfg.period_ms && match dec {
+      LimitDecision.Allowed => next.last_ms == now_ms && next.debt_ticks >= cost * cfg.period_ms && next.debt_ticks <= cfg.burst * cfg.period_ms,
+      LimitDecision.Limited { retry_after_ms } => retry_after_ms >= 1 && retry_after_ms <= cost * cfg.period_ms && next == state,
+    },
+    Fail(_) => false,
+  }
+= {
+  let burst_ticks = cfg.burst * cfg.period_ms
+  let cost_ticks = cost * cfg.period_ms
+  let cur_debt = if now_ms >= state.evictable_at_ms {
+    0
+  } else {
+    let dt = now_ms - state.last_ms
+    let decayed = dt * cfg.rate_per_period
+    if decayed >= state.debt_ticks {
+      0
+    } else {
+      state.debt_ticks - decayed
+    }
+  }
+  if cur_debt + cost_ticks <= burst_ticks {
+    let new_debt = cur_debt + cost_ticks
+    let evict_at = now_ms + ceil_div(num: new_debt, den: cfg.rate_per_period)
+    (State { last_ms: now_ms, debt_ticks: new_debt, evictable_at_ms: evict_at }, LimitDecision.Allowed)
+  } else {
+    let deficit = (cur_debt + cost_ticks) - burst_ticks
+    let retry_ms = ceil_div(num: deficit, den: cfg.rate_per_period)
+    (state, LimitDecision.Limited { retry_after_ms: retry_ms })
+  }
+}
+
+-- True iff the limiter's theoretical arrival time `tat <= now_ms` (bucket fully
+-- replenished, zero carried-over debt), enabling O(1) lazy eviction to defeat
+-- unbounded per-IP memory DoS.
+@complete
+pub fn is_evictable(
+  _ state: State,
+  now_ms: Int,
+) -> Bool
+  ensures match outcome {
+    Ok(b) => b == (now_ms >= state.evictable_at_ms),
+    Fail(_) => false,
+  }
+= now_ms >= state.evictable_at_ms
+
+-- Returns the number of whole single-unit requests currently available in burst
+-- capacity at monotonic `now_ms` (`0..=cfg.burst`).
+pub fn remaining_burst(
+  _ state: State,
+  cfg: Config,
+  now_ms: Int,
+) -> Int
+  requires valid_state(state, cfg: cfg)
+  requires state.last_ms <= now_ms && now_ms <= 315_576_000_000_000
+  ensures match outcome {
+    Ok(rem) => 0 <= rem && rem <= cfg.burst,
+    Fail(_) => false,
+  }
+= {
+  let burst_ticks = cfg.burst * cfg.period_ms
+  let cur_debt = if now_ms >= state.evictable_at_ms {
+    0
+  } else {
+    let dt = now_ms - state.last_ms
+    let decayed = dt * cfg.rate_per_period
+    if decayed >= state.debt_ticks {
+      0
+    } else {
+      state.debt_ticks - decayed
+    }
+  }
+  let free_ticks = burst_ticks - cur_debt
+  free_ticks / cfg.period_ms
+}
+
+-- ---------------------------------------------------------------------------
+-- Verified GCRA Laws (Z3 Bare-`Proved`)
+-- ---------------------------------------------------------------------------
+-- Proves exact equivalence between O(1) `is_evictable(state, now_ms)` and
+-- scaled-tick `tat <= now` (`(now_ms - last_ms) * rate_per_period >= debt_ticks`).
+pub fn evictable_matches_tat(
+  _ state: State,
+  cfg: Config,
+  now_ms: Int,
+) -> Bool
+  requires valid_state(state, cfg: cfg)
+  requires state.last_ms <= now_ms && now_ms <= state.last_ms + 8_640_000_000
+  ensures match outcome {
+    Ok(ok) => ok == true,
+    Fail(_) => false,
+  }
+= {
+  let evict = is_evictable(state, now_ms: now_ms)
+  let tat_le_now = (now_ms - state.last_ms) * cfg.rate_per_period >= state.debt_ticks
+  evict == tat_le_now
+}
+
+-- Proves the conditional re-admission law: whenever `try_acquire` returns
+-- `Limited { retry_after_ms }`, retrying at `now_ms + retry_after_ms` with the
+-- same `cost` and no intervening admissions is GUARANTEED `Allowed`.
+pub fn readmit_after_retry(
+  _ state: State,
+  cfg: Config,
+  now_ms: Int,
+  cost: Int,
+) -> Bool
+  requires valid_state(state, cfg: cfg)
+  requires state.last_ms <= now_ms && now_ms <= 200_000_000_000_000
+  requires 1 <= cost && cost <= cfg.burst
+  ensures match outcome {
+    Ok(ok) => ok == true,
+    Fail(_) => false,
+  }
+= {
+  let (s1, dec1) = try_acquire(state, cfg: cfg, now_ms: now_ms, cost: cost)
+  match dec1 {
+    LimitDecision.Allowed => true,
+    LimitDecision.Limited { retry_after_ms } => {
+      let (_, dec2) = try_acquire(s1, cfg: cfg, now_ms: now_ms + retry_after_ms, cost: cost)
+      match dec2 {
+        LimitDecision.Allowed => true,
+        LimitDecision.Limited { .. } => false,
+      }
+    },
+  }
+}

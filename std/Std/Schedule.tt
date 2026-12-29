@@ -1,0 +1,548 @@
+-- Taut Standard Library — Std.Schedule (RFC-0002 §6 P2)
+-- Pure L3, realm shared, closure-free plain data ADT for retry schedules and
+-- bounded backoff with explicit jitter sampling (`0..=1000`, never ambient randomness).
+module Std.Schedule
+level L3
+realm shared
+
+import Core.Int
+
+-- Explicit jitter policy for exponential backoff:
+--   - `None`: deterministic (`min(cap_ms, base_ms * 2^attempt)`)
+--   - `Equal`: AWS equal jitter (`[raw / 2, raw]`)
+--   - `Full`: AWS full jitter (`[0, raw]`; `jitter_permille == 1000` yields exact `raw`)
+pub type JitterMode =
+  | None
+  | Equal
+  | Full
+
+-- Validated non-negative bounded delay (`0..=1_000_000_000_000` ms).
+pub struct BoundedDelay {
+  delay_ms: Int,
+}
+  invariant 0 <= self.delay_ms && self.delay_ms <= 1_000_000_000_000
+
+-- Validated exponential backoff parameters (`0 <= base_ms <= cap_ms <= 1_000_000_000_000`).
+pub struct ExpConfig {
+  base_ms: Int,
+  cap_ms: Int,
+  jitter: JitterMode,
+}
+  invariant 0 <= self.base_ms && self.base_ms <= self.cap_ms && self.cap_ms <= 1_000_000_000_000
+
+-- Normalized single-phase schedule descriptor (closure-free plain data):
+-- captures any conjunction of `Fixed`, `Exponential`, `MaxAttempts`, and
+-- `MaxElapsed` policies without nested heap allocation or runtime recursion.
+--   - `max_attempts == -1`   => unbounded attempts
+--   - `max_elapsed_ms == -1` => unbounded elapsed time
+pub struct SchedulePhase {
+  has_exp: Bool,
+  base_ms: Int,
+  cap_ms: Int,
+  jitter: JitterMode,
+  min_delay_ms: Int,
+  max_attempts: Int,
+  max_elapsed_ms: Int,
+}
+  invariant 0 <= self.base_ms && self.base_ms <= self.cap_ms && self.cap_ms <= 1_000_000_000_000
+  invariant 0 <= self.min_delay_ms && self.min_delay_ms <= 1_000_000_000_000
+  invariant -1 <= self.max_attempts && self.max_attempts <= 1_000_000_000
+  invariant -1 <= self.max_elapsed_ms && self.max_elapsed_ms <= 315_576_000_000_000
+
+-- Plain data ADT (`Fixed`, `Exponential`, `MaxAttempts`, `MaxElapsed`,
+-- `AndThen`, `Intersect`) — zero closures, zero hidden mutable state, O(1)
+-- stack-only value representation across JS, C99, and WASM.
+pub type Schedule =
+  | Fixed { delay_ms: Int }
+  | Exponential(ExpConfig)
+  | MaxAttempts { limit: Int }
+  | MaxElapsed { max_ms: Int }
+  | AndThen { first: SchedulePhase, second: SchedulePhase }
+  | Intersect { combined: SchedulePhase }
+
+pub type ScheduleDecision =
+  | Wait(Int)
+  | Stop
+
+-- ---------------------------------------------------------------------------
+-- Pure Scalar Arithmetic Cores (53-bit Overflow-Free & WASM-Compatible)
+-- ---------------------------------------------------------------------------
+-- Overflow-free recursive doubling loop computing `min(cap_ms, acc * 2^remaining)`.
+-- Zero divisions, strictly bounded by `BoundedDelay` invariant (`0..=1_000_000_000_000`).
+fn exp_double_loop(
+  acc: Int,
+  cap_ms: Int,
+  remaining: Int,
+) -> BoundedDelay
+  requires 0 <= acc && acc <= cap_ms && cap_ms <= 1_000_000_000_000
+  requires 0 <= remaining && remaining <= 53
+  ensures match outcome {
+    Ok(r) => 0 <= r.delay_ms && r.delay_ms <= 1_000_000_000_000,
+    Fail(_) => false,
+  }
+  decreases remaining
+= if remaining == 0 || acc == 0 || acc >= cap_ms {
+  BoundedDelay { delay_ms: acc }
+} else if acc * 2 >= cap_ms {
+  BoundedDelay { delay_ms: cap_ms }
+} else {
+  exp_double_loop(acc: acc * 2, cap_ms: cap_ms, remaining: remaining - 1)
+}
+
+-- Computes `min(cap_ms, base_ms * 2^attempt)` in <= 40 steps, provably free of
+-- 53-bit `Int` overflow for ALL `attempt >= 0` and strictly bounded in `[0, cap_ms]`.
+pub fn exp_backoff_ms(
+  base_ms: Int,
+  cap_ms: Int,
+  attempt: Int,
+) -> Int
+  requires 0 <= base_ms && base_ms <= cap_ms && cap_ms <= 1_000_000_000_000
+  requires 0 <= attempt && attempt <= 1_000_000_000
+  ensures match outcome {
+    Ok(d) => 0 <= d && d <= cap_ms && (attempt != 0 || d == base_ms) && (base_ms != 0 || d == 0),
+    Fail(_) => false,
+  }
+= if base_ms == 0 {
+  0
+} else if attempt == 0 {
+  base_ms
+} else if attempt >= 40 {
+  cap_ms
+} else {
+  let res = exp_double_loop(acc: base_ms, cap_ms: cap_ms, remaining: attempt)
+  Int.min(cap_ms, res.delay_ms)
+}
+
+-- Pure scalar jitter scaling (`0..=1000` permille) returning `floor(raw * scale / 1000)`.
+pub fn scale_permille(
+  raw_delay_ms: Int,
+  permille: Int,
+) -> Int
+  requires 0 <= raw_delay_ms && raw_delay_ms <= 1_000_000_000_000
+  requires 0 <= permille && permille <= 1000
+  ensures match outcome {
+    Ok(d) => 0 <= d && d <= raw_delay_ms && (permille != 1000 || d == raw_delay_ms) && (permille != 0 || d == 0),
+    Fail(_) => false,
+  }
+= Int.div_euclid(lhs: raw_delay_ms * permille, rhs: 1000)
+
+-- Maps `(mode, jitter_permille)` to an effective scale factor in `0..=1000`:
+--   - `None`  => `1000`
+--   - `Equal` => `500 + jitter_permille / 2` (`500..=1000`)
+--   - `Full`  => `jitter_permille` (`0..=1000`)
+pub fn effective_jitter_permille(
+  mode: JitterMode,
+  jitter_permille: Int,
+) -> Int
+  requires 0 <= jitter_permille && jitter_permille <= 1000
+  ensures match outcome {
+    Ok(s) => 0 <= s && s <= 1000 && match mode {
+      JitterMode.None => s == 1000,
+      JitterMode.Equal => 500 <= s && s <= 1000 && (jitter_permille != 1000 || s == 1000),
+      JitterMode.Full => s == jitter_permille,
+    },
+    Fail(_) => false,
+  }
+= match mode {
+  JitterMode.None => 1000,
+  JitterMode.Equal => 500 + Int.div_euclid(lhs: jitter_permille, rhs: 2),
+  JitterMode.Full => jitter_permille,
+}
+
+-- Applies explicit jitter mode to `raw_delay_ms` using bounded `jitter_permille` (`0..=1000`).
+pub fn apply_jitter_ms(
+  raw_delay_ms: Int,
+  mode: JitterMode,
+  jitter_permille: Int,
+) -> Int
+  requires 0 <= raw_delay_ms && raw_delay_ms <= 1_000_000_000_000
+  requires 0 <= jitter_permille && jitter_permille <= 1000
+  ensures match outcome {
+    Ok(d) => 0 <= d && d <= raw_delay_ms && (jitter_permille != 1000 || d == raw_delay_ms) && match mode {
+      JitterMode.None => d == raw_delay_ms,
+      JitterMode.Equal => 0 <= d && d <= raw_delay_ms,
+      JitterMode.Full => jitter_permille != 0 || d == 0,
+    },
+    Fail(_) => false,
+  }
+= scale_permille(raw_delay_ms: raw_delay_ms, permille: effective_jitter_permille(mode: mode, jitter_permille: jitter_permille))
+
+-- ---------------------------------------------------------------------------
+-- Pure Constructors & Combinators
+-- ---------------------------------------------------------------------------
+-- Constant delay schedule (`Wait(delay_ms)` on every attempt).
+@complete
+pub fn fixed(
+  delay_ms: Int,
+) -> Schedule
+  requires 0 <= delay_ms && delay_ms <= 1_000_000_000_000
+  ensures match outcome {
+    Ok(s) => s == Schedule.Fixed { delay_ms: delay_ms },
+    Fail(_) => false,
+  }
+= Schedule.Fixed { delay_ms: delay_ms }
+
+-- Exponential backoff with explicit jitter mode (`None | Equal | Full`).
+@complete
+pub fn exponential_with_jitter(
+  base_ms: Int,
+  cap_ms: Int,
+  jitter: JitterMode,
+) -> Schedule
+  requires 0 <= base_ms && base_ms <= cap_ms && cap_ms <= 1_000_000_000_000
+  ensures match outcome {
+    Ok(s) => s == Schedule.Exponential(ExpConfig { base_ms: base_ms, cap_ms: cap_ms, jitter: jitter }),
+    Fail(_) => false,
+  }
+= Schedule.Exponential(ExpConfig { base_ms: base_ms, cap_ms: cap_ms, jitter: jitter })
+
+-- Exponential backoff with AWS full jitter (`JitterMode.Full`):
+-- passing `jitter_permille: 1000` yields exact unjittered backoff; passing
+-- `Random.int_range(0, 1000)` yields full jitter in `[0, min(cap_ms, base_ms * 2^attempt)]`.
+@complete
+pub fn exponential(
+  base_ms: Int,
+  cap_ms: Int,
+) -> Schedule
+  requires 0 <= base_ms && base_ms <= cap_ms && cap_ms <= 1_000_000_000_000
+  ensures match outcome {
+    Ok(s) => s == Schedule.Exponential(ExpConfig { base_ms: base_ms, cap_ms: cap_ms, jitter: JitterMode.Full }),
+    Fail(_) => false,
+  }
+= Schedule.Exponential(ExpConfig { base_ms: base_ms, cap_ms: cap_ms, jitter: JitterMode.Full })
+
+-- Attempt-budget schedule: allows `attempt < limit` (`Wait(0)`) and returns
+-- `Stop` once `attempt >= limit`.
+@complete
+pub fn max_attempts(
+  limit: Int,
+) -> Schedule
+  requires 0 <= limit && limit <= 1_000_000_000
+  ensures match outcome {
+    Ok(s) => s == Schedule.MaxAttempts { limit: limit },
+    Fail(_) => false,
+  }
+= Schedule.MaxAttempts { limit: limit }
+
+-- Elapsed-time budget schedule: allows `elapsed_ms < max_ms` (`Wait(0)`) and
+-- returns `Stop` once `elapsed_ms >= max_ms`.
+@complete
+pub fn max_elapsed(
+  max_ms: Int,
+) -> Schedule
+  requires 0 <= max_ms && max_ms <= 315_576_000_000_000
+  ensures match outcome {
+    Ok(s) => s == Schedule.MaxElapsed { max_ms: max_ms },
+    Fail(_) => false,
+  }
+= Schedule.MaxElapsed { max_ms: max_ms }
+
+fn min_bound(
+  a: Int,
+  b: Int,
+) -> Int
+  requires -1 <= a && a <= 315_576_000_000_000
+  requires -1 <= b && b <= 315_576_000_000_000
+  ensures match outcome {
+    Ok(r) => -1 <= r && r <= 315_576_000_000_000 && (a < 0 || (r >= 0 && r <= a)) && (b < 0 || (r >= 0 && r <= b)),
+    Fail(_) => false,
+  }
+= if a >= 0 && b >= 0 {
+  Int.min(a, b)
+} else if a >= 0 {
+  a
+} else {
+  b
+}
+
+fn merge_phases(
+  left: SchedulePhase,
+  right: SchedulePhase,
+) -> SchedulePhase
+  ensures match outcome {
+    Ok(p) => (left.max_attempts < 0 || (p.max_attempts >= 0 && p.max_attempts <= left.max_attempts)) && (right.max_attempts < 0 || (p.max_attempts >= 0 && p.max_attempts <= right.max_attempts)) && (left.max_elapsed_ms < 0 || (p.max_elapsed_ms >= 0 && p.max_elapsed_ms <= left.max_elapsed_ms)) && (right.max_elapsed_ms < 0 || (p.max_elapsed_ms >= 0 && p.max_elapsed_ms <= right.max_elapsed_ms)),
+    Fail(_) => false,
+  }
+= {
+  let merged_attempts = min_bound(a: left.max_attempts, b: right.max_attempts)
+  let merged_elapsed = min_bound(a: left.max_elapsed_ms, b: right.max_elapsed_ms)
+  let merged_min_delay = Int.max(left.min_delay_ms, right.min_delay_ms)
+  if left.has_exp && !right.has_exp {
+    SchedulePhase { has_exp: true, base_ms: left.base_ms, cap_ms: left.cap_ms, jitter: left.jitter, min_delay_ms: merged_min_delay, max_attempts: merged_attempts, max_elapsed_ms: merged_elapsed }
+  } else if right.has_exp && !left.has_exp {
+    SchedulePhase { has_exp: true, base_ms: right.base_ms, cap_ms: right.cap_ms, jitter: right.jitter, min_delay_ms: merged_min_delay, max_attempts: merged_attempts, max_elapsed_ms: merged_elapsed }
+  } else if left.has_exp && right.has_exp {
+    let pick_base = Int.max(left.base_ms, right.base_ms)
+    let pick_cap = Int.max(pick_base, Int.max(left.cap_ms, right.cap_ms))
+    SchedulePhase { has_exp: true, base_ms: pick_base, cap_ms: pick_cap, jitter: left.jitter, min_delay_ms: merged_min_delay, max_attempts: merged_attempts, max_elapsed_ms: merged_elapsed }
+  } else {
+    SchedulePhase { has_exp: false, base_ms: 0, cap_ms: 0, jitter: JitterMode.None, min_delay_ms: merged_min_delay, max_attempts: merged_attempts, max_elapsed_ms: merged_elapsed }
+  }
+}
+
+-- Projects a single-phase `Schedule` (`Fixed`, `Exponential`, `MaxAttempts`,
+-- `MaxElapsed`, or `Intersect`) into a canonical `SchedulePhase`.
+pub fn to_phase(
+  _ sched: Schedule,
+) -> SchedulePhase
+= match sched {
+  Schedule.Fixed { delay_ms } => {
+    let d = if delay_ms < 0 {
+      0
+    } else if delay_ms > 1_000_000_000_000 {
+      1_000_000_000_000
+    } else {
+      delay_ms
+    }
+    SchedulePhase { has_exp: false, base_ms: 0, cap_ms: 0, jitter: JitterMode.None, min_delay_ms: d, max_attempts: -1, max_elapsed_ms: -1 }
+  },
+  Schedule.Exponential(cfg) => SchedulePhase { has_exp: true, base_ms: cfg.base_ms, cap_ms: cfg.cap_ms, jitter: cfg.jitter, min_delay_ms: 0, max_attempts: -1, max_elapsed_ms: -1 },
+  Schedule.MaxAttempts { limit } => {
+    let lim = if limit < 0 {
+      0
+    } else if limit > 1_000_000_000 {
+      1_000_000_000
+    } else {
+      limit
+    }
+    SchedulePhase { has_exp: false, base_ms: 0, cap_ms: 0, jitter: JitterMode.None, min_delay_ms: 0, max_attempts: lim, max_elapsed_ms: -1 }
+  },
+  Schedule.MaxElapsed { max_ms } => {
+    let lim = if max_ms < 0 {
+      0
+    } else if max_ms > 315_576_000_000_000 {
+      315_576_000_000_000
+    } else {
+      max_ms
+    }
+    SchedulePhase { has_exp: false, base_ms: 0, cap_ms: 0, jitter: JitterMode.None, min_delay_ms: 0, max_attempts: -1, max_elapsed_ms: lim }
+  },
+  Schedule.Intersect { combined } => combined,
+  Schedule.AndThen { first, .. } => first,
+}
+
+-- Sequential composition: runs `first` until it returns `Stop`, then transitions
+-- to `second` (shifting `attempt` by `first`'s finite `max_attempts` budget).
+pub fn and_then(
+  first: Schedule,
+  second: Schedule,
+) -> Schedule
+  ensures match outcome {
+    Ok(s) => match s {
+      Schedule.AndThen { .. } => true,
+      Schedule.Fixed { .. } | Schedule.Exponential(ExpConfig { .. }) | Schedule.MaxAttempts { .. } | Schedule.MaxElapsed { .. } | Schedule.Intersect { .. } => false,
+    },
+    Fail(_) => false,
+  }
+= Schedule.AndThen { first: to_phase(first), second: to_phase(second) }
+
+-- Conjunction composition: stops as soon as EITHER `left` or `right` returns
+-- `Stop`; when both wait, waits for the stricter delay (`max`). Composes cleanly
+-- across arbitrary chains of `intersect` calls (e.g. `Exponential ∩ MaxAttempts ∩ MaxElapsed`).
+pub fn intersect(
+  left: Schedule,
+  right: Schedule,
+) -> Schedule
+  ensures match outcome {
+    Ok(s) => match s {
+      Schedule.Intersect { .. } => true,
+      Schedule.Fixed { .. } | Schedule.Exponential(ExpConfig { .. }) | Schedule.MaxAttempts { .. } | Schedule.MaxElapsed { .. } | Schedule.AndThen { .. } => false,
+    },
+    Fail(_) => false,
+  }
+= Schedule.Intersect { combined: merge_phases(left: to_phase(left), right: to_phase(right)) }
+
+-- ---------------------------------------------------------------------------
+-- Pure Evaluation (`step` & `retry_decision`)
+-- ---------------------------------------------------------------------------
+-- Pure stop-condition check for a phase (O(1), linear arithmetic).
+fn phase_stopped(
+  _ p: SchedulePhase,
+  attempt: Int,
+  elapsed_ms: Int,
+) -> Bool
+  requires 0 <= attempt && attempt <= 1_000_000_000
+  requires 0 <= elapsed_ms && elapsed_ms <= 315_576_000_000_000
+  ensures match outcome {
+    Ok(stopped) => stopped == ((p.max_attempts >= 0 && attempt >= p.max_attempts) || (p.max_elapsed_ms >= 0 && elapsed_ms >= p.max_elapsed_ms)),
+    Fail(_) => false,
+  }
+= (p.max_attempts >= 0 && attempt >= p.max_attempts) || (p.max_elapsed_ms >= 0 && elapsed_ms >= p.max_elapsed_ms)
+
+-- Evaluates a single `SchedulePhase` at `(attempt, elapsed_ms, jitter_permille)`.
+pub fn step_phase(
+  _ p: SchedulePhase,
+  attempt: Int,
+  elapsed_ms: Int,
+  jitter_permille: Int,
+) -> ScheduleDecision
+  requires 0 <= attempt && attempt <= 1_000_000_000
+  requires 0 <= elapsed_ms && elapsed_ms <= 315_576_000_000_000
+  requires 0 <= jitter_permille && jitter_permille <= 1000
+  ensures match outcome {
+    Ok(dec) => if phase_stopped(p, attempt: attempt, elapsed_ms: elapsed_ms) {
+      dec == ScheduleDecision.Stop
+    } else {
+      match dec {
+        ScheduleDecision.Wait(d) => p.min_delay_ms <= d && d <= 1_000_000_000_000,
+        ScheduleDecision.Stop => false,
+      }
+    },
+    Fail(_) => false,
+  }
+= if phase_stopped(p, attempt: attempt, elapsed_ms: elapsed_ms) {
+  ScheduleDecision.Stop
+} else if !p.has_exp {
+  ScheduleDecision.Wait(p.min_delay_ms)
+} else {
+  let raw = exp_backoff_ms(base_ms: p.base_ms, cap_ms: p.cap_ms, attempt: attempt)
+  let jit = apply_jitter_ms(raw_delay_ms: raw, mode: p.jitter, jitter_permille: jitter_permille)
+  ScheduleDecision.Wait(Int.max(p.min_delay_ms, jit))
+}
+
+-- Evaluates `sched` at zero-based retry `attempt`, cumulative `elapsed_ms`, and
+-- explicit bounded `jitter_permille` (`0..=1000`).
+pub fn step(
+  _ sched: Schedule,
+  attempt: Int,
+  elapsed_ms: Int,
+  jitter_permille: Int,
+) -> ScheduleDecision
+  requires 0 <= attempt && attempt <= 1_000_000_000
+  requires 0 <= elapsed_ms && elapsed_ms <= 315_576_000_000_000
+  requires 0 <= jitter_permille && jitter_permille <= 1000
+  ensures match outcome {
+    Ok(dec) => (match dec {
+      ScheduleDecision.Wait(d) => 0 <= d && d <= 1_000_000_000_000,
+      ScheduleDecision.Stop => true,
+    }) && match sched {
+      Schedule.Fixed { delay_ms } => if 0 <= delay_ms && delay_ms <= 1_000_000_000_000 {
+        dec == ScheduleDecision.Wait(delay_ms)
+      } else {
+        true
+      },
+      Schedule.Exponential(cfg) => match dec {
+        ScheduleDecision.Wait(d) => 0 <= d && d <= cfg.cap_ms,
+        ScheduleDecision.Stop => false,
+      },
+      Schedule.MaxAttempts { limit } => if 0 <= limit && limit <= 1_000_000_000 {
+        if attempt >= limit {
+          dec == ScheduleDecision.Stop
+        } else {
+          dec == ScheduleDecision.Wait(0)
+        }
+      } else {
+        true
+      },
+      Schedule.MaxElapsed { max_ms } => if 0 <= max_ms && max_ms <= 315_576_000_000_000 {
+        if elapsed_ms >= max_ms {
+          dec == ScheduleDecision.Stop
+        } else {
+          dec == ScheduleDecision.Wait(0)
+        }
+      } else {
+        true
+      },
+      Schedule.AndThen { .. } => true,
+      Schedule.Intersect { combined } => if phase_stopped(combined, attempt: attempt, elapsed_ms: elapsed_ms) {
+        dec == ScheduleDecision.Stop
+      } else {
+        true
+      },
+    },
+    Fail(_) => false,
+  }
+= match sched {
+  Schedule.Fixed { delay_ms } => if delay_ms < 0 {
+    ScheduleDecision.Wait(0)
+  } else if delay_ms > 1_000_000_000_000 {
+    ScheduleDecision.Wait(1_000_000_000_000)
+  } else {
+    ScheduleDecision.Wait(delay_ms)
+  },
+  Schedule.Exponential(cfg) => {
+    let raw = exp_backoff_ms(base_ms: cfg.base_ms, cap_ms: cfg.cap_ms, attempt: attempt)
+    ScheduleDecision.Wait(apply_jitter_ms(raw_delay_ms: raw, mode: cfg.jitter, jitter_permille: jitter_permille))
+  },
+  Schedule.MaxAttempts { limit } => if attempt >= limit {
+    ScheduleDecision.Stop
+  } else {
+    ScheduleDecision.Wait(0)
+  },
+  Schedule.MaxElapsed { max_ms } => if elapsed_ms >= max_ms {
+    ScheduleDecision.Stop
+  } else {
+    ScheduleDecision.Wait(0)
+  },
+  Schedule.AndThen { first, second } => if !phase_stopped(first, attempt: attempt, elapsed_ms: elapsed_ms) {
+    step_phase(first, attempt: attempt, elapsed_ms: elapsed_ms, jitter_permille: jitter_permille)
+  } else {
+    let next_attempt = if first.max_attempts >= 0 && attempt >= first.max_attempts {
+      attempt - first.max_attempts
+    } else {
+      0
+    }
+    step_phase(second, attempt: next_attempt, elapsed_ms: elapsed_ms, jitter_permille: jitter_permille)
+  },
+  Schedule.Intersect { combined } => step_phase(combined, attempt: attempt, elapsed_ms: elapsed_ms, jitter_permille: jitter_permille),
+}
+
+-- Pure decision helper for `Outcome`-based retry loops: immediately stops when
+-- `retryable == false`; otherwise delegates to `Schedule.step`.
+pub fn retry_decision(
+  _ sched: Schedule,
+  attempt: Int,
+  elapsed_ms: Int,
+  jitter_permille: Int,
+  retryable: Bool,
+) -> ScheduleDecision
+  requires 0 <= attempt && attempt <= 1_000_000_000
+  requires 0 <= elapsed_ms && elapsed_ms <= 315_576_000_000_000
+  requires 0 <= jitter_permille && jitter_permille <= 1000
+  ensures match outcome {
+    Ok(dec) => (retryable || dec == ScheduleDecision.Stop) && match dec {
+      ScheduleDecision.Wait(d) => retryable && 0 <= d && d <= 1_000_000_000_000,
+      ScheduleDecision.Stop => true,
+    },
+    Fail(_) => false,
+  }
+= if !retryable {
+  ScheduleDecision.Stop
+} else {
+  step(sched, attempt: attempt, elapsed_ms: elapsed_ms, jitter_permille: jitter_permille)
+}
+
+-- True iff `dec` is `Wait(_)`.
+@complete
+pub fn is_wait(
+  _ dec: ScheduleDecision,
+) -> Bool
+  ensures match outcome {
+    Ok(b) => match dec {
+      ScheduleDecision.Wait(_) => b == true,
+      ScheduleDecision.Stop => b == false,
+    },
+    Fail(_) => false,
+  }
+= match dec {
+  ScheduleDecision.Wait(_) => true,
+  ScheduleDecision.Stop => false,
+}
+
+-- Extracts delay from `Wait(d)` or returns `fallback_ms` when `Stop`.
+@complete
+pub fn delay_or(
+  _ dec: ScheduleDecision,
+  fallback_ms: Int,
+) -> Int
+  ensures match outcome {
+    Ok(d) => match dec {
+      ScheduleDecision.Wait(w) => d == w,
+      ScheduleDecision.Stop => d == fallback_ms,
+    },
+    Fail(_) => false,
+  }
+= match dec {
+  ScheduleDecision.Wait(w) => w,
+  ScheduleDecision.Stop => fallback_ms,
+}
