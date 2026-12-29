@@ -1,6 +1,6 @@
 namespace taut_driver
 
-// Phase 5B CLI driver for `tautc build --c` and `tautc build --native`.
+// Phase 5B & Gate 5 Track 1 CLI driver for `tautc build --c`, `--native`, and `--wasm`.
 
 fn find_cc_binary() -> str needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
     match std.sys.Env.var("CC") {
@@ -15,6 +15,194 @@ fn find_cc_binary() -> str needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
     }
 }
 
+@inline(never)
+fn push_decl_diags_json(mut buf: std.bytes.Bytes, diags: view Vec<taut_typecheck.DeclDiag>) {
+    let di: u64 = 0u64
+    while di < diags.len() {
+        let d: view taut_typecheck.DeclDiag = diags[di]
+        if di > 0u64 { buf.push_byte(44u8) }
+        buf.push_str("{\"code\":")
+        taut_audit.push_json_str(mut buf, d.code)
+        buf.push_str(",\"file\":")
+        taut_audit.push_json_str(mut buf, d.file)
+        buf.push_str(",\"line\":")
+        buf.push_u64(d.line.to_u64())
+        buf.push_str(",\"col\":")
+        buf.push_u64(d.col.to_u64())
+        buf.push_str(",\"message\":")
+        taut_audit.push_json_str(mut buf, d.message)
+        buf.push_byte(125u8)
+        di = di + 1u64
+    }
+}
+
+@inline(never)
+fn c_report_decl_diags(
+    backend: view str,
+    diags: view Vec<taut_typecheck.DeclDiag>,
+    emit_json: bool,
+) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if emit_json {
+        let buf = std.bytes.Bytes.new()
+        buf.push_str("{\"ok\":false,\"backend\":\"")
+        buf.push_str(backend)
+        buf.push_str("\",\"diagnostics\":[")
+        push_decl_diags_json(mut buf, diags)
+        buf.push_str("]}\n")
+        let s: str = try { std.bytes.Bytes.into_str(move buf)? } catch { _ => "{\"ok\":false,\"diagnostics\":[]}\n" }
+        std.sys.Stdio.write_out(s)?
+    } else {
+        eprint_decl_diags(diags)
+    }
+}
+
+@inline(never)
+fn c_report_c_diags(
+    backend: view str,
+    diags: view Vec<taut_c.CDiag>,
+    emit_json: bool,
+) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if emit_json {
+        let buf = std.bytes.Bytes.new()
+        buf.push_str("{\"ok\":false,\"backend\":\"")
+        buf.push_str(backend)
+        buf.push_str("\",\"diagnostics\":[")
+        let di: u64 = 0u64
+        while di < diags.len() {
+            let d: view taut_c.CDiag = diags[di]
+            if di > 0u64 { buf.push_byte(44u8) }
+            buf.push_str("{\"code\":")
+            taut_audit.push_json_str(mut buf, d.code)
+            buf.push_str(",\"file\":")
+            taut_audit.push_json_str(mut buf, d.module_name)
+            buf.push_str(",\"line\":")
+            buf.push_u64(d.line.to_u64())
+            buf.push_str(",\"col\":")
+            buf.push_u64(d.col.to_u64())
+            buf.push_str(",\"message\":")
+            taut_audit.push_json_str(mut buf, d.message)
+            buf.push_byte(125u8)
+            di = di + 1u64
+        }
+        buf.push_str("]}\n")
+        let s: str = try { std.bytes.Bytes.into_str(move buf)? } catch { _ => "{\"ok\":false,\"diagnostics\":[]}\n" }
+        std.sys.Stdio.write_out(s)?
+    } else {
+        let di: u64 = 0u64
+        while di < diags.len() {
+            let d: view taut_c.CDiag = diags[di]
+            std.sys.Stdio.eprintln("[${d.code}] ${d.module_name}:${d.line}:${d.col}: ${d.message}")
+            di = di + 1u64
+        }
+    }
+}
+
+@inline(never)
+fn c_align_expr_types(
+    asts: view Vec<taut_syntax.Ast>,
+    reports: view Vec<taut_typecheck.ModuleCheckReport>,
+) -> Vec<Vec<taut_typecheck.TypeId>> {
+    let expr_types: Vec<Vec<taut_typecheck.TypeId>> = Vec.with_capacity(asts.len())
+    let ai: u64 = 0u64
+    while ai < asts.len() {
+        let mname: str = taut_syntax.Ast.path_str(asts[ai], asts[ai].header.name)
+        let mod_etys: Vec<taut_typecheck.TypeId> = Vec.new()
+        let ri: u64 = 0u64
+        while ri < reports.len() {
+            if reports[ri].name == mname {
+                let ei: u64 = 0u64
+                while ei < reports[ri].expr_types.len() {
+                    mod_etys.push(reports[ri].expr_types[ei])
+                    ei = ei + 1u64
+                }
+                break
+            }
+            ri = ri + 1u64
+        }
+        expr_types.push(move mod_etys)
+        ai = ai + 1u64
+    }
+    expr_types
+}
+
+@inline(never)
+fn c_maybe_verify(
+    paths: view Vec<str>,
+    srcs: view Vec<str>,
+    verified: bool,
+    opt_flag: bool,
+    ci_mode: bool,
+    z3_only: bool,
+    seed: u64,
+    rlimit: u64,
+    cache_dir: view str,
+    cache_enabled: bool,
+    std_sha256: view str,
+    std_snap_opt: view Option<taut_core.StdSnapshot>,
+    emit_json: bool,
+) -> (bool, taut_verify.ProvedErasureSet, Option<CachedVerifyResult>) needs { std.sys.Host } fails { std.sys.IoError } {
+    if !verified {
+        return (true, taut_verify.ProvedErasureSet.empty(), .None)
+    }
+    let vopts = taut_verify.VerifyOptions {
+        z3_only: z3_only || ci_mode,
+        ci_mode,
+        random_seed: seed,
+        rlimit,
+        z3_path: "",
+        replay_counterexamples: true,
+    }
+    let vres = verify_with_fp7_cache_std_snap(
+        paths.clone(),
+        srcs.clone(),
+        cache_dir,
+        cache_enabled && !ci_mode,
+        vopts,
+        std_sha256,
+        taut_cache.zero_digest(),
+        std_snap_opt,
+    )?
+    if !vres.report.all_proved {
+        if emit_json {
+            std.sys.Stdio.write_out("${taut_verify.dump_project_verify_json(vres.report)}\n")?
+        } else {
+            print_verify_human(vres.report, vres.cache_hits)?
+        }
+        return (false, taut_verify.ProvedErasureSet.empty(), .None)
+    }
+    let erasure: taut_verify.ProvedErasureSet = if opt_flag {
+        taut_verify.filter_erasure_set_pure_sync(
+            taut_verify.extract_bare_proved_fns(vres.report),
+            srcs.view_of(),
+        )
+    } else {
+        taut_verify.ProvedErasureSet.empty()
+    }
+    (true, erasure, .Some(vres))
+}
+
+@inline(never)
+fn c_maybe_persist_fp7(
+    verified: bool,
+    cache_enabled: bool,
+    ci_mode: bool,
+    z3_only: bool,
+    cache_dir: view str,
+    saved_verify: Option<CachedVerifyResult>,
+) needs { std.sys.Host } fails { std.sys.IoError } {
+    if verified && cache_enabled && !ci_mode {
+        match saved_verify {
+            .Some(vres) => {
+                if !vres.from_cache {
+                    persist_fp7_proof_entries(cache_dir, vres.fp7_infos, vres.report, z3_only || ci_mode)?
+                }
+            },
+            .None => {},
+        }
+    }
+}
+
+@inline(never)
 fn run_c_build(
     paths: Vec<str>,
     srcs: Vec<str>,
@@ -32,105 +220,20 @@ fn run_c_build(
     std_snap_opt: view Option<taut_core.StdSnapshot>,
     emit_json: bool,
 ) -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
-    let erasure: taut_verify.ProvedErasureSet = taut_verify.ProvedErasureSet.empty()
-    let saved_verify: Option<CachedVerifyResult> = .None
-    if verified {
-        let vopts = taut_verify.VerifyOptions {
-            z3_only: z3_only || ci_mode,
-            ci_mode,
-            random_seed: seed,
-            rlimit,
-            z3_path: "",
-            replay_counterexamples: true,
-        }
-        let vres = verify_with_fp7_cache_std_snap(
-            paths.clone(),
-            srcs.clone(),
-            cache_dir,
-            cache_enabled && !ci_mode,
-            vopts,
-            std_sha256,
-            taut_cache.zero_digest(),
-            std_snap_opt,
-        )?
-        if !vres.report.all_proved {
-            if emit_json {
-                std.sys.Stdio.write_out("${taut_verify.dump_project_verify_json(vres.report)}\n")?
-            } else {
-                print_verify_human(vres.report, vres.cache_hits)?
-            }
-            return 1u8
-        }
-        if opt_flag {
-            erasure = taut_verify.filter_erasure_set_pure_sync(
-                taut_verify.extract_bare_proved_fns(vres.report),
-                srcs.view_of(),
-            )
-        }
-        saved_verify = .Some(vres)
-    }
+    let backend_s: view str = if emit_native { "native" } else { "c" }
+    let (v_ok, erasure, saved_verify) = c_maybe_verify(
+        paths, srcs, verified, opt_flag, ci_mode, z3_only, seed, rlimit, cache_dir, cache_enabled, std_sha256, std_snap_opt, emit_json,
+    )?
+    if !v_ok { return 1u8 }
 
     let (all_paths, all_srcs, _std_pairs) = augment_with_reachable_std(paths, srcs, std_snap_opt)
     let (tc_res, asts, _path_to_ast) = taut_typecheck.check_files_reuse_asts(all_paths, all_srcs)
     if tc_res.env.diagnostics.len() > 0u64 {
-        if emit_json {
-            let buf = std.bytes.Bytes.new()
-            buf.push_str("{\"ok\":false,\"backend\":\"")
-            buf.push_str(if emit_native { "native" } else { "c" })
-            buf.push_str("\",\"diagnostics\":[")
-            let di: u64 = 0u64
-            while di < tc_res.env.diagnostics.len() {
-                let d: view taut_typecheck.DeclDiag = tc_res.env.diagnostics[di]
-                if di > 0u64 { buf.push_byte(44u8) }
-                buf.push_str("{\"code\":")
-                taut_audit.push_json_str(mut buf, d.code)
-                buf.push_str(",\"file\":")
-                taut_audit.push_json_str(mut buf, d.file)
-                buf.push_str(",\"line\":")
-                buf.push_u64(d.line.to_u64())
-                buf.push_str(",\"col\":")
-                buf.push_u64(d.col.to_u64())
-                buf.push_str(",\"message\":")
-                taut_audit.push_json_str(mut buf, d.message)
-                buf.push_byte(125u8)
-                di = di + 1u64
-            }
-            buf.push_str("]}\n")
-            let s: str = try { std.bytes.Bytes.into_str(move buf)? } catch { _ => "{\"ok\":false,\"diagnostics\":[]}\n" }
-            std.sys.Stdio.write_out(s)?
-        } else {
-            let di: u64 = 0u64
-            while di < tc_res.env.diagnostics.len() {
-                let d: view taut_typecheck.DeclDiag = tc_res.env.diagnostics[di]
-                std.sys.Stdio.eprintln("[${d.code}] ${d.file}:${d.line}:${d.col}: ${d.message}")
-                di = di + 1u64
-            }
-        }
+        c_report_decl_diags(backend_s, tc_res.env.diagnostics, emit_json)?
         return 1u8
     }
 
-    // Align `expr_types` to `asts` by module name.
-    let expr_types: Vec<Vec<taut_typecheck.TypeId>> = Vec.with_capacity(asts.len())
-    let ai: u64 = 0u64
-    while ai < asts.len() {
-        let mname: str = taut_syntax.Ast.path_str(asts[ai], asts[ai].header.name)
-        let mod_etys: Vec<taut_typecheck.TypeId> = Vec.new()
-        let ri: u64 = 0u64
-        while ri < tc_res.reports.len() {
-            if tc_res.reports[ri].name == mname {
-                let ei: u64 = 0u64
-                while ei < tc_res.reports[ri].expr_types.len() {
-                    mod_etys.push(tc_res.reports[ri].expr_types[ei])
-                    ei = ei + 1u64
-                }
-                break
-            }
-            ri = ri + 1u64
-        }
-        expr_types.push(move mod_etys)
-        ai = ai + 1u64
-    }
-
+    let expr_types: Vec<Vec<taut_typecheck.TypeId>> = c_align_expr_types(asts, tc_res.reports)
     let c_res: taut_c.CEmitResult = taut_c.emit_project_c_with_types(
         asts.view_of(),
         mut tc_res.env,
@@ -141,39 +244,7 @@ fn run_c_build(
         verified && opt_flag,
     )
     if !c_res.ok {
-        if emit_json {
-            let buf = std.bytes.Bytes.new()
-            buf.push_str("{\"ok\":false,\"backend\":\"")
-            buf.push_str(if emit_native { "native" } else { "c" })
-            buf.push_str("\",\"diagnostics\":[")
-            let di: u64 = 0u64
-            while di < c_res.diagnostics.len() {
-                let d: view taut_c.CDiag = c_res.diagnostics[di]
-                if di > 0u64 { buf.push_byte(44u8) }
-                buf.push_str("{\"code\":")
-                taut_audit.push_json_str(mut buf, d.code)
-                buf.push_str(",\"file\":")
-                taut_audit.push_json_str(mut buf, d.module_name)
-                buf.push_str(",\"line\":")
-                buf.push_u64(d.line.to_u64())
-                buf.push_str(",\"col\":")
-                buf.push_u64(d.col.to_u64())
-                buf.push_str(",\"message\":")
-                taut_audit.push_json_str(mut buf, d.message)
-                buf.push_byte(125u8)
-                di = di + 1u64
-            }
-            buf.push_str("]}\n")
-            let s: str = try { std.bytes.Bytes.into_str(move buf)? } catch { _ => "{\"ok\":false,\"diagnostics\":[]}\n" }
-            std.sys.Stdio.write_out(s)?
-        } else {
-            let di: u64 = 0u64
-            while di < c_res.diagnostics.len() {
-                let d: view taut_c.CDiag = c_res.diagnostics[di]
-                std.sys.Stdio.eprintln("[${d.code}] ${d.module_name}:${d.line}:${d.col}: ${d.message}")
-                di = di + 1u64
-            }
-        }
+        c_report_c_diags(backend_s, c_res.diagnostics, emit_json)?
         return 1u8
     }
 
@@ -217,34 +288,19 @@ fn run_c_build(
         }
     }
 
-    if verified && cache_enabled && !ci_mode {
-        match saved_verify {
-            .Some(vres) => {
-                if !vres.from_cache {
-                    persist_fp7_proof_entries(cache_dir, vres.fp7_infos, vres.report, z3_only || ci_mode)?
-                }
-            },
-            .None => {},
-        }
-    }
+    c_maybe_persist_fp7(verified, cache_enabled, ci_mode, z3_only, cache_dir, saved_verify)?
 
     if emit_json {
         let buf = std.bytes.Bytes.new()
         buf.push_str("{\"ok\":true,\"backend\":\"")
-        buf.push_str(if emit_native { "native" } else { "c" })
+        buf.push_str(backend_s)
         buf.push_str("\",\"out_dir\":")
         taut_audit.push_json_str(mut buf, out_dir)
         if emit_native {
             buf.push_str(",\"binary\":")
             taut_audit.push_json_str(mut buf, bin_path)
         }
-        buf.push_str(",\"files\":[")
-        taut_audit.push_json_str(mut buf, "taut_rt.h")
-        buf.push_byte(44u8)
-        taut_audit.push_json_str(mut buf, "taut_module.h")
-        buf.push_byte(44u8)
-        taut_audit.push_json_str(mut buf, "taut_module.c")
-        buf.push_str("],\"erased_fns\":[")
+        buf.push_str(",\"files\":[\"taut_rt.h\",\"taut_module.h\",\"taut_module.c\"],\"erased_fns\":[")
         let ei: u64 = 0u64
         while ei < c_res.erased_fns.len() {
             if ei > 0u64 { buf.push_byte(44u8) }
@@ -259,6 +315,7 @@ fn run_c_build(
 }
 
 // Gate 5 Track 1 CLI driver for `tautc build --wasm [--out <dir>]`.
+@inline(never)
 fn run_wasm_build(
     paths: Vec<str>,
     srcs: Vec<str>,
@@ -275,102 +332,19 @@ fn run_wasm_build(
     std_snap_opt: view Option<taut_core.StdSnapshot>,
     emit_json: bool,
 ) -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
-    let erasure: taut_verify.ProvedErasureSet = taut_verify.ProvedErasureSet.empty()
-    let saved_verify: Option<CachedVerifyResult> = .None
-    if verified {
-        let vopts = taut_verify.VerifyOptions {
-            z3_only: z3_only || ci_mode,
-            ci_mode,
-            random_seed: seed,
-            rlimit,
-            z3_path: "",
-            replay_counterexamples: true,
-        }
-        let vres = verify_with_fp7_cache_std_snap(
-            paths.clone(),
-            srcs.clone(),
-            cache_dir,
-            cache_enabled && !ci_mode,
-            vopts,
-            std_sha256,
-            taut_cache.zero_digest(),
-            std_snap_opt,
-        )?
-        if !vres.report.all_proved {
-            if emit_json {
-                std.sys.Stdio.write_out("${taut_verify.dump_project_verify_json(vres.report)}\n")?
-            } else {
-                print_verify_human(vres.report, vres.cache_hits)?
-            }
-            return 1u8
-        }
-        if opt_flag {
-            erasure = taut_verify.filter_erasure_set_pure_sync(
-                taut_verify.extract_bare_proved_fns(vres.report),
-                srcs.view_of(),
-            )
-        }
-        saved_verify = .Some(vres)
-    }
+    let (v_ok, erasure, saved_verify) = c_maybe_verify(
+        paths, srcs, verified, opt_flag, ci_mode, z3_only, seed, rlimit, cache_dir, cache_enabled, std_sha256, std_snap_opt, emit_json,
+    )?
+    if !v_ok { return 1u8 }
 
     let (all_paths, all_srcs, _std_pairs) = augment_with_reachable_std(paths, srcs, std_snap_opt)
     let (tc_res, asts, _path_to_ast) = taut_typecheck.check_files_reuse_asts(all_paths, all_srcs)
     if tc_res.env.diagnostics.len() > 0u64 {
-        if emit_json {
-            let buf = std.bytes.Bytes.new()
-            buf.push_str("{\"ok\":false,\"backend\":\"wasm\",\"diagnostics\":[")
-            let di: u64 = 0u64
-            while di < tc_res.env.diagnostics.len() {
-                let d: view taut_typecheck.DeclDiag = tc_res.env.diagnostics[di]
-                if di > 0u64 { buf.push_byte(44u8) }
-                buf.push_str("{\"code\":")
-                taut_audit.push_json_str(mut buf, d.code)
-                buf.push_str(",\"file\":")
-                taut_audit.push_json_str(mut buf, d.file)
-                buf.push_str(",\"line\":")
-                buf.push_u64(d.line.to_u64())
-                buf.push_str(",\"col\":")
-                buf.push_u64(d.col.to_u64())
-                buf.push_str(",\"message\":")
-                taut_audit.push_json_str(mut buf, d.message)
-                buf.push_byte(125u8)
-                di = di + 1u64
-            }
-            buf.push_str("]}\n")
-            let s: str = try { std.bytes.Bytes.into_str(move buf)? } catch { _ => "{\"ok\":false,\"diagnostics\":[]}\n" }
-            std.sys.Stdio.write_out(s)?
-        } else {
-            let di: u64 = 0u64
-            while di < tc_res.env.diagnostics.len() {
-                let d: view taut_typecheck.DeclDiag = tc_res.env.diagnostics[di]
-                std.sys.Stdio.eprintln("[${d.code}] ${d.file}:${d.line}:${d.col}: ${d.message}")
-                di = di + 1u64
-            }
-        }
+        c_report_decl_diags("wasm", tc_res.env.diagnostics, emit_json)?
         return 1u8
     }
 
-    let expr_types: Vec<Vec<taut_typecheck.TypeId>> = Vec.with_capacity(asts.len())
-    let ai: u64 = 0u64
-    while ai < asts.len() {
-        let mname: str = taut_syntax.Ast.path_str(asts[ai], asts[ai].header.name)
-        let mod_etys: Vec<taut_typecheck.TypeId> = Vec.new()
-        let ri: u64 = 0u64
-        while ri < tc_res.reports.len() {
-            if tc_res.reports[ri].name == mname {
-                let ei: u64 = 0u64
-                while ei < tc_res.reports[ri].expr_types.len() {
-                    mod_etys.push(tc_res.reports[ri].expr_types[ei])
-                    ei = ei + 1u64
-                }
-                break
-            }
-            ri = ri + 1u64
-        }
-        expr_types.push(move mod_etys)
-        ai = ai + 1u64
-    }
-
+    let expr_types: Vec<Vec<taut_typecheck.TypeId>> = c_align_expr_types(asts, tc_res.reports)
     let w_res: taut_c.WasmEmitResult = taut_c.emit_project_wasm_with_types(
         asts.view_of(),
         mut tc_res.env,
@@ -380,37 +354,7 @@ fn run_wasm_build(
         verified && opt_flag,
     )
     if !w_res.ok {
-        if emit_json {
-            let buf = std.bytes.Bytes.new()
-            buf.push_str("{\"ok\":false,\"backend\":\"wasm\",\"diagnostics\":[")
-            let di: u64 = 0u64
-            while di < w_res.diagnostics.len() {
-                let d: view taut_c.CDiag = w_res.diagnostics[di]
-                if di > 0u64 { buf.push_byte(44u8) }
-                buf.push_str("{\"code\":")
-                taut_audit.push_json_str(mut buf, d.code)
-                buf.push_str(",\"file\":")
-                taut_audit.push_json_str(mut buf, d.module_name)
-                buf.push_str(",\"line\":")
-                buf.push_u64(d.line.to_u64())
-                buf.push_str(",\"col\":")
-                buf.push_u64(d.col.to_u64())
-                buf.push_str(",\"message\":")
-                taut_audit.push_json_str(mut buf, d.message)
-                buf.push_byte(125u8)
-                di = di + 1u64
-            }
-            buf.push_str("]}\n")
-            let s: str = try { std.bytes.Bytes.into_str(move buf)? } catch { _ => "{\"ok\":false,\"diagnostics\":[]}\n" }
-            std.sys.Stdio.write_out(s)?
-        } else {
-            let di: u64 = 0u64
-            while di < w_res.diagnostics.len() {
-                let d: view taut_c.CDiag = w_res.diagnostics[di]
-                std.sys.Stdio.eprintln("[${d.code}] ${d.module_name}:${d.line}:${d.col}: ${d.message}")
-                di = di + 1u64
-            }
-        }
+        c_report_c_diags("wasm", w_res.diagnostics, emit_json)?
         return 1u8
     }
 
@@ -422,16 +366,7 @@ fn run_wasm_build(
     std.sys.Fs.write_atomic("${out_dir}/${loader_file}", std.bytes.of_str(w_res.loader_mjs).view_of())?
     std.sys.Fs.write_atomic("${out_dir}/${c_file}", std.bytes.of_str(w_res.out_c).view_of())?
 
-    if verified && cache_enabled && !ci_mode {
-        match saved_verify {
-            .Some(vres) => {
-                if !vres.from_cache {
-                    persist_fp7_proof_entries(cache_dir, vres.fp7_infos, vres.report, z3_only || ci_mode)?
-                }
-            },
-            .None => {},
-        }
-    }
+    c_maybe_persist_fp7(verified, cache_enabled, ci_mode, z3_only, cache_dir, saved_verify)?
 
     if emit_json {
         let buf = std.bytes.Bytes.new()

@@ -1,28 +1,58 @@
 namespace taut_driver
 
-// Multi-root stdlib JS emission helper and std-aware `tautc test` runner.
+// Unified multi-root JS emission helper and std/deps-aware cached `tautc test` runner.
+// Uses authoritative `StdSnapshot` (with `std/runtime/` disk fallback) so `taut_driver`
+// never links redundant embedded `emit_{sim,ui,rpc}_runtime_js` literals.
+
+fn read_sidecar_rt_disk_opt(rel: view str) -> Option<str> needs { std.sys.Fs } {
+    let cands: [str; 4] = ["std/${rel}", "../std/${rel}", "../../std/${rel}", "../../../std/${rel}"]
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let got: Option<str> = try { Option.Some(std.sys.Fs.read_text(cands[i])?) } catch { _ => Option.None }
+        match got {
+            Option.Some(s) => return Option.Some(s),
+            Option.None => {},
+        }
+        i = i + 1u64
+    }
+    Option.None
+}
+
+@inline(never)
+fn resolve_sidecar_rt_str(
+    rt_file: view str,
+    snap_opt: view Option<taut_core.StdSnapshot>,
+) -> str needs { std.sys.Fs } {
+    let rel: str = "runtime/${rt_file}"
+    match snap_opt {
+        Option.Some(snap) => {
+            match taut_core.StdSnapshot.get_text(snap, rel) {
+                Option.Some(txt) => return txt,
+                Option.None => {},
+            }
+        },
+        Option.None => {},
+    }
+    match read_sidecar_rt_disk_opt(rel) {
+        Option.Some(txt) => txt,
+        Option.None => "",
+    }
+}
 
 fn write_optional_sidecar_rt(
     out_dir: view str,
     rt_file: view str,
     snap_opt: view Option<taut_core.StdSnapshot>,
 ) needs { std.sys.Fs } fails { std.sys.IoError } {
-    match snap_opt {
-        Option.Some(snap) => {
-            match taut_core.StdSnapshot.get_text(snap, "runtime/${rt_file}") {
-                Option.Some(txt) => {
-                    std.sys.Fs.write_atomic("${out_dir}/${rt_file}", std.bytes.of_str(txt).view_of())?
-                },
-                Option.None => {},
-            }
-        },
-        Option.None => {},
+    let txt: str = resolve_sidecar_rt_str(rt_file, snap_opt)
+    if txt.len() > 0u64 {
+        std.sys.Fs.write_atomic("${out_dir}/${rt_file}", std.bytes.of_str(txt).view_of())?
     }
 }
 
 /// Writes all emitted JS/DTS/sourcemap files and ONLY the referenced runtime support files
-/// (including `_taut_services.mjs`, `_taut_stream.mjs`, `_taut_sql.mjs` from `std_snap_opt`
-/// strictly when imported by an emitted module — 0 B overhead when unused).
+/// from `std_snap_opt` strictly when imported by an emitted module (`0 B` overhead when unused).
+@inline(never)
 pub fn write_emitted_js_bundle(
     res: view taut_js.JsBuildResult,
     out_dir: view str,
@@ -33,64 +63,9 @@ pub fn write_emitted_js_bundle(
     std_snap_opt: view Option<taut_core.StdSnapshot>,
 ) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all("${out_dir}/_internal")?
-    let rt_path: str = "${out_dir}/_runtime.mjs"
-    let rt_bytes_in: std.bytes.Bytes = taut_cache.resolve_runtime_js_bytes(std_snap_opt, runtime_check_specs)
-    std.sys.Fs.write_atomic(rt_path, rt_bytes_in.view_of())?
-    let need_async: bool = false
-    let need_ui_js: bool = false
-    let need_ui_dts: bool = false
-    let need_rpc_js: bool = false
-    let need_rpc_dts: bool = false
-    let need_services: bool = false
-    let need_stream: bool = false
-    let need_sql: bool = false
-    let need_dom_js: bool = false
-    let need_http: bool = false
-    let need_router: bool = false
-    let need_storage: bool = false
     let fi: u64 = 0u64
     while fi < res.files.len() {
         let f: view taut_js.EmittedJsFile = res.files[fi]
-        let js_b: [u8] = f.js.view_of()
-        let ijs_b: [u8] = f.internal_js.view_of()
-        let dts_b: [u8] = f.dts.view_of()
-        if bytes_has_rt_specifier(js_b, "_taut_async.mjs") || bytes_has_rt_specifier(ijs_b, "_taut_async.mjs") {
-            need_async = true
-        }
-        if bytes_has_rt_specifier(js_b, "_taut_ui.mjs") || bytes_has_rt_specifier(ijs_b, "_taut_ui.mjs") {
-            need_ui_js = true
-            need_ui_dts = true
-        } else if bytes_has_rt_specifier(dts_b, "_taut_ui.mjs") || bytes_has_rt_specifier(dts_b, "_taut_ui.d.ts") || bytes_has_rt_specifier(dts_b, "_taut_ui.d.mts") {
-            need_ui_dts = true
-        }
-        if bytes_has_rt_specifier(js_b, "_taut_rpc.mjs") || bytes_has_rt_specifier(ijs_b, "_taut_rpc.mjs") {
-            need_rpc_js = true
-            need_rpc_dts = true
-        } else if bytes_has_rt_specifier(dts_b, "_taut_rpc.mjs") || bytes_has_rt_specifier(dts_b, "_taut_rpc.d.ts") || bytes_has_rt_specifier(dts_b, "_taut_rpc.d.mts") {
-            need_rpc_dts = true
-        }
-        if bytes_has_rt_specifier(js_b, "_taut_services.mjs") || bytes_has_rt_specifier(ijs_b, "_taut_services.mjs") {
-            need_services = true
-        }
-        if bytes_has_rt_specifier(js_b, "_taut_stream.mjs") || bytes_has_rt_specifier(ijs_b, "_taut_stream.mjs") {
-            need_stream = true
-        }
-        if bytes_has_rt_specifier(js_b, "_taut_sql.mjs") || bytes_has_rt_specifier(ijs_b, "_taut_sql.mjs") {
-            need_sql = true
-        }
-        if bytes_has_rt_specifier(js_b, "_taut_dom.mjs") || bytes_has_rt_specifier(ijs_b, "_taut_dom.mjs") {
-            need_dom_js = true
-        }
-        if bytes_has_rt_specifier(js_b, "_taut_http.mjs") || bytes_has_rt_specifier(ijs_b, "_taut_http.mjs") {
-            need_http = true
-            need_rpc_js = true
-        }
-        if bytes_has_rt_specifier(js_b, "_taut_router.mjs") || bytes_has_rt_specifier(ijs_b, "_taut_router.mjs") {
-            need_router = true
-        }
-        if bytes_has_rt_specifier(js_b, "_taut_storage.mjs") || bytes_has_rt_specifier(ijs_b, "_taut_storage.mjs") {
-            need_storage = true
-        }
         std.sys.Fs.write_atomic("${out_dir}/${f.file_name}", f.js.view_of())?
         std.sys.Fs.write_atomic("${out_dir}/${f.internal_file_name}", f.internal_js.view_of())?
         std.sys.Fs.write_atomic("${out_dir}/${f.dts_file_name}", f.dts.view_of())?
@@ -101,52 +76,9 @@ pub fn write_emitted_js_bundle(
         }
         fi = fi + 1u64
     }
-    if need_async {
-        std.sys.Fs.write_atomic("${out_dir}/_taut_async.mjs", std.bytes.of_str(taut_cache.resolve_async_runtime_js(std_snap_opt)).view_of())?
-    }
-    if need_ui_js {
-        let ui_js: str = taut_cache.resolve_ui_runtime_js(std_snap_opt)
-        std.sys.Fs.write_atomic("${out_dir}/_taut_ui.mjs", std.bytes.of_str(ui_js).view_of())?
-    }
-    if need_ui_dts {
-        let ui_dts: str = taut_cache.resolve_ui_runtime_dts(std_snap_opt)
-        std.sys.Fs.write_atomic("${out_dir}/_taut_ui.d.ts", std.bytes.of_str(ui_dts).view_of())?
-        std.sys.Fs.write_atomic("${out_dir}/_taut_ui.d.mts", std.bytes.of_str(ui_dts).view_of())?
-    }
-    if need_dom_js {
-        let dom_js: str = taut_cache.resolve_dom_runtime_js(std_snap_opt)
-        let dom_dts: str = taut_cache.resolve_dom_runtime_dts(std_snap_opt)
-        std.sys.Fs.write_atomic("${out_dir}/_taut_dom.mjs", std.bytes.of_str(dom_js).view_of())?
-        std.sys.Fs.write_atomic("${out_dir}/_taut_dom.d.ts", std.bytes.of_str(dom_dts).view_of())?
-        std.sys.Fs.write_atomic("${out_dir}/_taut_dom.d.mts", std.bytes.of_str(dom_dts).view_of())?
-    }
-    if need_rpc_js {
-        let rpc_js: str = taut_cache.resolve_rpc_runtime_js(std_snap_opt)
-        std.sys.Fs.write_atomic("${out_dir}/_taut_rpc.mjs", std.bytes.of_str(rpc_js).view_of())?
-    }
-    if need_rpc_dts {
-        let rpc_dts: str = taut_cache.resolve_rpc_runtime_dts(std_snap_opt)
-        std.sys.Fs.write_atomic("${out_dir}/_taut_rpc.d.ts", std.bytes.of_str(rpc_dts).view_of())?
-        std.sys.Fs.write_atomic("${out_dir}/_taut_rpc.d.mts", std.bytes.of_str(rpc_dts).view_of())?
-    }
-    if need_services {
-        write_optional_sidecar_rt(out_dir, "_taut_services.mjs", std_snap_opt)?
-    }
-    if need_stream {
-        write_optional_sidecar_rt(out_dir, "_taut_stream.mjs", std_snap_opt)?
-    }
-    if need_sql {
-        write_optional_sidecar_rt(out_dir, "_taut_sql.mjs", std_snap_opt)?
-    }
-    if need_http {
-        write_optional_sidecar_rt(out_dir, "_taut_http.mjs", std_snap_opt)?
-    }
-    if need_router {
-        write_optional_sidecar_rt(out_dir, "_taut_router.mjs", std_snap_opt)?
-    }
-    if need_storage {
-        write_optional_sidecar_rt(out_dir, "_taut_storage.mjs", std_snap_opt)?
-    }
+    let rt_mask: u32 = taut_cache.files_rt_mask(res.files)
+    let tmp_stamp: std.Map<str, str> = std.Map.new()
+    let _ = taut_cache.sync_runtimes_from_mask(out_dir, rt_mask, runtime_check_specs, true, std_snap_opt, mut tmp_stamp)?
     if !emit_sourcemap {
         taut_cache.prune_stale_tautc_sourcemaps(out_dir)
     }
@@ -158,11 +90,12 @@ pub fn write_emitted_js_bundle(
             smi = smi + 1u64
         }
         let pj_name: view str = if manifest_pkg_name.len() > 0u64 { manifest_pkg_name } else { "taut-app" }
-        let pj_bytes: std.bytes.Bytes = taut_cache.emit_package_json_bytes_ex(pj_name, sm_names, need_ui_js)
+        let pj_bytes: std.bytes.Bytes = taut_cache.emit_package_json_bytes_ex(pj_name, sm_names, taut_cache.rt_mask_has_ui(rt_mask))
         std.sys.Fs.write_atomic("${out_dir}/package.json", pj_bytes.view_of())?
     }
 }
 
+@inline(never)
 fn test_extract_json_str(json: view str, key: view str) -> str {
     let needle: str = "\"${key}\":\""
     let pos_opt: Option<u64> = try { Option.Some(json.find(needle)?) } catch { std.NotFound { .. } => Option.None }
@@ -193,6 +126,84 @@ fn test_extract_json_str(json: view str, key: view str) -> str {
     }
 }
 
+fn test_extract_json_u64(json: view str, key: view str) -> u64 {
+    let needle: str = "\"${key}\":"
+    let pos_opt: Option<u64> = try { Option.Some(json.find(needle)?) } catch { std.NotFound { .. } => Option.None }
+    match pos_opt {
+        Option.Some(pos) => {
+            let b: [u8] = json
+            let i: u64 = pos + needle.len()
+            while i < b.len() && (b[i] == 32u8 || b[i] == 9u8) { i = i + 1u64 }
+            let acc: u64 = 0u64
+            while i < b.len() && b[i] >= 48u8 && b[i] <= 57u8 {
+                acc = acc * 10u64 + (b[i] - 48u8).to_u64()
+                i = i + 1u64
+            }
+            acc
+        },
+        Option.None => 0u64,
+    }
+}
+
+@inline(never)
+fn test_extract_json_array(json: view str, key: view str) -> str {
+    let needle: str = "\"${key}\":"
+    let pos_opt: Option<u64> = try { Option.Some(json.find(needle)?) } catch { std.NotFound { .. } => Option.None }
+    match pos_opt {
+        Option.Some(pos) => {
+            let b: [u8] = json
+            let p: u64 = pos + needle.len()
+            while p < b.len() && (b[p] == 32u8 || b[p] == 9u8) { p = p + 1u64 }
+            if p >= b.len() || b[p] != 91u8 { return "[]" }
+            let start: u64 = p
+            let depth: i64 = 0i64
+            let in_str: bool = false
+            let esc: bool = false
+            while p < b.len() {
+                let ch: u8 = b[p]
+                if in_str {
+                    if esc { esc = false }
+                    else if ch == 92u8 { esc = true }
+                    else if ch == 34u8 { in_str = false }
+                } else {
+                    if ch == 34u8 { in_str = true }
+                    else if ch == 91u8 { depth = depth + 1i64 }
+                    else if ch == 93u8 {
+                        depth = depth - 1i64
+                        if depth == 0i64 { return json[start..(p + 1u64)] }
+                    }
+                }
+                p = p + 1u64
+            }
+            "[]"
+        },
+        Option.None => "[]",
+    }
+}
+
+fn test_sanitize_field(s: view str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let i: u64 = 0u64
+    while i < b.len() {
+        let ch: u8 = b[i]
+        if ch == 9u8 || ch == 10u8 || ch == 13u8 { out.push_byte(32u8) } else { out.push_byte(ch) }
+        i = i + 1u64
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "" }
+}
+
+fn test_parse_u64_simple(s: view str) -> u64 {
+    let b: [u8] = s
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < b.len() && b[i] >= 48u8 && b[i] <= 57u8 {
+        acc = acc * 10u64 + (b[i] - 48u8).to_u64()
+        i = i + 1u64
+    }
+    acc
+}
+
 fn test_outcome_ok(ok_run: bool, st_s: view str, json_out: view str) -> bool {
     if !ok_run || st_s != "ok" {
         return false
@@ -203,14 +214,258 @@ fn test_outcome_ok(ok_run: bool, st_s: view str, json_out: view str) -> bool {
     true
 }
 
-/// Runs `test_*` functions and `test` / `simulate` declarations for a user project that imports
-/// verified stdlib `.tt` modules from `std_snap_opt`.
+@inline(never)
+fn test_detect_rt_ver(rt_bin: view str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command(rt_bin.to_owned())
+    std.sys.arg(mut cmd, "--version")
+    let out: std.sys.Output = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => return "unknown",
+    }
+    let raw: view str = if out.stdout.len() > 0u64 { out.stdout } else { out.stderr }
+    let b: [u8] = raw
+    let e: u64 = 0u64
+    while e < b.len() && b[e] != 10u8 && b[e] != 13u8 { e = e + 1u64 }
+    raw[0u64..e].clone()
+}
+
+@inline(never)
+fn test_trans_ast_and_foreign(
+    idx: u64,
+    deps: view Vec<Vec<u32>>,
+    mod_names: view Vec<str>,
+    fp_ast: view Vec<[u8; 32]>,
+    mod_has_foreign: view Vec<bool>,
+) -> ([u8; 32], bool) {
+    let n: u64 = mod_names.len()
+    let seen: Vec<bool> = Vec.with_capacity(n)
+    let k: u64 = 0u64
+    while k < n { seen.push(false); k = k + 1u64 }
+    seen[idx] = true
+    let stack: Vec<u64> = Vec.new()
+    stack.push(idx)
+    let visited: Vec<u64> = Vec.new()
+    let any_f: bool = false
+    while stack.len() > 0u64 {
+        let cur: u64 = try { stack.pop()? } catch { std.NotFound { .. } => break }
+        visited.push(cur)
+        if mod_has_foreign[cur] { any_f = true }
+        let ds: view Vec<u32> = deps[cur]
+        let j: u64 = 0u64
+        while j < ds.len() {
+            let ni: u64 = ds[j].to_u64()
+            if ni < n && !seen[ni] {
+                seen[ni] = true
+                stack.push(ni)
+            }
+            j = j + 1u64
+        }
+    }
+    let vi: u64 = 1u64
+    while vi < visited.len() {
+        let vj: u64 = vi
+        while vj > 0u64 && mod_names[visited[vj]] < mod_names[visited[vj - 1u64]] {
+            let tmp: u64 = visited[vj]
+            visited[vj] = visited[vj - 1u64]
+            visited[vj - 1u64] = tmp
+            vj = vj - 1u64
+        }
+        vi = vi + 1u64
+    }
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("taut.test.trans_ast.v1\n")
+    let bi: u64 = 0u64
+    while bi < visited.len() {
+        let u: u64 = visited[bi]
+        buf.push_str(mod_names[u])
+        buf.push_byte(58u8)
+        let d: [u8; 32] = fp_ast[u]
+        let di: u64 = 0u64
+        while di < 32u64 { buf.push_byte(d[di]); di = di + 1u64 }
+        buf.push_byte(10u8)
+        bi = bi + 1u64
+    }
+    (taut_base.blake3_bytes(buf.view_of()), any_f)
+}
+
+@inline(never)
+fn test_load_cache(path: view str) -> std.Map<str, (bool, str, u64, u64, u64, str, str)> needs { std.sys.Fs } {
+    let map: std.Map<str, (bool, str, u64, u64, u64, str, str)> = std.Map.new()
+    let raw: str = try { std.sys.Fs.read_text(path.to_owned())? } catch { _ => return map }
+    let b: [u8] = raw
+    let ls: u64 = 0u64
+    let pos: u64 = 0u64
+    while pos <= b.len() {
+        if pos == b.len() || b[pos] == 10u8 {
+            if pos > ls {
+                let line: view str = raw[ls..pos]
+                let lb: [u8] = line
+                let ts: Vec<u64> = Vec.new()
+                let k: u64 = 0u64
+                while k < lb.len() && ts.len() < 7u64 {
+                    if lb[k] == 9u8 { ts.push(k) }
+                    k = k + 1u64
+                }
+                if ts.len() == 7u64 {
+                    map.insert(
+                        line[0u64..ts[0u64]].clone(),
+                        (
+                            line[(ts[0u64] + 1u64)..ts[1u64]] == "1",
+                            line[(ts[1u64] + 1u64)..ts[2u64]].clone(),
+                            test_parse_u64_simple(line[(ts[2u64] + 1u64)..ts[3u64]]),
+                            test_parse_u64_simple(line[(ts[3u64] + 1u64)..ts[4u64]]),
+                            test_parse_u64_simple(line[(ts[4u64] + 1u64)..ts[5u64]]),
+                            line[(ts[5u64] + 1u64)..ts[6u64]].clone(),
+                            line[(ts[6u64] + 1u64)..line.len()].clone(),
+                        ),
+                    )
+                }
+            }
+            ls = pos + 1u64
+        }
+        pos = pos + 1u64
+    }
+    map
+}
+
+@inline(never)
+fn test_save_cache(
+    cache_dir: view str,
+    cache_path: view str,
+    entries: view Vec<(str, bool, str, u64, u64, u64, str, str)>,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(cache_dir.to_owned())?
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let (k, ok_b, st_s, scheds, orig_sw, shrunk_sw, msg_s, trace_s) = entries[i]
+        out.push_str(k)
+        out.push_byte(9u8)
+        out.push_str(if ok_b { "1" } else { "0" })
+        out.push_byte(9u8)
+        out.push_str(test_sanitize_field(st_s))
+        out.push_byte(9u8)
+        out.push_u64(scheds)
+        out.push_byte(9u8)
+        out.push_u64(orig_sw)
+        out.push_byte(9u8)
+        out.push_u64(shrunk_sw)
+        out.push_byte(9u8)
+        out.push_str(test_sanitize_field(msg_s))
+        out.push_byte(9u8)
+        out.push_str(test_sanitize_field(trace_s))
+        out.push_byte(10u8)
+        i = i + 1u64
+    }
+    std.sys.Fs.write_atomic(cache_path.to_owned(), out.view_of())?
+}
+
+fn test_compute_cache_key(
+    qual: view str,
+    trans_fp: [u8; 32],
+    std_key: view str,
+    is_sim: bool,
+    sim_opts: view taut_audit.SimTestOptions,
+    rt_ver: view str,
+) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str(if is_sim { "taut.sim.v2\n" } else { "taut.test.v2\n" })
+    b.push_str(taut_cache.COMPILER_CACHE_VERSION)
+    b.push_byte(10u8)
+    b.push_str(std_key)
+    b.push_byte(10u8)
+    b.push_str(qual)
+    b.push_byte(10u8)
+    let i: u64 = 0u64
+    while i < 32u64 { b.push_byte(trans_fp[i]); i = i + 1u64 }
+    if is_sim {
+        b.push_byte(10u8)
+        b.push_str(if sim_opts.enabled { "1" } else { "0" })
+        b.push_str(if sim_opts.dpor { "1" } else { "0" })
+        b.push_str(if sim_opts.shrink { "1" } else { "0" })
+        b.push_str(if sim_opts.inject_faults { "1" } else { "0" })
+        b.push_byte(58u8)
+        b.push_u64(sim_opts.seed)
+        b.push_byte(58u8)
+        b.push_u64(sim_opts.max_schedules)
+        b.push_byte(58u8)
+        b.push_str(sim_opts.runtime)
+        b.push_byte(58u8)
+        b.push_str(rt_ver)
+    }
+    try { taut_base.hex32(taut_base.blake3_bytes(b.view_of()))? } catch { std.Malformed { .. } => qual.to_owned() }
+}
+
+@inline(never)
+fn try_push_cached_test(
+    cached_map: view std.Map<str, (bool, str, u64, u64, u64, str, str)>,
+    key: view str,
+    mname: view str,
+    tname: view str,
+    qual: view str,
+    mut results: Vec<taut_audit.TestCaseResult>,
+    mut cache_out: Vec<(str, bool, str, u64, u64, u64, str, str)>,
+) -> i32 {
+    match cached_map.get_view(key.to_owned()) {
+        Option.Some(ce) => {
+            let (ok_b, st_s, sc, os, sh, msg_s, tr_s) = (ce.0, ce.1.clone(), ce.2, ce.3, ce.4, ce.5.clone(), ce.6.clone())
+            cache_out.push((key.to_owned(), ok_b, st_s.clone(), sc, os, sh, msg_s.clone(), tr_s.clone()))
+            results.push(taut_audit.TestCaseResult {
+                module_name: mname.to_owned(),
+                fn_name: tname.to_owned(),
+                qualified: qual.to_owned(),
+                pure: true,
+                cached: true,
+                ok: ok_b,
+                status: st_s,
+                message: msg_s,
+                schedules_explored: sc,
+                original_switches: os,
+                shrunk_switches: sh,
+                trace_json: tr_s,
+            })
+            if ok_b { 1i32 } else { -1i32 }
+        },
+        Option.None => 0i32,
+    }
+}
+
+const TEST_RUNNER_TAIL_JS: str = r#"const _fmtErr = e => String(e?._kind ?? e?.tag ?? (typeof e === 'object' && e ? JSON.stringify(e, (_, v) => typeof v === 'bigint' ? v.toString() : v) : e));
+for (const t of _targets) {
+  const entry = t.tests.find(x => x.name === t.name);
+  if (!entry) { console.log('TAUT_SIM_JSON:' + JSON.stringify({ mod: t.mod, name: t.name, ok: false, error: 'Test target not emitted', schedulesExplored: 0, originalSwitches: 0, shrunkSwitches: 0, trace: [] })); continue; }
+  if (t.kind === 'simulate' || entry.isAsync) {
+    const r = await runSimulation(entry.fn, _opts);
+    const rv = r.value;
+    const valFail = rv === false || !!(rv && rv._tautFail);
+    const ok = !!r.ok && !valFail;
+    const err = ok ? '' : String(r.failure ?? (rv === false ? 'simulation returned false' : (rv && rv._tautFail ? ('Fail: ' + _fmtErr(rv.error ?? rv)) : (r.error ? _fmtErr(r.error) : 'simulation failed'))));
+    console.log('TAUT_SIM_JSON:' + JSON.stringify({ mod: t.mod, name: t.name, ok, error: err, schedulesExplored: r.schedulesExplored ?? 0, originalSwitches: r.originalSwitches ?? 0, shrunkSwitches: r.shrunkSwitches ?? 0, trace: r.trace ?? [] }));
+  } else {
+    try {
+      const v = entry.fn();
+      const ok = v !== false && !(v && v._tautFail) && !(v && v.ok === false);
+      const err = ok ? '' : String(v && v._tautFail ? ('Fail: ' + _fmtErr(v.error ?? v)) : (v?.error ? _fmtErr(v.error) : 'returned false'));
+      console.log('TAUT_SIM_JSON:' + JSON.stringify({ mod: t.mod, name: t.name, ok, error: err, schedulesExplored: 1, originalSwitches: 0, shrunkSwitches: 0, trace: [] }));
+    } catch (e) {
+      console.log('TAUT_SIM_JSON:' + JSON.stringify({ mod: t.mod, name: t.name, ok: false, error: String(e?.message ?? e), schedulesExplored: 1, originalSwitches: 0, shrunkSwitches: 0, trace: [] }));
+    }
+  }
+}
+"#
+
+/// Unified cached runner for `test_*` functions and `test` / `simulate` declarations across
+/// plain, `std/`-importing, and `[dependencies]`-importing projects.
+@inline(never)
 pub fn run_project_tests_with_std(
     root: view str,
     user_paths: Vec<str>,
     user_srcs: Vec<str>,
     all_paths: Vec<str>,
     all_srcs: Vec<str>,
+    cache_dir: view str,
+    cache_enabled: bool,
     sim_opts: view taut_audit.SimTestOptions,
     std_snap_opt: view Option<taut_core.StdSnapshot>,
 ) -> taut_audit.TestSuiteResult needs { std.sys.Host } fails { std.sys.IoError } {
@@ -228,27 +483,90 @@ pub fn run_project_tests_with_std(
         }
     }
 
+    let n_asts: u64 = asts.len()
+    let all_mod_names: Vec<str> = Vec.with_capacity(n_asts)
+    let all_fp_ast: Vec<[u8; 32]> = Vec.with_capacity(n_asts)
+    let all_has_foreign: Vec<bool> = Vec.with_capacity(n_asts)
+    let mod_idx_map: std.Map<str, u64> = std.Map.new()
+    let ai: u64 = 0u64
+    while ai < n_asts {
+        let a: view taut_syntax.Ast = asts[ai]
+        let mn: str = taut_syntax.Ast.path_str(a, a.header.name)
+        ts_map_u64_set(mut mod_idx_map, mn, ai)
+        all_mod_names.push(mn)
+        all_fp_ast.push(taut_cache.compute_fp_ast(a))
+        let has_f: bool = false
+        let di: u64 = 0u64
+        while di < a.decls.len() {
+            match a.decls[di] {
+                taut_syntax.TopDecl.ForeignFn(_) => { has_f = true; break },
+                _ => {},
+            }
+            di = di + 1u64
+        }
+        all_has_foreign.push(has_f)
+        ai = ai + 1u64
+    }
+    let deps: Vec<Vec<u32>> = Vec.with_capacity(n_asts)
+    ai = 0u64
+    while ai < n_asts {
+        let ds: Vec<u32> = Vec.new()
+        let a: view taut_syntax.Ast = asts[ai]
+        let ii: u64 = 0u64
+        while ii < a.imports.len() {
+            let imp: str = taut_syntax.Ast.path_str(a, a.imports[ii].path)
+            match ts_map_u64_get(mod_idx_map, imp) {
+                Option.Some(dv) => {
+                    if dv != ai { ds.push(dv.to_u32()) }
+                },
+                Option.None => {},
+            }
+            ii = ii + 1u64
+        }
+        deps.push(ds)
+        ai = ai + 1u64
+    }
+
+    let std_key: str = match std_snap_opt {
+        Option.Some(snap) => taut_core.StdSnapshot.cache_partition_key(snap),
+        Option.None => "",
+    }
+    let rt_name: str = if sim_opts.runtime.len() > 0u64 { sim_opts.runtime.clone() } else { "bun" }
+    let rt_bin_opt: Option<str> = std.sys.which(rt_name, std.sys.WhichMode.BinaryOnly)
+    let rt_ver_cached: str = ""
+    let has_rt_ver: bool = false
+
+    let cache_path: str = "${cache_dir}/taut_test_results.cache"
+    let cached_map: std.Map<str, (bool, str, u64, u64, u64, str, str)> = if cache_enabled {
+        test_load_cache(cache_path)
+    } else {
+        std.Map.new()
+    }
+    let cache_out: Vec<(str, bool, str, u64, u64, u64, str, str)> = Vec.new()
+
     let results: Vec<taut_audit.TestCaseResult> = Vec.new()
     let passed: u32 = 0u32
     let failed: u32 = 0u32
+    let cache_hits: u32 = 0u32
     let cache_misses: u32 = 0u32
 
     let targets_mod: Vec<str> = Vec.new()
     let targets_name: Vec<str> = Vec.new()
     let targets_kind: Vec<str> = Vec.new()
+    let targets_pure: Vec<bool> = Vec.new()
+    let targets_key: Vec<str> = Vec.new()
 
-    // Inspect ONLY user modules (never run tests inside stdlib modules).
+    // Inspect ONLY user/dependency modules (never run tests inside stdlib modules).
     let ui: u64 = 0u64
     while ui < user_paths.len() {
         let norm_p: str = taut_core.normalize_rel_path(user_paths[ui])
-        let aidx_opt: Option<u64> = match path_to_ast.get_view(norm_p) {
-            Option.Some(v) => Option.Some(v),
-            Option.None => Option.None,
-        }
-        match aidx_opt {
+        match ts_map_u64_get(path_to_ast, norm_p) {
             Option.Some(aidx) => {
                 let ast: view taut_syntax.Ast = asts[aidx]
-                let mname: str = taut_syntax.Ast.path_str(ast, ast.header.name)
+                let mname: view str = all_mod_names[aidx]
+                let (trans_fp, trans_has_f) = test_trans_ast_and_foreign(
+                    aidx, deps, all_mod_names, all_fp_ast, all_has_foreign,
+                )
                 let di: u64 = 0u64
                 while di < ast.decls.len() {
                     match ast.decls[di] {
@@ -257,45 +575,99 @@ pub fn run_project_tests_with_std(
                                 let fnm: view str = ast.idents[fd.name.to_u64()].name
                                 if fnm.starts_with("test_") && fd.params.len == 0u32 && fd.modifier == taut_syntax.FnModifier.Fn {
                                     let qual: str = "${mname}.${fnm}"
-                                    let (ok_run, json_out) = taut_interp.eval_files_json(
-                                        all_paths.clone(),
-                                        all_srcs.clone(),
-                                        qual,
-                                        "[]",
-                                        true,
-                                    )
-                                    let st_s: str = test_extract_json_str(json_out, "status")
-                                    let msg_s: str = test_extract_json_str(json_out, "message")
-                                    let eff_ok: bool = test_outcome_ok(ok_run, st_s, json_out)
-                                    if eff_ok { passed = passed + 1u32 } else { failed = failed + 1u32 }
-                                    cache_misses = cache_misses + 1u32
-                                    results.push(taut_audit.TestCaseResult {
-                                        module_name: mname.clone(),
-                                        fn_name: fnm.to_owned(),
-                                        qualified: qual,
-                                        pure: fd.uses.len == 0u32,
-                                        cached: false,
-                                        ok: eff_ok,
-                                        status: if eff_ok { st_s } else { "fail" },
-                                        message: msg_s,
-                                        schedules_explored: 0u64,
-                                        original_switches: 0u64,
-                                        shrunk_switches: 0u64,
-                                        trace_json: "",
-                                    })
+                                    let is_pure: bool = fd.uses.len == 0u32 && !trans_has_f
+                                    let hit_c: i32 = if is_pure && cache_enabled {
+                                        let key: str = test_compute_cache_key(qual, trans_fp, std_key, false, sim_opts, "")
+                                        try_push_cached_test(cached_map, key, mname, fnm, qual, mut results, mut cache_out)
+                                    } else {
+                                        0i32
+                                    }
+                                    if hit_c != 0i32 {
+                                        if hit_c > 0i32 { passed = passed + 1u32 } else { failed = failed + 1u32 }
+                                        cache_hits = cache_hits + 1u32
+                                    } else {
+                                        let (ok_run, json_out) = taut_interp.eval_files_json(
+                                            all_paths.clone(),
+                                            all_srcs.clone(),
+                                            qual.clone(),
+                                            "[]",
+                                            true,
+                                        )
+                                        let st_s: str = test_extract_json_str(json_out, "status")
+                                        let msg_s: str = test_extract_json_str(json_out, "message")
+                                        let eff_ok: bool = test_outcome_ok(ok_run, st_s, json_out)
+                                        let eff_st: str = if eff_ok { st_s } else { "fail" }
+                                        if eff_ok { passed = passed + 1u32 } else { failed = failed + 1u32 }
+                                        cache_misses = cache_misses + 1u32
+                                        if is_pure && cache_enabled {
+                                            let key: str = test_compute_cache_key(qual, trans_fp, std_key, false, sim_opts, "")
+                                            cache_out.push((key, eff_ok, eff_st.clone(), 0u64, 0u64, 0u64, msg_s.clone(), ""))
+                                        }
+                                        results.push(taut_audit.TestCaseResult {
+                                            module_name: mname.to_owned(),
+                                            fn_name: fnm.to_owned(),
+                                            qualified: qual,
+                                            pure: is_pure,
+                                            cached: false,
+                                            ok: eff_ok,
+                                            status: eff_st,
+                                            message: msg_s,
+                                            schedules_explored: 0u64,
+                                            original_switches: 0u64,
+                                            shrunk_switches: 0u64,
+                                            trace_json: "",
+                                        })
+                                    }
                                 }
                             }
                         },
                         taut_syntax.TopDecl.Test(td) => {
-                            targets_mod.push(mname.clone())
-                            targets_name.push(td.name.clone())
-                            targets_kind.push("test")
+                            let is_p: bool = td.uses_clause.len == 0u32 && !trans_has_f
+                            if !has_rt_ver {
+                                rt_ver_cached = match rt_bin_opt { Option.Some(rb) => test_detect_rt_ver(rb), Option.None => "unknown" }
+                                has_rt_ver = true
+                            }
+                            let qual: str = "${mname}.${td.name}"
+                            let key: str = test_compute_cache_key(qual, trans_fp, std_key, true, sim_opts, rt_ver_cached)
+                            let hit_s: i32 = if is_p && cache_enabled {
+                                try_push_cached_test(cached_map, key, mname, td.name, qual, mut results, mut cache_out)
+                            } else {
+                                0i32
+                            }
+                            if hit_s != 0i32 {
+                                if hit_s > 0i32 { passed = passed + 1u32 } else { failed = failed + 1u32 }
+                                cache_hits = cache_hits + 1u32
+                            } else {
+                                targets_mod.push(mname.to_owned())
+                                targets_name.push(td.name.clone())
+                                targets_kind.push("test")
+                                targets_pure.push(is_p)
+                                targets_key.push(key)
+                            }
                         },
                         taut_syntax.TopDecl.Simulate(sd) => {
                             if sim_opts.enabled {
-                                targets_mod.push(mname.clone())
-                                targets_name.push(sd.name.clone())
-                                targets_kind.push("simulate")
+                                if !has_rt_ver {
+                                    rt_ver_cached = match rt_bin_opt { Option.Some(rb) => test_detect_rt_ver(rb), Option.None => "unknown" }
+                                    has_rt_ver = true
+                                }
+                                let qual: str = "${mname}.${sd.name}"
+                                let key: str = test_compute_cache_key(qual, trans_fp, std_key, true, sim_opts, rt_ver_cached)
+                                let hit_s: i32 = if cache_enabled {
+                                    try_push_cached_test(cached_map, key, mname, sd.name, qual, mut results, mut cache_out)
+                                } else {
+                                    0i32
+                                }
+                                if hit_s != 0i32 {
+                                    if hit_s > 0i32 { passed = passed + 1u32 } else { failed = failed + 1u32 }
+                                    cache_hits = cache_hits + 1u32
+                                } else {
+                                    targets_mod.push(mname.to_owned())
+                                    targets_name.push(sd.name.clone())
+                                    targets_kind.push("simulate")
+                                    targets_pure.push(true)
+                                    targets_key.push(key)
+                                }
                             }
                         },
                         _ => {},
@@ -309,8 +681,7 @@ pub fn run_project_tests_with_std(
     }
 
     if targets_name.len() > 0u64 {
-        let rt_name: str = if sim_opts.runtime.len() > 0u64 { sim_opts.runtime.clone() } else { "bun" }
-        let rt_bin: str = match std.sys.which(rt_name, std.sys.WhichMode.BinaryOnly) {
+        let rt_bin: str = match rt_bin_opt {
             Option.Some(p) => p,
             Option.None => {
                 let d: Vec<taut_typecheck.DeclDiag> = Vec.new()
@@ -320,7 +691,7 @@ pub fn run_project_tests_with_std(
                     total: passed + failed,
                     passed,
                     failed,
-                    cache_hits: 0u32,
+                    cache_hits,
                     cache_misses,
                     results,
                     diagnostics: d,
@@ -342,7 +713,7 @@ pub fn run_project_tests_with_std(
                 total: passed + failed,
                 passed,
                 failed,
-                cache_hits: 0u32,
+                cache_hits,
                 cache_misses,
                 results,
                 diagnostics: js_res.diagnostics,
@@ -358,14 +729,7 @@ pub fn run_project_tests_with_std(
         let nonce_short: view str = if nonce_hex.len() >= 12u64 { nonce_hex[0u64..12u64] } else { nonce_hex }
         let tmp_dir: str = "/tmp/taut_stdtest_${nonce_short}"
         write_emitted_js_bundle(js_res, tmp_dir, true, false, false, "", std_snap_opt)?
-        let sim_js_str: str = match std_snap_opt {
-            Option.Some(snap) => match taut_core.StdSnapshot.get_text(snap, "runtime/_taut_sim.mjs") {
-                Option.Some(s) => s,
-                Option.None => taut_js.emit_sim_runtime_js(),
-            },
-            Option.None => taut_js.emit_sim_runtime_js(),
-        }
-        std.sys.Fs.write_atomic("${tmp_dir}/_taut_sim.mjs", std.bytes.of_str(sim_js_str).view_of())?
+        write_optional_sidecar_rt(tmp_dir, "_taut_sim.mjs", std_snap_opt)?
 
         let runner_b = std.bytes.Bytes.new()
         runner_b.push_str("import { runSimulation } from './_taut_sim.mjs';\n")
@@ -375,9 +739,9 @@ pub fn run_project_tests_with_std(
         let mcounter: u64 = 0u64
         while ti < targets_mod.len() {
             let mn: view str = targets_mod[ti]
-            if !seen_mods.contains(mn.to_owned()) {
-                let _ = seen_mods.insert(mn.to_owned())
-                mod_var_map.insert(mn.to_owned(), mcounter)
+            if !ts_set_has(seen_mods, mn) {
+                ts_set_add(mut seen_mods, mn)
+                ts_map_u64_set(mut mod_var_map, mn, mcounter)
                 runner_b.push_str("import * as _m${mcounter} from './${mn}.mjs';\n")
                 mcounter = mcounter + 1u64
             }
@@ -393,7 +757,7 @@ pub fn run_project_tests_with_std(
         runner_b.push_str(" };\nconst _targets = [\n")
         ti = 0u64
         while ti < targets_mod.len() {
-            let mid: u64 = match mod_var_map.get_view(targets_mod[ti]) {
+            let mid: u64 = match ts_map_u64_get(mod_var_map, targets_mod[ti]) {
                 Option.Some(v) => v,
                 Option.None => 0u64,
             }
@@ -407,36 +771,22 @@ pub fn run_project_tests_with_std(
             ti = ti + 1u64
         }
         runner_b.push_str("];\n")
-        runner_b.push_str("const _fmtErr = e => String(e?._kind ?? e?.tag ?? (typeof e === 'object' && e ? JSON.stringify(e, (_, v) => typeof v === 'bigint' ? v.toString() : v) : e));\n")
-        runner_b.push_str("for (const t of _targets) {\n")
-        runner_b.push_str("  const entry = t.tests.find(x => x.name === t.name);\n")
-        runner_b.push_str("  if (!entry) { console.log('TAUT_SIM_JSON:' + JSON.stringify({ mod: t.mod, name: t.name, ok: false, error: 'Test target not emitted' })); continue; }\n")
-        runner_b.push_str("  try {\n")
-        runner_b.push_str("    if (t.kind === 'simulate') {\n")
-        runner_b.push_str("      const r = await runSimulation(entry.fn, _opts);\n")
-        runner_b.push_str("      console.log('TAUT_SIM_JSON:' + JSON.stringify({ mod: t.mod, name: t.name, ok: !!r.ok, error: r.ok ? '' : _fmtErr(r.error), schedulesExplored: r.schedulesExplored || 1 }));\n")
-        runner_b.push_str("    } else {\n")
-        runner_b.push_str("      const out = await entry.fn();\n")
-        runner_b.push_str("      const ok = out !== false && !(out && typeof out === 'object' && out.ok === false);\n")
-        runner_b.push_str("      console.log('TAUT_SIM_JSON:' + JSON.stringify({ mod: t.mod, name: t.name, ok, error: ok ? '' : _fmtErr(out?.error ?? out), schedulesExplored: 0 }));\n")
-        runner_b.push_str("    }\n")
-        runner_b.push_str("  } catch (e) {\n")
-        runner_b.push_str("    console.log('TAUT_SIM_JSON:' + JSON.stringify({ mod: t.mod, name: t.name, ok: false, error: _fmtErr(e), schedulesExplored: 0 }));\n")
-        runner_b.push_str("  }\n")
-        runner_b.push_str("}\n")
+        runner_b.push_str(TEST_RUNNER_TAIL_JS)
         let runner_path: str = "${tmp_dir}/_runner.mjs"
         std.sys.Fs.write_atomic(runner_path, runner_b.view_of())?
 
         let cmd = std.sys.command(rt_bin)
+        if rt_name == "bun" {
+            std.sys.arg(mut cmd, "run")
+        }
         std.sys.arg(mut cmd, runner_path)
         let proc_out = std.sys.Process.run_status(cmd)?
         let _ = try { std.sys.Fs.remove_tree(tmp_dir)? } catch { std.sys.IoError { .. } => {} }
 
-        // Parse `TAUT_SIM_JSON:` lines from stdout
+        let parsed_by_qual: std.Map<str, (bool, str, u64, u64, u64, str)> = std.Map.new()
         let stdout_s: view str = proc_out.stdout
         let sb: [u8] = stdout_s
         let pos: u64 = 0u64
-        let parsed_count: u64 = 0u64
         while pos < sb.len() {
             let nl: u64 = pos
             while nl < sb.len() && sb[nl] != 10u8 { nl = nl + 1u64 }
@@ -445,43 +795,58 @@ pub fn run_project_tests_with_std(
                 let js_line: view str = line[14u64..line.len()]
                 let rm: str = test_extract_json_str(js_line, "mod")
                 let rn: str = test_extract_json_str(js_line, "name")
-                let rerr: str = test_extract_json_str(js_line, "error")
                 let rok: bool = js_line.contains("\"ok\":true")
-                if rok { passed = passed + 1u32 } else { failed = failed + 1u32 }
-                cache_misses = cache_misses + 1u32
-                parsed_count = parsed_count + 1u64
-                results.push(taut_audit.TestCaseResult {
-                    module_name: rm.clone(),
-                    fn_name: rn.clone(),
-                    qualified: "${rm}.${rn}",
-                    pure: false,
-                    cached: false,
-                    ok: rok,
-                    status: if rok { "ok" } else { "fail" },
-                    message: rerr,
-                    schedules_explored: 0u64,
-                    original_switches: 0u64,
-                    shrunk_switches: 0u64,
-                    trace_json: "",
-                })
+                let rerr: str = test_extract_json_str(js_line, "error")
+                let rsc: u64 = test_extract_json_u64(js_line, "schedulesExplored")
+                let ros: u64 = test_extract_json_u64(js_line, "originalSwitches")
+                let rsh: u64 = test_extract_json_u64(js_line, "shrunkSwitches")
+                let rtr: str = test_extract_json_array(js_line, "trace")
+                parsed_by_qual.insert("${rm}.${rn}", (rok, rerr, rsc, ros, rsh, rtr))
             }
             pos = if nl < sb.len() { nl + 1u64 } else { sb.len() }
         }
-        if parsed_count < targets_name.len() {
-            let err_d: str = if proc_out.stderr.len() > 0u64 { proc_out.stderr.clone() } else { "JS test runner exited without reporting all targets" }
-            let d: Vec<taut_typecheck.DeclDiag> = Vec.new()
-            d.push(taut_typecheck.DeclDiag.new("TestRunnerError", root, 1u32, 1u32, err_d))
-            return taut_audit.TestSuiteResult {
-                ok: false,
-                total: passed + failed,
-                passed,
-                failed,
-                cache_hits: 0u32,
-                cache_misses,
-                results,
-                diagnostics: d,
+        ti = 0u64
+        while ti < targets_name.len() {
+            let mn: view str = targets_mod[ti]
+            let tn: view str = targets_name[ti]
+            let qual: str = "${mn}.${tn}"
+            let (ok_r, err_r, sc_r, os_r, sh_r, tr_r) = match parsed_by_qual.get_view(qual.clone()) {
+                Option.Some(v) => (v.0, v.1.clone(), v.2, v.3, v.4, v.5.clone()),
+                Option.None => (
+                    false,
+                    if proc_out.stderr.len() > 0u64 { test_sanitize_field(proc_out.stderr) } else { "Missing simulation output from runner" },
+                    0u64,
+                    0u64,
+                    0u64,
+                    "[]",
+                ),
             }
+            let st_r: str = if ok_r { "ok" } else { "fail" }
+            if ok_r { passed = passed + 1u32 } else { failed = failed + 1u32 }
+            cache_misses = cache_misses + 1u32
+            if targets_pure[ti] && cache_enabled {
+                cache_out.push((targets_key[ti].clone(), ok_r, st_r.clone(), sc_r, os_r, sh_r, err_r.clone(), tr_r.clone()))
+            }
+            results.push(taut_audit.TestCaseResult {
+                module_name: mn.to_owned(),
+                fn_name: tn.to_owned(),
+                qualified: qual,
+                pure: targets_pure[ti],
+                cached: false,
+                ok: ok_r,
+                status: st_r,
+                message: err_r,
+                schedules_explored: sc_r,
+                original_switches: os_r,
+                shrunk_switches: sh_r,
+                trace_json: tr_r,
+            })
+            ti = ti + 1u64
         }
+    }
+
+    if cache_enabled && cache_out.len() > 0u64 {
+        test_save_cache(cache_dir, cache_path, cache_out)?
     }
 
     let _ = user_srcs
@@ -490,7 +855,7 @@ pub fn run_project_tests_with_std(
         total: passed + failed,
         passed,
         failed,
-        cache_hits: 0u32,
+        cache_hits,
         cache_misses,
         results,
         diagnostics: Vec.new(),
