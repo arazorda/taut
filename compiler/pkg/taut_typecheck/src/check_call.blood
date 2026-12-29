@@ -618,6 +618,10 @@ pub fn collect_field_chain_segs(ast: taut_syntax.Ast, eid: u32) -> Option<Vec<st
     Option.None
 }
 
+fn is_domain_unbox_fn(fn_name: view str) -> bool {
+    fn_name == "to_int" || fn_name == "to_int32" || fn_name == "to_decimal" || fn_name == "unwrap"
+}
+
 fn check_domain_method_avail(
     mut ctx: CheckCtx,
     dinfo: DomainInfo,
@@ -631,6 +635,18 @@ fn check_domain_method_avail(
     }
     if fn_name == "from_decimal" && !dinfo.has_scale {
         ctx.diag("UnknownField", sp, "'${q}.from_decimal' is only valid on decimal domains")
+        return false
+    }
+    if fn_name == "to_int" && ctx.env.pool.kind(dinfo.base_ty) != TypeKind.Int {
+        ctx.diag("UnknownField", sp, "'${q}.to_int' is only valid on Int domains")
+        return false
+    }
+    if fn_name == "to_int32" && ctx.env.pool.kind(dinfo.base_ty) != TypeKind.Int32 {
+        ctx.diag("UnknownField", sp, "'${q}.to_int32' is only valid on Int32 domains")
+        return false
+    }
+    if fn_name == "to_decimal" && !dinfo.has_scale {
+        ctx.diag("UnknownField", sp, "'${q}.to_decimal' is only valid on decimal domains")
         return false
     }
     true
@@ -1491,6 +1507,32 @@ fn check_domain_from_arg_ty(
     }
 }
 
+fn check_domain_to_arg_ty(
+    mut ctx: CheckCtx,
+    dinfo: DomainInfo,
+    q: view str,
+    fn_name: view str,
+    t0: TypeId,
+    sp: taut_syntax.NodeSpan,
+) {
+    let rt0: TypeId = ctx.resolve_infer_deep(t0, 0u32)
+    if ctx.env.pool.kind(rt0) == TypeKind.Never || ctx.env.pool.kind(rt0) == TypeKind.ErrorTy {
+        return
+    }
+    match ctx.env.pool.kind(rt0) {
+        TypeKind.Domain { def: sd, unnarrowed: _ } => {
+            if sd.raw != dinfo.def.raw {
+                let s0: str = format_type(ctx.env.pool, ctx.env.interner, rt0)
+                ctx.diag("DomainMismatch", sp, "${q}.${fn_name} expects '${q}', got '${s0}'")
+            }
+        },
+        _ => {
+            let s0: str = format_type(ctx.env.pool, ctx.env.interner, rt0)
+            ctx.diag("TypeMismatch", sp, "${q}.${fn_name} expects '${q}', got '${s0}'")
+        },
+    }
+}
+
 fn check_try_map_fails(
     mut ctx: CheckCtx,
     fails: TyRange,
@@ -1834,7 +1876,7 @@ fn check_builtin_call(
             let shadow_segs: Vec<str> = Vec.new()
             shadow_segs.push(q.to_owned())
             let shadow_lk: SymbolLookup = resolve_symbol_path(ctx.env, ctx.mod_idx, shadow_segs)
-            if shadow_lk.found && shadow_lk.kind == DECL_KIND_DOMAIN && fn_name != "from_int" && fn_name != "from_decimal" {
+            if shadow_lk.found && shadow_lk.kind == DECL_KIND_DOMAIN && fn_name != "from_int" && fn_name != "from_decimal" && !is_domain_unbox_fn(fn_name) {
                 ctx.diag("UnknownField", sp, "Domain '${q}' has no function '${fn_name}'")
                 return Option.Some(TY_ERROR)
             }
@@ -3275,6 +3317,26 @@ fn check_builtin_call(
             }
             ctx.record_narrowing(dinfo.name, fn_name)
             return Option.Some(ctx.env.pool.mk_domain(dinfo.def, false))
+        }
+    }
+
+    // --- Domain.to_int / Domain.to_int32 / Domain.to_decimal / Domain.unwrap ---
+    if is_domain_unbox_fn(fn_name) {
+        let segs: Vec<str> = split_dot_segs(qualifier)
+        let lk: SymbolLookup = resolve_symbol_path(ctx.env, ctx.mod_idx, segs)
+        if lk.found && lk.kind == DECL_KIND_DOMAIN {
+            let dinfo: DomainInfo = ctx.env.domains[lk.idx.to_u64()]
+            if !check_domain_method_avail(mut ctx, dinfo, qualifier, fn_name, sp) {
+                return Option.Some(dinfo.base_ty)
+            }
+            if args_sr.len != 1u32 || ctx.ast.call_args[args_sr.start.to_u64()].kind != 0u8 {
+                ctx.diag("ArityMismatch", sp, "${qualifier}.${fn_name} expects 1 positional argument")
+                return Option.Some(dinfo.base_ty)
+            }
+            let a0: view taut_syntax.CallArg = ctx.ast.call_args[args_sr.start.to_u64()]
+            let t0: TypeId = check_expr(mut ctx, a0.value, TypeId { raw: NO_TYPE })
+            check_domain_to_arg_ty(mut ctx, dinfo, qualifier, fn_name, t0, a0.span)
+            return Option.Some(dinfo.base_ty)
         }
     }
 
@@ -7941,7 +8003,10 @@ fn check_call_expr_inner(
                             ctx.diag("UnknownField", sp, "Module 'Core.Array' exports no member 'try_map'")
                             return TY_ERROR
                         }
-                        if !is_imp_let_p && fn_nm != "from_int" && fn_nm != "from_decimal" && fn_nm != "build"
+                        if !is_imp_let_p && fn_nm != "from_int" && fn_nm != "from_decimal"
+                            && fn_nm != "to_int32" && fn_nm != "to_decimal" && fn_nm != "unwrap"
+                            && !(fn_nm == "to_int" && qual != "WrapInt32" && qual != "Core.WrapInt32")
+                            && fn_nm != "build"
                             && fn_nm != "fold" && fn_nm != "sum_by" && fn_nm != "prefix_sum_by"
                             && !(qual == "Decimal" && (fn_nm == "mul" || fn_nm == "div" || fn_nm == "mul_int" || fn_nm == "rescale"))
                             && !(qual == "Core.Decimal" && (fn_nm == "mul" || fn_nm == "div" || fn_nm == "mul_int" || fn_nm == "rescale"))
@@ -13329,6 +13394,22 @@ pub fn check_pipe_call_rhs_ex(
                                     return ctx.env.pool.mk_domain(dinfo.def, false)
                                 }
                             }
+                            if is_domain_unbox_fn(fn_nm) && args.len == 0u32 {
+                                if eff_callee_p != callee {
+                                    ctx.diag("FirstClassConversionForbidden", sp, "'${qual}.${fn_nm}' cannot be used as a first-class value; call it directly")
+                                    return TY_NEVER
+                                }
+                                let dsegs: Vec<str> = split_dot_segs(qual)
+                                let dlk: SymbolLookup = resolve_symbol_path(ctx.env, ctx.mod_idx, dsegs)
+                                if dlk.found && dlk.kind == DECL_KIND_DOMAIN {
+                                    let dinfo: DomainInfo = ctx.env.domains[dlk.idx.to_u64()]
+                                    if !check_domain_method_avail(mut ctx, dinfo, qual, fn_nm, sp) {
+                                        return dinfo.base_ty
+                                    }
+                                    check_domain_to_arg_ty(mut ctx, dinfo, qual, fn_nm, lty, sp)
+                                    return dinfo.base_ty
+                                }
+                            }
                             // Imported module function call `x |> One.add(by: 2)`!
                             let imp_segs: Vec<str> = Vec.new()
                             imp_segs.push(qual)
@@ -13350,7 +13431,49 @@ pub fn check_pipe_call_rhs_ex(
                                 return check_pipe_fn_value_call(mut ctx, fty_pl, lty, args, sp, direct_try_prop)
                             }
                         },
-                        Option.None => {},
+                        Option.None => {
+                            if (fn_nm == "from_int" || fn_nm == "from_decimal" || is_domain_unbox_fn(fn_nm)) && args.len == 0u32 {
+                                match collect_field_chain_segs(ctx.ast, target) {
+                                    Option.Some(dsegs) => {
+                                        let dlk: SymbolLookup = resolve_symbol_path(ctx.env, ctx.mod_idx, dsegs)
+                                        if dlk.found && dlk.kind == DECL_KIND_DOMAIN {
+                                            let qb = std.bytes.Bytes.new()
+                                            let qi: u64 = 0u64
+                                            while qi < dsegs.len() {
+                                                if qi > 0u64 { qb.push_byte(46u8) }
+                                                qb.push_bytes(dsegs[qi])
+                                                qi = qi + 1u64
+                                            }
+                                            let dq: str = try { qb.to_str()? } catch { std.Malformed { .. } => "" }
+                                            if eff_callee_p != callee {
+                                                ctx.diag("FirstClassConversionForbidden", sp, "'${dq}.${fn_nm}' cannot be used as a first-class value; call it directly")
+                                                return TY_NEVER
+                                            }
+                                            let dinfo: DomainInfo = ctx.env.domains[dlk.idx.to_u64()]
+                                            if is_domain_unbox_fn(fn_nm) {
+                                                if !check_domain_method_avail(mut ctx, dinfo, dq, fn_nm, sp) {
+                                                    return dinfo.base_ty
+                                                }
+                                                check_domain_to_arg_ty(mut ctx, dinfo, dq, fn_nm, lty, sp)
+                                                return dinfo.base_ty
+                                            } else {
+                                                if !check_domain_method_avail(mut ctx, dinfo, dq, fn_nm, sp) {
+                                                    return ctx.env.pool.mk_domain(dinfo.def, false)
+                                                }
+                                                if left_is_block {
+                                                    check_domain_from_blk_or_if(mut ctx, dinfo, dq, fn_nm, lty, sp, "${fn_nm}_pipe_block")
+                                                } else {
+                                                    check_domain_from_arg_ty(mut ctx, dinfo, dq, fn_nm, lty, sp)
+                                                }
+                                                ctx.record_narrowing(dinfo.name, fn_nm)
+                                                return ctx.env.pool.mk_domain(dinfo.def, false)
+                                            }
+                                        }
+                                    },
+                                    Option.None => {},
+                                }
+                            }
+                        },
                     }
                 },
                 taut_syntax.ExprKind.Var { name } => {
@@ -13635,6 +13758,30 @@ pub fn check_pipe_call_rhs_ex(
                                     }
                                     ctx.record_narrowing(dinfo.name, mem)
                                     return ctx.env.pool.mk_domain(dinfo.def, false)
+                                }
+                            },
+                            Option.None => {},
+                        }
+                    }
+                    if is_domain_unbox_fn(mem) {
+                        match collect_field_chain_segs(ctx.ast, target) {
+                            Option.Some(segs) => {
+                                let lk: SymbolLookup = resolve_symbol_path(ctx.env, ctx.mod_idx, segs)
+                                if lk.found && lk.kind == DECL_KIND_DOMAIN {
+                                    let qb = std.bytes.Bytes.new()
+                                    let qi: u64 = 0u64
+                                    while qi < segs.len() {
+                                        if qi > 0u64 { qb.push_byte(46u8) }
+                                        qb.push_bytes(segs[qi])
+                                        qi = qi + 1u64
+                                    }
+                                    let q: str = try { qb.to_str()? } catch { std.Malformed { .. } => "" }
+                                    let dinfo: DomainInfo = ctx.env.domains[lk.idx.to_u64()]
+                                    if !check_domain_method_avail(mut ctx, dinfo, q, mem, sp) {
+                                        return dinfo.base_ty
+                                    }
+                                    check_domain_to_arg_ty(mut ctx, dinfo, q, mem, lty, sp)
+                                    return dinfo.base_ty
                                 }
                             },
                             Option.None => {},
