@@ -2,6 +2,103 @@ namespace taut_driver
 
 // P0b — Declarative `CMD_TABLE` registry, compact global help, per-command `--help [--json]`,
 // and derived `spec --json` CLI command descriptors.
+// Also hosts shared `@inline(never)` `Bytes`/JSON/Fs helpers for cold CLI modules so LLVM `--opt 3`
+// never inlines `std.bytes.Bytes.push_str` or `Fs.exists` across hundreds of cold call sites.
+
+@inline(never)
+fn drv_ps(mut b: std.bytes.Bytes, s: view str) { b.push_str(s) }
+
+@inline(never)
+fn drv_ps2(mut b: std.bytes.Bytes, a: view str, c: view str) { b.push_str(a); b.push_str(c) }
+
+@inline(never)
+fn drv_ps3(mut b: std.bytes.Bytes, a: view str, c: view str, d: view str) {
+    b.push_str(a); b.push_str(c); b.push_str(d)
+}
+
+@inline(never)
+fn drv_pc(mut b: std.bytes.Bytes, c: u8) { b.push_byte(c) }
+
+@inline(never)
+fn drv_pu(mut b: std.bytes.Bytes, v: u64) { b.push_u64(v) }
+
+@inline(never)
+fn drv_js_kv(mut b: std.bytes.Bytes, pfx: view str, val: view str) {
+    b.push_str(pfx)
+    taut_audit.push_json_str(mut b, val)
+}
+
+@inline(never)
+fn drv_js_kopt(mut b: std.bytes.Bytes, pfx: view str, opt: view Option<str>) {
+    b.push_str(pfx)
+    match opt {
+        Option.Some(s) => {
+            if s.len() > 0u64 { taut_audit.push_json_str(mut b, s) }
+            else { b.push_str("null") }
+        },
+        Option.None => b.push_str("null"),
+    }
+}
+
+@inline(never)
+fn drv_js_kstrnull(mut b: std.bytes.Bytes, pfx: view str, s: view str) {
+    b.push_str(pfx)
+    if s.len() > 0u64 { taut_audit.push_json_str(mut b, s) }
+    else { b.push_str("null") }
+}
+
+@inline(never)
+fn drv_js_kbool(mut b: std.bytes.Bytes, pfx: view str, v: bool) {
+    b.push_str(pfx)
+    b.push_str(if v { "true" } else { "false" })
+}
+
+@inline(never)
+fn drv_js_ku64(mut b: std.bytes.Bytes, pfx: view str, v: u64) {
+    b.push_str(pfx)
+    b.push_u64(v)
+}
+
+@inline(never)
+fn drv_js_karr(mut b: std.bytes.Bytes, pfx: view str, xs: view Vec<str>) {
+    b.push_str(pfx)
+    b.push_byte(91u8)
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if i > 0u64 { b.push_byte(44u8) }
+        taut_audit.push_json_str(mut b, xs[i])
+        i = i + 1u64
+    }
+    b.push_byte(93u8)
+}
+
+@inline(never)
+fn drv_into_str(move b: std.bytes.Bytes, fallback: view str) -> str {
+    try { std.bytes.Bytes.into_str(move b)? } catch { std.Malformed { .. } => fallback.to_owned() }
+}
+
+@inline(never)
+fn drv_fs_exists(path: view str) -> bool needs { std.sys.Fs } {
+    if path.len() == 0u64 { return false }
+    try { std.sys.Fs.exists(path.to_owned())? } catch { std.sys.IoError { .. } => false }
+}
+
+@inline(never)
+fn drv_cat2(a: view str, c: view str) -> str {
+    let b = std.bytes.Bytes.with_capacity(a.len() + c.len())
+    b.push_str(a)
+    b.push_str(c)
+    try { std.bytes.Bytes.into_str(move b)? } catch { _ => "" }
+}
+
+@inline(never)
+fn drv_cat3(a: view str, c: view str, d: view str) -> str {
+    let b = std.bytes.Bytes.with_capacity(a.len() + c.len() + d.len())
+    b.push_str(a)
+    b.push_str(c)
+    b.push_str(d)
+    try { std.bytes.Bytes.into_str(move b)? } catch { _ => "" }
+}
 
 pub enum CmdVisibility {
     Core,
@@ -9,6 +106,7 @@ pub enum CmdVisibility {
     Internal,
 }
 
+@inline(never)
 pub fn CmdVisibility.as_str(v: CmdVisibility) -> str {
     match v {
         CmdVisibility.Core => "core",
@@ -32,39 +130,26 @@ pub struct CmdEntry {
     pub docs_key: str,
 }
 
-@inline(never)
-fn add_cmd(
-    mut out: Vec<CmdEntry>,
-    name: view str,
-    usage: view str,
-    summary: view str,
-    visibility: CmdVisibility,
-    notes: view str,
-    docs_key: view str,
-) {
-    let vis: CmdVisibility = match visibility {
-        CmdVisibility.Core => CmdVisibility.Core,
-        CmdVisibility.Secondary => CmdVisibility.Secondary,
-        CmdVisibility.Internal => CmdVisibility.Internal,
-    }
-    out.push(CmdEntry {
-        name: name.to_owned(),
-        usage: usage.to_owned(),
-        summary: summary.to_owned(),
-        visibility: vis,
-        flags: Vec.new(),
-        notes: notes.to_owned(),
-        docs_key: docs_key.to_owned(),
-    })
-}
+// Compact tab-delimited canonical command specification:
+//   C\t<c|s|i>\t<name>\t<usage>\t<summary>\t<notes>\t<docs_key>
+//   F\t<flag>\t<description>
+const CLI_CMD_SPEC: str =
+    "C\tc\tinit\ttautc init [<dir>] [--name <pkg>] [--template <core|async|ui|spa|fullstack>] [--agents | --no-agent-files] [--force] [--json]\tScaffold a project (--template <core|async|ui|spa|fullstack>)\t\tcmd.init\nF\t--name <pkg>\tPackage name (defaults to directory basename)\nF\t--template <name>\tTemplate: core (default), async, ui, spa, fullstack\nF\t--agents\tCreate or refresh AGENTS.md / CLAUDE.md without touching sources\nF\t--no-agent-files\tSkip generating AGENTS.md and CLAUDE.md onboarding files\nF\t--force\tOverwrite existing scaffold files\nF\t--json\tEmit machine-readable JSON output\nC\tc\tcheck\ttautc check [--fix] [--locked | --update-lock] [--emit-sql-manifest <path|->] [--json] [<project-root>]\tTypecheck, lint, and auto-fix a project\t\tcmd.check\nF\t--fix\tApply safe formatting, import sorting, and private uses fixes\nF\t--locked\tRequire taut.lock to match taut.toml dependencies\nF\t--update-lock\tRefresh taut.lock from taut.toml dependencies\nF\t--emit-sql-manifest <path|->\tEmit static SQL query manifest JSON\nF\t--json\tEmit machine-readable JSON diagnostics\nC\tc\tverify\ttautc verify [--ci] [--locked | --update-lock] [--z3-only | --no-z3-only] [--seed <N>] [--rlimit <N>] [--cache-dir <dir> | --no-cache] [--json] [<file-or-dir>]\tProve L3 contracts with Z3\t\tcmd.verify\nF\t--ci\tStrict CI mode (requires Z3, disables cache, forbids unpinned std)\nF\t--z3-only / --no-z3-only\tRequire Z3 discharge for all verification conditions\nF\t--locked / --update-lock\tEnforce or update taut.lock before verifying\nF\t--seed <N>\tDeterministic Z3 random seed (default: 0)\nF\t--rlimit <N>\tDeterministic Z3 resource limit (default: 1000000)\nF\t--cache-dir <dir> / --no-cache\tOverride or disable FP#7 verification cache\nF\t--json\tEmit machine-readable JSON verification report\nC\tc\ttest\ttautc test [--sim] [--dpor | --no-dpor] [--shrink | --no-shrink] [--seed <N>] [--max-schedules <N>] [--faults] [--runtime <bun|node>] [--cache-dir <dir> | --no-cache] [--json] [<project-root>]\tRun unit tests and deterministic simulation\t\tcmd.test\nF\t--sim\tEnable deterministic concurrency/network simulation\nF\t--dpor / --no-dpor\tToggle dynamic partial-order reduction\nF\t--shrink / --no-shrink\tToggle counterexample schedule shrinking\nF\t--faults\tEnable deterministic fault injection in simulation\nF\t--seed <N>\tDeterministic PRNG seed for simulation\nF\t--max-schedules <N>\tMaximum schedules explored per simulate test\nF\t--runtime <bun|node>\tJS engine for running compiled test suites\nF\t--cache-dir <dir> / --no-cache\tOverride or disable test cache\nF\t--json\tEmit machine-readable JSON test results\nC\tc\tbuild\ttautc build <--js | --spa | --c | --native | --wasm> [options] [--stdin | <project-or-file>] --out <dir>\tCompile to --js, --spa, --c, --native, or --wasm\tJS builds emit ES modules (<Mod>.mjs + <Mod>.d.mts), including <view>Ssr and __tautSsrMeta for pub views and __tautHttpRoutes for pub remote fns.\tcmd.build\nF\t--js\tEmit ES modules (plus <view>Ssr, __tautSsrMeta, __tautHttpRoutes when declared)\nF\t--spa\tEmit zero-React static-host SPA bundle (app.mjs, index.html, spa_manifest.json)\nF\t--link-runtime / --no-link-runtime\tLink referenced JS runtime units into one _taut_rt.<hash>.mjs bundle\nF\t--runtime-unit <unit>\tMaterialize an explicit host runtime unit (repeatable; e.g. router, storage, ssr, hydrate)\nF\t--c\tEmit standalone C99 source with Perceus reference counting\nF\t--native\tCompile emitted C99 output into a native executable\nF\t--wasm\tCompile to WebAssembly (.wasm + JS host glue)\nF\t--verified / --no-verified\tRun Z3 verification gate before emitting output\nF\t--opt / --no-opt\tEnable backend optimizations and tree-shaking\nF\t--erase-proved-checks\tErase Z3-proved internal checks (requires --verified)\nF\t--sourcemap / --no-sourcemap\tToggle JS source map emission\nF\t--emit-pkg-json / --no-emit-pkg-json\tEmit package.json in JS output directory\nF\t--runtime-check-specs\tKeep runtime contract checks enabled in JS runtime\nF\t--ci\tStrict CI verification mode (forbids unpinned std)\nF\t--locked / --update-lock\tEnforce or update taut.lock\nF\t--out <dir>\tOutput directory (required for --js/--spa/--c/--native)\nF\t--stdin\tRead a single .tt module from stdin\nF\t--cache-dir <dir> / --no-cache\tOverride or disable incremental build cache\nF\t--json\tEmit machine-readable JSON build summary\nC\tc\trun\ttautc run <project-root> --fn <Mod.fn> [--args <json> | --args-file <path>] [--no-contracts] [--json]\tExecute a function in the reference interpreter\t\tcmd.run\nF\t--fn <Mod.fn>\tQualified function to execute (required)\nF\t--args <json>\tJSON array of call arguments (default: [])\nF\t--args-file <path>\tRead JSON argument array from a file\nF\t--no-contracts\tSkip runtime pre/postcondition checks\nF\t--json\tEmit JSON evaluation result\nC\tc\tfmt\ttautc fmt [--check | --write] [<file-or-dir>]\tFormat .tt source files (or stdin)\t\tcmd.fmt\nF\t--check\tExit 1 if any file is not canonically formatted\nF\t--write\tRewrite unformatted files atomically in place\nC\tc\taudit\ttautc audit [--ci] [--witnesses] [--interactions] [--filmstrip] [--separated] [--diff <base>] [--z3] [--seed <N>] [--rlimit <N>] [--json] [<file-or-dir>]\tAudit TCB, interactions, filmstrips, and semantic diffs\t\tcmd.audit\nF\t--ci\tStrict CI audit mode (Z3 diff + pinned stdlib)\nF\t--diff <base>\tCompare project against a base directory or file\nF\t--z3\tInclude Z3 semantic contract diffing with --diff\nF\t--witnesses\tExtract UI view witness tables\nF\t--interactions\tAnalyze UI state-machine interaction matrix\nF\t--filmstrip\tExtract UI state transition filmstrip\nF\t--separated\tGroup diffs into behavior vs proof/refactor sections\nF\t--seed <N>\tDeterministic Z3 seed\nF\t--rlimit <N>\tDeterministic Z3 resource limit\nF\t--json\tEmit machine-readable JSON audit report\nC\tc\tquery\ttautc query [--lowered | --cost | --emitted] [<pattern>] [--json] [<project-root>]\tSearch declarations, --lowered IR, --cost, or --emitted\t\tcmd.query\nF\t--lowered\tInspect lowered core IR for matching declarations\nF\t--cost\tAnalyze runtime size and SSR/route cost for a target\nF\t--emitted\tList emitted JS symbols & runtime units from _taut_artifacts.json or AST\nF\t--json\tEmit machine-readable JSON query results\nC\tc\tdocs\ttautc docs [<topic-or-id> | -s \"<task>\"] [--kind <k>] [--realm <r>] [--target <t>] [--status <s>] [--limit <N>] [--offset <N>] [--example] [--json]\tBrowse Taut capability map and search offline docs\t\tcmd.docs\nF\t-s <query>\tSearch catalog entries and aliases by task intent\nF\t--kind <kind>\tFilter by kind (intrinsic, std, pkg, runtime, emitted, cmd, topic, recipe)\nF\t--realm <realm>\tFilter by realm (shared, server, client, host, cli, sim)\nF\t--target <target>\tFilter by target (js, c99, wasm, ssr, spa, etc.)\nF\t--status <status>\tFilter by status (shipped, not-shipped)\nF\t--limit <N>\tLimit number of search results (default: 5)\nF\t--offset <N>\tSkip the first N search results\nF\t--example\tInclude runnable example snippet for looked-up entries\nF\t--json\tEmit machine-readable JSON catalog output\nC\tc\tdoctor\ttautc doctor [--json]\tCheck executable realpath, stdlib integrity, SDK assets, and tools\t\tcmd.doctor\nF\t--json\tEmit machine-readable JSON environment diagnostics\nC\ts\tadd\ttautc add <pkg> [<pkg2>...] [--dry-run] [--project <dir>] [--json]\tVendor an official Taut package offline into .taut/vendor\t\tcmd.add\nF\t--dry-run\tPreview vendoring changes without writing files\nF\t--project <dir>\tTarget project directory (default: current directory)\nF\t--json\tEmit machine-readable JSON summary\nC\ts\tlock\ttautc lock [--deps | --contracts] [--check] [--out <path>] [--z3-only | --no-z3-only] [--seed <N>] [--rlimit <N>] [--json] [<file-or-dir>]\tGenerate or verify taut.lock and taut.contracts.lock\t\tcmd.lock\nF\t--deps\tOperate on dependency lockfile (taut.lock)\nF\t--contracts\tOperate on contract lockfile (taut.contracts.lock)\nF\t--check\tVerify existing lockfile is up to date\nF\t--out <path>\tWrite lockfile to custom path\nF\t--z3-only / --no-z3-only\tRequire Z3 verification for contract locking\nF\t--seed <N>\tDeterministic Z3 seed\nF\t--rlimit <N>\tDeterministic Z3 resource limit\nF\t--json\tEmit machine-readable JSON output\nC\ts\tspec\ttautc spec [--json]\tEmit machine-readable compiler, intrinsic, and CLI spec\t\tcmd.spec\nF\t--json\tEmit canonical machine-readable specification JSON\nC\ts\topenapi\ttautc openapi [--stdin | <project-root>] [--json]\tEmit OpenAPI 3.1 JSON for declared HTTP remote routes\tPublic alias for internal __openapi.\tcmd.openapi\nF\t--stdin\tRead a single .tt module from stdin\nF\t--json\tEmit OpenAPI 3.1 JSON (default)\nC\ts\tmutate-spec\ttautc mutate-spec [--max-mutants <N>] [--seed <N>] [--rlimit <N>] [--json] <file-or-dir>\tRun L3 specification mutation testing\t\tcmd.mutate-spec\nF\t--max-mutants <N>\tLimit generated contract mutants\nF\t--seed <N>\tDeterministic Z3 seed\nF\t--rlimit <N>\tDeterministic Z3 resource limit\nF\t--json\tEmit machine-readable JSON mutation report\nC\ts\timport-jsx\ttautc import-jsx [--json] [--module <Mod>] <file.jsx|.tsx>\tConvert JSX/TSX components into Taut view declarations\t\tcmd.import-jsx\nF\t--module <Mod>\tTarget Taut module name\nF\t--json\tEmit machine-readable JSON conversion report\nC\ts\tcache\ttautc cache clean [<dir>] [--json]\tClean incremental build/verify cache safely\t\tcmd.cache\nF\t--json\tEmit machine-readable JSON cleanup result\nC\ts\tlsp\ttautc lsp [--stdio]\tStart the Taut Language Server Protocol server\t\tcmd.lsp\nF\t--stdio\tCommunicate over stdio (default)\nC\ts\tskill\ttautc skill path [--json]\tLocate bundled AI agent skill instructions (SKILL.md)\t\tcmd.skill\nF\t--json\tEmit machine-readable JSON skill path metadata\nC\ts\ttool\ttautc tool path <name> [--json]\tLocate bundled standalone JS tools (taut-devtools, taut-import-openapi)\t\tcmd.tool\nF\t--json\tEmit machine-readable JSON tool path metadata\nC\ti\t__diff-numerics\ttautc __diff-numerics\tDifferential numerics oracle harness\t\tinternal.diff-numerics\nC\ti\t__diff-parse\ttautc __diff-parse [--collect-lints] [path]\tDifferential parser AST JSON dump\t\tinternal.diff-parse\nF\t--collect-lints\tInclude lint diagnostics in parse JSON\nC\ti\t__diff-lex\ttautc __diff-lex\tDifferential lexer token JSON dump (stdin)\t\tinternal.diff-lex\nC\ti\t__diff-resolve\ttautc __diff-resolve <project-root>\tDifferential module resolver JSON dump\t\tinternal.diff-resolve\nC\ti\t__diff-decls\ttautc __diff-decls <project-root>\tDifferential declaration checker JSON dump\t\tinternal.diff-decls\nC\ti\t__diff-typecheck\ttautc __diff-typecheck [--stdin | <project-root>]\tDifferential typechecker JSON dump\t\tinternal.diff-typecheck\nC\ti\t__diff-l1\ttautc __diff-l1 [--stdin | <project-root>]\tDifferential L1 trust/effect JSON dump\t\tinternal.diff-l1\nC\ti\t__diff-eval\ttautc __diff-eval [--stdin | <project-root>] --fn <Mod.fn> [--args <json>]\tDifferential interpreter harness\t\tinternal.diff-eval\nC\ti\t__openapi\ttautc __openapi [--stdin | <project-root>]\tInternal alias for `tautc openapi`\t\tcmd.openapi\n"
 
 @inline(never)
-fn add_flag(mut cmds: Vec<CmdEntry>, flag: view str, desc: view str) {
-    let idx: u64 = cmds.len() - 1u64
-    cmds[idx].flags.push(CmdFlag {
-        flag: flag.to_owned(),
-        description: desc.to_owned(),
-    })
+fn split_tabs_slice(line: view str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let n: u64 = line.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        if i == n || line.byte(i) == 9u8 {
+            out.push(line[start..i].clone())
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    out
 }
 
 /// Canonical declarative table of every `tautc` command (core, secondary, internal).
@@ -72,164 +157,41 @@ fn add_flag(mut cmds: Vec<CmdEntry>, flag: view str, desc: view str) {
 @inline(never)
 pub fn all_cli_commands() -> Vec<CmdEntry> {
     let cmds: Vec<CmdEntry> = Vec.with_capacity(32u64)
-
-    // --- Core commands ---
-    add_cmd(mut cmds, "init", "tautc init [<dir>] [--name <pkg>] [--template <core|async|ui|spa|fullstack>] [--agents | --no-agent-files] [--force] [--json]", "Scaffold a project (--template <core|async|ui|spa|fullstack>)", CmdVisibility.Core, "", "cmd.init")
-    add_flag(mut cmds, "--name <pkg>", "Package name (defaults to directory basename)")
-    add_flag(mut cmds, "--template <name>", "Template: core (default), async, ui, spa, fullstack")
-    add_flag(mut cmds, "--agents", "Create or refresh AGENTS.md / CLAUDE.md without touching sources")
-    add_flag(mut cmds, "--no-agent-files", "Skip generating AGENTS.md and CLAUDE.md onboarding files")
-    add_flag(mut cmds, "--force", "Overwrite existing scaffold files")
-    add_flag(mut cmds, "--json", "Emit machine-readable JSON output")
-
-    add_cmd(mut cmds, "check", "tautc check [--fix] [--locked | --update-lock] [--emit-sql-manifest <path|->] [--json] [<project-root>]", "Typecheck, lint, and auto-fix a project", CmdVisibility.Core, "", "cmd.check")
-    add_flag(mut cmds, "--fix", "Apply safe formatting, import sorting, and private uses fixes")
-    add_flag(mut cmds, "--locked", "Require taut.lock to match taut.toml dependencies")
-    add_flag(mut cmds, "--update-lock", "Refresh taut.lock from taut.toml dependencies")
-    add_flag(mut cmds, "--emit-sql-manifest <path|->", "Emit static SQL query manifest JSON")
-    add_flag(mut cmds, "--json", "Emit machine-readable JSON diagnostics")
-
-    add_cmd(mut cmds, "verify", "tautc verify [--ci] [--locked | --update-lock] [--z3-only | --no-z3-only] [--seed <N>] [--rlimit <N>] [--cache-dir <dir> | --no-cache] [--json] [<file-or-dir>]", "Prove L3 contracts with Z3", CmdVisibility.Core, "", "cmd.verify")
-    add_flag(mut cmds, "--ci", "Strict CI mode (requires Z3, disables cache, forbids unpinned std)")
-    add_flag(mut cmds, "--z3-only / --no-z3-only", "Require Z3 discharge for all verification conditions")
-    add_flag(mut cmds, "--locked / --update-lock", "Enforce or update taut.lock before verifying")
-    add_flag(mut cmds, "--seed <N>", "Deterministic Z3 random seed (default: 0)")
-    add_flag(mut cmds, "--rlimit <N>", "Deterministic Z3 resource limit (default: 1000000)")
-    add_flag(mut cmds, "--cache-dir <dir> / --no-cache", "Override or disable FP#7 verification cache")
-    add_flag(mut cmds, "--json", "Emit machine-readable JSON verification report")
-
-    add_cmd(mut cmds, "test", "tautc test [--sim] [--dpor | --no-dpor] [--shrink | --no-shrink] [--seed <N>] [--max-schedules <N>] [--faults] [--runtime <bun|node>] [--cache-dir <dir> | --no-cache] [--json] [<project-root>]", "Run unit tests and deterministic simulation", CmdVisibility.Core, "", "cmd.test")
-    add_flag(mut cmds, "--sim", "Enable deterministic concurrency/network simulation")
-    add_flag(mut cmds, "--dpor / --no-dpor", "Toggle dynamic partial-order reduction")
-    add_flag(mut cmds, "--shrink / --no-shrink", "Toggle counterexample schedule shrinking")
-    add_flag(mut cmds, "--faults", "Enable deterministic fault injection in simulation")
-    add_flag(mut cmds, "--seed <N>", "Deterministic PRNG seed for simulation")
-    add_flag(mut cmds, "--max-schedules <N>", "Maximum schedules explored per simulate test")
-    add_flag(mut cmds, "--runtime <bun|node>", "JS engine for running compiled test suites")
-    add_flag(mut cmds, "--cache-dir <dir> / --no-cache", "Override or disable test cache")
-    add_flag(mut cmds, "--json", "Emit machine-readable JSON test results")
-
-    add_cmd(mut cmds, "build", "tautc build <--js | --spa | --c | --native | --wasm> [options] [--stdin | <project-or-file>] --out <dir>", "Compile to --js, --spa, --c, --native, or --wasm", CmdVisibility.Core, "JS builds emit ES modules (<Mod>.mjs + <Mod>.d.mts), including <view>Ssr and __tautSsrMeta for pub views and __tautHttpRoutes for pub remote fns.", "cmd.build")
-    add_flag(mut cmds, "--js", "Emit ES modules (plus <view>Ssr, __tautSsrMeta, __tautHttpRoutes when declared)")
-    add_flag(mut cmds, "--spa", "Emit zero-React static-host SPA bundle (app.mjs, index.html, spa_manifest.json)")
-    add_flag(mut cmds, "--link-runtime / --no-link-runtime", "Link referenced JS runtime units into one _taut_rt.<hash>.mjs bundle")
-    add_flag(mut cmds, "--runtime-unit <unit>", "Materialize an explicit host runtime unit (repeatable; e.g. router, storage, ssr, hydrate)")
-    add_flag(mut cmds, "--c", "Emit standalone C99 source with Perceus reference counting")
-    add_flag(mut cmds, "--native", "Compile emitted C99 output into a native executable")
-    add_flag(mut cmds, "--wasm", "Compile to WebAssembly (.wasm + JS host glue)")
-    add_flag(mut cmds, "--verified / --no-verified", "Run Z3 verification gate before emitting output")
-    add_flag(mut cmds, "--opt / --no-opt", "Enable backend optimizations and tree-shaking")
-    add_flag(mut cmds, "--erase-proved-checks", "Erase Z3-proved internal checks (requires --verified)")
-    add_flag(mut cmds, "--sourcemap / --no-sourcemap", "Toggle JS source map emission")
-    add_flag(mut cmds, "--emit-pkg-json / --no-emit-pkg-json", "Emit package.json in JS output directory")
-    add_flag(mut cmds, "--runtime-check-specs", "Keep runtime contract checks enabled in JS runtime")
-    add_flag(mut cmds, "--ci", "Strict CI verification mode (forbids unpinned std)")
-    add_flag(mut cmds, "--locked / --update-lock", "Enforce or update taut.lock")
-    add_flag(mut cmds, "--out <dir>", "Output directory (required for --js/--spa/--c/--native)")
-    add_flag(mut cmds, "--stdin", "Read a single .tt module from stdin")
-    add_flag(mut cmds, "--cache-dir <dir> / --no-cache", "Override or disable incremental build cache")
-    add_flag(mut cmds, "--json", "Emit machine-readable JSON build summary")
-
-    add_cmd(mut cmds, "run", "tautc run <project-root> --fn <Mod.fn> [--args <json> | --args-file <path>] [--no-contracts] [--json]", "Execute a function in the reference interpreter", CmdVisibility.Core, "", "cmd.run")
-    add_flag(mut cmds, "--fn <Mod.fn>", "Qualified function to execute (required)")
-    add_flag(mut cmds, "--args <json>", "JSON array of call arguments (default: [])")
-    add_flag(mut cmds, "--args-file <path>", "Read JSON argument array from a file")
-    add_flag(mut cmds, "--no-contracts", "Skip runtime pre/postcondition checks")
-    add_flag(mut cmds, "--json", "Emit JSON evaluation result")
-
-    add_cmd(mut cmds, "fmt", "tautc fmt [--check | --write] [<file-or-dir>]", "Format .tt source files (or stdin)", CmdVisibility.Core, "", "cmd.fmt")
-    add_flag(mut cmds, "--check", "Exit 1 if any file is not canonically formatted")
-    add_flag(mut cmds, "--write", "Rewrite unformatted files atomically in place")
-
-    add_cmd(mut cmds, "audit", "tautc audit [--ci] [--witnesses] [--interactions] [--filmstrip] [--separated] [--diff <base>] [--z3] [--seed <N>] [--rlimit <N>] [--json] [<file-or-dir>]", "Audit TCB, interactions, filmstrips, and semantic diffs", CmdVisibility.Core, "", "cmd.audit")
-    add_flag(mut cmds, "--ci", "Strict CI audit mode (Z3 diff + pinned stdlib)")
-    add_flag(mut cmds, "--diff <base>", "Compare project against a base directory or file")
-    add_flag(mut cmds, "--z3", "Include Z3 semantic contract diffing with --diff")
-    add_flag(mut cmds, "--witnesses", "Extract UI view witness tables")
-    add_flag(mut cmds, "--interactions", "Analyze UI state-machine interaction matrix")
-    add_flag(mut cmds, "--filmstrip", "Extract UI state transition filmstrip")
-    add_flag(mut cmds, "--separated", "Group diffs into behavior vs proof/refactor sections")
-    add_flag(mut cmds, "--seed <N>", "Deterministic Z3 seed")
-    add_flag(mut cmds, "--rlimit <N>", "Deterministic Z3 resource limit")
-    add_flag(mut cmds, "--json", "Emit machine-readable JSON audit report")
-
-    add_cmd(mut cmds, "query", "tautc query [--lowered | --cost | --emitted] [<pattern>] [--json] [<project-root>]", "Search declarations, --lowered IR, --cost, or --emitted", CmdVisibility.Core, "", "cmd.query")
-    add_flag(mut cmds, "--lowered", "Inspect lowered core IR for matching declarations")
-    add_flag(mut cmds, "--cost", "Analyze runtime size and SSR/route cost for a target")
-    add_flag(mut cmds, "--emitted", "List emitted JS symbols & runtime units from _taut_artifacts.json or AST")
-    add_flag(mut cmds, "--json", "Emit machine-readable JSON query results")
-
-    add_cmd(mut cmds, "docs", "tautc docs [<topic-or-id> | -s \"<task>\"] [--kind <k>] [--realm <r>] [--target <t>] [--status <s>] [--limit <N>] [--offset <N>] [--example] [--json]", "Browse Taut capability map and search offline docs", CmdVisibility.Core, "", "cmd.docs")
-    add_flag(mut cmds, "-s <query>", "Search catalog entries and aliases by task intent")
-    add_flag(mut cmds, "--kind <kind>", "Filter by kind (intrinsic, std, pkg, runtime, emitted, cmd, topic, recipe)")
-    add_flag(mut cmds, "--realm <realm>", "Filter by realm (shared, server, client, host, cli, sim)")
-    add_flag(mut cmds, "--target <target>", "Filter by target (js, c99, wasm, ssr, spa, etc.)")
-    add_flag(mut cmds, "--status <status>", "Filter by status (shipped, not-shipped)")
-    add_flag(mut cmds, "--limit <N>", "Limit number of search results (default: 5)")
-    add_flag(mut cmds, "--offset <N>", "Skip the first N search results")
-    add_flag(mut cmds, "--example", "Include runnable example snippet for looked-up entries")
-    add_flag(mut cmds, "--json", "Emit machine-readable JSON catalog output")
-
-    add_cmd(mut cmds, "doctor", "tautc doctor [--json]", "Check executable realpath, stdlib integrity, SDK assets, and tools", CmdVisibility.Core, "", "cmd.doctor")
-    add_flag(mut cmds, "--json", "Emit machine-readable JSON environment diagnostics")
-
-    // --- Secondary commands ---
-    add_cmd(mut cmds, "add", "tautc add <pkg> [<pkg2>...] [--dry-run] [--project <dir>] [--json]", "Vendor an official Taut package offline into .taut/vendor", CmdVisibility.Secondary, "", "cmd.add")
-    add_flag(mut cmds, "--dry-run", "Preview vendoring changes without writing files")
-    add_flag(mut cmds, "--project <dir>", "Target project directory (default: current directory)")
-    add_flag(mut cmds, "--json", "Emit machine-readable JSON summary")
-
-    add_cmd(mut cmds, "lock", "tautc lock [--deps | --contracts] [--check] [--out <path>] [--z3-only | --no-z3-only] [--seed <N>] [--rlimit <N>] [--json] [<file-or-dir>]", "Generate or verify taut.lock and taut.contracts.lock", CmdVisibility.Secondary, "", "cmd.lock")
-    add_flag(mut cmds, "--deps", "Operate on dependency lockfile (taut.lock)")
-    add_flag(mut cmds, "--contracts", "Operate on contract lockfile (taut.contracts.lock)")
-    add_flag(mut cmds, "--check", "Verify existing lockfile is up to date")
-    add_flag(mut cmds, "--out <path>", "Write lockfile to custom path")
-    add_flag(mut cmds, "--z3-only / --no-z3-only", "Require Z3 verification for contract locking")
-    add_flag(mut cmds, "--seed <N>", "Deterministic Z3 seed")
-    add_flag(mut cmds, "--rlimit <N>", "Deterministic Z3 resource limit")
-    add_flag(mut cmds, "--json", "Emit machine-readable JSON output")
-
-    add_cmd(mut cmds, "spec", "tautc spec [--json]", "Emit machine-readable compiler, intrinsic, and CLI spec", CmdVisibility.Secondary, "", "cmd.spec")
-    add_flag(mut cmds, "--json", "Emit canonical machine-readable specification JSON")
-
-    add_cmd(mut cmds, "openapi", "tautc openapi [--stdin | <project-root>] [--json]", "Emit OpenAPI 3.1 JSON for declared HTTP remote routes", CmdVisibility.Secondary, "Public alias for internal __openapi.", "cmd.openapi")
-    add_flag(mut cmds, "--stdin", "Read a single .tt module from stdin")
-    add_flag(mut cmds, "--json", "Emit OpenAPI 3.1 JSON (default)")
-
-    add_cmd(mut cmds, "mutate-spec", "tautc mutate-spec [--max-mutants <N>] [--seed <N>] [--rlimit <N>] [--json] <file-or-dir>", "Run L3 specification mutation testing", CmdVisibility.Secondary, "", "cmd.mutate-spec")
-    add_flag(mut cmds, "--max-mutants <N>", "Limit generated contract mutants")
-    add_flag(mut cmds, "--seed <N>", "Deterministic Z3 seed")
-    add_flag(mut cmds, "--rlimit <N>", "Deterministic Z3 resource limit")
-    add_flag(mut cmds, "--json", "Emit machine-readable JSON mutation report")
-
-    add_cmd(mut cmds, "import-jsx", "tautc import-jsx [--json] [--module <Mod>] <file.jsx|.tsx>", "Convert JSX/TSX components into Taut view declarations", CmdVisibility.Secondary, "", "cmd.import-jsx")
-    add_flag(mut cmds, "--module <Mod>", "Target Taut module name")
-    add_flag(mut cmds, "--json", "Emit machine-readable JSON conversion report")
-
-    add_cmd(mut cmds, "cache", "tautc cache clean [<dir>] [--json]", "Clean incremental build/verify cache safely", CmdVisibility.Secondary, "", "cmd.cache")
-    add_flag(mut cmds, "--json", "Emit machine-readable JSON cleanup result")
-
-    add_cmd(mut cmds, "lsp", "tautc lsp [--stdio]", "Start the Taut Language Server Protocol server", CmdVisibility.Secondary, "", "cmd.lsp")
-    add_flag(mut cmds, "--stdio", "Communicate over stdio (default)")
-
-    add_cmd(mut cmds, "skill", "tautc skill path [--json]", "Locate bundled AI agent skill instructions (SKILL.md)", CmdVisibility.Secondary, "", "cmd.skill")
-    add_flag(mut cmds, "--json", "Emit machine-readable JSON skill path metadata")
-
-    add_cmd(mut cmds, "tool", "tautc tool path <name> [--json]", "Locate bundled standalone JS tools (taut-devtools, taut-import-openapi)", CmdVisibility.Secondary, "", "cmd.tool")
-    add_flag(mut cmds, "--json", "Emit machine-readable JSON tool path metadata")
-
-    // --- Internal commands (hidden unless `--help --internal`) ---
-    add_cmd(mut cmds, "__diff-numerics", "tautc __diff-numerics", "Differential numerics oracle harness", CmdVisibility.Internal, "", "internal.diff-numerics")
-    add_cmd(mut cmds, "__diff-parse", "tautc __diff-parse [--collect-lints] [path]", "Differential parser AST JSON dump", CmdVisibility.Internal, "", "internal.diff-parse")
-    add_flag(mut cmds, "--collect-lints", "Include lint diagnostics in parse JSON")
-    add_cmd(mut cmds, "__diff-lex", "tautc __diff-lex", "Differential lexer token JSON dump (stdin)", CmdVisibility.Internal, "", "internal.diff-lex")
-    add_cmd(mut cmds, "__diff-resolve", "tautc __diff-resolve <project-root>", "Differential module resolver JSON dump", CmdVisibility.Internal, "", "internal.diff-resolve")
-    add_cmd(mut cmds, "__diff-decls", "tautc __diff-decls <project-root>", "Differential declaration checker JSON dump", CmdVisibility.Internal, "", "internal.diff-decls")
-    add_cmd(mut cmds, "__diff-typecheck", "tautc __diff-typecheck [--stdin | <project-root>]", "Differential typechecker JSON dump", CmdVisibility.Internal, "", "internal.diff-typecheck")
-    add_cmd(mut cmds, "__diff-l1", "tautc __diff-l1 [--stdin | <project-root>]", "Differential L1 trust/effect JSON dump", CmdVisibility.Internal, "", "internal.diff-l1")
-    add_cmd(mut cmds, "__diff-eval", "tautc __diff-eval [--stdin | <project-root>] --fn <Mod.fn> [--args <json>]", "Differential interpreter harness", CmdVisibility.Internal, "", "internal.diff-eval")
-    add_cmd(mut cmds, "__openapi", "tautc __openapi [--stdin | <project-root>]", "Internal alias for `tautc openapi`", CmdVisibility.Internal, "", "cmd.openapi")
-
+    let raw: view str = CLI_CMD_SPEC
+    let n: u64 = raw.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let end: u64 = pos
+        while end < n && raw.byte(end) != 10u8 { end = end + 1u64 }
+        if end > pos {
+            let cols: Vec<str> = split_tabs_slice(raw[pos..end])
+            if cols.len() >= 7u64 && cols[0u64] == "C" {
+                let vis: CmdVisibility = if cols[1u64] == "c" {
+                    CmdVisibility.Core
+                } else if cols[1u64] == "s" {
+                    CmdVisibility.Secondary
+                } else {
+                    CmdVisibility.Internal
+                }
+                cmds.push(CmdEntry {
+                    name: cols[2u64].clone(),
+                    usage: cols[3u64].clone(),
+                    summary: cols[4u64].clone(),
+                    visibility: vis,
+                    flags: Vec.new(),
+                    notes: cols[5u64].clone(),
+                    docs_key: cols[6u64].clone(),
+                })
+            } else if cols.len() >= 3u64 && cols[0u64] == "F" && cmds.len() > 0u64 {
+                let idx: u64 = cmds.len() - 1u64
+                cmds[idx].flags.push(CmdFlag {
+                    flag: cols[1u64].clone(),
+                    description: cols[2u64].clone(),
+                })
+            }
+        }
+        pos = end + 1u64
+    }
     cmds
 }
 
@@ -281,114 +243,90 @@ fn push_padded_col(mut out: std.bytes.Bytes, text: view str, width: u64) {
     }
 }
 
+@inline(never)
+fn push_cmd_list_section(mut out: std.bytes.Bytes, cmds: view Vec<CmdEntry>, want_vis: u8, width: u64) {
+    let i: u64 = 0u64
+    while i < cmds.len() {
+        let c: view CmdEntry = cmds[i]
+        let ok: bool = match c.visibility {
+            CmdVisibility.Core => want_vis == 0u8,
+            CmdVisibility.Secondary => want_vis == 1u8,
+            CmdVisibility.Internal => want_vis == 2u8,
+        }
+        if ok {
+            drv_ps(mut out, "  ")
+            push_padded_col(mut out, c.name, width)
+            drv_ps(mut out, c.summary)
+            drv_pc(mut out, 10u8)
+        }
+        i = i + 1u64
+    }
+}
+
 /// Renders compact global CLI help (~250-350 tokens by default).
-/// - Default (`show_all = false, show_internal = false`): core verbs + 1-line secondary summary, hides `__diff-*`.
-/// - `show_all = true`: expands secondary commands with descriptions (still hides `__diff-*` unless `show_internal = true`).
-/// - `show_internal = true`: includes internal `__diff-*` / `__openapi` harness commands.
 @inline(never)
 pub fn render_global_help(show_all: bool, show_internal: bool) -> str {
     let cmds: Vec<CmdEntry> = all_cli_commands()
     let out = std.bytes.Bytes.with_capacity(2048u64)
-    out.push_str("tautc ")
-    out.push_str(TAUTC_VERSION)
-    out.push_str(" — Taut native compiler\n\nUsage: tautc [global-options] <command> [args]\n\nCommands:\n")
-    let i: u64 = 0u64
-    while i < cmds.len() {
-        let c: view CmdEntry = cmds[i]
-        if c.visibility is CmdVisibility.Core {
-            out.push_str("  ")
-            push_padded_col(mut out, c.name, 13u64)
-            out.push_str(c.summary)
-            out.push_byte(10u8)
-        }
-        i = i + 1u64
-    }
+    drv_ps3(mut out, "tautc ", TAUTC_VERSION, " — Taut native compiler\n\nUsage: tautc [global-options] <command> [args]\n\nCommands:\n")
+    push_cmd_list_section(mut out, cmds, 0u8, 13u64)
 
     if show_all {
-        out.push_str("\nMore commands:\n")
-        let si: u64 = 0u64
-        while si < cmds.len() {
-            let c: view CmdEntry = cmds[si]
-            if c.visibility is CmdVisibility.Secondary {
-                out.push_str("  ")
-                push_padded_col(mut out, c.name, 13u64)
-                out.push_str(c.summary)
-                out.push_byte(10u8)
-            }
-            si = si + 1u64
-        }
+        drv_ps(mut out, "\nMore commands:\n")
+        push_cmd_list_section(mut out, cmds, 1u8, 13u64)
     } else {
-        out.push_str("\nMore (tautc --help --all):")
+        drv_ps(mut out, "\nMore (tautc --help --all):")
         let si: u64 = 0u64
         while si < cmds.len() {
-            let c: view CmdEntry = cmds[si]
-            if c.visibility is CmdVisibility.Secondary {
-                out.push_byte(32u8)
-                out.push_str(c.name)
+            if cmds[si].visibility is CmdVisibility.Secondary {
+                drv_ps2(mut out, " ", cmds[si].name)
             }
             si = si + 1u64
         }
-        out.push_byte(10u8)
+        drv_pc(mut out, 10u8)
     }
 
     if show_internal {
-        out.push_str("\nInternal commands:\n")
-        let ii: u64 = 0u64
-        while ii < cmds.len() {
-            let c: view CmdEntry = cmds[ii]
-            if c.visibility is CmdVisibility.Internal {
-                out.push_str("  ")
-                push_padded_col(mut out, c.name, 18u64)
-                out.push_str(c.summary)
-                out.push_byte(10u8)
-            }
-            ii = ii + 1u64
-        }
-        out.push_str("\nInternal dev flags:\n  --allow-unpinned-std  Allow unpinned stdlib sidecar outside --ci / audit\n")
+        drv_ps(mut out, "\nInternal commands:\n")
+        push_cmd_list_section(mut out, cmds, 2u8, 18u64)
+        drv_ps(mut out, "\nInternal dev flags:\n  --allow-unpinned-std  Allow unpinned stdlib sidecar outside --ci / audit\n")
     }
 
-    out.push_str("\nGlobal options:\n  --std-dir <dir>   Override hash-pinned stdlib sidecar directory\n  --version, -V     Print compiler version\n  --help, -h        Show help (--all, --internal, --json; or <cmd> --help [--json])\n\nNew to Taut? Run tautc docs (capability map) or tautc docs \"<task>\" (search).\n")
-    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "" }
+    drv_ps(mut out, "\nGlobal options:\n  --std-dir <dir>   Override hash-pinned stdlib sidecar directory\n  --version, -V     Print compiler version\n  --help, -h        Show help (--all, --internal, --json; or <cmd> --help [--json])\n\nNew to Taut? Run tautc docs (capability map) or tautc docs \"<task>\" (search).\n")
+    drv_into_str(move out, "")
 }
 
 @inline(never)
-fn push_cmd_entry_json(mut out: std.bytes.Bytes, c: view CmdEntry) {
-    out.push_str("{\"name\":")
-    taut_audit.push_json_str(mut out, c.name)
-    out.push_str(",\"visibility\":")
-    taut_audit.push_json_str(mut out, CmdVisibility.as_str(c.visibility))
-    out.push_str(",\"summary\":")
-    taut_audit.push_json_str(mut out, c.summary)
-    out.push_str(",\"usage\":")
-    taut_audit.push_json_str(mut out, c.usage)
-    out.push_str(",\"docs_key\":")
-    taut_audit.push_json_str(mut out, c.docs_key)
-    out.push_str(",\"flags\":[")
-    let fi: u64 = 0u64
-    while fi < c.flags.len() {
-        if fi > 0u64 { out.push_byte(44u8) }
-        out.push_str("{\"flag\":")
-        taut_audit.push_json_str(mut out, c.flags[fi].flag)
-        out.push_str(",\"description\":")
-        taut_audit.push_json_str(mut out, c.flags[fi].description)
-        out.push_byte(125u8)
-        fi = fi + 1u64
+fn push_cmd_entry_json(mut out: std.bytes.Bytes, c: view CmdEntry, include_flags: bool) {
+    drv_js_kv(mut out, "{\"name\":", c.name)
+    drv_js_kv(mut out, ",\"visibility\":", CmdVisibility.as_str(c.visibility))
+    drv_js_kv(mut out, ",\"summary\":", c.summary)
+    drv_js_kv(mut out, ",\"usage\":", c.usage)
+    drv_js_kv(mut out, ",\"docs_key\":", c.docs_key)
+    if include_flags {
+        drv_ps(mut out, ",\"flags\":[")
+        let fi: u64 = 0u64
+        while fi < c.flags.len() {
+            if fi > 0u64 { drv_pc(mut out, 44u8) }
+            drv_js_kv(mut out, "{\"flag\":", c.flags[fi].flag)
+            drv_js_kv(mut out, ",\"description\":", c.flags[fi].description)
+            drv_pc(mut out, 125u8)
+            fi = fi + 1u64
+        }
+        drv_pc(mut out, 93u8)
+        if c.notes.len() > 0u64 {
+            drv_js_kv(mut out, ",\"notes\":", c.notes)
+        }
     }
-    out.push_byte(93u8)
-    if c.notes.len() > 0u64 {
-        out.push_str(",\"notes\":")
-        taut_audit.push_json_str(mut out, c.notes)
-    }
-    out.push_byte(125u8)
+    drv_pc(mut out, 125u8)
 }
 
 @inline(never)
 pub fn render_global_help_json(show_all: bool, show_internal: bool) -> str {
     let cmds: Vec<CmdEntry> = all_cli_commands()
     let out = std.bytes.Bytes.with_capacity(4096u64)
-    out.push_str("{\"compiler\":\"tautc\",\"compiler_version\":")
-    taut_audit.push_json_str(mut out, TAUTC_VERSION)
-    out.push_str(",\"commands\":[")
+    drv_js_kv(mut out, "{\"compiler\":\"tautc\",\"compiler_version\":", TAUTC_VERSION)
+    drv_ps(mut out, ",\"commands\":[")
     let count: u64 = 0u64
     let i: u64 = 0u64
     while i < cmds.len() {
@@ -399,83 +337,64 @@ pub fn render_global_help_json(show_all: bool, show_internal: bool) -> str {
             CmdVisibility.Internal => show_internal,
         }
         if include {
-            if count > 0u64 { out.push_byte(44u8) }
-            push_cmd_entry_json(mut out, c)
+            if count > 0u64 { drv_pc(mut out, 44u8) }
+            push_cmd_entry_json(mut out, c, true)
             count = count + 1u64
         }
         i = i + 1u64
     }
-    out.push_str("]}\n")
-    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "{}\n" }
+    drv_ps(mut out, "]}\n")
+    drv_into_str(move out, "{}\n")
 }
 
 @inline(never)
 pub fn render_cmd_help(c: view CmdEntry) -> str {
     let out = std.bytes.Bytes.with_capacity(1024u64)
-    out.push_str("tautc ")
-    out.push_str(c.name)
-    out.push_str(" — ")
-    out.push_str(c.summary)
-    out.push_str("\n\nUsage:\n  ")
-    out.push_str(c.usage)
-    out.push_byte(10u8)
+    drv_ps3(mut out, "tautc ", c.name, " — ")
+    drv_ps3(mut out, c.summary, "\n\nUsage:\n  ", c.usage)
+    drv_pc(mut out, 10u8)
     if c.flags.len() > 0u64 {
-        out.push_str("\nOptions:\n")
+        drv_ps(mut out, "\nOptions:\n")
         let fi: u64 = 0u64
         while fi < c.flags.len() {
-            out.push_str("  ")
+            drv_ps(mut out, "  ")
             push_padded_col(mut out, c.flags[fi].flag, 34u64)
-            out.push_str(c.flags[fi].description)
-            out.push_byte(10u8)
+            drv_ps2(mut out, c.flags[fi].description, "\n")
             fi = fi + 1u64
         }
     }
     if c.notes.len() > 0u64 {
-        out.push_str("\nNotes:\n  ")
-        out.push_str(c.notes)
-        out.push_byte(10u8)
+        drv_ps3(mut out, "\nNotes:\n  ", c.notes, "\n")
     }
-    out.push_str("\nDocs: tautc docs ")
-    out.push_str(c.docs_key)
-    out.push_byte(10u8)
-    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "" }
+    drv_ps3(mut out, "\nDocs: tautc docs ", c.docs_key, "\n")
+    drv_into_str(move out, "")
 }
 
 @inline(never)
 pub fn render_cmd_help_json(c: view CmdEntry) -> str {
     let out = std.bytes.Bytes.with_capacity(1024u64)
-    push_cmd_entry_json(mut out, c)
-    out.push_byte(10u8)
-    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "{}\n" }
+    push_cmd_entry_json(mut out, c, true)
+    drv_pc(mut out, 10u8)
+    drv_into_str(move out, "{}\n")
 }
 
 /// Emits the public (`core` + `secondary`) CLI command list JSON array for `tautc spec --json`.
 @inline(never)
 pub fn push_cli_commands_spec_json(mut out: std.bytes.Bytes) {
     let cmds: Vec<CmdEntry> = all_cli_commands()
-    out.push_byte(91u8)
+    drv_pc(mut out, 91u8)
     let count: u64 = 0u64
     let i: u64 = 0u64
     while i < cmds.len() {
         let c: view CmdEntry = cmds[i]
         if !(c.visibility is CmdVisibility.Internal) {
-            if count > 0u64 { out.push_byte(44u8) }
-            out.push_str("{\"name\":")
-            taut_audit.push_json_str(mut out, c.name)
-            out.push_str(",\"visibility\":")
-            taut_audit.push_json_str(mut out, CmdVisibility.as_str(c.visibility))
-            out.push_str(",\"summary\":")
-            taut_audit.push_json_str(mut out, c.summary)
-            out.push_str(",\"usage\":")
-            taut_audit.push_json_str(mut out, c.usage)
-            out.push_str(",\"docs_key\":")
-            taut_audit.push_json_str(mut out, c.docs_key)
-            out.push_byte(125u8)
+            if count > 0u64 { drv_pc(mut out, 44u8) }
+            push_cmd_entry_json(mut out, c, false)
             count = count + 1u64
         }
         i = i + 1u64
     }
-    out.push_byte(93u8)
+    drv_pc(mut out, 93u8)
 }
 
 /// Checks if a subcommand's arguments request help (`--help` or `-h`), skipping values
