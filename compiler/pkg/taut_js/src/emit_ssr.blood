@@ -1,0 +1,1925 @@
+namespace taut_js
+
+// Gate 4 Track 2 (RFC-0001 §3.1 #5–#7, §7.2, §8.2, §11 Gate 4) —
+// Direct-Bytes HTML SSR Emitter (`_ssr$<mp>$<view>` / `<view>Ssr`),
+// Orthogonal Region Resumability Classification (`__tautSsrMeta`),
+// and Fail-Closed Public Caching Metadata (`publicCacheable`).
+//
+// Pay-as-you-go `0 B` overhead: emits zero SSR helpers/metadata on modules
+// that declare no `view`, `app`, or HTTP `remote fn`.
+
+pub struct SsrViewMeta {
+    pub name: str,
+    pub is_pub: bool,
+    pub ssr_pub_sym: str,
+    pub event_reachable: bool,
+    pub update_reachable: bool,
+    pub zero_js_eligible: bool,
+    pub region_kind: str,
+    pub reason: str,
+    pub serializable_state: bool,
+    pub conservative_full_state: bool,
+    pub observed_fields: Vec<str>,
+}
+
+pub struct SsrRouteMeta {
+    pub name: str,
+    pub method: str,
+    pub path: str,
+    pub public_cacheable: bool,
+    pub reason: str,
+}
+
+pub struct SsrEmitState {
+    pub need_eH: bool,
+    pub need_eA: bool,
+    pub need_sU: bool,
+    pub need_sC: bool,
+    pub need_sV: bool,
+    pub need_sVN: bool,
+    pub tmp_counter: u32,
+    pub views: Vec<SsrViewMeta>,
+    pub routes: Vec<SsrRouteMeta>,
+}
+
+pub fn SsrEmitState.new() -> SsrEmitState {
+    SsrEmitState {
+        need_eH: false,
+        need_eA: false,
+        need_sU: false,
+        need_sC: false,
+        need_sV: false,
+        need_sVN: false,
+        tmp_counter: 0u32,
+        views: Vec.new(),
+        routes: Vec.new(),
+    }
+}
+
+pub fn ssr_view_sym(mod_name: view str, name: view str) -> str {
+    "_ssr$$${mangle_mod_prefix(mod_name)}$$${name}"
+}
+
+struct SsrChunkBuf {
+    stmts: std.bytes.Bytes,
+    static_buf: std.bytes.Bytes,
+    expr_parts: Vec<str>,
+}
+
+fn SsrChunkBuf.new() -> SsrChunkBuf {
+    SsrChunkBuf {
+        stmts: std.bytes.Bytes.new(),
+        static_buf: std.bytes.Bytes.new(),
+        expr_parts: Vec.new(),
+    }
+}
+
+fn ssr_fresh(mut st: SsrEmitState, pfx: view str) -> str {
+    let n: u32 = st.tmp_counter
+    st.tmp_counter = n + 1u32
+    "${pfx}${n}"
+}
+
+@inline(never)
+fn ssr_flush_static(mut b: SsrChunkBuf) {
+    if b.static_buf.len() == 0u64 { return }
+    let s: str = bytes_to_str_lossy(b.static_buf)
+    b.static_buf = std.bytes.Bytes.new()
+    let q = std.bytes.Bytes.new()
+    push_ui_json_str(mut q, s)
+    let qs: str = try { std.bytes.Bytes.into_str(move q)? } catch { _ => "\"\"" }
+    b.expr_parts.push(qs)
+}
+
+@inline(never)
+fn ssr_push_expr(mut b: SsrChunkBuf, js_expr: view str) {
+    ssr_flush_static(mut b)
+    b.expr_parts.push(js_expr.to_owned())
+}
+
+@inline(never)
+fn ssr_flush_stmt(mut b: SsrChunkBuf) {
+    ssr_flush_static(mut b)
+    if b.expr_parts.len() == 0u64 { return }
+    b.stmts.push_str("_h += ")
+    let i: u64 = 0u64
+    while i < b.expr_parts.len() {
+        if i > 0u64 { b.stmts.push_str(" + ") }
+        b.stmts.push_str(b.expr_parts[i])
+        i = i + 1u64
+    }
+    b.stmts.push_str(";\n")
+    b.expr_parts.clear()
+}
+
+@inline(never)
+fn ssr_push_stmt(mut b: SsrChunkBuf, s: view str) {
+    ssr_flush_stmt(mut b)
+    b.stmts.push_str(s)
+}
+
+@inline(never)
+fn ssr_push_escaped(mut out: std.bytes.Bytes, s: view str) {
+    let b: [u8] = s
+    let i: u64 = 0u64
+    while i < b.len() {
+        let ch: u8 = b[i]
+        if ch == 38u8 { out.push_str("&amp;") }
+        else if ch == 60u8 { out.push_str("&lt;") }
+        else if ch == 62u8 { out.push_str("&gt;") }
+        else if ch == 34u8 { out.push_str("&quot;") }
+        else if ch == 39u8 { out.push_str("&#39;") }
+        else { out.push_byte(ch) }
+        i = i + 1u64
+    }
+}
+
+fn ssr_is_void_tag(tag: view str) -> bool {
+    if dom_is_void_html_tag(tag) { return true }
+    tag == "meta" || tag == "link" || tag == "area" || tag == "base" || tag == "embed" || tag == "param" || tag == "track" || tag == "wbr"
+}
+
+fn ssr_is_rcdata_tag(tag: view str) -> bool {
+    tag == "textarea" || tag == "option" || tag == "title"
+}
+
+/// Returns true ONLY for verified flow/phrasing HTML containers where lightweight
+/// `<!---->` hydration markers never violate HTML5 RCDATA/table/select/SVG parser rules.
+@inline(never)
+fn ssr_allows_comment_marker(parent_tag: view str) -> bool {
+    if parent_tag.is_empty() { return false }
+    if ssr_is_rcdata_tag(parent_tag) || taut_core.html_elem_is_svg(parent_tag) { return false }
+    if parent_tag == "table" || parent_tag == "thead" || parent_tag == "tbody" || parent_tag == "tfoot"
+        || parent_tag == "tr" || parent_tag == "colgroup" || parent_tag == "select" || parent_tag == "optgroup"
+        || parent_tag == "picture"
+    {
+        return false
+    }
+    true
+}
+
+fn ssr_is_url_attr(dom_nm: view str) -> bool {
+    dom_nm == "href" || dom_nm == "src" || dom_nm == "action" || dom_nm == "poster" || dom_nm == "cite"
+}
+
+fn ssr_is_safe_static_url(s: view str) -> bool {
+    let clean = std.bytes.Bytes.new()
+    let b: [u8] = s
+    let i: u64 = 0u64
+    while i < b.len() {
+        let ch: u8 = b[i]
+        if ch > 32u8 && ch != 127u8 {
+            clean.push_byte(if ch >= 65u8 && ch <= 90u8 { ch + 32u8 } else { ch })
+        }
+        i = i + 1u64
+    }
+    let cs: str = try { std.bytes.Bytes.into_str(move clean)? } catch { _ => return false }
+    if cs.starts_with("javascript:") || cs.starts_with("vbscript:") {
+        return false
+    }
+    if cs.starts_with("data:") {
+        return cs.starts_with("data:image/png;base64,")
+            || cs.starts_with("data:image/jpeg;base64,")
+            || cs.starts_with("data:image/jpg;base64,")
+            || cs.starts_with("data:image/gif;base64,")
+            || cs.starts_with("data:image/webp;base64,")
+    }
+    true
+}
+
+fn ssr_normalize_static_class(s: view str) -> str {
+    let out = std.bytes.Bytes.new()
+    let b: [u8] = s
+    let i: u64 = 0u64
+    let need_sp: bool = false
+    while i < b.len() {
+        let ch: u8 = b[i]
+        if ch == 32u8 || ch == 9u8 || ch == 10u8 || ch == 13u8 {
+            if out.len() > 0u64 { need_sp = true }
+        } else {
+            if need_sp { out.push_byte(32u8); need_sp = false }
+            out.push_byte(ch)
+        }
+        i = i + 1u64
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch { _ => "" }
+}
+
+fn ssr_capture_static_int(ast: taut_syntax.Ast, expr_id: u32) -> Option<str> {
+    let eu: u32 = unwrap_paren_expr(ast, expr_id)
+    if eu == taut_syntax.NO_ID || eu.to_u64() >= ast.exprs.len() { return Option.None }
+    match ast.exprs[eu.to_u64()].kind {
+        taut_syntax.ExprKind.IntLit { raw } => Option.Some(raw.clone()),
+        _ => Option.None,
+    }
+}
+
+fn ssr_capture_static_call_str(ast: taut_syntax.Ast, expr_id: u32, want_mod: view str, want_fn: view str) -> Option<str> {
+    let eu: u32 = unwrap_paren_expr(ast, expr_id)
+    if eu == taut_syntax.NO_ID || eu.to_u64() >= ast.exprs.len() { return Option.None }
+    match ast.exprs[eu.to_u64()].kind {
+        taut_syntax.ExprKind.Call { callee, args, trailing_block } => {
+            if args.len == 1u32 && trailing_block == taut_syntax.NO_ID {
+                match field_chain_parts(ast, unwrap_paren_expr(ast, callee)) {
+                    Option.Some((pre, fn_nm)) => {
+                        let ns: view str = if pre.starts_with("Core.") { pre[5u64..] } else { pre }
+                        if ns == want_mod && fn_nm == want_fn {
+                            return dom_capture_static_str(ast, ast.call_args[args.start.to_u64()].value)
+                        }
+                    },
+                    Option.None => {},
+                }
+            }
+        },
+        _ => {},
+    }
+    Option.None
+}
+
+fn ssr_ty_contains_secret(env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId, depth: u32) -> bool {
+    if ty.raw == taut_typecheck.NO_TYPE || depth > 8u32 { return false }
+    match env.pool.kind(ty) {
+        taut_typecheck.TypeKind.Secret { .. } => true,
+        taut_typecheck.TypeKind.Domain { def, .. } => {
+            match env.domain_by_def.get_view(def.raw) {
+                Option.Some(di) => ssr_ty_contains_secret(env, env.domains[di.to_u64()].base_ty, depth + 1u32),
+                Option.None => false,
+            }
+        },
+        taut_typecheck.TypeKind.Opaque { def, args } => {
+            match env.opaque_by_def.get_view(def.raw) {
+                Option.Some(oi) => {
+                    let op = env.opaques[oi.to_u64()]
+                    if !op.is_foreign && ssr_ty_contains_secret(env, op.base_ty, depth + 1u32) { return true }
+                },
+                Option.None => {},
+            }
+            let i: u32 = 0u32
+            while i < args.len {
+                if ssr_ty_contains_secret(env, env.pool.id_at(args, i), depth + 1u32) { return true }
+                i = i + 1u32
+            }
+            false
+        },
+        taut_typecheck.TypeKind.Array { elem } => ssr_ty_contains_secret(env, elem, depth + 1u32),
+        taut_typecheck.TypeKind.Tuple { elems } => {
+            let i: u32 = 0u32
+            while i < elems.len {
+                if ssr_ty_contains_secret(env, env.pool.id_at(elems, i), depth + 1u32) { return true }
+                i = i + 1u32
+            }
+            false
+        },
+        taut_typecheck.TypeKind.Record { fields } => {
+            let i: u32 = 0u32
+            while i < fields.len {
+                if ssr_ty_contains_secret(env, env.pool.field_at(fields, i).ty, depth + 1u32) { return true }
+                i = i + 1u32
+            }
+            false
+        },
+        taut_typecheck.TypeKind.Struct { def, args } => {
+            let i: u32 = 0u32
+            while i < args.len {
+                if ssr_ty_contains_secret(env, env.pool.id_at(args, i), depth + 1u32) { return true }
+                i = i + 1u32
+            }
+            match env.struct_by_def.get_view(def.raw) {
+                Option.Some(si) => {
+                    let st = env.structs[si.to_u64()]
+                    let fi: u64 = 0u64
+                    while fi < st.field_types.len() {
+                        if ssr_ty_contains_secret(env, st.field_types[fi], depth + 1u32) { return true }
+                        fi = fi + 1u64
+                    }
+                    false
+                },
+                Option.None => false,
+            }
+        },
+        _ => false,
+    }
+}
+
+/// Returns true when a runtime value of `ty` is guaranteed to stringify without any
+/// HTML special characters (`&`, `<`, `>`, `"`, `'`), allowing zero-escape fast paths.
+fn ssr_ty_is_safe_unescaped(env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId, depth: u32) -> bool {
+    if ty.raw == taut_typecheck.NO_TYPE || depth > 8u32 { return false }
+    match env.pool.kind(ty) {
+        taut_typecheck.TypeKind.Int
+        | taut_typecheck.TypeKind.Int32
+        | taut_typecheck.TypeKind.WrapInt32
+        | taut_typecheck.TypeKind.BigInt
+        | taut_typecheck.TypeKind.Float64
+        | taut_typecheck.TypeKind.FiniteFloat
+        | taut_typecheck.TypeKind.Bool => true,
+        taut_typecheck.TypeKind.Domain { def, .. } => {
+            match env.domain_by_def.get_view(def.raw) {
+                Option.Some(di) => ssr_ty_is_safe_unescaped(env, env.domains[di.to_u64()].base_ty, depth + 1u32),
+                Option.None => false,
+            }
+        },
+        taut_typecheck.TypeKind.Opaque { def, .. } => {
+            if def.raw == env.button_kind_def.raw { return true }
+            match env.opaque_by_def.get_view(def.raw) {
+                Option.Some(oi) => {
+                    let op = env.opaques[oi.to_u64()]
+                    if !op.is_foreign {
+                        return ssr_ty_is_safe_unescaped(env, op.base_ty, depth + 1u32)
+                    }
+                    false
+                },
+                Option.None => false,
+            }
+        },
+        taut_typecheck.TypeKind.Adt { def, .. } => def.raw == env.button_kind_def.raw,
+        _ => false,
+    }
+}
+
+fn ssr_ty_is_bool(env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId, depth: u32) -> bool {
+    if ty.raw == taut_typecheck.NO_TYPE || depth > 6u32 { return false }
+    match env.pool.kind(ty) {
+        taut_typecheck.TypeKind.Bool => true,
+        taut_typecheck.TypeKind.Domain { def, .. } => {
+            match env.domain_by_def.get_view(def.raw) {
+                Option.Some(di) => ssr_ty_is_bool(env, env.domains[di.to_u64()].base_ty, depth + 1u32),
+                Option.None => false,
+            }
+        },
+        _ => false,
+    }
+}
+
+/// Recognizes compile-time-known HTML-safe expressions (numeric/boolean types + pure
+/// `Int.to_text` / `Int32.to_text` / `Decimal.to_text` / `Bool.to_text` / `Float.to_text`).
+fn ssr_expr_is_safe_unescaped(ctx: JsEmitCtx, expr_id: u32) -> bool {
+    let eu: u32 = unwrap_paren_expr(ctx.ast, expr_id)
+    if eu == taut_syntax.NO_ID || eu.to_u64() >= ctx.ast.exprs.len() { return false }
+    if ssr_ty_is_safe_unescaped(ctx.type_env, ctx.expr_ty(eu), 0u32) { return true }
+    match ctx.ast.exprs[eu.to_u64()].kind {
+        taut_syntax.ExprKind.IntLit { .. }
+        | taut_syntax.ExprKind.FloatLit { .. }
+        | taut_syntax.ExprKind.BoolLit { .. } => true,
+        taut_syntax.ExprKind.Call { callee, args, trailing_block } => {
+            if trailing_block != taut_syntax.NO_ID { return false }
+            match field_chain_parts(ctx.ast, unwrap_paren_expr(ctx.ast, callee)) {
+                Option.Some((pre, fn_nm)) => {
+                    let ns: view str = if pre.starts_with("Core.") { pre[5u64..] } else { pre }
+                    if fn_nm == "to_text"
+                        && (ns == "Int" || ns == "Int32" || ns == "WrapInt32" || ns == "Decimal" || ns == "Decimal53" || ns == "Bool" || ns == "Float" || ns == "Float64")
+                    {
+                        return true
+                    }
+                    if ns == "Debug" && fn_nm == "show" && args.len == 1u32 {
+                        let a0: u32 = ctx.ast.call_args[args.start.to_u64()].value
+                        return ssr_ty_is_safe_unescaped(ctx.type_env, ctx.expr_ty(a0), 0u32)
+                    }
+                    false
+                },
+                Option.None => false,
+            }
+        },
+        _ => false,
+    }
+}
+
+fn ssr_attr_dom_name(elem_name: view str, lnm: view str) -> str {
+    let raw_dom: view str = taut_core.html_attr_dom_name(elem_name, lnm)
+    if raw_dom == "htmlFor" { return "for" }
+    if raw_dom == "viewbox" { return "viewBox" }
+    if raw_dom == "preserveaspectratio" { return "preserveAspectRatio" }
+    if raw_dom.starts_with("aria_") || raw_dom.starts_with("data_") {
+        let b = std.bytes.Bytes.with_capacity(raw_dom.len())
+        let bi: u64 = 0u64
+        while bi < raw_dom.len() {
+            let c: u8 = raw_dom.byte(bi)
+            b.push_byte(if c == 95u8 { 45u8 } else { c })
+            bi = bi + 1u64
+        }
+        return try { std.bytes.Bytes.into_str(move b)? } catch { _ => raw_dom.to_owned() }
+    }
+    raw_dom.to_owned()
+}
+
+/// Emits opening tag attributes directly into `buf` (coalescing static literals, skipping
+/// escaping on safe literals/types, auto-emitting `type="text" inputmode="decimal"` for
+/// `Decimal53` inputs, and NEVER echoing `Secret(a)` / password values).
+/// Returns `Option.Some(textarea_body_expr_id)` when `<textarea>` carries `value:`/`default_value:`.
+@inline(never)
+fn ssr_emit_elem_attrs(
+    mut ctx: JsEmitCtx,
+    mut st: SsrEmitState,
+    mut buf: SsrChunkBuf,
+    elem_name: view str,
+    args: taut_syntax.SliceRange,
+) -> Option<u32> {
+    let is_input: bool = elem_name == "input"
+    let is_textarea: bool = elem_name == "textarea"
+    let is_select: bool = elem_name == "select"
+    let has_default_value: bool = false
+    let has_explicit_type: bool = false
+    let has_explicit_inputmode: bool = false
+    let touches_decimal: bool = false
+    let is_password_input: bool = false
+    let textarea_val_expr: Option<u32> = Option.None
+
+    let si: u32 = 0u32
+    while si < args.len {
+        let ca: view taut_syntax.CallArg = ctx.ast.call_args[(args.start + si).to_u64()]
+        if ca.kind == 1u8 {
+            let lnm: view str = ctx.ast.idents[ca.label.to_u64()].name
+            if (is_input || is_textarea || is_select) && (lnm == "default_value" || lnm == "defaultValue") {
+                has_default_value = true
+            }
+            if is_input && (lnm == "kind" || lnm == "input_type") {
+                has_explicit_type = true
+                match dom_capture_static_str(ctx.ast, ca.value) {
+                    Option.Some(tv) => {
+                        if tv == "password" { is_password_input = true }
+                    },
+                    Option.None => {},
+                }
+            } else if lnm == "input_mode" || lnm == "inputmode" {
+                has_explicit_inputmode = true
+            }
+            if is_input && (lnm == "value" || lnm == "default_value" || lnm == "defaultValue" || lnm == "on_input" || lnm == "on_change") {
+                if dom_expr_touches_decimal53(ctx, ca.value, 0u32) {
+                    touches_decimal = true
+                }
+            }
+        }
+        si = si + 1u32
+    }
+
+    if is_input && touches_decimal {
+        if !has_explicit_type {
+            buf.static_buf.push_str(" type=\"text\"")
+        }
+        if !has_explicit_inputmode {
+            buf.static_buf.push_str(" inputmode=\"decimal\"")
+        }
+    }
+
+    let i: u32 = 0u32
+    while i < args.len {
+        let ca: view taut_syntax.CallArg = ctx.ast.call_args[(args.start + i).to_u64()]
+        if ca.kind != 1u8 {
+            i = i + 1u32
+            continue
+        }
+        let lnm: view str = ctx.ast.idents[ca.label.to_u64()].name
+        if taut_core.is_html_event_attr(lnm) {
+            i = i + 1u32
+            continue
+        }
+        if has_default_value && (is_input || is_textarea || is_select) && (lnm == "data_reset_rev" || lnm == "reset_rev") {
+            i = i + 1u32
+            continue
+        }
+        // Never echo Secret(a) values into SSR HTML (defense-in-depth).
+        if ssr_ty_contains_secret(ctx.type_env, ctx.expr_ty(ca.value), 0u32) {
+            i = i + 1u32
+            continue
+        }
+        if is_textarea && (lnm == "value" || lnm == "default_value" || lnm == "defaultValue") {
+            textarea_val_expr = Option.Some(ca.value)
+            i = i + 1u32
+            continue
+        }
+        if is_select && (lnm == "value" || lnm == "default_value" || lnm == "defaultValue") {
+            i = i + 1u32
+            continue
+        }
+        if is_input && (lnm == "value" || lnm == "default_value" || lnm == "defaultValue") {
+            if is_password_input {
+                i = i + 1u32
+                continue
+            }
+            match dom_capture_static_str(ctx.ast, ca.value) {
+                Option.Some(sv) => {
+                    buf.static_buf.push_str(" value=\"")
+                    ssr_push_escaped(mut buf.static_buf, sv)
+                    buf.static_buf.push_byte(34u8)
+                },
+                Option.None => {
+                    let vjs: str = dom_capture_expr_clean(mut ctx, ca.value)
+                    buf.static_buf.push_str(" value=\"")
+                    if ssr_expr_is_safe_unescaped(ctx, ca.value) {
+                        ssr_push_expr(mut buf, "(${vjs})")
+                    } else {
+                        st.need_eA = true
+                        ssr_push_expr(mut buf, "_eA(${vjs})")
+                    }
+                    buf.static_buf.push_byte(34u8)
+                },
+            }
+            i = i + 1u32
+            continue
+        }
+        if is_input && (lnm == "default_checked" || lnm == "defaultChecked") {
+            match dom_capture_static_bool(ctx.ast, ca.value) {
+                Option.Some(bv) => {
+                    if bv { buf.static_buf.push_str(" checked") }
+                },
+                Option.None => {
+                    let vjs: str = dom_capture_expr_clean(mut ctx, ca.value)
+                    ssr_push_expr(mut buf, "((${vjs}) ? \" checked\" : \"\")")
+                },
+            }
+            i = i + 1u32
+            continue
+        }
+        if lnm == "style_vars" {
+            st.need_sV = true
+            let vjs: str = dom_capture_expr_clean(mut ctx, ca.value)
+            ssr_push_expr(mut buf, "_sV(${vjs})")
+            i = i + 1u32
+            continue
+        }
+        if lnm == "class" || lnm == "className" {
+            let static_cls: Option<str> = match dom_capture_static_str(ctx.ast, ca.value) {
+                Option.Some(s) => Option.Some(s),
+                Option.None => ssr_capture_static_call_str(ctx.ast, ca.value, "ClassList", "of"),
+            }
+            match static_cls {
+                Option.Some(sv) => {
+                    let norm: str = ssr_normalize_static_class(sv)
+                    if !norm.is_empty() {
+                        buf.static_buf.push_str(" class=\"")
+                        ssr_push_escaped(mut buf.static_buf, norm)
+                        buf.static_buf.push_byte(34u8)
+                    }
+                },
+                Option.None => {
+                    st.need_sC = true
+                    let vjs: str = dom_capture_expr_clean(mut ctx, ca.value)
+                    ssr_push_expr(mut buf, "_sC(${vjs})")
+                },
+            }
+            i = i + 1u32
+            continue
+        }
+        if elem_name == "button" && lnm == "kind" {
+            match dom_capture_button_kind(mut ctx, ca.value) {
+                Option.Some(bk) => {
+                    jw3(mut buf.static_buf, " type=\"", bk, "\"")
+                },
+                Option.None => {
+                    let vjs: str = dom_capture_expr_clean(mut ctx, ca.value)
+                    buf.static_buf.push_str(" type=\"")
+                    ssr_push_expr(mut buf, "String(${vjs}).toLowerCase()")
+                    buf.static_buf.push_byte(34u8)
+                },
+            }
+            i = i + 1u32
+            continue
+        }
+        if elem_name == "img" && lnm == "alt" {
+            let eu: u32 = unwrap_paren_expr(ctx.ast, ca.value)
+            let handled_alt: bool = false
+            match ctx.ast.exprs[eu.to_u64()].kind {
+                taut_syntax.ExprKind.Var { name } => {
+                    if ctx.ast.idents[name.to_u64()].name == "Decorative" {
+                        buf.static_buf.push_str(" alt=\"\"")
+                        handled_alt = true
+                    }
+                },
+                taut_syntax.ExprKind.PathExpr { path } => {
+                    let (_, last) = path_parts(ctx.ast, path)
+                    if last == "Decorative" {
+                        buf.static_buf.push_str(" alt=\"\"")
+                        handled_alt = true
+                    }
+                },
+                taut_syntax.ExprKind.Call { callee, args: cargs, .. } => {
+                    if cargs.len == 1u32 {
+                        let ec: u32 = unwrap_paren_expr(ctx.ast, callee)
+                        let is_desc: bool = match ctx.ast.exprs[ec.to_u64()].kind {
+                            taut_syntax.ExprKind.Var { name } => ctx.ast.idents[name.to_u64()].name == "Description",
+                            taut_syntax.ExprKind.PathExpr { path } => {
+                                let (_, last) = path_parts(ctx.ast, path)
+                                last == "Description"
+                            },
+                            _ => false,
+                        }
+                        if is_desc {
+                            let dv_id: u32 = ctx.ast.call_args[cargs.start.to_u64()].value
+                            match dom_capture_static_str(ctx.ast, dv_id) {
+                                Option.Some(sv) => {
+                                    buf.static_buf.push_str(" alt=\"")
+                                    ssr_push_escaped(mut buf.static_buf, sv)
+                                    buf.static_buf.push_byte(34u8)
+                                },
+                                Option.None => {
+                                    let vjs: str = dom_capture_expr_clean(mut ctx, dv_id)
+                                    buf.static_buf.push_str(" alt=\"")
+                                    if ssr_expr_is_safe_unescaped(ctx, dv_id) {
+                                        ssr_push_expr(mut buf, "(${vjs})")
+                                    } else {
+                                        st.need_eA = true
+                                        ssr_push_expr(mut buf, "_eA(${vjs})")
+                                    }
+                                    buf.static_buf.push_byte(34u8)
+                                },
+                            }
+                            handled_alt = true
+                        }
+                    }
+                },
+                _ => {},
+            }
+            if !handled_alt {
+                st.need_eA = true
+                let saved_out = clone_bytes(ctx.out)
+                let saved_iv: bool = ctx.in_view_emit
+                ctx.out = std.bytes.Bytes.new()
+                ctx.in_view_emit = false
+                emit_img_alt_arg_js(mut ctx, ca.value)
+                let alt_js: str = bytes_to_str_lossy(ctx.out)
+                ctx.out = move saved_out
+                ctx.in_view_emit = saved_iv
+                buf.static_buf.push_str(" alt=\"")
+                ssr_push_expr(mut buf, "((_a) => _a && _a.tag === \"Description\" ? _eA(_a.value) : \"\")(${alt_js})")
+                buf.static_buf.push_byte(34u8)
+            }
+            i = i + 1u32
+            continue
+        }
+
+        let dom_nm: str = ssr_attr_dom_name(elem_name, lnm)
+        // Popover & hidden can be either Bool or Text (`popover: true` vs `popover: "auto"`).
+        if dom_nm == "popover" || dom_nm == "hidden" {
+            match dom_capture_static_bool(ctx.ast, ca.value) {
+                Option.Some(bv) => {
+                    if bv { jw2(mut buf.static_buf, " ", dom_nm) }
+                    i = i + 1u32
+                    continue
+                },
+                Option.None => {},
+            }
+            match dom_capture_static_str(ctx.ast, ca.value) {
+                Option.Some(sv) => {
+                    if sv.is_empty() {
+                        jw2(mut buf.static_buf, " ", dom_nm)
+                    } else {
+                        jw3(mut buf.static_buf, " ", dom_nm, "=\"")
+                        ssr_push_escaped(mut buf.static_buf, sv)
+                        buf.static_buf.push_byte(34u8)
+                    }
+                    i = i + 1u32
+                    continue
+                },
+                Option.None => {
+                    if ssr_ty_is_bool(ctx.type_env, ctx.expr_ty(ca.value), 0u32) {
+                        let vjs: str = dom_capture_expr_clean(mut ctx, ca.value)
+                        ssr_push_expr(mut buf, "((${vjs}) ? \" ${dom_nm}\" : \"\")")
+                        i = i + 1u32
+                        continue
+                    }
+                },
+            }
+        }
+        if dom_is_bool_attr(dom_nm) {
+            match dom_capture_static_bool(ctx.ast, ca.value) {
+                Option.Some(bv) => {
+                    if bv { jw2(mut buf.static_buf, " ", dom_nm) }
+                },
+                Option.None => {
+                    let vjs: str = dom_capture_expr_clean(mut ctx, ca.value)
+                    ssr_push_expr(mut buf, "((${vjs}) ? \" ${dom_nm}\" : \"\")")
+                },
+            }
+            i = i + 1u32
+            continue
+        }
+        if ssr_is_url_attr(dom_nm) {
+            let static_url: Option<str> = match dom_capture_static_str(ctx.ast, ca.value) {
+                Option.Some(s) => Option.Some(s),
+                Option.None => ssr_capture_static_call_str(ctx.ast, ca.value, "Url", "parse_literal"),
+            }
+            match static_url {
+                Option.Some(uv) => {
+                    if ssr_is_safe_static_url(uv) {
+                        jw3(mut buf.static_buf, " ", dom_nm, "=\"")
+                        ssr_push_escaped(mut buf.static_buf, uv)
+                        buf.static_buf.push_byte(34u8)
+                    } else {
+                        st.need_sU = true
+                        let vjs: str = dom_capture_expr_clean(mut ctx, ca.value)
+                        jw3(mut buf.static_buf, " ", dom_nm, "=\"")
+                        ssr_push_expr(mut buf, "_sU(${vjs})")
+                        buf.static_buf.push_byte(34u8)
+                    }
+                },
+                Option.None => {
+                    st.need_sU = true
+                    let vjs: str = dom_capture_expr_clean(mut ctx, ca.value)
+                    jw3(mut buf.static_buf, " ", dom_nm, "=\"")
+                    ssr_push_expr(mut buf, "_sU(${vjs})")
+                    buf.static_buf.push_byte(34u8)
+                },
+            }
+            i = i + 1u32
+            continue
+        }
+        // Standard HTML/SVG attribute: fold static literals, skip `_eA` on safe types!
+        match dom_capture_static_str(ctx.ast, ca.value) {
+            Option.Some(sv) => {
+                jw3(mut buf.static_buf, " ", dom_nm, "=\"")
+                ssr_push_escaped(mut buf.static_buf, sv)
+                buf.static_buf.push_byte(34u8)
+            },
+            Option.None => match ssr_capture_static_int(ctx.ast, ca.value) {
+                Option.Some(iv) => {
+                    jw4(mut buf.static_buf, " ", dom_nm, "=\"", iv)
+                    buf.static_buf.push_byte(34u8)
+                },
+                Option.None => {
+                    let vjs: str = dom_capture_expr_clean(mut ctx, ca.value)
+                    jw3(mut buf.static_buf, " ", dom_nm, "=\"")
+                    if ssr_expr_is_safe_unescaped(ctx, ca.value) {
+                        ssr_push_expr(mut buf, "(${vjs})")
+                    } else {
+                        st.need_eA = true
+                        ssr_push_expr(mut buf, "_eA(${vjs})")
+                    }
+                    buf.static_buf.push_byte(34u8)
+                },
+            },
+        }
+        i = i + 1u32
+    }
+    textarea_val_expr
+}
+
+fn ssr_emit_text_expr(mut ctx: JsEmitCtx, mut st: SsrEmitState, mut buf: SsrChunkBuf, expr_id: u32) {
+    if ssr_ty_contains_secret(ctx.type_env, ctx.expr_ty(expr_id), 0u32) {
+        return
+    }
+    match dom_capture_static_str(ctx.ast, expr_id) {
+        Option.Some(sv) => {
+            ssr_push_escaped(mut buf.static_buf, sv)
+        },
+        Option.None => {
+            let vjs: str = dom_capture_expr_clean(mut ctx, expr_id)
+            if ssr_expr_is_safe_unescaped(ctx, expr_id) {
+                ssr_push_expr(mut buf, "(${vjs})")
+            } else {
+                st.need_eH = true
+                ssr_push_expr(mut buf, "_eH(${vjs})")
+            }
+        },
+    }
+}
+
+fn ssr_emit_let_stmts(mut ctx: JsEmitCtx, mut buf: SsrChunkBuf, let_stmts: [u32]) {
+    if let_stmts.len() == 0u64 { return }
+    ssr_flush_stmt(mut buf)
+    let saved_out = clone_bytes(ctx.out)
+    let saved_p = clone_bytes(ctx.pending_stmts)
+    let saved_iv: bool = ctx.in_view_emit
+    let saved_ind: u32 = ctx.indent
+    ctx.in_view_emit = false
+    ctx.indent = 0u32
+    let i: u64 = 0u64
+    while i < let_stmts.len() {
+        ctx.out = std.bytes.Bytes.new()
+        ctx.pending_stmts = std.bytes.Bytes.new()
+        emit_stmt_js(mut ctx, let_stmts[i])
+        flush_pending_stmts(mut ctx)
+        buf.stmts.push_bytes(ctx.out.view_of())
+        i = i + 1u64
+    }
+    ctx.out = move saved_out
+    ctx.pending_stmts = move saved_p
+    ctx.in_view_emit = saved_iv
+    ctx.indent = saved_ind
+}
+
+/// Emits a block of view children directly into `buf` as HTML string operations.
+@inline(never)
+fn ssr_emit_block(
+    mut ctx: JsEmitCtx,
+    mut st: SsrEmitState,
+    mut buf: SsrChunkBuf,
+    blk_id: u32,
+    parent_tag: view str,
+    wrap_let_scope: bool,
+) {
+    let (l_stmts, kids) = dom_extract_children_ids(ctx.ast, blk_id)
+    let has_ls: bool = l_stmts.len() > 0u64
+    if has_ls {
+        if wrap_let_scope { ssr_push_stmt(mut buf, "{\n") }
+        ctx.push_scope()
+        ssr_emit_let_stmts(mut ctx, mut buf, l_stmts.view_of())
+    }
+    let allow_cmt: bool = ssr_allows_comment_marker(parent_tag)
+    let prev_was_text: bool = false
+    let ki: u64 = 0u64
+    while ki < kids.len() {
+        let cid: u32 = kids[ki]
+        let is_txt_child: bool = (dom_capture_static_str(ctx.ast, cid) is Option.Some(_))
+            || (dom_is_text_call(ctx, cid) is Option.Some(_))
+        if is_txt_child && prev_was_text && allow_cmt {
+            buf.static_buf.push_str("<!---->")
+        }
+        ssr_emit_node(mut ctx, mut st, mut buf, cid, parent_tag)
+        prev_was_text = is_txt_child
+        ki = ki + 1u64
+    }
+    if has_ls {
+        ctx.pop_scope()
+        if wrap_let_scope { ssr_push_stmt(mut buf, "}\n") }
+    }
+}
+
+/// Emits a single view AST node directly into `buf` (zero VNodes).
+@inline(never)
+fn ssr_emit_node(
+    mut ctx: JsEmitCtx,
+    mut st: SsrEmitState,
+    mut buf: SsrChunkBuf,
+    expr_id: u32,
+    parent_tag: view str,
+) {
+    let eu: u32 = unwrap_paren_expr(ctx.ast, expr_id)
+    if eu == taut_syntax.NO_ID || eu.to_u64() >= ctx.ast.exprs.len() { return }
+    match dom_capture_static_str(ctx.ast, eu) {
+        Option.Some(sv) => {
+            ssr_push_escaped(mut buf.static_buf, sv)
+            return
+        },
+        Option.None => {},
+    }
+    match dom_is_text_call(ctx, eu) {
+        Option.Some(texpr) => {
+            ssr_emit_text_expr(mut ctx, mut st, mut buf, texpr)
+            return
+        },
+        Option.None => {},
+    }
+    let allow_cmt: bool = ssr_allows_comment_marker(parent_tag)
+    match ctx.ast.exprs[eu.to_u64()].kind {
+        taut_syntax.ExprKind.Block { .. } => {
+            ssr_emit_block(mut ctx, mut st, mut buf, eu, parent_tag, true)
+        },
+        taut_syntax.ExprKind.If { cond, then_blk, else_expr } => {
+            let cond_js: str = dom_capture_expr_clean(mut ctx, cond)
+            ssr_flush_stmt(mut buf)
+            jw3(mut buf.stmts, "if (", cond_js, ") {\n")
+            ssr_emit_block(mut ctx, mut st, mut buf, then_blk, parent_tag, false)
+            ssr_flush_stmt(mut buf)
+            if else_expr != taut_syntax.NO_ID {
+                buf.stmts.push_str("} else {\n")
+                ssr_emit_node(mut ctx, mut st, mut buf, else_expr, parent_tag)
+                ssr_flush_stmt(mut buf)
+            }
+            buf.stmts.push_str("}\n")
+            if allow_cmt { buf.static_buf.push_str("<!---->") }
+        },
+        taut_syntax.ExprKind.Match { scrutinee, arms } => {
+            let scr_ty: taut_typecheck.TypeId = ctx.expr_ty(scrutinee)
+            let scr_js: str = dom_capture_expr_clean(mut ctx, scrutinee)
+            let mv: str = ssr_fresh(mut st, "_sm")
+            ssr_flush_stmt(mut buf)
+            jw5(mut buf.stmts, "const ", mv, " = ", scr_js, ";\n")
+            let ai: u32 = 0u32
+            while ai < arms.len {
+                let arm = ctx.ast.match_arms[(arms.start + ai).to_u64()]
+                let saved_out = clone_bytes(ctx.out)
+                ctx.out = std.bytes.Bytes.new()
+                emit_pat_match_cond(mut ctx, arm.pat, mv, scr_ty)
+                let cond_s: str = bytes_to_str_lossy(ctx.out)
+                ctx.out = move saved_out
+                if ai == 0u32 {
+                    jw3(mut buf.stmts, "if (", cond_s, ") {\n")
+                } else {
+                    jw3(mut buf.stmts, "} else if (", cond_s, ") {\n")
+                }
+                ctx.push_scope()
+                let saved_o2 = clone_bytes(ctx.out)
+                let saved_p2 = clone_bytes(ctx.pending_stmts)
+                let saved_i2: u32 = ctx.indent
+                ctx.out = std.bytes.Bytes.new()
+                ctx.pending_stmts = std.bytes.Bytes.new()
+                ctx.indent = 0u32
+                emit_pat_bindings(mut ctx, arm.pat, mv, scr_ty)
+                flush_pending_stmts(mut ctx)
+                buf.stmts.push_bytes(ctx.out.view_of())
+                ctx.out = move saved_o2
+                ctx.pending_stmts = move saved_p2
+                ctx.indent = saved_i2
+                ssr_emit_node(mut ctx, mut st, mut buf, arm.body, parent_tag)
+                ssr_flush_stmt(mut buf)
+                ctx.pop_scope()
+                ai = ai + 1u32
+            }
+            if arms.len > 0u32 {
+                buf.stmts.push_str("}\n")
+            }
+            if allow_cmt { buf.static_buf.push_str("<!---->") }
+        },
+        taut_syntax.ExprKind.For { pat, iter, body, .. } => {
+            let iter_ty: taut_typecheck.TypeId = unwrap_rep_ty(ctx.type_env, ctx.expr_ty(iter))
+            let elem_ty: taut_typecheck.TypeId = match ctx.type_env.pool.kind(iter_ty) {
+                taut_typecheck.TypeKind.Array { elem } => elem,
+                _ => js_no_type(),
+            }
+            let iter_js: str = dom_capture_expr_clean(mut ctx, iter)
+            let it_v: str = ssr_fresh(mut st, "_si")
+            let idx_v: str = ssr_fresh(mut st, "_sj")
+            let el_v: str = ssr_fresh(mut st, "_se")
+            ssr_flush_stmt(mut buf)
+            jw5(mut buf.stmts, "const ", it_v, " = ", iter_js, ";\n")
+            jw5(mut buf.stmts, "for (let ", idx_v, " = 0; ", idx_v, " < ")
+            jw4(mut buf.stmts, it_v, ".length; ", idx_v, "++) {\n")
+            jw5(mut buf.stmts, "const ", el_v, " = ", it_v, "[")
+            jw2(mut buf.stmts, idx_v, "];\n")
+            ctx.push_scope()
+            let saved_o3 = clone_bytes(ctx.out)
+            let saved_p3 = clone_bytes(ctx.pending_stmts)
+            let saved_i3: u32 = ctx.indent
+            ctx.out = std.bytes.Bytes.new()
+            ctx.pending_stmts = std.bytes.Bytes.new()
+            ctx.indent = 0u32
+            emit_pat_bindings(mut ctx, pat, el_v, elem_ty)
+            flush_pending_stmts(mut ctx)
+            buf.stmts.push_bytes(ctx.out.view_of())
+            ctx.out = move saved_o3
+            ctx.pending_stmts = move saved_p3
+            ctx.indent = saved_i3
+            ssr_emit_block(mut ctx, mut st, mut buf, body, parent_tag, false)
+            ssr_flush_stmt(mut buf)
+            ctx.pop_scope()
+            buf.stmts.push_str("}\n")
+        },
+        taut_syntax.ExprKind.Call { callee, args, trailing_block } => {
+            ssr_emit_call_node(mut ctx, mut st, mut buf, eu, callee, args, trailing_block, parent_tag)
+        },
+        _ => {
+            // Fallback for dynamic `View(M)` value returned by helper fn.
+            st.need_sVN = true
+            let vjs: str = dom_capture_expr_clean(mut ctx, eu)
+            ssr_push_expr(mut buf, "_sVN(${vjs})")
+        },
+    }
+}
+
+@inline(never)
+fn ssr_emit_call_node(
+    mut ctx: JsEmitCtx,
+    mut st: SsrEmitState,
+    mut buf: SsrChunkBuf,
+    call_eid: u32,
+    callee: u32,
+    args: taut_syntax.SliceRange,
+    trailing_block: u32,
+    parent_tag: view str,
+) {
+    let eff: u32 = unwrap_paren_expr(ctx.ast, callee)
+    // 1. Builtin HTML / SVG element (`div(...) { ... }`, `svg(...) { ... }`, `input(...)`, etc.)
+    match ctx.ast.exprs[eff.to_u64()].kind {
+        taut_syntax.ExprKind.Var { name } => {
+            let nm: view str = ctx.ast.idents[name.to_u64()].name
+            if taut_core.is_html_or_svg_elem(nm) && (lookup_fn_info(ctx, "", nm) is .None) {
+                jw2(mut buf.static_buf, "<", nm)
+                let ta_val: Option<u32> = ssr_emit_elem_attrs(mut ctx, mut st, mut buf, nm, args)
+                buf.static_buf.push_byte(62u8)
+                if ssr_is_void_tag(nm) {
+                    return
+                }
+                match ta_val {
+                    Option.Some(tve) => {
+                        ssr_emit_text_expr(mut ctx, mut st, mut buf, tve)
+                    },
+                    Option.None => {},
+                }
+                if trailing_block != taut_syntax.NO_ID {
+                    ssr_emit_block(mut ctx, mut st, mut buf, trailing_block, nm, true)
+                }
+                jw3(mut buf.static_buf, "</", nm, ">")
+                return
+            }
+        },
+        _ => {},
+    }
+
+    match dom_lookup_callee_parts(ctx.ast, callee) {
+        Option.Some((pre, nm)) => {
+            let mod_ns: view str = if pre.starts_with("Core.") { pre[5u64..] } else { pre }
+            // 2. `View.map(inner, _f)` -> events are inert in SSR; emit `inner` directly!
+            if mod_ns == "View" && nm == "map" && args.len >= 1u32 {
+                ssr_emit_node(mut ctx, mut st, mut buf, ctx.ast.call_args[args.start.to_u64()].value, parent_tag)
+                return
+            }
+            // 3. `View.fragment([v1, v2, ...])`
+            if mod_ns == "View" && nm == "fragment" && args.len == 1u32 {
+                let a0: u32 = unwrap_paren_expr(ctx.ast, ctx.ast.call_args[args.start.to_u64()].value)
+                match ctx.ast.exprs[a0.to_u64()].kind {
+                    taut_syntax.ExprKind.Array { elems } => {
+                        let ei: u32 = 0u32
+                        while ei < elems.len {
+                            ssr_emit_node(mut ctx, mut st, mut buf, ctx.ast.id_pool[(elems.start + ei).to_u64()], parent_tag)
+                            ei = ei + 1u32
+                        }
+                        return
+                    },
+                    _ => {},
+                }
+            }
+            // 4. Nested `view` call -> call `_ssr$<mod>$<view>(...)` directly (zero VNodes!)
+            match lookup_view_info(ctx, pre, nm) {
+                Option.Some(vi) => {
+                    let vinfo = ctx.type_env.views[vi.to_u64()]
+                    let vmn = mod_name_of_idx(ctx.type_env, vinfo.mod_idx)
+                    let ssym = qualify_mod_sym(ctx, vinfo.mod_idx, ssr_view_sym(vmn, vinfo.name))
+                    let ordered = collect_ordered_arg_ids(ctx.ast, args, taut_syntax.NO_ID, vinfo.param_names.view_of())
+                    let cb = std.bytes.Bytes.new()
+                    jw2(mut cb, ssym, "(")
+                    let ai: u64 = 0u64
+                    while ai < ordered.len() {
+                        if ai > 0u64 { cb.push_str(", ") }
+                        cb.push_str(dom_capture_expr_clean(mut ctx, ordered[ai]))
+                        ai = ai + 1u64
+                    }
+                    cb.push_byte(41u8)
+                    let cs: str = try { std.bytes.Bytes.into_str(move cb)? } catch { _ => "\"\"" }
+                    ssr_push_expr(mut buf, cs)
+                    return
+                },
+                Option.None => {},
+            }
+            // 5. `foreign element` (Web Component)
+            match lookup_foreign_elem_info(ctx, pre, nm) {
+                Option.Some(fei_idx) => {
+                    let fei = ctx.type_env.foreign_elems[fei_idx.to_u64()]
+                    jw2(mut buf.static_buf, "<", fei.tag_name)
+                    let i: u32 = 0u32
+                    while i < args.len {
+                        let ca: view taut_syntax.CallArg = ctx.ast.call_args[(args.start + i).to_u64()]
+                        if ca.kind == 1u8 {
+                            let lbl: view str = ctx.ast.idents[ca.label.to_u64()].name
+                            if !lbl.starts_with("on_") && !ssr_ty_contains_secret(ctx.type_env, ctx.expr_ty(ca.value), 0u32) {
+                                // Only emit attributes (not JS props or event handlers)
+                                let is_prop_or_ev: bool = false
+                                let attr_out_nm: str = lbl.to_owned()
+                                let mi: u64 = 0u64
+                                while mi < fei.members.len() {
+                                    let mm = fei.members[mi]
+                                    let sn: str = taut_typecheck.foreign_elem_member_snake(mm.name)
+                                    if lbl == mm.name || lbl == sn || (mm.kind == 2u8 && !sn.starts_with("on_") && lbl == "on_${sn}") {
+                                        if mm.kind != 0u8 { is_prop_or_ev = true }
+                                        else { attr_out_nm = mm.name.clone() }
+                                        break
+                                    }
+                                    mi = mi + 1u64
+                                }
+                                if !is_prop_or_ev {
+                                    match dom_capture_static_str(ctx.ast, ca.value) {
+                                        Option.Some(sv) => {
+                                            jw3(mut buf.static_buf, " ", attr_out_nm, "=\"")
+                                            ssr_push_escaped(mut buf.static_buf, sv)
+                                            buf.static_buf.push_byte(34u8)
+                                        },
+                                        Option.None => {
+                                            let vjs: str = dom_capture_expr_clean(mut ctx, ca.value)
+                                            jw3(mut buf.static_buf, " ", attr_out_nm, "=\"")
+                                            if ssr_expr_is_safe_unescaped(ctx, ca.value) {
+                                                ssr_push_expr(mut buf, "(${vjs})")
+                                            } else {
+                                                st.need_eA = true
+                                                ssr_push_expr(mut buf, "_eA(${vjs})")
+                                            }
+                                            buf.static_buf.push_byte(34u8)
+                                        },
+                                    }
+                                }
+                            }
+                        }
+                        i = i + 1u32
+                    }
+                    buf.static_buf.push_byte(62u8)
+                    if trailing_block != taut_syntax.NO_ID {
+                        ssr_emit_block(mut ctx, mut st, mut buf, trailing_block, fei.tag_name, true)
+                    }
+                    jw3(mut buf.static_buf, "</", fei.tag_name, ">")
+                    return
+                },
+                Option.None => {},
+            }
+            // 6. `foreign surface` (Canvas / WebGL Island)
+            match lookup_foreign_surface_info(ctx, pre, nm) {
+                Option.Some(fsi_idx) => {
+                    let fsi = ctx.type_env.foreign_surfaces[fsi_idx.to_u64()]
+                    buf.static_buf.push_str("<canvas data-taut-surface=\"")
+                    ssr_push_escaped(mut buf.static_buf, fsi.name)
+                    buf.static_buf.push_byte(34u8)
+                    let i: u32 = 0u32
+                    while i < args.len {
+                        let ca: view taut_syntax.CallArg = ctx.ast.call_args[(args.start + i).to_u64()]
+                        if ca.kind == 1u8 {
+                            let lbl: view str = ctx.ast.idents[ca.label.to_u64()].name
+                            if lbl == "width" || lbl == "height" || lbl == "class" || lbl == "id" {
+                                if lbl == "class" {
+                                    match dom_capture_static_str(ctx.ast, ca.value) {
+                                        Option.Some(sv) => {
+                                            let norm: str = ssr_normalize_static_class(sv)
+                                            if !norm.is_empty() {
+                                                buf.static_buf.push_str(" class=\"")
+                                                ssr_push_escaped(mut buf.static_buf, norm)
+                                                buf.static_buf.push_byte(34u8)
+                                            }
+                                        },
+                                        Option.None => {
+                                            st.need_sC = true
+                                            ssr_push_expr(mut buf, "_sC(${dom_capture_expr_clean(mut ctx, ca.value)})")
+                                        },
+                                    }
+                                } else {
+                                    match dom_capture_static_str(ctx.ast, ca.value) {
+                                        Option.Some(sv) => {
+                                            jw3(mut buf.static_buf, " ", lbl, "=\"")
+                                            ssr_push_escaped(mut buf.static_buf, sv)
+                                            buf.static_buf.push_byte(34u8)
+                                        },
+                                        Option.None => {
+                                            let vjs: str = dom_capture_expr_clean(mut ctx, ca.value)
+                                            jw3(mut buf.static_buf, " ", lbl, "=\"")
+                                            if ssr_expr_is_safe_unescaped(ctx, ca.value) {
+                                                ssr_push_expr(mut buf, "(${vjs})")
+                                            } else {
+                                                st.need_eA = true
+                                                ssr_push_expr(mut buf, "_eA(${vjs})")
+                                            }
+                                            buf.static_buf.push_byte(34u8)
+                                        },
+                                    }
+                                }
+                            }
+                        }
+                        i = i + 1u32
+                    }
+                    buf.static_buf.push_str("></canvas>")
+                    return
+                },
+                Option.None => {},
+            }
+            // 7. `foreign component`
+            match lookup_foreign_comp_info(ctx, pre, nm) {
+                Option.Some(fci_idx) => {
+                    let fci = ctx.type_env.foreign_comps[fci_idx.to_u64()]
+                    buf.static_buf.push_str("<div data-taut-foreign=\"")
+                    ssr_push_escaped(mut buf.static_buf, fci.name)
+                    buf.static_buf.push_str("\">")
+                    if trailing_block != taut_syntax.NO_ID {
+                        ssr_emit_block(mut ctx, mut st, mut buf, trailing_block, "div", true)
+                    }
+                    buf.static_buf.push_str("</div>")
+                    return
+                },
+                Option.None => {},
+            }
+        },
+        Option.None => {},
+    }
+    // 8. Fallback for arbitrary `fn` returning `View(M)`.
+    st.need_sVN = true
+    let vjs: str = dom_capture_expr_clean(mut ctx, call_eid)
+    ssr_push_expr(mut buf, "_sVN(${vjs})")
+}
+
+// ============================================================================
+// Orthogonal Region Resumability Classification & Fail-Closed Public Caching
+// ============================================================================
+
+struct SsrRegionScan {
+    has_events: bool,
+    has_foreign_surface: bool,
+    foreign_surface_name: str,
+    has_foreign_elem: bool,
+    foreign_elem_name: str,
+    has_foreign_comp: bool,
+    foreign_comp_name: str,
+    has_non_ser_cb: bool,
+}
+
+fn ssr_ty_is_schema_serializable_rec(
+    env: taut_typecheck.TypeEnv,
+    ty: taut_typecheck.TypeId,
+    mut seen: std.Set<u32>,
+) -> (bool, str) {
+    if ty.raw == taut_typecheck.NO_TYPE || seen.contains(ty.raw) { return (true, "") }
+    let _ = seen.insert(ty.raw)
+    match env.pool.kind(ty) {
+        taut_typecheck.TypeKind.Int
+        | taut_typecheck.TypeKind.Int32
+        | taut_typecheck.TypeKind.WrapInt32
+        | taut_typecheck.TypeKind.BigInt
+        | taut_typecheck.TypeKind.Decimal53 { .. }
+        | taut_typecheck.TypeKind.DecimalBig { .. }
+        | taut_typecheck.TypeKind.Float64
+        | taut_typecheck.TypeKind.FiniteFloat
+        | taut_typecheck.TypeKind.Bool
+        | taut_typecheck.TypeKind.Text
+        | taut_typecheck.TypeKind.StaticText
+        | taut_typecheck.TypeKind.Unit
+        | taut_typecheck.TypeKind.Never
+        | taut_typecheck.TypeKind.RoundingMode => (true, ""),
+        taut_typecheck.TypeKind.Fn { .. } => (false, "function callback"),
+        taut_typecheck.TypeKind.View { .. } => (false, "View value"),
+        taut_typecheck.TypeKind.Scope { .. } => (false, "Scope resource"),
+        taut_typecheck.TypeKind.Task { .. } => (false, "Task handle"),
+        taut_typecheck.TypeKind.Ref { .. } => (false, "mutable Ref"),
+        taut_typecheck.TypeKind.ArrayBuilder { .. } => (false, "ArrayBuilder"),
+        taut_typecheck.TypeKind.Secret { .. } => (false, "Secret value"),
+        taut_typecheck.TypeKind.Schema { .. } => (false, "Schema object"),
+        taut_typecheck.TypeKind.Domain { def, .. } => {
+            match env.domain_by_def.get_view(def.raw) {
+                Option.Some(di) => ssr_ty_is_schema_serializable_rec(env, env.domains[di.to_u64()].base_ty, mut seen),
+                Option.None => (true, ""),
+            }
+        },
+        taut_typecheck.TypeKind.Opaque { def, args } => {
+            match env.opaque_by_def.get_view(def.raw) {
+                Option.Some(oi) => {
+                    let op = env.opaques[oi.to_u64()]
+                    if op.is_foreign { return (false, "foreign opaque ${op.name}") }
+                    let (ok0, r0) = ssr_ty_is_schema_serializable_rec(env, op.base_ty, mut seen)
+                    if !ok0 { return (false, r0) }
+                },
+                Option.None => {},
+            }
+            let i: u32 = 0u32
+            while i < args.len {
+                let (oka, ra) = ssr_ty_is_schema_serializable_rec(env, env.pool.id_at(args, i), mut seen)
+                if !oka { return (false, ra) }
+                i = i + 1u32
+            }
+            (true, "")
+        },
+        taut_typecheck.TypeKind.Array { elem } => ssr_ty_is_schema_serializable_rec(env, elem, mut seen),
+        taut_typecheck.TypeKind.Tuple { elems } => {
+            let i: u32 = 0u32
+            while i < elems.len {
+                let (oke, re) = ssr_ty_is_schema_serializable_rec(env, env.pool.id_at(elems, i), mut seen)
+                if !oke { return (false, re) }
+                i = i + 1u32
+            }
+            (true, "")
+        },
+        taut_typecheck.TypeKind.Record { fields } => {
+            let i: u32 = 0u32
+            while i < fields.len {
+                let (okf, rf) = ssr_ty_is_schema_serializable_rec(env, env.pool.field_at(fields, i).ty, mut seen)
+                if !okf { return (false, rf) }
+                i = i + 1u32
+            }
+            (true, "")
+        },
+        taut_typecheck.TypeKind.Struct { def, args } => {
+            let i: u32 = 0u32
+            while i < args.len {
+                let (oka, ra) = ssr_ty_is_schema_serializable_rec(env, env.pool.id_at(args, i), mut seen)
+                if !oka { return (false, ra) }
+                i = i + 1u32
+            }
+            match env.struct_by_def.get_view(def.raw) {
+                Option.Some(si) => {
+                    let st = env.structs[si.to_u64()]
+                    let fi: u64 = 0u64
+                    while fi < st.field_types.len() {
+                        let (okf, rf) = ssr_ty_is_schema_serializable_rec(env, st.field_types[fi], mut seen)
+                        if !okf { return (false, rf) }
+                        fi = fi + 1u64
+                    }
+                    (true, "")
+                },
+                Option.None => (true, ""),
+            }
+        },
+        taut_typecheck.TypeKind.Adt { def, args, .. } => {
+            let i: u32 = 0u32
+            while i < args.len {
+                let (oka, ra) = ssr_ty_is_schema_serializable_rec(env, env.pool.id_at(args, i), mut seen)
+                if !oka { return (false, ra) }
+                i = i + 1u32
+            }
+            match env.adt_by_def.get_view(def.raw) {
+                Option.Some(ai) => {
+                    let ad = env.adts[ai.to_u64()]
+                    let vi: u64 = 0u64
+                    while vi < ad.variants.len() {
+                        let v = ad.variants[vi]
+                        let ti: u64 = 0u64
+                        while ti < v.tuple_types.len() {
+                            let (okt, rt) = ssr_ty_is_schema_serializable_rec(env, v.tuple_types[ti], mut seen)
+                            if !okt { return (false, rt) }
+                            ti = ti + 1u64
+                        }
+                        let fi: u64 = 0u64
+                        while fi < v.field_types.len() {
+                            let (okf, rf) = ssr_ty_is_schema_serializable_rec(env, v.field_types[fi], mut seen)
+                            if !okf { return (false, rf) }
+                            fi = fi + 1u64
+                        }
+                        vi = vi + 1u64
+                    }
+                    (true, "")
+                },
+                Option.None => (true, ""),
+            }
+        },
+        _ => (true, ""),
+    }
+}
+
+pub fn ssr_ty_is_schema_serializable(env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId) -> (bool, str) {
+    let seen: std.Set<u32> = std.Set.new()
+    ssr_ty_is_schema_serializable_rec(env, ty, mut seen)
+}
+
+@inline(never)
+fn ssr_scan_view_body(
+    ctx: JsEmitCtx,
+    root_expr: u32,
+    mut scan: SsrRegionScan,
+    mut seen_views: std.Set<u32>,
+) {
+    if root_expr == taut_syntax.NO_ID { return }
+    let stack: Vec<u32> = Vec.new()
+    stack.push(root_expr)
+    let guard: u64 = 0u64
+    while stack.len() > 0u64 && guard < 8192u64 {
+        guard = guard + 1u64
+        let eid: u32 = try { stack.pop()? } catch { std.NotFound { .. } => break }
+        if eid == taut_syntax.NO_ID || eid.to_u64() >= ctx.ast.exprs.len() { continue }
+        match ctx.ast.exprs[eid.to_u64()].kind {
+            taut_syntax.ExprKind.Call { callee, args, trailing_block } => {
+                match dom_lookup_callee_parts(ctx.ast, callee) {
+                    Option.Some((pre, nm)) => {
+                        match lookup_foreign_surface_info(ctx, pre, nm) {
+                            Option.Some(fsi_idx) => {
+                                scan.has_foreign_surface = true
+                                scan.has_events = true
+                                if scan.foreign_surface_name.is_empty() {
+                                    scan.foreign_surface_name = ctx.type_env.foreign_surfaces[fsi_idx.to_u64()].name.clone()
+                                }
+                            },
+                            Option.None => {},
+                        }
+                        match lookup_foreign_elem_info(ctx, pre, nm) {
+                            Option.Some(fei_idx) => {
+                                scan.has_foreign_elem = true
+                                scan.has_events = true
+                                if scan.foreign_elem_name.is_empty() {
+                                    scan.foreign_elem_name = ctx.type_env.foreign_elems[fei_idx.to_u64()].name.clone()
+                                }
+                            },
+                            Option.None => {},
+                        }
+                        match lookup_foreign_comp_info(ctx, pre, nm) {
+                            Option.Some(fci_idx) => {
+                                scan.has_foreign_comp = true
+                                scan.has_events = true
+                                if scan.foreign_comp_name.is_empty() {
+                                    scan.foreign_comp_name = ctx.type_env.foreign_comps[fci_idx.to_u64()].name.clone()
+                                }
+                            },
+                            Option.None => {},
+                        }
+                        // Transitively inspect local nested `view` calls in the same module.
+                        match lookup_view_info(ctx, pre, nm) {
+                            Option.Some(vi) => {
+                                let nv = ctx.type_env.views[vi.to_u64()]
+                                if nv.msg_ty.raw != taut_typecheck.TY_NEVER.raw {
+                                    scan.has_events = true
+                                }
+                                if nv.mod_idx == ctx.mod_idx && !seen_views.contains(vi) {
+                                    let _ = seen_views.insert(vi)
+                                    if nv.body_expr != taut_syntax.NO_ID {
+                                        stack.push(nv.body_expr)
+                                    }
+                                }
+                            },
+                            Option.None => {},
+                        }
+                    },
+                    Option.None => {},
+                }
+                let ai: u32 = 0u32
+                while ai < args.len {
+                    let ca: view taut_syntax.CallArg = ctx.ast.call_args[(args.start + ai).to_u64()]
+                    if ca.kind == 1u8 && ca.label != taut_syntax.NO_ID {
+                        let lbl: view str = ctx.ast.idents[ca.label.to_u64()].name
+                        if taut_core.is_html_event_attr(lbl) {
+                            scan.has_events = true
+                        }
+                    }
+                    stack.push(ca.value)
+                    ai = ai + 1u32
+                }
+                if trailing_block != taut_syntax.NO_ID { stack.push(trailing_block) }
+            },
+            taut_syntax.ExprKind.Block { stmts, tail, .. } => {
+                let i: u32 = 0u32
+                while i < stmts.len {
+                    match ctx.ast.stmts[(stmts.start + i).to_u64()].kind {
+                        taut_syntax.StmtKind.Let { value, .. } => stack.push(value),
+                        taut_syntax.StmtKind.Expr { expr } => stack.push(expr),
+                    }
+                    i = i + 1u32
+                }
+                if tail != taut_syntax.NO_ID { stack.push(tail) }
+            },
+            taut_syntax.ExprKind.If { cond, then_blk, else_expr } => {
+                stack.push(cond)
+                stack.push(then_blk)
+                if else_expr != taut_syntax.NO_ID { stack.push(else_expr) }
+            },
+            taut_syntax.ExprKind.Match { scrutinee, arms } => {
+                stack.push(scrutinee)
+                let i: u32 = 0u32
+                while i < arms.len {
+                    stack.push(ctx.ast.match_arms[(arms.start + i).to_u64()].body)
+                    i = i + 1u32
+                }
+            },
+            taut_syntax.ExprKind.For { iter, key, body, .. } => {
+                stack.push(iter)
+                if key != taut_syntax.NO_ID { stack.push(key) }
+                stack.push(body)
+            },
+            taut_syntax.ExprKind.Paren { inner } => stack.push(inner),
+            taut_syntax.ExprKind.Binary { left, right, .. } => { stack.push(left); stack.push(right) },
+            taut_syntax.ExprKind.Unary { operand, .. } => stack.push(operand),
+            taut_syntax.ExprKind.Lambda { body, .. } => stack.push(body),
+            taut_syntax.ExprKind.Array { elems } | taut_syntax.ExprKind.Tuple { elems } => {
+                let i: u32 = 0u32
+                while i < elems.len {
+                    stack.push(ctx.ast.id_pool[(elems.start + i).to_u64()])
+                    i = i + 1u32
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+fn ssr_view_bound_to_updating_app(env: taut_typecheck.TypeEnv, vinfo: view taut_typecheck.ViewInfo) -> bool {
+    let ai: u64 = 0u64
+    while ai < env.apps.len() {
+        let app = env.apps[ai]
+        if !app.view_is_fn && app.view_idx.to_u64() < env.views.len() {
+            let bv = env.views[app.view_idx.to_u64()]
+            if bv.mod_idx == vinfo.mod_idx && bv.name == vinfo.name {
+                if app.machine_idx.to_u64() < env.machines.len() {
+                    let m = env.machines[app.machine_idx.to_u64()]
+                    if m.msg_ty.raw != taut_typecheck.TY_NEVER.raw
+                        || m.server_msg_ty.raw != taut_typecheck.TY_NEVER.raw
+                        || app.needs_expr != taut_syntax.NO_ID
+                        || app.subscriptions_expr != taut_syntax.NO_ID
+                    {
+                        return true
+                    }
+                }
+            }
+        }
+        ai = ai + 1u64
+    }
+    false
+}
+
+/// Computes orthogonal `(eventReachable, updateReachable, regionKind, reason, observedFields)`
+/// for a checked `View` declaration (RFC-0001 §3.1 #5–#6, §8.2).
+@inline(never)
+fn ssr_classify_view_meta(
+    ctx: JsEmitCtx,
+    vinfo: view taut_typecheck.ViewInfo,
+    vd: view taut_syntax.ViewDecl,
+) -> SsrViewMeta {
+    let scan = SsrRegionScan {
+        has_events: false,
+        has_foreign_surface: false,
+        foreign_surface_name: "",
+        has_foreign_elem: false,
+        foreign_elem_name: "",
+        has_foreign_comp: false,
+        foreign_comp_name: "",
+        has_non_ser_cb: false,
+    }
+    let seen_v: std.Set<u32> = std.Set.new()
+    ssr_scan_view_body(ctx, vd.body, mut scan, mut seen_v)
+
+    let is_never_msg: bool = vinfo.msg_ty.raw == taut_typecheck.TY_NEVER.raw
+    let event_reachable: bool = !is_never_msg || scan.has_events
+    let bound_updating: bool = ssr_view_bound_to_updating_app(ctx.type_env, vinfo)
+    let update_reachable: bool = event_reachable || bound_updating
+
+    // Check `<State>.schema`-serializability across all view parameters.
+    let ser_ok: bool = true
+    let ser_reason: str = ""
+    let pi: u64 = 0u64
+    while pi < vinfo.param_types.len() {
+        let (ok, r) = ssr_ty_is_schema_serializable(ctx.type_env, vinfo.param_types[pi])
+        if !ok {
+            ser_ok = false
+            ser_reason = "${vinfo.param_names[pi]}: ${r}"
+            break
+        }
+        pi = pi + 1u64
+    }
+
+    // Optional sound future-observability field set (conservative fallback when whole state escapes).
+    let obs_fields: Vec<str> = Vec.new()
+    let conservative_full: bool = true
+    let tmp_dom = DomEmitState.new()
+    dom_init_view_layout(mut tmp_dom, ctx.type_env, vinfo)
+    if tmp_dom.layout_active {
+        let (rmask, runk) = dom_analyze_expr_reads(ctx.ast, mut tmp_dom, tmp_dom.local_masks, vd.body, 0u32)
+        conservative_full = runk || bound_updating
+        let fi: u64 = 0u64
+        while fi < tmp_dom.layout_fields.len() {
+            if ((rmask | tmp_dom.layout_used_mask) & (1u32 << fi.to_u32())) != 0u32 {
+                obs_fields.push(tmp_dom.layout_fields[fi].clone())
+            }
+            fi = fi + 1u64
+        }
+    } else if vinfo.param_names.len() == 0u64 {
+        conservative_full = false
+    }
+
+    let region_kind: str = ""
+    let reason: str = ""
+    let zero_js: bool = false
+    if scan.has_foreign_surface {
+        region_kind = "eager"
+        reason = "eager: retains foreign surface ${scan.foreign_surface_name}"
+    } else if scan.has_foreign_elem {
+        region_kind = "eager"
+        reason = "eager: retains foreign element ${scan.foreign_elem_name}"
+    } else if scan.has_foreign_comp {
+        region_kind = "eager"
+        reason = "eager: retains foreign component ${scan.foreign_comp_name}"
+    } else if !ser_ok {
+        region_kind = "eager"
+        reason = "eager: retains non-serializable param (${ser_reason})"
+    } else if scan.has_non_ser_cb {
+        region_kind = "eager"
+        reason = "eager: retains foreign callback"
+    } else if !event_reachable && !update_reachable {
+        region_kind = "static"
+        zero_js = true
+        reason = "static: View(Never) with zero events and no dynamic updates (0 B client JS eligible)"
+    } else if !event_reachable && update_reachable {
+        region_kind = "resumable"
+        reason = "resumable: View(Never) receiving dynamic updates with schema-serializable state"
+    } else {
+        region_kind = "resumable"
+        reason = "resumable: pure View with schema-serializable state"
+    }
+
+    SsrViewMeta {
+        name: vinfo.name.clone(),
+        is_pub: vinfo.is_pub,
+        ssr_pub_sym: "${mangle_js_ident(vinfo.name)}Ssr",
+        event_reachable,
+        update_reachable,
+        zero_js_eligible: zero_js,
+        region_kind,
+        reason,
+        serializable_state: ser_ok,
+        conservative_full_state: conservative_full,
+        observed_fields: obs_fields,
+    }
+}
+
+fn ssr_cap_is_public_read_allowed(cap_name: view str) -> bool {
+    cap_name == "Async"
+        || cap_name == "Core.Async"
+        || cap_name == "Std.Async"
+        || cap_name.ends_with(".Async")
+        || cap_name == "PublicRead"
+        || cap_name == "Std.PublicRead"
+        || cap_name.ends_with(".PublicRead")
+}
+
+/// Fail-closed derivation of `publicCacheable` for HTTP `remote fn` routes (RFC-0001 §3.1 #7, §8.2 #4):
+/// `true` ONLY when `http GET`, non-stream, `auth public`, no `Secret` params, and `uses ⊆ { Async, PublicRead }`.
+@inline(never)
+pub fn ssr_record_http_route_meta(
+    mut st: SsrEmitState,
+    env: taut_typecheck.TypeEnv,
+    finfo: view taut_typecheck.FnInfo,
+) {
+    if !finfo.has_remote_http { return }
+    let method_s: str = taut_syntax.HttpMethod.as_str(finfo.remote_http_method)
+    let pub_cache: bool = false
+    let reason: str = ""
+    if finfo.remote_http_method != taut_syntax.HttpMethod.Get {
+        reason = "private: HTTP ${method_s} is not public-cacheable (requires GET)"
+    } else if finfo.remote_is_stream {
+        reason = "private: SSE stream route is not public-cacheable"
+    } else if !finfo.has_remote_auth || !finfo.remote_auth_is_public {
+        let auth_desc: str = if finfo.has_remote_auth && finfo.remote_auth_policy_idx != taut_typecheck.NO_DEF {
+            env.auths[finfo.remote_auth_policy_idx.to_u64()].name.clone()
+        } else {
+            "missing auth public"
+        }
+        reason = "private: requires authentication (${auth_desc})"
+    } else {
+        let bad_cap: str = ""
+        let ui: u64 = 0u64
+        while ui < finfo.uses_names.len() {
+            let cap: view str = finfo.uses_names[ui]
+            if !ssr_cap_is_public_read_allowed(cap) {
+                bad_cap = cap.to_owned()
+                break
+            }
+            ui = ui + 1u64
+        }
+        if !bad_cap.is_empty() {
+            reason = "private: uses capability '${bad_cap}' outside { Async, PublicRead }"
+        } else {
+            let has_sec: bool = false
+            let pi: u64 = 0u64
+            while pi < finfo.param_types.len() {
+                if ssr_ty_contains_secret(env, finfo.param_types[pi], 0u32) {
+                    has_sec = true
+                    break
+                }
+                pi = pi + 1u64
+            }
+            if has_sec {
+                reason = "private: parameter contains Secret"
+            } else {
+                pub_cache = true
+                reason = "public-cacheable: http GET, auth public, uses subset of { Async, PublicRead }"
+            }
+        }
+    }
+    st.routes.push(SsrRouteMeta {
+        name: finfo.name.clone(),
+        method: method_s,
+        path: finfo.remote_http_path.clone(),
+        public_cacheable: pub_cache,
+        reason,
+    })
+}
+
+/// Emits the Direct-Bytes HTML SSR function `_ssr$<mprefix>$<viewName>(...params)` into
+/// `_internal/<Mod>.mjs` and (when `vinfo.is_pub`) `<viewName>Ssr(...params)` into `<Mod>.mjs`.
+@inline(never)
+pub fn emit_ssr_view_decl_js(
+    mut ctx: JsEmitCtx,
+    mut ssr_st: SsrEmitState,
+    vinfo: taut_typecheck.ViewInfo,
+    vd: taut_syntax.ViewDecl,
+    mprefix: view str,
+    mut internal_exports: Vec<str>,
+    mut pub_exports: Vec<str>,
+    mut pub_ctx: JsEmitCtx,
+) {
+    let raw_sym: str = "_ssr$$${mprefix}$$${vinfo.name}"
+    internal_exports.push(raw_sym.clone())
+
+    let meta: SsrViewMeta = ssr_classify_view_meta(ctx, vinfo, vd)
+    ssr_st.views.push(meta)
+
+    let params_b = std.bytes.Bytes.new()
+    ctx.push_scope()
+    let pi: u64 = 0u64
+    while pi < vinfo.param_names.len() {
+        if pi > 0u64 { params_b.push_str(", ") }
+        let mnm: str = mangle_js_ident(vinfo.param_names[pi])
+        params_b.push_str(mnm)
+        ctx.bind_local(vinfo.param_names[pi], mnm, vinfo.param_types[pi], false)
+        pi = pi + 1u64
+    }
+    let params_s: str = try { std.bytes.Bytes.into_str(move params_b)? } catch { _ => "" }
+
+    let buf: SsrChunkBuf = SsrChunkBuf.new()
+    ssr_emit_block(mut ctx, mut ssr_st, mut buf, vd.body, "", false)
+    ctx.pop_scope()
+
+    let fn_b = std.bytes.Bytes.new()
+    jw5(mut fn_b, "export function ", raw_sym, "(", params_s, ") {\n")
+    if buf.stmts.len() == 0u64 {
+        ssr_flush_static(mut buf)
+        if buf.expr_parts.len() == 0u64 {
+            fn_b.push_str("  return \"\";\n")
+        } else {
+            fn_b.push_str("  return ")
+            let ei: u64 = 0u64
+            while ei < buf.expr_parts.len() {
+                if ei > 0u64 { fn_b.push_str(" + ") }
+                fn_b.push_str(buf.expr_parts[ei])
+                ei = ei + 1u64
+            }
+            fn_b.push_str(";\n")
+        }
+    } else {
+        ssr_flush_stmt(mut buf)
+        fn_b.push_str("  let _h = \"\";\n")
+        fn_b.push_bytes(buf.stmts.view_of())
+        fn_b.push_str("  return _h;\n")
+    }
+    fn_b.push_str("}\n\n")
+    ctx.out.push_bytes(fn_b.view_of())
+
+    if vinfo.is_pub {
+        let pub_ssr_sym: str = "${mangle_js_ident(vinfo.name)}Ssr"
+        jw5(mut pub_ctx.out, "export function ", pub_ssr_sym, "(", params_s, ") { return ")
+        jw4(mut pub_ctx.out, raw_sym, "(", params_s, "); }\n")
+        pub_exports.push(pub_ssr_sym)
+    }
+}
+
+/// Emits ONLY the inline fast single-pass SSR helpers referenced in `ssr_st` (`0 B` when unused!).
+@inline(never)
+pub fn emit_ssr_helpers(mut out: std.bytes.Bytes, st: view SsrEmitState) {
+    let need_eH: bool = st.need_eH || st.need_eA || st.need_sU || st.need_sC || st.need_sV || st.need_sVN
+    let need_eA: bool = st.need_eA || st.need_sVN
+    let need_sU: bool = st.need_sU || st.need_sVN
+    let need_sC: bool = st.need_sC || st.need_sVN
+    let need_sV: bool = st.need_sV || st.need_sVN
+    if !need_eH && !need_eA && !need_sU && !need_sC && !need_sV && !st.need_sVN {
+        return
+    }
+    out.push_str("\n")
+    if need_eH {
+        out.push_str("function _eH(v){if(v==null)return \"\";const s=typeof v===\"string\"?v:\"\"+v;let o=\"\",l=0;for(let i=0;i<s.length;i++){const c=s.charCodeAt(i);let r;if(c===38)r=\"&amp;\";else if(c===60)r=\"&lt;\";else if(c===62)r=\"&gt;\";else if(c===34)r=\"&quot;\";else if(c===39)r=\"&#39;\";else continue;if(l<i)o+=s.slice(l,i);o+=r;l=i+1;}return l===0?s:(l<s.length?o+s.slice(l):o);}\n")
+    }
+    if need_eA {
+        out.push_str("function _eA(v){if(v==null)return \"\";return _eH(v._c||v._u?v.value:v);}\n")
+    }
+    if need_sU {
+        out.push_str("function _sU(v){const u=v&&v._u?v.value:(v==null?\"\":\"\"+v);if(/^(javascript|vbscript):|^data:(?!image\\/(png|jpe?g|gif|webp);base64,)/i.test(u.replace(/[\\0-\\x20\\x7f]+/g,\"\")))throw Object.assign(new Error(\"UnsafeUrl\"),{name:\"TautDefect\",tag:\"UnsafeUrl\"});return _eH(u);}\n")
+    }
+    if need_sC {
+        out.push_str("function _sC(v){if(v==null||v===false)return \"\";let s=v._c?v.value:(Array.isArray(v)?v.filter(Boolean).join(\" \"):\"\"+v);s=s.trim().replace(/\\s+/g,\" \");return s?' class=\"'+_eH(s)+'\"':\"\";}\n")
+    }
+    if need_sV {
+        out.push_str("function _sV(v){if(!v||typeof v!==\"object\")return \"\";let o=\"\";for(const k in v){if(!Object.hasOwn(v,k))continue;const x=v[k];if(x==null)continue;let p=\"\";if(/^--[a-zA-Z0-9_-]+$/.test(k))p=k;else if(/^[a-zA-Z][a-zA-Z0-9_-]*$/.test(k))p=\"--\"+k.replace(/_/g,\"-\");else continue;const s=\"\"+x;if(/[;{}\\r\\n]|expression\\s*\\(|javascript:/i.test(s))continue;if(o.length>0)o+=\";\";o+=p+\":\"+_eH(s);}return o?' style=\"'+o+'\"':\"\";}\n")
+    }
+    if st.need_sVN {
+        out.push_str("const _sVE=/^(area|base|br|col|embed|hr|img|input|link|meta|param|source|track|wbr)$/;\n")
+        out.push_str("const _sBA=/^(disabled|checked|required|readonly|hidden|selected|multiple|autofocus|open|novalidate|controls|autoplay|loop|muted|playsinline|inert|reversed|draggable|spellcheck)$/;\n")
+        out.push_str("function _sVN(v){if(v==null||v===false)return \"\";if(typeof v!==\"object\")return _eH(v);const k=v._k;if(k===\"E\")return \"\";if(k===\"T\")return _eH(v.value);if(k===\"F\"){let s=\"\";const c=v.children||[];for(let i=0;i<c.length;i++)s+=_sVN(c[i]);return s;}if(k===\"X\"){let s=\"\";const c=v.children||[];for(let i=0;i<c.length;i++)s+=_sVN(c[i]);return typeof v.opts?.ssr===\"function\"?String(v.opts.ssr(v.props||{},s)):'<div data-taut-foreign=\"'+_eH(v.name)+'\">'+s+\"</div>\";}if(k===\"H\"){const t=v.tag;let a=\"\";const p=v.props||{};for(const rk in p){const x=p[rk];if(x==null||x===false||/^on([A-Z_]|$)/.test(rk))continue;if(rk===\"style_vars\"||rk===\"styleVars\"){a+=_sV(x);continue;}if(rk===\"class\"||rk===\"className\"){a+=_sC(x);continue;}if(t===\"button\"&&rk===\"kind\"){a+=' type=\"'+String(x).toLowerCase()+'\"';continue;}if(t===\"img\"&&rk===\"alt\"){a+=' alt=\"'+(x&&x.tag===\"Description\"?_eA(x.value):\"\")+'\"';continue;}const n=/^(aria|data)_/.test(rk)?rk.replace(/_/g,\"-\"):(rk===\"htmlFor\"?\"for\":rk);if(_sBA.test(n)){if(x===true)a+=\" \"+n;}else if(/^(href|src|action|poster|cite)$/.test(n)){a+=\" \"+n+'=\"'+_sU(x)+'\"';}else{a+=\" \"+n+'=\"'+_eA(x)+'\"';}}if(_sVE.test(t))return \"<\"+t+a+\">\";let ch=\"\";const c=v.children||[];for(let i=0;i<c.length;i++)ch+=_sVN(c[i]);return \"<\"+t+a+\">\"+ch+\"</\"+t+\">\";}return \"\";}\n")
+    }
+}
+
+/// Emits `export const __tautSsrMeta = Object.freeze({ ... })` into `<Mod>.mjs` when a
+/// module declares at least one `view`, `app`, or HTTP `remote fn` (`0 B` otherwise!).
+@inline(never)
+pub fn emit_ssr_module_meta(
+    mut pub_ctx: JsEmitCtx,
+    env: taut_typecheck.TypeEnv,
+    m: view taut_typecheck.ModuleEnv,
+    st: view SsrEmitState,
+    mut pub_exports: Vec<str>,
+) {
+    if st.views.len() == 0u64 && st.routes.len() == 0u64 && m.app_ids.len() == 0u64 {
+        return
+    }
+    let b = std.bytes.Bytes.with_capacity(512u64)
+    b.push_str("export const __tautSsrMeta = Object.freeze({\n  module: ")
+    push_ui_json_str(mut b, m.name)
+    b.push_str(",\n  views: Object.freeze({\n")
+    let vi: u64 = 0u64
+    while vi < st.views.len() {
+        let vm: view SsrViewMeta = st.views[vi]
+        b.push_str("    ")
+        push_ui_json_str(mut b, vm.name)
+        b.push_str(": Object.freeze({ name: ")
+        push_ui_json_str(mut b, vm.name)
+        b.push_str(", ssrFn: ")
+        if vm.is_pub { push_ui_json_str(mut b, vm.ssr_pub_sym) } else { b.push_str("null") }
+        jw3(mut b, ", eventReachable: ", if vm.event_reachable { "true" } else { "false" }, ", updateReachable: ")
+        jw3(mut b, if vm.update_reachable { "true" } else { "false" }, ", zeroJsEligible: ", if vm.zero_js_eligible { "true" } else { "false" })
+        b.push_str(", regionKind: ")
+        push_ui_json_str(mut b, vm.region_kind)
+        b.push_str(", reason: ")
+        push_ui_json_str(mut b, vm.reason)
+        jw3(mut b, ", serializableState: ", if vm.serializable_state { "true" } else { "false" }, ", conservativeFullState: ")
+        jw(mut b, if vm.conservative_full_state { "true" } else { "false" })
+        b.push_str(", observedFields: Object.freeze([")
+        let fi: u64 = 0u64
+        while fi < vm.observed_fields.len() {
+            if fi > 0u64 { b.push_str(", ") }
+            push_ui_json_str(mut b, vm.observed_fields[fi])
+            fi = fi + 1u64
+        }
+        b.push_str("]) }),\n")
+        vi = vi + 1u64
+    }
+    b.push_str("  }),\n  apps: Object.freeze({\n")
+    let ai: u64 = 0u64
+    while ai < m.app_ids.len() {
+        let app: view taut_typecheck.AppInfo = env.apps[m.app_ids[ai].to_u64()]
+        let v_name: str = ""
+        let ev_r: bool = false
+        let up_r: bool = false
+        let rk: str = "resumable"
+        let rs: str = "resumable: app with schema-serializable state"
+        let ser_s: bool = true
+        let cons_f: bool = true
+        let obs: Vec<str> = Vec.new()
+
+        if !app.view_is_fn && app.view_idx.to_u64() < env.views.len() {
+            let bv = env.views[app.view_idx.to_u64()]
+            v_name = bv.name.clone()
+            ev_r = bv.msg_ty.raw != taut_typecheck.TY_NEVER.raw
+            let svi: u64 = 0u64
+            while svi < st.views.len() {
+                if st.views[svi].name == bv.name {
+                    ev_r = st.views[svi].event_reachable
+                    up_r = st.views[svi].update_reachable
+                    rk = st.views[svi].region_kind.clone()
+                    rs = st.views[svi].reason.clone()
+                    ser_s = st.views[svi].serializable_state
+                    let oi: u64 = 0u64
+                    while oi < st.views[svi].observed_fields.len() {
+                        obs.push(st.views[svi].observed_fields[oi].clone())
+                        oi = oi + 1u64
+                    }
+                    break
+                }
+                svi = svi + 1u64
+            }
+        }
+        if app.machine_idx.to_u64() < env.machines.len() {
+            let mach = env.machines[app.machine_idx.to_u64()]
+            let m_ui: bool = mach.msg_ty.raw != taut_typecheck.TY_NEVER.raw
+            let m_srv: bool = mach.server_msg_ty.raw != taut_typecheck.TY_NEVER.raw
+            let m_react: bool = m_ui || m_srv || app.needs_expr != taut_syntax.NO_ID || app.subscriptions_expr != taut_syntax.NO_ID
+            ev_r = ev_r || m_ui
+            up_r = up_r || m_react
+            let (ms_ok, ms_r) = ssr_ty_is_schema_serializable(env, mach.state_ty)
+            if !ms_ok {
+                ser_s = false
+                if rk != "eager" {
+                    rk = "eager"
+                    rs = "eager: machine state is not schema-serializable (${ms_r})"
+                }
+            } else if rk != "eager" {
+                if !ev_r && !up_r {
+                    rk = "static"
+                    rs = "static: View(Never) app with zero events and no dynamic updates (0 B client JS eligible)"
+                    cons_f = false
+                } else {
+                    rk = "resumable"
+                    if !rs.starts_with("resumable:") {
+                        rs = "resumable: pure app with schema-serializable state"
+                    }
+                }
+            }
+        }
+        let zjs: bool = rk == "static" && !ev_r && !up_r
+        b.push_str("    ")
+        push_ui_json_str(mut b, app.name)
+        b.push_str(": Object.freeze({ name: ")
+        push_ui_json_str(mut b, app.name)
+        b.push_str(", view: ")
+        push_ui_json_str(mut b, v_name)
+        jw3(mut b, ", eventReachable: ", if ev_r { "true" } else { "false" }, ", updateReachable: ")
+        jw3(mut b, if up_r { "true" } else { "false" }, ", zeroJsEligible: ", if zjs { "true" } else { "false" })
+        b.push_str(", regionKind: ")
+        push_ui_json_str(mut b, rk)
+        b.push_str(", reason: ")
+        push_ui_json_str(mut b, rs)
+        jw3(mut b, ", serializableState: ", if ser_s { "true" } else { "false" }, ", conservativeFullState: ")
+        jw(mut b, if cons_f { "true" } else { "false" })
+        b.push_str(", observedFields: Object.freeze([")
+        let oi2: u64 = 0u64
+        while oi2 < obs.len() {
+            if oi2 > 0u64 { b.push_str(", ") }
+            push_ui_json_str(mut b, obs[oi2])
+            oi2 = oi2 + 1u64
+        }
+        b.push_str("]) }),\n")
+        ai = ai + 1u64
+    }
+    b.push_str("  }),\n  routes: Object.freeze({\n")
+    let ri: u64 = 0u64
+    while ri < st.routes.len() {
+        let rt: view SsrRouteMeta = st.routes[ri]
+        b.push_str("    ")
+        push_ui_json_str(mut b, rt.name)
+        b.push_str(": Object.freeze({ name: ")
+        push_ui_json_str(mut b, rt.name)
+        b.push_str(", method: ")
+        push_ui_json_str(mut b, rt.method)
+        b.push_str(", path: ")
+        push_ui_json_str(mut b, rt.path)
+        jw3(mut b, ", publicCacheable: ", if rt.public_cacheable { "true" } else { "false" }, ", cacheControl: ")
+        push_ui_json_str(mut b, if rt.public_cacheable { "public, max-age=60, stale-while-revalidate=300" } else { "private, no-store" })
+        b.push_str(", reason: ")
+        push_ui_json_str(mut b, rt.reason)
+        b.push_str(" }),\n")
+        ri = ri + 1u64
+    }
+    b.push_str("  }),\n});\n\n")
+    pub_ctx.out.push_bytes(b.view_of())
+    pub_exports.push("__tautSsrMeta")
+}

@@ -2297,3 +2297,179 @@ pub view leak_view(s: State) -> View(UiMsg) content { Flow, Phrasing } = {
     let leak_int = bytes_to_str_lossy(leak_built.files[0].internal_js)
     assert !leak_int.contains("patchKeyedSelect")
 }
+
+test "gate4_ssr_direct_bytes_and_region_classification" {
+    // 1. Non-view module has 0 B SSR overhead (no `_eH`, `_eA`, `_ssr$`, `__tautSsrMeta`).
+    let pure_src = r#"module G4PureMath
+level L1
+
+pub fn add_one(x: Int) -> Int = x + 1
+"#
+    let pure_b = build_js_files(["src/G4PureMath.tt"], [pure_src], false)
+    assert pure_b.ok && pure_b.diagnostics.len() == 0u64
+    let pure_int = bytes_to_str_lossy(pure_b.files[0].internal_js)
+    let pure_pub = bytes_to_str_lossy(pure_b.files[0].js)
+    assert !pure_int.contains("_ssr$$")
+    assert !pure_int.contains("function _eH")
+    assert !pure_int.contains("function _eA")
+    assert !pure_pub.contains("__tautSsrMeta")
+
+    // 2. Pure static View(Never) with literals + Int skips `_eH`/`_eA` and classifies as `static`!
+    let static_src = r#"module G4Static
+level L1
+realm client
+
+import Core.Int
+
+pub view hero_static(count: Int) -> View(Never) content { Flow, Sectioning, Heading, Phrasing, Interactive } = {
+  section(class: "hero") {
+    h1() { "Welcome" }
+    p() { text(Int.to_text(count)) }
+    br()
+    a(href: Url.parse_literal("https://taut.dev")) { "Docs" }
+  }
+}
+"#
+    let st_b = build_js_files(["src/G4Static.tt"], [static_src], false)
+    assert st_b.ok && st_b.diagnostics.len() == 0u64
+    let st_int = bytes_to_str_lossy(st_b.files[0].internal_js)
+    let st_pub = bytes_to_str_lossy(st_b.files[0].js)
+    assert st_int.contains("export function _ssr$$G4Static$$hero_static(")
+    assert st_pub.contains("export function hero_staticSsr(")
+    // Compile-time safe literals & Int.to_text skip runtime `_eH`/`_eA` completely!
+    assert !st_int.contains("function _eH")
+    assert !st_int.contains("function _eA")
+    assert !st_int.contains("</br>")
+    assert st_pub.contains("export const __tautSsrMeta")
+    assert st_pub.contains("eventReachable: false")
+    assert st_pub.contains("updateReachable: false")
+    assert st_pub.contains("zeroJsEligible: true")
+    assert st_pub.contains("regionKind: \"static\"")
+
+    // 3. Interactive View(UiMsg) + foreign surface + foreign element classification + Decimal53/SVG/RCDATA
+    let full_src = r#"module G4Regions
+level L1
+realm client
+
+import Core.Decimal
+
+pub domain Usd = Decimal53(2) in 0.00d..=10000.00d
+pub struct State { name: Text, amount: Usd, note: Text, active: Bool }
+pub type UiMsg = | Save | SetAmount(Text) | Stroke(Int)
+
+pub foreign element "color-picker" as ColorPicker {
+  attr value: Text,
+}
+
+pub foreign surface PaintCanvas {
+  snapshot: Int,
+  msg: UiMsg,
+}
+
+pub view form_view(s: State) -> View(UiMsg) content { Flow, Phrasing, Interactive, Form, Embedded } = {
+  div(class: "box", style_vars: { card_x: "12px" }, aria_live: "polite") {
+    input(aria_label: "Amount", default_value: Decimal.to_text(s.amount), on_input: UiMsg.SetAmount)
+    input(aria_label: "Secret", kind: "password", default_value: "top-secret")
+    textarea(aria_label: "Note", value: s.note)
+    svg(view_box: "0 0 24 24", width: 24, height: 24) {
+      path(d: "M0 0 L10 10", stroke_width: 2)
+    }
+    button(kind: Button, disabled: !s.active, on_click: UiMsg.Save) {
+      text(s.name)
+    }
+  }
+}
+
+pub view surface_view(s: State) -> View(UiMsg) content { Flow, Embedded } = {
+  div() {
+    PaintCanvas(snapshot: 1, width: 100, height: 50)
+  }
+}
+
+pub view elem_view(s: State) -> View(UiMsg) content { Flow } = {
+  div() {
+    ColorPicker(value: s.name)
+  }
+}
+"#
+    let full_b = build_js_files(["src/G4Regions.tt"], [full_src], false)
+    assert full_b.ok && full_b.diagnostics.len() == 0u64
+    let f_int = bytes_to_str_lossy(full_b.files[0].internal_js)
+    let f_pub = bytes_to_str_lossy(full_b.files[0].js)
+    assert f_int.contains("function _eH")
+    assert f_int.contains("function _sV")
+    assert f_int.contains("inputmode=\\\"decimal\\\"")
+    assert f_int.contains("viewBox=\\\"0 0 24 24\\\"")
+    assert f_int.contains("stroke-width=\\\"2\\\"")
+    assert f_int.contains("aria-live=\\\"polite\\\"")
+    let ssr_pos: u64 = try { f_int.find("export function _ssr$$G4Regions$$form_view")? } catch { _ => 0u64 }
+    assert ssr_pos > 0u64
+    let ssr_tail: view str = f_int[ssr_pos..f_int.len()]
+    assert !ssr_tail.contains("top-secret")
+    assert f_pub.contains("regionKind: \"resumable\"")
+    assert f_pub.contains("eager: retains foreign surface PaintCanvas")
+    assert f_pub.contains("eager: retains foreign element ColorPicker")
+
+    // 4. Fail-closed `publicCacheable` metadata for HTTP `remote fn` routes
+    let auth_src = r#"module G4Auth
+level L1
+realm shared
+
+pub error AuthErr = | Unauthorized
+pub struct Customer { id: Text }
+pub auth CustomerAuth -> Customer fails AuthErr
+"#
+    let http_src = r#"module G4Routes
+level L1
+realm server
+
+import G4Auth
+
+pub cap PublicRead {}
+pub cap OrdersDb {}
+
+pub remote fn list_public() -> Int
+  uses { Async, PublicRead }
+  http GET "/api/public"
+  auth public
+= 1
+
+pub remote fn create_public() -> Int
+  uses { Async, Write }
+  http POST "/api/public"
+  auth public
+= 2
+
+pub remote fn list_authed(c: G4Auth.Customer) -> Int
+  fails { G4Auth.AuthErr }
+  uses { Async, PublicRead }
+  http GET "/api/private"
+  auth G4Auth.CustomerAuth
+  status { G4Auth.AuthErr: 401 }
+= 3
+
+pub remote fn list_db() -> Int
+  uses { Async, OrdersDb }
+  http GET "/api/orders"
+  auth public
+= 4
+"#
+    let http_b = build_js_files(["src/G4Auth.tt", "src/G4Routes.tt"], [auth_src, http_src], false)
+    assert http_b.ok && http_b.diagnostics.len() == 0u64
+    let h_pub: str = {
+        let s: str = ""
+        let hi: u64 = 0u64
+        while hi < http_b.files.len() {
+            if http_b.files[hi].module_name == "G4Routes" {
+                s = bytes_to_str_lossy(http_b.files[hi].js)
+                break
+            }
+            hi = hi + 1u64
+        }
+        s
+    }
+    assert h_pub.contains("\"list_public\": Object.freeze({ name: \"list_public\", method: \"GET\", path: \"/api/public\", publicCacheable: true")
+    assert h_pub.contains("\"create_public\": Object.freeze({ name: \"create_public\", method: \"POST\", path: \"/api/public\", publicCacheable: false")
+    assert h_pub.contains("\"list_authed\": Object.freeze({ name: \"list_authed\", method: \"GET\", path: \"/api/private\", publicCacheable: false")
+    assert h_pub.contains("\"list_db\": Object.freeze({ name: \"list_db\", method: \"GET\", path: \"/api/orders\", publicCacheable: false")
+}

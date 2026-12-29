@@ -654,6 +654,21 @@ pub struct CostRegionEntry {
     pub msg_type: str,
     pub skipped_optimization: str,
     pub reason: str,
+    pub event_reachable: bool,
+    pub update_reachable: bool,
+    pub zero_js_eligible: bool,
+    pub ssr_region_kind: str,
+    pub ssr_reason: str,
+}
+
+pub struct CostRouteEntry {
+    pub module_name: str,
+    pub fn_name: str,
+    pub qualified: str,
+    pub method: str,
+    pub path: str,
+    pub public_cacheable: bool,
+    pub reason: str,
 }
 
 pub struct CostReport {
@@ -672,6 +687,7 @@ pub struct CostReport {
     pub modules: Vec<CostModuleEntry>,
     pub runtimes: Vec<CostRuntimeEntry>,
     pub regions: Vec<CostRegionEntry>,
+    pub routes: Vec<CostRouteEntry>,
     pub diagnostics: Vec<taut_typecheck.DeclDiag>,
 }
 
@@ -1108,21 +1124,173 @@ fn cost_is_view_builtin_call(name: view str) -> bool {
         || name.starts_with("ImgAlt.")
 }
 
+fn cost_ty_node_non_serializable(ast: view taut_syntax.Ast, ty_id: u32, depth: u32) -> str {
+    if ty_id == taut_syntax.NO_ID || ty_id.to_u64() >= ast.types.len() || depth > 12u32 { return "" }
+    match ast.types[ty_id.to_u64()].kind {
+        taut_syntax.TypeKind.FnTy { .. } => "function callback",
+        taut_syntax.TypeKind.Named { path, args } => {
+            let base: str = taut_syntax.Ast.path_str(ast, path)
+            if base == "Secret" || base.ends_with(".Secret") { return "Secret value" }
+            if base == "Scope" || base.ends_with(".Scope") { return "Scope resource" }
+            if base == "Ref" || base.ends_with(".Ref") { return "mutable Ref" }
+            if base == "Task" || base.ends_with(".Task") { return "Task handle" }
+            if base == "ArrayBuilder" || base.ends_with(".ArrayBuilder") { return "ArrayBuilder" }
+            let ai: u32 = 0u32
+            while ai < args.len {
+                let ta: view taut_syntax.TypeArg = ast.type_args[(args.start + ai).to_u64()]
+                if !ta.is_int && ta.ty != taut_syntax.NO_ID {
+                    let sub: str = cost_ty_node_non_serializable(ast, ta.ty, depth + 1u32)
+                    if !sub.is_empty() { return sub }
+                }
+                ai = ai + 1u32
+            }
+            ""
+        },
+        taut_syntax.TypeKind.Tuple { elems } => {
+            let i: u32 = 0u32
+            while i < elems.len {
+                let sub: str = cost_ty_node_non_serializable(ast, ast.id_pool[(elems.start + i).to_u64()], depth + 1u32)
+                if !sub.is_empty() { return sub }
+                i = i + 1u32
+            }
+            ""
+        },
+        taut_syntax.TypeKind.Record { fields } => {
+            let i: u32 = 0u32
+            while i < fields.len {
+                let sub: str = cost_ty_node_non_serializable(ast, ast.field_decls[(fields.start + i).to_u64()].ty, depth + 1u32)
+                if !sub.is_empty() { return sub }
+                i = i + 1u32
+            }
+            ""
+        },
+        _ => "",
+    }
+}
+
+fn cost_cap_allowed_public_cache(cap: view str) -> bool {
+    cap == "Async"
+        || cap == "Core.Async"
+        || cap == "Std.Async"
+        || cap.ends_with(".Async")
+        || cap == "PublicRead"
+        || cap == "Std.PublicRead"
+        || cap.ends_with(".PublicRead")
+}
+
+@inline(never)
+fn cost_classify_http_route(
+    ast: view taut_syntax.Ast,
+    mname: view str,
+    fd: view taut_syntax.FnDecl,
+) -> Option<CostRouteEntry> {
+    if fd.modifier != taut_syntax.FnModifier.Remote || fd.remote_meta == taut_syntax.NO_ID {
+        return Option.None
+    }
+    if fd.remote_meta.to_u64() >= ast.remote_metas.len() {
+        return Option.None
+    }
+    let rm: view taut_syntax.RemoteFnMeta = ast.remote_metas[fd.remote_meta.to_u64()]
+    if !rm.has_http {
+        return Option.None
+    }
+    let fname: str = ast.idents[fd.name.to_u64()].name.clone()
+    let qual: str = "${mname}.${fname}"
+    let method_s: str = taut_syntax.HttpMethod.as_str(rm.http_method)
+    let ret_s: str = cost_format_type_node(ast, fd.ret_type)
+    let is_stream: bool = ret_s.starts_with("Stream(") || ret_s.starts_with("Std.Stream.Stream(")
+    let pub_cache: bool = false
+    let reason: str = ""
+    if rm.http_method != taut_syntax.HttpMethod.Get {
+        reason = "private: HTTP ${method_s} is not public-cacheable (requires GET)"
+    } else if is_stream {
+        reason = "private: SSE stream route is not public-cacheable"
+    } else if !rm.has_auth || !rm.auth_is_public {
+        let auth_s: str = if rm.has_auth && rm.auth_policy != taut_syntax.NO_ID {
+            taut_syntax.Ast.path_str(ast, rm.auth_policy)
+        } else {
+            "missing auth public"
+        }
+        reason = "private: requires authentication (${auth_s})"
+    } else {
+        let bad_cap: str = ""
+        let ui: u32 = 0u32
+        while ui < fd.uses.len {
+            let cap_s: str = taut_syntax.Ast.path_str(ast, ast.id_pool[(fd.uses.start + ui).to_u64()])
+            if !cost_cap_allowed_public_cache(cap_s) {
+                bad_cap = cap_s
+                break
+            }
+            ui = ui + 1u32
+        }
+        if !bad_cap.is_empty() {
+            reason = "private: uses capability '${bad_cap}' outside { Async, PublicRead }"
+        } else {
+            let has_sec: bool = false
+            let pi: u32 = 0u32
+            while pi < fd.params.len {
+                let prm_ty: u32 = ast.fn_params[(fd.params.start + pi).to_u64()].ty
+                if cost_ty_node_non_serializable(ast, prm_ty, 0u32) == "Secret value" {
+                    has_sec = true
+                    break
+                }
+                pi = pi + 1u32
+            }
+            if has_sec {
+                reason = "private: parameter contains Secret"
+            } else {
+                pub_cache = true
+                reason = "public-cacheable: http GET, auth public, uses subset of { Async, PublicRead }"
+            }
+        }
+    }
+    Option.Some(CostRouteEntry {
+        module_name: mname.to_owned(),
+        fn_name: fname,
+        qualified: qual,
+        method: method_s,
+        path: rm.http_path.clone(),
+        public_cacheable: pub_cache,
+        reason,
+    })
+}
+
+@inline(never)
 fn cost_classify_view(
     ast: view taut_syntax.Ast,
     mname: view str,
     vd: view taut_syntax.ViewDecl,
     local_views: view std.Set<str>,
     local_foreign_comps: view std.Set<str>,
+    all_foreign_elems: view std.Set<str>,
+    all_foreign_surfaces: view std.Set<str>,
+    updating_views: view std.Set<str>,
 ) -> CostRegionEntry {
     let vname: str = ast.idents[vd.name.to_u64()].name.clone()
     let qual: str = "${mname}.${vname}"
     let msg_ty: str = cost_view_msg_type_str(ast, vd.ret_type)
-    let has_foreign: bool = false
-    let foreign_name: str = ""
+    let has_foreign_surface: bool = false
+    let foreign_surface_name: str = ""
+    let has_foreign_elem: bool = false
+    let foreign_elem_name: str = ""
+    let has_foreign_comp: bool = false
+    let foreign_comp_name: str = ""
+    let has_events: bool = false
     let has_opaque_helper: bool = false
     let opaque_helper_name: str = ""
     let has_callback_closure: bool = false
+
+    let non_ser_param: str = ""
+    let pi: u32 = 0u32
+    while pi < vd.params.len {
+        let p: view taut_syntax.FnParam = ast.fn_params[(vd.params.start + pi).to_u64()]
+        let bad_ty: str = cost_ty_node_non_serializable(ast, p.ty, 0u32)
+        if !bad_ty.is_empty() {
+            non_ser_param = "${ast.idents[p.name.to_u64()].name}: ${bad_ty}"
+            break
+        }
+        pi = pi + 1u32
+    }
 
     let stack: Vec<u32> = Vec.new()
     if vd.body != taut_syntax.NO_ID { stack.push(vd.body) }
@@ -1136,25 +1304,29 @@ fn cost_classify_view(
             taut_syntax.ExprKind.Call { callee, args, trailing_block } => {
                 let cname: str = cost_expr_chain_str(ast, callee)
                 if cname.len() > 0u64 {
-                    if local_foreign_comps.contains(cname.clone())
-                        || cname == "foreign_element"
-                        || cname == "foreign_surface"
-                        || cname.starts_with("Surface.")
-                    {
-                        has_foreign = true
-                        if foreign_name.len() == 0u64 { foreign_name = cname.clone() }
-                    } else if !cost_is_view_builtin_call(cname) && !local_views.contains(cname.clone()) {
-                        // Check if it's a capitalized qualified external component vs helper fn.
-                        let last_seg: view str = cname
-                        let cb: [u8] = cname
-                        let ci: u64 = cb.len()
-                        while ci > 0u64 {
-                            ci = ci - 1u64
-                            if cb[ci] == 46u8 {
-                                last_seg = cname[(ci + 1u64)..cb.len()]
-                                break
-                            }
+                    let last_seg: view str = cname
+                    let cb: [u8] = cname
+                    let ci: u64 = cb.len()
+                    while ci > 0u64 {
+                        ci = ci - 1u64
+                        if cb[ci] == 46u8 {
+                            last_seg = cname[(ci + 1u64)..cb.len()]
+                            break
                         }
+                    }
+                    if all_foreign_surfaces.contains(cname.clone()) || all_foreign_surfaces.contains(last_seg.to_owned()) || cname == "foreign_surface" || cname.starts_with("Surface.") {
+                        has_foreign_surface = true
+                        has_events = true
+                        if foreign_surface_name.len() == 0u64 { foreign_surface_name = last_seg.to_owned() }
+                    } else if all_foreign_elems.contains(cname.clone()) || all_foreign_elems.contains(last_seg.to_owned()) || cname == "foreign_element" {
+                        has_foreign_elem = true
+                        has_events = true
+                        if foreign_elem_name.len() == 0u64 { foreign_elem_name = last_seg.to_owned() }
+                    } else if local_foreign_comps.contains(cname.clone()) || local_foreign_comps.contains(last_seg.to_owned()) {
+                        has_foreign_comp = true
+                        has_events = true
+                        if foreign_comp_name.len() == 0u64 { foreign_comp_name = last_seg.to_owned() }
+                    } else if !cost_is_view_builtin_call(cname) && !local_views.contains(cname.clone()) {
                         let is_ctor_or_ns: bool = vw_is_upper_start(last_seg)
                         if !is_ctor_or_ns {
                             has_opaque_helper = true
@@ -1167,10 +1339,13 @@ fn cost_classify_view(
                     let arg: view taut_syntax.CallArg = ast.call_args[(args.start + ai).to_u64()]
                     if arg.kind == 1u8 && arg.label != taut_syntax.NO_ID {
                         let lbl: view str = ast.idents[arg.label.to_u64()].name
-                        if lbl.starts_with("on_") && arg.value != taut_syntax.NO_ID && arg.value.to_u64() < ast.exprs.len() {
-                            match ast.exprs[arg.value.to_u64()].kind {
-                                taut_syntax.ExprKind.Lambda { .. } => { has_callback_closure = true },
-                                _ => {},
+                        if lbl.starts_with("on_") {
+                            has_events = true
+                            if arg.value != taut_syntax.NO_ID && arg.value.to_u64() < ast.exprs.len() {
+                                match ast.exprs[arg.value.to_u64()].kind {
+                                    taut_syntax.ExprKind.Lambda { .. } => { has_callback_closure = true },
+                                    _ => {},
+                                }
                             }
                         }
                     }
@@ -1216,18 +1391,79 @@ fn cost_classify_view(
         }
     }
 
-    if has_foreign {
+    let is_never: bool = msg_ty == "Never"
+    let ev_reach: bool = !is_never || has_events
+    let up_reach: bool = ev_reach || updating_views.contains(qual.clone()) || updating_views.contains(vname.clone())
+
+    if has_foreign_surface {
+        let sr: str = "eager: retains foreign surface ${foreign_surface_name}"
         return CostRegionEntry {
             module_name: mname.to_owned(),
             view_name: vname,
             qualified: qual,
             classification: "eager",
             msg_type: msg_ty,
-            skipped_optimization: "retains foreign component/surface '${foreign_name}'",
-            reason: "eager boundary (retains foreign '${foreign_name}')",
+            skipped_optimization: "retains foreign surface '${foreign_surface_name}'",
+            reason: sr.clone(),
+            event_reachable: true,
+            update_reachable: true,
+            zero_js_eligible: false,
+            ssr_region_kind: "eager",
+            ssr_reason: sr,
         }
     }
-    if msg_ty == "Never" {
+    if has_foreign_elem {
+        let sr: str = "eager: retains foreign element ${foreign_elem_name}"
+        return CostRegionEntry {
+            module_name: mname.to_owned(),
+            view_name: vname,
+            qualified: qual,
+            classification: "eager",
+            msg_type: msg_ty,
+            skipped_optimization: "retains foreign element '${foreign_elem_name}'",
+            reason: sr.clone(),
+            event_reachable: true,
+            update_reachable: true,
+            zero_js_eligible: false,
+            ssr_region_kind: "eager",
+            ssr_reason: sr,
+        }
+    }
+    if has_foreign_comp {
+        let sr: str = "eager: retains foreign component ${foreign_comp_name}"
+        return CostRegionEntry {
+            module_name: mname.to_owned(),
+            view_name: vname,
+            qualified: qual,
+            classification: "eager",
+            msg_type: msg_ty,
+            skipped_optimization: "retains foreign component/surface '${foreign_comp_name}'",
+            reason: sr.clone(),
+            event_reachable: true,
+            update_reachable: true,
+            zero_js_eligible: false,
+            ssr_region_kind: "eager",
+            ssr_reason: sr,
+        }
+    }
+    if !non_ser_param.is_empty() {
+        let sr: str = "eager: retains non-serializable param (${non_ser_param})"
+        return CostRegionEntry {
+            module_name: mname.to_owned(),
+            view_name: vname,
+            qualified: qual,
+            classification: "eager",
+            msg_type: msg_ty,
+            skipped_optimization: "non-serializable param (${non_ser_param})",
+            reason: sr.clone(),
+            event_reachable: ev_reach,
+            update_reachable: up_reach,
+            zero_js_eligible: false,
+            ssr_region_kind: "eager",
+            ssr_reason: sr,
+        }
+    }
+    if is_never && !ev_reach && !up_reach {
         let skipped: str = if has_opaque_helper {
             "opaque helper in view (${opaque_helper_name})"
         } else {
@@ -1246,6 +1482,11 @@ fn cost_classify_view(
             msg_type: msg_ty,
             skipped_optimization: skipped,
             reason: reason_s,
+            event_reachable: false,
+            update_reachable: false,
+            zero_js_eligible: true,
+            ssr_region_kind: "static",
+            ssr_reason: "static: View(Never) with zero events and no dynamic updates (0 B client JS eligible)",
         }
     }
     let skipped_d: str = if has_opaque_helper {
@@ -1263,6 +1504,11 @@ fn cost_classify_view(
         msg_type: msg_ty.clone(),
         skipped_optimization: skipped_d,
         reason: "pure View(${msg_ty}) with Direct Block-DOM",
+        event_reachable: ev_reach,
+        update_reachable: up_reach,
+        zero_js_eligible: false,
+        ssr_region_kind: "resumable",
+        ssr_reason: "resumable: pure View(${msg_ty}) with schema-serializable state",
     }
 }
 
@@ -1394,6 +1640,7 @@ pub fn analyze_cost_files(
                     modules: Vec.new(),
                     runtimes: Vec.new(),
                     regions: Vec.new(),
+                    routes: Vec.new(),
                     diagnostics: diags,
                 }
             }
@@ -1494,6 +1741,7 @@ pub fn analyze_cost_files(
             modules: Vec.new(),
             runtimes: Vec.new(),
             regions: Vec.new(),
+            routes: Vec.new(),
             diagnostics: diags,
         }
     }
@@ -1529,6 +1777,7 @@ pub fn analyze_cost_files(
             modules: Vec.new(),
             runtimes: Vec.new(),
             regions: Vec.new(),
+            routes: Vec.new(),
             diagnostics: js_res.diagnostics,
         }
     }
@@ -1688,6 +1937,8 @@ pub fn analyze_cost_files(
     rt_names.push("_taut_services.mjs")
     rt_names.push("_taut_stream.mjs")
     rt_names.push("_taut_sql.mjs")
+    rt_names.push("_taut_ssr.mjs")
+    rt_names.push("_taut_hydrate.mjs")
 
     let rt_used: Vec<bool> = Vec.with_capacity(rt_names.len())
     let rt_why: Vec<str> = Vec.with_capacity(rt_names.len())
@@ -1700,7 +1951,41 @@ pub fn analyze_cost_files(
     let react_used: bool = false
     let react_why: str = "0 B React (native Direct DOM)"
 
+    let all_felems: std.Set<str> = std.Set.new()
+    let all_fsurfaces: std.Set<str> = std.Set.new()
+    let updating_views: std.Set<str> = std.Set.new()
+    let am_i: u64 = 0u64
+    while am_i < asts.len() {
+        let a_ast: view taut_syntax.Ast = asts[am_i]
+        let a_mn: view str = mod_names[am_i]
+        let ad_i: u64 = 0u64
+        while ad_i < a_ast.decls.len() {
+            match a_ast.decls[ad_i] {
+                taut_syntax.TopDecl.ForeignElement(fe) => {
+                    let fen: view str = a_ast.idents[fe.name.to_u64()].name
+                    let _ = all_felems.insert(fen.to_owned())
+                    let _ = all_felems.insert("${a_mn}.${fen}")
+                },
+                taut_syntax.TopDecl.ForeignSurface(fs) => {
+                    let fsn: view str = a_ast.idents[fs.name.to_u64()].name
+                    let _ = all_fsurfaces.insert(fsn.to_owned())
+                    let _ = all_fsurfaces.insert("${a_mn}.${fsn}")
+                },
+                taut_syntax.TopDecl.App(ap) => {
+                    if ap.needs_expr != taut_syntax.NO_ID || ap.subscriptions_expr != taut_syntax.NO_ID {
+                        let vref: str = cost_expr_chain_str(a_ast, ap.view_expr)
+                        if !vref.is_empty() { let _ = updating_views.insert(vref) }
+                    }
+                },
+                _ => {},
+            }
+            ad_i = ad_i + 1u64
+        }
+        am_i = am_i + 1u64
+    }
+
     let regions: Vec<CostRegionEntry> = Vec.new()
+    let routes: Vec<CostRouteEntry> = Vec.new()
 
     let ridx_i: u64 = 0u64
     while ridx_i < reached_idxs.len() {
@@ -1794,7 +2079,16 @@ pub fn analyze_cost_files(
                 taut_syntax.TopDecl.View(vd) => {
                     let include_v: bool = !(m_i == target_mod_idx && target_kind == "view" && d_v != target_decl_idx)
                     if include_v {
-                        regions.push(cost_classify_view(ast, mn, vd, local_views, local_fcomps))
+                        regions.push(cost_classify_view(ast, mn, vd, local_views, local_fcomps, all_felems, all_fsurfaces, updating_views))
+                    }
+                },
+                taut_syntax.TopDecl.Fn(fd) => {
+                    let include_f: bool = !(m_i == target_mod_idx && target_kind == "fn" && d_v != target_decl_idx)
+                    if include_f {
+                        match cost_classify_http_route(ast, mn, fd) {
+                            Option.Some(rt_e) => routes.push(rt_e),
+                            Option.None => {},
+                        }
                     }
                 },
                 _ => {},
@@ -1860,6 +2154,7 @@ pub fn analyze_cost_files(
         modules: mod_entries,
         runtimes: rt_entries,
         regions,
+        routes,
         diagnostics: diags,
     }
 }
@@ -1961,8 +2256,40 @@ pub fn dump_cost_json(rep: view CostReport) -> str {
         push_json_s(mut out, rg.skipped_optimization)
         out.push_str(",\"reason\":")
         push_json_s(mut out, rg.reason)
+        out.push_str(",\"eventReachable\":")
+        out.push_str(if rg.event_reachable { "true" } else { "false" })
+        out.push_str(",\"updateReachable\":")
+        out.push_str(if rg.update_reachable { "true" } else { "false" })
+        out.push_str(",\"zeroJsEligible\":")
+        out.push_str(if rg.zero_js_eligible { "true" } else { "false" })
+        out.push_str(",\"regionKind\":")
+        push_json_s(mut out, rg.ssr_region_kind)
+        out.push_str(",\"ssrReason\":")
+        push_json_s(mut out, rg.ssr_reason)
         out.push_byte(125u8)
         gi = gi + 1u64
+    }
+    out.push_str("],\"routes\":[")
+    let rti2: u64 = 0u64
+    while rti2 < rep.routes.len() {
+        if rti2 > 0u64 { out.push_byte(44u8) }
+        let rt_e: view CostRouteEntry = rep.routes[rti2]
+        out.push_str("{\"module\":")
+        push_json_s(mut out, rt_e.module_name)
+        out.push_str(",\"fn\":")
+        push_json_s(mut out, rt_e.fn_name)
+        out.push_str(",\"qualified\":")
+        push_json_s(mut out, rt_e.qualified)
+        out.push_str(",\"method\":")
+        push_json_s(mut out, rt_e.method)
+        out.push_str(",\"path\":")
+        push_json_s(mut out, rt_e.path)
+        out.push_str(",\"publicCacheable\":")
+        out.push_str(if rt_e.public_cacheable { "true" } else { "false" })
+        out.push_str(",\"reason\":")
+        push_json_s(mut out, rt_e.reason)
+        out.push_byte(125u8)
+        rti2 = rti2 + 1u64
     }
     out.push_str("],\"diagnostics\":[")
     let di: u64 = 0u64
@@ -2061,6 +2388,7 @@ pub fn format_cost_human(rep: view CostReport) -> str {
         out.push_str("  ")
         push_padded_col(mut out, "View", 28u64)
         push_padded_col(mut out, "Class", 12u64)
+        push_padded_col(mut out, "SSR Region", 12u64)
         push_padded_col(mut out, "Skipped Opt", 26u64)
         out.push_str("Reason\n")
         let gi: u64 = 0u64
@@ -2069,10 +2397,30 @@ pub fn format_cost_human(rep: view CostReport) -> str {
             out.push_str("  ")
             push_padded_col(mut out, rg.qualified, 28u64)
             push_padded_col(mut out, rg.classification, 12u64)
+            push_padded_col(mut out, rg.ssr_region_kind, 12u64)
             push_padded_col(mut out, rg.skipped_optimization, 26u64)
-            out.push_str(rg.reason)
+            out.push_str(rg.ssr_reason)
             out.push_byte(10u8)
             gi = gi + 1u64
+        }
+    }
+    if rep.routes.len() > 0u64 {
+        out.push_str("\nHTTP Routes (${rep.routes.len()} reached):\n")
+        out.push_str("  ")
+        push_padded_col(mut out, "Route", 28u64)
+        push_padded_col(mut out, "Method", 8u64)
+        push_padded_col(mut out, "PublicCache", 13u64)
+        out.push_str("Reason\n")
+        let rti3: u64 = 0u64
+        while rti3 < rep.routes.len() {
+            let rt_e: view CostRouteEntry = rep.routes[rti3]
+            out.push_str("  ")
+            push_padded_col(mut out, rt_e.qualified, 28u64)
+            push_padded_col(mut out, rt_e.method, 8u64)
+            push_padded_col(mut out, if rt_e.public_cacheable { "true" } else { "false" }, 13u64)
+            out.push_str(rt_e.reason)
+            out.push_byte(10u8)
+            rti3 = rti3 + 1u64
         }
     }
     try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "" }
