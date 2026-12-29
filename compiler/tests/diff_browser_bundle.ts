@@ -20,6 +20,10 @@ try {
     const manifest = JSON.parse(readFileSync(join(dir, "spa_manifest.json"), "utf8"));
     assert.equal(report.compression, "gzip-9/br-11");
     const files = manifest.files.filter((f: any) => f.path.endsWith(".mjs"));
+    for (const f of files) {
+      const js = readFileSync(join(dir, f.path), "utf8");
+      assert.doesNotMatch(js, /hydrate\(|_hE\(|_reset=|_hq[0-9]+|\._ru/);
+    }
     assert.equal(files.length, report.js_requests);
     assert.ok(files.length <= requests);
     for (const [key, limit] of [["gzip_bytes", gzip], ["brotli_bytes", br]] as const) {
