@@ -8,6 +8,13 @@ pub struct ManifestError {
     pub message: str,
 }
 
+pub struct ManifestDep {
+    pub name: str,
+    pub path: str,
+    pub version: str,
+    pub line: u32,
+}
+
 pub struct TautManifest {
     pub has_file: bool,
     pub name: str,
@@ -24,6 +31,7 @@ pub struct TautManifest {
     pub rlimit: u64,
     pub z3_only: bool,
     pub runtime: str,
+    pub dependencies: Vec<ManifestDep>,
 }
 
 pub fn TautManifest.defaults() -> TautManifest {
@@ -43,6 +51,7 @@ pub fn TautManifest.defaults() -> TautManifest {
         rlimit: 0u64,
         z3_only: false,
         runtime: "bun",
+        dependencies: Vec.new(),
     }
 }
 
@@ -319,14 +328,230 @@ fn manifest_paths_overlap(a: view str, b: view str) -> bool {
     a.starts_with(bp) || b.starts_with(ap)
 }
 
+struct InlineDepParseResult {
+    ok: bool,
+    err_msg: str,
+    path: str,
+    version: str,
+}
+
+fn parse_dep_inline_table(val: view str) -> InlineDepParseResult {
+    if val.len() < 2u64 || val.byte(0u64) != 123u8 || val.byte(val.len() - 1u64) != 125u8 {
+        return InlineDepParseResult {
+            ok: false,
+            err_msg: "expected inline table '{ path = \"...\" }' for dependency",
+            path: "",
+            version: "",
+        }
+    }
+    let inner: view str = trim_ws(val[1u64..(val.len() - 1u64)])
+    if inner.len() == 0u64 {
+        return InlineDepParseResult {
+            ok: false,
+            err_msg: "dependency inline table is empty (missing required 'path')",
+            path: "",
+            version: "",
+        }
+    }
+    let dep_path: str = ""
+    let dep_ver: str = ""
+    let has_path: bool = false
+    let has_ver: bool = false
+    let pos: u64 = 0u64
+    let n: u64 = inner.len()
+    while pos < n {
+        // Scan one comma-separated entry respecting quoted strings
+        let seg_start: u64 = pos
+        let in_str: bool = false
+        let esc: bool = false
+        while pos < n {
+            let b: u8 = inner.byte(pos)
+            if in_str {
+                if esc { esc = false }
+                else if b == 92u8 { esc = true }
+                else if b == 34u8 { in_str = false }
+            } else {
+                if b == 34u8 { in_str = true }
+                else if b == 44u8 { break }
+            }
+            pos = pos + 1u64
+        }
+        if in_str {
+            return InlineDepParseResult {
+                ok: false,
+                err_msg: "unterminated string literal in dependency inline table",
+                path: "",
+                version: "",
+            }
+        }
+        let seg: view str = trim_ws(inner[seg_start..pos])
+        let hit_comma: bool = pos < n && inner.byte(pos) == 44u8
+        if hit_comma { pos = pos + 1u64 }
+        if seg.len() == 0u64 {
+            return InlineDepParseResult {
+                ok: false,
+                err_msg: "unexpected empty entry or trailing comma in dependency inline table",
+                path: "",
+                version: "",
+            }
+        }
+        let eq_i: i64 = -1i64
+        let si: u64 = 0u64
+        while si < seg.len() {
+            if seg.byte(si) == 61u8 {
+                eq_i = si.to_i64()
+                break
+            }
+            si = si + 1u64
+        }
+        if eq_i < 0i64 {
+            return InlineDepParseResult {
+                ok: false,
+                err_msg: "expected 'key = \"value\"' inside dependency inline table",
+                path: "",
+                version: "",
+            }
+        }
+        let eq_u: u64 = eq_i.to_u64()
+        let k: view str = trim_ws(seg[0u64..eq_u])
+        let v: view str = trim_ws(seg[(eq_u + 1u64)..seg.len()])
+        if k == "path" {
+            if has_path {
+                return InlineDepParseResult {
+                    ok: false,
+                    err_msg: "duplicate key 'path' in dependency inline table",
+                    path: "",
+                    version: "",
+                }
+            }
+            match parse_toml_string(v) {
+                .Some(s) => {
+                    if trim_ws(s).len() == 0u64 {
+                        return InlineDepParseResult {
+                            ok: false,
+                            err_msg: "dependency 'path' must be non-empty",
+                            path: "",
+                            version: "",
+                        }
+                    }
+                    dep_path = s
+                    has_path = true
+                },
+                .None => {
+                    return InlineDepParseResult {
+                        ok: false,
+                        err_msg: "expected string for dependency 'path'",
+                        path: "",
+                        version: "",
+                    }
+                },
+            }
+        } else if k == "version" {
+            if has_ver {
+                return InlineDepParseResult {
+                    ok: false,
+                    err_msg: "duplicate key 'version' in dependency inline table",
+                    path: "",
+                    version: "",
+                }
+            }
+            match parse_toml_string(v) {
+                .Some(s) => {
+                    if trim_ws(s).len() == 0u64 {
+                        return InlineDepParseResult {
+                            ok: false,
+                            err_msg: "dependency 'version' must be non-empty when specified",
+                            path: "",
+                            version: "",
+                        }
+                    }
+                    dep_ver = s
+                    has_ver = true
+                },
+                .None => {
+                    return InlineDepParseResult {
+                        ok: false,
+                        err_msg: "expected string for dependency 'version'",
+                        path: "",
+                        version: "",
+                    }
+                },
+            }
+        } else {
+            return InlineDepParseResult {
+                ok: false,
+                err_msg: "unknown key '${k}' in dependency inline table (expected 'path' or 'version')",
+                path: "",
+                version: "",
+            }
+        }
+        if hit_comma && trim_ws(inner[pos..n]).len() == 0u64 {
+            return InlineDepParseResult {
+                ok: false,
+                err_msg: "trailing comma is not allowed in dependency inline table",
+                path: "",
+                version: "",
+            }
+        }
+    }
+    if !has_path {
+        return InlineDepParseResult {
+            ok: false,
+            err_msg: "dependency inline table is missing required 'path'",
+            path: "",
+            version: "",
+        }
+    }
+    InlineDepParseResult {
+        ok: true,
+        err_msg: "",
+        path: dep_path,
+        version: dep_ver,
+    }
+}
+
+fn sort_manifest_deps(mut deps: Vec<ManifestDep>) {
+    // Deterministic insertion sort by dependency name
+    let i: u64 = 1u64
+    while i < deps.len() {
+        let cur_name: str = deps[i].name.clone()
+        let cur_path: str = deps[i].path.clone()
+        let cur_ver: str = deps[i].version.clone()
+        let cur_line: u32 = deps[i].line
+        let j: u64 = i
+        while j > 0u64 && deps[j - 1u64].name > cur_name {
+            deps[j] = ManifestDep {
+                name: deps[j - 1u64].name.clone(),
+                path: deps[j - 1u64].path.clone(),
+                version: deps[j - 1u64].version.clone(),
+                line: deps[j - 1u64].line,
+            }
+            j = j - 1u64
+        }
+        deps[j] = ManifestDep {
+            name: cur_name,
+            path: cur_path,
+            version: cur_ver,
+            line: cur_line,
+        }
+        i = i + 1u64
+    }
+}
+
 pub fn parse_taut_manifest(src: view str) -> ManifestLoadResult {
     let m: TautManifest = TautManifest.defaults()
     m.has_file = true
     let section: str = ""
+    let active_dep_sub: str = ""
+    let active_dep_line: u32 = 0u32
+    let active_dep_path: str = ""
+    let active_dep_ver: str = ""
     let seen_pkg: bool = false
     let seen_build: bool = false
     let seen_verify: bool = false
     let seen_test: bool = false
+    let seen_deps: bool = false
+    let seen_dep_names: std.Set<str> = std.Set.new()
     let seen_keys: std.Set<str> = std.Set.new()
 
     let line_num: u32 = 1u32
@@ -345,6 +570,22 @@ pub fn parse_taut_manifest(src: view str) -> ManifestLoadResult {
         let line: view str = trim_ws(no_comment)
         if line.len() > 0u64 {
             if line.byte(0u64) == 91u8 {
+                // Flush pending [dependencies.<name>] subtable before entering next section
+                if section == "dependencies_sub" {
+                    if active_dep_path.len() == 0u64 {
+                        return manifest_err(active_dep_line, "dependency '${active_dep_sub}' is missing required 'path'")
+                    }
+                    m.dependencies.push(ManifestDep {
+                        name: active_dep_sub.clone(),
+                        path: active_dep_path.clone(),
+                        version: active_dep_ver.clone(),
+                        line: active_dep_line,
+                    })
+                    active_dep_sub = ""
+                    active_dep_path = ""
+                    active_dep_ver = ""
+                    active_dep_line = 0u32
+                }
                 if line.byte(line.len() - 1u64) != 93u8 {
                     return manifest_err(line_num, "unterminated section header")
                 }
@@ -365,6 +606,24 @@ pub fn parse_taut_manifest(src: view str) -> ManifestLoadResult {
                     if seen_test { return manifest_err(line_num, "duplicate section [test]") }
                     seen_test = true
                     section = "test"
+                } else if sec == "dependencies" {
+                    if seen_deps { return manifest_err(line_num, "duplicate section [dependencies]") }
+                    seen_deps = true
+                    section = "dependencies"
+                } else if sec.starts_with("dependencies.") {
+                    let dep_name: view str = trim_ws(sec[13u64..sec.len()])
+                    if !is_valid_toml_key(dep_name) {
+                        return manifest_err(line_num, "invalid dependency name '${dep_name}' in [${sec}]")
+                    }
+                    if seen_dep_names.contains(dep_name.to_owned()) {
+                        return manifest_err(line_num, "duplicate dependency '${dep_name}'")
+                    }
+                    seen_dep_names.insert(dep_name.to_owned())
+                    section = "dependencies_sub"
+                    active_dep_sub = dep_name.to_owned()
+                    active_dep_line = line_num
+                    active_dep_path = ""
+                    active_dep_ver = ""
                 } else {
                     return manifest_err(line_num, "unknown section '[${sec}]'")
                 }
@@ -486,6 +745,45 @@ pub fn parse_taut_manifest(src: view str) -> ManifestLoadResult {
                     } else {
                         return manifest_err(line_num, "unknown key '${key}' in [test]")
                     }
+                } else if section == "dependencies" {
+                    if seen_dep_names.contains(key.to_owned()) {
+                        return manifest_err(line_num, "duplicate dependency '${key}'")
+                    }
+                    seen_dep_names.insert(key.to_owned())
+                    let dr = parse_dep_inline_table(val)
+                    if !dr.ok {
+                        return manifest_err(line_num, "dependencies.${key}: ${dr.err_msg}")
+                    }
+                    m.dependencies.push(ManifestDep {
+                        name: key.to_owned(),
+                        path: dr.path,
+                        version: dr.version,
+                        line: line_num,
+                    })
+                } else if section == "dependencies_sub" {
+                    if key == "path" {
+                        match parse_toml_string(val) {
+                            .Some(s) => {
+                                if trim_ws(s).len() == 0u64 {
+                                    return manifest_err(line_num, "dependencies.${active_dep_sub}.path must be non-empty")
+                                }
+                                active_dep_path = s
+                            },
+                            .None => return manifest_err(line_num, "expected string for dependencies.${active_dep_sub}.path"),
+                        }
+                    } else if key == "version" {
+                        match parse_toml_string(val) {
+                            .Some(s) => {
+                                if trim_ws(s).len() == 0u64 {
+                                    return manifest_err(line_num, "dependencies.${active_dep_sub}.version must be non-empty")
+                                }
+                                active_dep_ver = s
+                            },
+                            .None => return manifest_err(line_num, "expected string for dependencies.${active_dep_sub}.version"),
+                        }
+                    } else {
+                        return manifest_err(line_num, "unknown key '${key}' in [dependencies.${active_dep_sub}] (expected 'path' or 'version')")
+                    }
                 }
             }
         }
@@ -493,6 +791,18 @@ pub fn parse_taut_manifest(src: view str) -> ManifestLoadResult {
         pos = end + 1u64
         line_num = line_num + 1u32
     }
+    if section == "dependencies_sub" {
+        if active_dep_path.len() == 0u64 {
+            return manifest_err(active_dep_line, "dependency '${active_dep_sub}' is missing required 'path'")
+        }
+        m.dependencies.push(ManifestDep {
+            name: active_dep_sub,
+            path: active_dep_path,
+            version: active_dep_ver,
+            line: active_dep_line,
+        })
+    }
+    sort_manifest_deps(mut m.dependencies)
     m.src_dir = normalize_manifest_rel_dir(m.src_dir)
     if m.src_dir.len() == 0u64 { m.src_dir = "src" }
     m.cache_dir = normalize_manifest_rel_dir(m.cache_dir)
@@ -507,6 +817,336 @@ pub fn parse_taut_manifest(src: view str) -> ManifestLoadResult {
         ok: true,
         manifest: m,
         error: ManifestError { line: 0u32, message: "" },
+    }
+}
+
+pub struct ResolvedDepRoot {
+    pub name: str,
+    pub root_dir: str,
+    pub src_dir: str,
+    pub version: str,
+}
+
+pub struct DepGraphLoadResult {
+    pub ok: bool,
+    pub err_msg: str,
+    pub deps: Vec<ResolvedDepRoot>,
+}
+
+fn normalize_lexical_path(p: view str) -> str {
+    let is_abs: bool = p.len() > 0u64 && p.byte(0u64) == 47u8
+    let segs: Vec<str> = Vec.new()
+    let i: u64 = 0u64
+    let n: u64 = p.len()
+    while i < n {
+        while i < n && p.byte(i) == 47u8 { i = i + 1u64 }
+        let end: u64 = i
+        while end < n && p.byte(end) != 47u8 { end = end + 1u64 }
+        if end > i {
+            let seg: view str = p[i..end]
+            if seg == "." {
+                // skip
+            } else if seg == ".." {
+                if segs.len() > 0u64 && segs[segs.len() - 1u64] != ".." {
+                    let _ = try { segs.pop()? } catch { std.NotFound => "" }
+                } else if !is_abs {
+                    segs.push("..")
+                }
+            } else {
+                segs.push(seg.to_owned())
+            }
+        }
+        i = end
+    }
+    let out = std.bytes.Bytes.new()
+    if is_abs { out.push_byte(47u8) }
+    let si: u64 = 0u64
+    while si < segs.len() {
+        if si > 0u64 { out.push_byte(47u8) }
+        out.push_str(segs[si])
+        si = si + 1u64
+    }
+    if !is_abs && segs.len() == 0u64 { return "." }
+    try { std.bytes.Bytes.into_str(move out)? } catch { _ => "." }
+}
+
+fn join_and_normalize_dep_path(base_dir: view str, rel: view str) -> str {
+    if rel.len() > 0u64 && rel.byte(0u64) == 47u8 {
+        return normalize_lexical_path(rel)
+    }
+    normalize_lexical_path("${base_dir}/${rel}")
+}
+
+fn resolve_dep_graph_dfs(
+    cur_dir: view str,
+    cur_manifest: view TautManifest,
+    mut visiting: Vec<str>,
+    mut visited: std.Set<str>,
+    mut out_deps: Vec<ResolvedDepRoot>,
+) -> Option<str> needs { std.sys.Host } fails { std.sys.IoError } {
+    let di: u64 = 0u64
+    while di < cur_manifest.dependencies.len() {
+        let dep: view ManifestDep = cur_manifest.dependencies[di]
+        let dep_dir: str = join_and_normalize_dep_path(cur_dir, dep.path)
+        // Check cycle against active DFS stack
+        let vi: u64 = 0u64
+        while vi < visiting.len() {
+            if visiting[vi] == dep_dir {
+                let trace = std.bytes.Bytes.new()
+                let ti: u64 = vi
+                while ti < visiting.len() {
+                    if ti > vi { trace.push_str(" -> ") }
+                    trace.push_str(visiting[ti])
+                    ti = ti + 1u64
+                }
+                trace.push_str(" -> ")
+                trace.push_str(dep_dir)
+                let ts: str = try { std.bytes.Bytes.into_str(move trace)? } catch { _ => dep_dir.clone() }
+                return .Some("Circular taut.toml dependency detected: ${ts}")
+            }
+            vi = vi + 1u64
+        }
+        if !std.sys.Fs.exists(dep_dir)? {
+            return .Some("taut.toml:${dep.line}: dependency '${dep.name}' path '${dep.path}' not found (resolved: '${dep_dir}')")
+        }
+        let dep_mres = load_manifest_if_present(dep_dir)?
+        if !dep_mres.ok {
+            return .Some("dependency '${dep.name}' (${dep_dir}/taut.toml:${dep_mres.error.line}): ${dep_mres.error.message}")
+        }
+        if !visited.contains(dep_dir.clone()) {
+            visiting.push(dep_dir.clone())
+            match resolve_dep_graph_dfs(dep_dir, dep_mres.manifest, mut visiting, mut visited, mut out_deps)? {
+                .Some(err) => return .Some(err),
+                .None => {},
+            }
+            let _ = try { visiting.pop()? } catch { std.NotFound => "" }
+            visited.insert(dep_dir.clone())
+            let dep_src: str = if dep_mres.manifest.has_file && dep_mres.manifest.src_dir.len() > 0u64 {
+                dep_mres.manifest.src_dir.clone()
+            } else {
+                "src"
+            }
+            let dep_src_full: str = if dep_src == "." { dep_dir.clone() } else { "${dep_dir}/${dep_src}" }
+            if !std.sys.Fs.exists(dep_src_full)? {
+                return .Some("taut.toml:${dep.line}: dependency '${dep.name}' source directory '${dep_src_full}' not found")
+            }
+            out_deps.push(ResolvedDepRoot {
+                name: dep.name.clone(),
+                root_dir: dep_dir,
+                src_dir: dep_src,
+                version: dep.version.clone(),
+            })
+        }
+        di = di + 1u64
+    }
+    .None
+}
+
+pub fn resolve_manifest_dependencies(
+    root_dir: view str,
+    root_manifest: view TautManifest,
+) -> DepGraphLoadResult needs { std.sys.Host } fails { std.sys.IoError } {
+    if root_manifest.dependencies.len() == 0u64 {
+        return DepGraphLoadResult { ok: true, err_msg: "", deps: Vec.new() }
+    }
+    let abs_root: str = if root_dir.len() > 0u64 && root_dir.byte(0u64) == 47u8 {
+        normalize_lexical_path(root_dir)
+    } else {
+        match std.sys.Env.var("PWD") {
+            Option.Some(pwd) => {
+                if pwd.len() > 0u64 && pwd.byte(0u64) == 47u8 {
+                    let base: view str = if root_dir.len() > 0u64 { root_dir } else { "." }
+                    normalize_lexical_path("${pwd}/${base}")
+                } else {
+                    normalize_lexical_path(if root_dir.len() > 0u64 { root_dir } else { "." })
+                }
+            },
+            Option.None => normalize_lexical_path(if root_dir.len() > 0u64 { root_dir } else { "." }),
+        }
+    }
+    let visiting: Vec<str> = Vec.new()
+    visiting.push(abs_root.clone())
+    let visited: std.Set<str> = std.Set.new()
+    let out_deps: Vec<ResolvedDepRoot> = Vec.new()
+    match resolve_dep_graph_dfs(abs_root, root_manifest, mut visiting, mut visited, mut out_deps)? {
+        .Some(err) => return DepGraphLoadResult { ok: false, err_msg: err, deps: Vec.new() },
+        .None => {},
+    }
+    DepGraphLoadResult { ok: true, err_msg: "", deps: out_deps }
+}
+
+pub struct LoadedProjectWithDeps {
+    pub ok: bool,
+    pub err_msg: str,
+    pub has_deps: bool,
+    pub dep_roots: Vec<Vec<(str, str)>>,
+    pub project_pairs: Vec<(str, str)>,
+    pub combined_paths: Vec<str>,
+    pub combined_contents: Vec<str>,
+}
+
+pub fn load_project_inputs_with_deps(
+    root_dir: view str,
+    src_dir: view str,
+    manifest: view TautManifest,
+    std_snap_opt: view Option<taut_core.StdSnapshot>,
+) -> LoadedProjectWithDeps needs { std.sys.Host } fails { std.sys.IoError } {
+    let dep_res = resolve_manifest_dependencies(root_dir, manifest)?
+    if !dep_res.ok {
+        return LoadedProjectWithDeps {
+            ok: false,
+            err_msg: dep_res.err_msg,
+            has_deps: manifest.dependencies.len() > 0u64,
+            dep_roots: Vec.new(),
+            project_pairs: Vec.new(),
+            combined_paths: Vec.new(),
+            combined_contents: Vec.new(),
+        }
+    }
+    let dep_roots: Vec<Vec<(str, str)>> = Vec.with_capacity(dep_res.deps.len())
+    let combined_paths: Vec<str> = Vec.new()
+    let combined_contents: Vec<str> = Vec.new()
+    let di: u64 = 0u64
+    while di < dep_res.deps.len() {
+        let d: view ResolvedDepRoot = dep_res.deps[di]
+        let loaded_d = load_tt_inputs_with_src_dir(d.root_dir, d.src_dir)?
+        if !loaded_d.ok {
+            return LoadedProjectWithDeps {
+                ok: false,
+                err_msg: "dependency '${d.name}': ${loaded_d.err_msg}",
+                has_deps: true,
+                dep_roots: Vec.new(),
+                project_pairs: Vec.new(),
+                combined_paths: Vec.new(),
+                combined_contents: Vec.new(),
+            }
+        }
+        let pairs_d: Vec<(str, str)> = Vec.with_capacity(loaded_d.rel_paths.len())
+        let fi: u64 = 0u64
+        while fi < loaded_d.rel_paths.len() {
+            pairs_d.push((loaded_d.rel_paths[fi].clone(), loaded_d.contents[fi].clone()))
+            combined_paths.push(loaded_d.rel_paths[fi].clone())
+            combined_contents.push(loaded_d.contents[fi].clone())
+            fi = fi + 1u64
+        }
+        dep_roots.push(pairs_d)
+        di = di + 1u64
+    }
+    let loaded_p = load_tt_inputs_with_src_dir(root_dir, src_dir)?
+    if !loaded_p.ok {
+        return LoadedProjectWithDeps {
+            ok: false,
+            err_msg: loaded_p.err_msg,
+            has_deps: dep_res.deps.len() > 0u64,
+            dep_roots: Vec.new(),
+            project_pairs: Vec.new(),
+            combined_paths: Vec.new(),
+            combined_contents: Vec.new(),
+        }
+    }
+    let project_pairs: Vec<(str, str)> = Vec.with_capacity(loaded_p.rel_paths.len())
+    let pi: u64 = 0u64
+    while pi < loaded_p.rel_paths.len() {
+        project_pairs.push((loaded_p.rel_paths[pi].clone(), loaded_p.contents[pi].clone()))
+        combined_paths.push(loaded_p.rel_paths[pi].clone())
+        combined_contents.push(loaded_p.contents[pi].clone())
+        pi = pi + 1u64
+    }
+    // Validate multi-root [std, deps..., project] invariants when dependencies are present:
+    // enforces ReservedStdNamespace (neither deps nor project may declare Core.* / Std.*)
+    // and rejects duplicate module shadowing across deps and project!
+    if dep_res.deps.len() > 0u64 {
+        let std_pairs: Vec<(str, str)> = match std_snap_opt {
+            Option.Some(snap) => taut_core.StdSnapshot.tt_file_pairs(snap),
+            Option.None => Vec.new(),
+        }
+        let dep_roots_chk: Vec<Vec<(str, str)>> = Vec.with_capacity(dep_roots.len())
+        let ci: u64 = 0u64
+        while ci < dep_roots.len() {
+            let cp: Vec<(str, str)> = Vec.with_capacity(dep_roots[ci].len())
+            let cj: u64 = 0u64
+            while cj < dep_roots[ci].len() {
+                cp.push((dep_roots[ci][cj].0.clone(), dep_roots[ci][cj].1.clone()))
+                cj = cj + 1u64
+            }
+            dep_roots_chk.push(cp)
+            ci = ci + 1u64
+        }
+        let proj_chk: Vec<(str, str)> = Vec.with_capacity(project_pairs.len())
+        let pk: u64 = 0u64
+        while pk < project_pairs.len() {
+            proj_chk.push((project_pairs[pk].0.clone(), project_pairs[pk].1.clone()))
+            pk = pk + 1u64
+        }
+        let g_chk: taut_core.ModuleGraph = taut_core.resolve_files_multi_root_with_deps(std_pairs, dep_roots_chk, proj_chk)
+        let dgi: u64 = 0u64
+        while dgi < g_chk.diagnostics.len() {
+            let dg: view taut_core.ResolveDiag = g_chk.diagnostics[dgi]
+            if dg.code == "ReservedStdNamespace" || dg.code == "DuplicateDeclaration" {
+                return LoadedProjectWithDeps {
+                    ok: false,
+                    err_msg: "[${dg.code}] ${dg.file}:${dg.line}:${dg.col}: ${dg.message}",
+                    has_deps: true,
+                    dep_roots: Vec.new(),
+                    project_pairs: Vec.new(),
+                    combined_paths: Vec.new(),
+                    combined_contents: Vec.new(),
+                }
+            }
+            dgi = dgi + 1u64
+        }
+    }
+    LoadedProjectWithDeps {
+        ok: true,
+        err_msg: "",
+        has_deps: dep_res.deps.len() > 0u64,
+        dep_roots,
+        project_pairs,
+        combined_paths,
+        combined_contents,
+    }
+}
+
+pub fn load_tt_inputs_auto_src_with_deps(
+    target: view str,
+    std_snap_opt: view Option<taut_core.StdSnapshot>,
+) -> LoadedTtInputs needs { std.sys.Host } fails { std.sys.IoError } {
+    if target.ends_with(".tt") {
+        return load_tt_inputs_with_src_dir(target, "src")?
+    }
+    let mres = load_manifest_if_present(target)?
+    if !mres.ok {
+        return LoadedTtInputs {
+            ok: false,
+            err_msg: "taut.toml:${mres.error.line}: ${mres.error.message}",
+            is_file: false,
+            default_dir: strip_trailing_slash(target),
+            rel_paths: Vec.new(),
+            contents: Vec.new(),
+        }
+    }
+    let sd: str = if mres.manifest.has_file && mres.manifest.src_dir.len() > 0u64 { mres.manifest.src_dir.clone() } else { "src" }
+    if mres.manifest.dependencies.len() == 0u64 {
+        return load_tt_inputs_with_src_dir(target, sd)?
+    }
+    let loaded = load_project_inputs_with_deps(target, sd, mres.manifest, std_snap_opt)?
+    if !loaded.ok {
+        return LoadedTtInputs {
+            ok: false,
+            err_msg: loaded.err_msg,
+            is_file: false,
+            default_dir: strip_trailing_slash(target),
+            rel_paths: Vec.new(),
+            contents: Vec.new(),
+        }
+    }
+    LoadedTtInputs {
+        ok: true,
+        err_msg: "",
+        is_file: false,
+        default_dir: strip_trailing_slash(target),
+        rel_paths: loaded.combined_paths,
+        contents: loaded.combined_contents,
     }
 }
 

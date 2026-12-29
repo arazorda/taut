@@ -123,3 +123,81 @@ test "diff numerics all ops" {
     assert res.contains("{\"utf16\":2,\"utf8\":4,\"scalars\":1,\"cmp_scalar\":1,\"cmp_utf16\":1}")
     assert res.contains("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
 }
+
+test "gate0 p0-5c manifest [dependencies] inline tables, subtables, and validation" {
+    let toml: str = r#"[package]
+name = "shop-app"
+version = "0.2.0"
+
+[dependencies]
+ui_kit = { path = "../ui_kit", version = "0.1.0" }
+helpers = { path = "../helpers" }
+
+[dependencies.theme]
+path = "../theme"
+version = "0.3.0"
+"#
+    let r = parse_taut_manifest(toml)
+    assert r.ok
+    assert r.manifest.dependencies.len() == 3u64
+    // Sorted deterministically by dependency name: helpers, theme, ui_kit
+    assert r.manifest.dependencies[0u64].name == "helpers"
+    assert r.manifest.dependencies[0u64].path == "../helpers"
+    assert r.manifest.dependencies[0u64].version == ""
+    assert r.manifest.dependencies[1u64].name == "theme"
+    assert r.manifest.dependencies[1u64].path == "../theme"
+    assert r.manifest.dependencies[1u64].version == "0.3.0"
+    assert r.manifest.dependencies[2u64].name == "ui_kit"
+    assert r.manifest.dependencies[2u64].path == "../ui_kit"
+    assert r.manifest.dependencies[2u64].version == "0.1.0"
+
+    // Reject missing path, empty path, unknown keys, duplicate deps, invalid syntax
+    assert !parse_taut_manifest("[dependencies]\nbad = { version = \"1.0.0\" }\n").ok
+    assert !parse_taut_manifest("[dependencies]\nbad = { path = \"\" }\n").ok
+    assert !parse_taut_manifest("[dependencies]\nbad = { path = \"../a\", bogus = \"1\" }\n").ok
+    assert !parse_taut_manifest("[dependencies]\nbad = \"../a\"\n").ok
+    assert !parse_taut_manifest("[dependencies]\na = { path = \"../a\", }\n").ok
+    assert !parse_taut_manifest("[dependencies.a]\nversion = \"1.0.0\"\n").ok
+    assert !parse_taut_manifest("[dependencies]\na = { path = \"../a\" }\n[dependencies.a]\npath = \"../a2\"\n").ok
+    assert !parse_taut_manifest("[dependencies.bad.nested]\npath = \"../a\"\n").ok
+}
+
+test "gate0 p0-5c manifest dependency graph resolution, missing paths, and cycles" {
+    provide { std.sys.Host } {
+        let base: str = "/tmp/taut-p05c-unit-test"
+        let _ = try { std.sys.Fs.remove_tree(base)? } catch { std.sys.IoError { .. } => {} }
+        try {
+            std.sys.Fs.make_dir_all("${base}/pkg_b/src/PkgB")?
+            std.sys.Fs.make_dir_all("${base}/pkg_a/src/PkgA")?
+            std.sys.Fs.make_dir_all("${base}/app/src/App")?
+            std.sys.Fs.write_atomic("${base}/pkg_b/taut.toml", std.bytes.of_str("[package]\nname = \"pkg_b\"\nversion = \"0.1.0\"\n").view_of())?
+            std.sys.Fs.write_atomic("${base}/pkg_a/taut.toml", std.bytes.of_str("[package]\nname = \"pkg_a\"\n[dependencies]\npkg_b = { path = \"../pkg_b\", version = \"0.1.0\" }\n").view_of())?
+            std.sys.Fs.write_atomic("${base}/app/taut.toml", std.bytes.of_str("[package]\nname = \"app\"\n[dependencies]\npkg_a = { path = \"../pkg_a\" }\n").view_of())?
+
+            let mres = load_manifest_if_present("${base}/app")?
+            assert mres.ok
+            let dres = resolve_manifest_dependencies("${base}/app", mres.manifest)?
+            assert dres.ok
+            assert dres.deps.len() == 2u64
+            // Transitive dependency pkg_b comes before pkg_a
+            assert dres.deps[0u64].name == "pkg_b"
+            assert dres.deps[1u64].name == "pkg_a"
+
+            // Missing dependency path rejected cleanly
+            let miss_m = parse_taut_manifest("[dependencies]\nghost = { path = \"../does_not_exist\" }\n")
+            assert miss_m.ok
+            let miss_r = resolve_manifest_dependencies("${base}/app", miss_m.manifest)?
+            assert !miss_r.ok
+            assert miss_r.err_msg.contains("not found")
+
+            // Circular dependency (pkg_b -> pkg_a -> pkg_b) rejected cleanly
+            std.sys.Fs.write_atomic("${base}/pkg_b/taut.toml", std.bytes.of_str("[package]\nname = \"pkg_b\"\n[dependencies]\npkg_a = { path = \"../pkg_a\" }\n").view_of())?
+            let cyc_r = resolve_manifest_dependencies("${base}/app", mres.manifest)?
+            assert !cyc_r.ok
+            assert cyc_r.err_msg.contains("Circular")
+        } catch {
+            std.sys.IoError { .. } => assert false,
+        }
+        let _ = try { std.sys.Fs.remove_tree(base)? } catch { std.sys.IoError { .. } => {} }
+    }
+}

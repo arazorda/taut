@@ -4522,3 +4522,391 @@ pub fn set_insert_size_false(s: Set.Set(Int), k: Int) -> Set.Set(Int)
         assert es.proved_fns.len() == 0u64
     }
 }
+
+test "gate0_p0_1_imported_helper_fold_soundness_matrix" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let opts = VerifyOptions {
+            z3_only: true,
+            ci_mode: true,
+            random_seed: 0u64,
+            rlimit: 2000000u64,
+            z3_path: "",
+            replay_counterexamples: true,
+        }
+
+        // 1. Original Opus imported-helper false-proof matrix (4 cells):
+        //    Helper module includes unrelated declarations so AST node indices deliberately differ!
+        let helper_src = r#"module P01.Helper
+level L3
+realm shared
+import Core.Array
+
+pub fn pad_one(a: Int) -> Int
+  requires a >= 0 && a <= 100
+= a + 1
+pub fn pad_two(a: Int, b: Int) -> Int
+  requires a >= 0 && a <= 100 && b >= 0 && b <= 100
+= a + b + 99
+
+pub spec fn expected_two(xs: Array(Int), n: Int) -> Int
+  requires 0 <= n && n <= Array.len(xs)
+= Array.prefix_sum_by(xs, n, fn(x) => 2)
+
+pub spec fn sum_two(xs: Array(Int)) -> Int =
+  Array.sum_by(xs, fn(x) => 2)
+"#
+        let app_src = r#"module P01.App
+level L3
+realm shared
+import Core.Array
+import P01.Helper
+
+spec fn local_expected_two(xs: Array(Int), n: Int) -> Int
+  requires 0 <= n && n <= Array.len(xs)
+= Array.prefix_sum_by(xs, n, fn(x) => 2)
+
+spec fn local_sum_two(xs: Array(Int)) -> Int =
+  Array.sum_by(xs, fn(x) => 2)
+
+-- Cell 1: Contradictory fold (adds 7, claims 2), LOCAL helper -> MUST BE REFUTED
+@complete
+pub fn bad_local(xs: Array(Int)) -> Int
+  requires Array.len(xs) <= 10
+  ensures outcome == Ok(7 * Array.len(xs))
+  ensures outcome == Ok(local_sum_two(xs: xs))
+= Array.fold(
+    xs,
+    init: 0,
+    invariant (i, acc) => acc == 7 * i && acc == local_expected_two(xs: xs, n: i),
+    step: fn(acc, x) => acc + 7,
+  )
+
+-- Cell 2: Contradictory fold (adds 7, claims 2), IMPORTED helper -> MUST BE REFUTED (zero false Proved!)
+@complete
+pub fn bad_imported(xs: Array(Int)) -> Int
+  requires Array.len(xs) <= 10
+  ensures outcome == Ok(7 * Array.len(xs))
+  ensures outcome == Ok(Helper.sum_two(xs: xs))
+= Array.fold(
+    xs,
+    init: 0,
+    invariant (i, acc) => acc == 7 * i && acc == Helper.expected_two(xs: xs, n: i),
+    step: fn(acc, x) => acc + 7,
+  )
+
+-- Cell 3: Consistent fold (adds 2, claims 2), LOCAL helper -> MUST BE PROVED
+@complete
+pub fn good_local(xs: Array(Int)) -> Int
+  requires Array.len(xs) <= 10
+  ensures outcome == Ok(2 * Array.len(xs))
+  ensures outcome == Ok(local_sum_two(xs: xs))
+= Array.fold(
+    xs,
+    init: 0,
+    invariant (i, acc) => acc == 2 * i && acc == local_expected_two(xs: xs, n: i),
+    step: fn(acc, x) => acc + 2,
+  )
+
+-- Cell 4: Consistent fold (adds 2, claims 2), IMPORTED helper -> MUST BE PROVED
+@complete
+pub fn good_imported(xs: Array(Int)) -> Int
+  requires Array.len(xs) <= 10
+  ensures outcome == Ok(2 * Array.len(xs))
+  ensures outcome == Ok(Helper.sum_two(xs: xs))
+= Array.fold(
+    xs,
+    init: 0,
+    invariant (i, acc) => acc == 2 * i && acc == Helper.expected_two(xs: xs, n: i),
+    step: fn(acc, x) => acc + 2,
+  )
+"#
+        let paths: Vec<str> = Vec.new()
+        paths.push("src/P01/Helper.tt")
+        paths.push("src/P01/App.tt")
+        let srcs: Vec<str> = Vec.new()
+        srcs.push(helper_src)
+        srcs.push(app_src)
+        let rep = verify_project(paths, srcs, opts)?
+        assert p6b_find_fn_report(rep, "P01.App", "bad_local").status is EvidenceStatus.Refuted
+        assert p6b_find_fn_report(rep, "P01.App", "bad_imported").status is EvidenceStatus.Refuted
+        let f_gl = p6b_find_fn_report(rep, "P01.App", "good_local")
+        assert EvidenceStatus.as_str(f_gl.status) == "Proved"
+        assert f_gl.determinacy.status is DeterminacyStatus.Complete
+        let f_gi = p6b_find_fn_report(rep, "P01.App", "good_imported")
+        assert EvidenceStatus.as_str(f_gi.status) == "Proved"
+        assert f_gi.determinacy.status is DeterminacyStatus.Complete
+    }
+}
+
+test "gate0_p0_1_multi_fold_captures_filter_map_and_halfeven" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let opts = VerifyOptions {
+            z3_only: true,
+            ci_mode: true,
+            random_seed: 0u64,
+            rlimit: 2000000u64,
+            z3_path: "",
+            replay_counterexamples: true,
+        }
+
+        // 1. Multiple folds in one function (mixed-type AND same-type) + negative controls
+        let two_fold_src = r#"module P01.TwoFolds
+level L3
+realm shared
+import Core.Array
+
+pub struct Box { n: Int }
+
+@complete
+pub fn count_mixed_ok(xs: Array(Int), ys: Array(Box)) -> Int
+  requires Array.len(xs) <= 5 && Array.len(ys) <= 5
+  ensures outcome == Ok(Array.len(xs) + Array.len(ys))
+= {
+  let a = Array.fold(
+    xs,
+    init: 0,
+    invariant (i, acc) => acc == i && acc == Array.prefix_sum_by(xs, i, fn(x) => 1),
+    step: fn(acc, x) => acc + 1,
+  )
+  let b = Array.fold(
+    ys,
+    init: 0,
+    invariant (j, acc) => acc == j && acc == Array.prefix_sum_by(ys, j, fn(y) => 1),
+    step: fn(acc, y) => acc + 1,
+  )
+  a + b
+}
+
+@complete
+pub fn count_same_ok(xs: Array(Int), ys: Array(Int)) -> Int
+  requires Array.len(xs) <= 5 && Array.len(ys) <= 5
+  ensures outcome == Ok(Array.len(xs) + Array.len(ys))
+= {
+  let a = Array.fold(
+    xs,
+    init: 0,
+    invariant (i, acc) => acc == i && acc == Array.prefix_sum_by(xs, i, fn(x) => 1),
+    step: fn(acc, x) => acc + 1,
+  )
+  let b = Array.fold(
+    ys,
+    init: 0,
+    invariant (j, acc) => acc == j && acc == Array.prefix_sum_by(ys, j, fn(y) => 1),
+    step: fn(acc, y) => acc + 1,
+  )
+  a + b
+}
+
+@complete
+pub fn count_mixed_false(xs: Array(Int), ys: Array(Box)) -> Int
+  requires Array.len(xs) <= 5 && Array.len(ys) <= 5
+  ensures outcome == Ok(Array.len(xs) + Array.len(ys) + 1)
+= {
+  let a = Array.fold(
+    xs,
+    init: 0,
+    invariant (i, acc) => acc == i && acc == Array.prefix_sum_by(xs, i, fn(x) => 1),
+    step: fn(acc, x) => acc + 1,
+  )
+  let b = Array.fold(
+    ys,
+    init: 0,
+    invariant (j, acc) => acc == j && acc == Array.prefix_sum_by(ys, j, fn(y) => 1),
+    step: fn(acc, y) => acc + 1,
+  )
+  a + b
+}
+"#
+        let r_tf = verify_source("src/P01/TwoFolds.tt", two_fold_src, opts)?
+        assert r_tf.functions.len() == 3u64
+        assert EvidenceStatus.as_str(test_fn_status(r_tf.functions.view_of(), "count_mixed_ok")) == "Proved"
+        assert EvidenceStatus.as_str(test_fn_status(r_tf.functions.view_of(), "count_same_ok")) == "Proved"
+        assert EvidenceStatus.as_str(test_fn_status(r_tf.functions.view_of(), "count_mixed_false")) == "Refuted"
+
+        // 2. Distinct captured variables, V1/V2 regression, filter/map matrix
+        let cap_src = r#"module P01.Captures
+level L3
+realm shared
+import Core.Array
+
+pub fn cap_same_ok(xs: Array(Int), offset: Int) -> Int
+  requires offset >= -100 && offset <= 100
+  ensures outcome == Ok(0)
+  ensures Array.sum_by(xs, fn(x) => x + offset) == Array.sum_by(xs, fn(x) => x + offset)
+= 0
+
+pub fn cap_distinct_false(xs: Array(Int), a: Int, b: Int) -> Int
+  requires a >= 0 && a <= 10 && b >= 0 && b <= 10
+  ensures outcome == Ok(0)
+  ensures Array.sum_by(xs, fn(x) => x + a) == Array.sum_by(xs, fn(x) => x + b)
+= 0
+
+pub fn cap_wd_distinct_bad(xs: Array(Int)) -> Int
+  requires Array.len(xs) >= 1
+  ensures {
+    let d = 1
+    let _ = Array.sum_by(xs, fn(x) => x / d)
+    outcome == Ok(0)
+  }
+  ensures {
+    let d = 0
+    let _ = Array.sum_by(xs, fn(x) => x / d)
+    outcome == Ok(0)
+  }
+= 0
+
+fn h_pos(x: Int) -> Int
+  requires x > 0
+  ensures x > 0 && outcome == Ok(x)
+= x
+
+pub fn zero_prefix_v2_false(xs: Array(Int)) -> Int
+  ensures outcome == Ok(0)
+= Array.fold(
+    xs,
+    init: 0,
+    invariant (i, a) => a == 0 && Array.prefix_sum_by(xs, 0, fn(x) => h_pos(x: 0)) == 0,
+    step: fn(a, n) => 1,
+  )
+
+pub fn filter_cap_ok(xs: Array(Int), limit: Int) -> Array(Int)
+  ensures match outcome {
+    Ok(res) => Array.len(res) <= Array.len(xs) && Array.all(res, fn(x) => x > limit),
+    Fail(_) => false,
+  }
+= Array.filter(xs, fn(x) => x > limit)
+
+pub fn filter_cap_distinct_false(xs: Array(Int), lim1: Int, lim2: Int) -> Array(Int)
+  ensures match outcome {
+    Ok(res) => Array.all(res, fn(x) => x > lim2),
+    Fail(_) => false,
+  }
+= Array.filter(xs, fn(x) => x > lim1)
+
+pub fn map_unsafe_div_false(xs: Array(Int)) -> Array(Int) =
+  Array.map(xs, fn(x) => 1 / x)
+
+pub fn map_false_post(xs: Array(Int)) -> Array(Int)
+  ensures match outcome { Ok(r) => Array.len(r) == 999, Fail(_) => false }
+= Array.map(xs, fn(x) => x + 1)
+"#
+        let r_cap = verify_source("src/P01/Captures.tt", cap_src, opts)?
+        assert test_fn_status(r_cap.functions.view_of(), "cap_same_ok") is EvidenceStatus.Proved
+        assert test_fn_status(r_cap.functions.view_of(), "cap_distinct_false") is EvidenceStatus.Refuted
+        assert test_fn_status(r_cap.functions.view_of(), "cap_wd_distinct_bad") is EvidenceStatus.Refuted
+        assert test_fn_status(r_cap.functions.view_of(), "zero_prefix_v2_false") is EvidenceStatus.Refuted
+        assert test_fn_status(r_cap.functions.view_of(), "filter_cap_ok") is EvidenceStatus.ProvedModulo
+        assert test_fn_status(r_cap.functions.view_of(), "filter_cap_distinct_false") is EvidenceStatus.Refuted
+        assert test_fn_status(r_cap.functions.view_of(), "map_unsafe_div_false") is EvidenceStatus.Refuted
+        assert !(test_fn_status(r_cap.functions.view_of(), "map_false_post") is EvidenceStatus.Proved)
+
+        // 3. `round: HalfEven` readable call-site proofs (`Pricing.total` style Decimal53)
+        let pricing_src = r#"module P01.Pricing
+level L3
+realm shared
+import Core.Array
+import Core.Decimal
+
+pub domain Usd = Decimal53(2) in 0.00d..=1_000_000.00d
+pub domain TaxRate = Decimal53(4) in 0.0000d..=0.3000d
+pub domain Qty = Int in 1..=100
+
+pub struct Line {
+  unit_price: Decimal53(2),
+  qty: Qty,
+}
+invariant self.unit_price >= 0.00d && self.unit_price <= 1_000.00d
+
+@complete
+pub fn sum_halfeven_id_ok(xs: Array(Decimal53(2))) -> Int
+  ensures outcome == Ok(0)
+  ensures Array.sum_by(xs, fn(x) => Decimal.mul(x, 0.1000d, to: 2, round: HalfEven))
+       == Array.sum_by(xs, fn(x) => Decimal.mul(x, 0.1000d, to: 2, round: HalfEven))
+= 0
+
+@complete
+pub fn sum_halfeven_vs_ceil_false(xs: Array(Decimal53(2))) -> Int
+  ensures outcome == Ok(0)
+  ensures Array.sum_by(xs, fn(x) => Decimal.mul(x, 0.1000d, to: 2, round: HalfEven))
+       == Array.sum_by(xs, fn(x) => Decimal.mul(x, 0.1000d, to: 2, round: Ceil))
+= 0
+
+@complete
+pub fn total(items: Array(Line), tax_rate: TaxRate) -> Usd
+  requires Array.len(items) <= 5
+  ensures match outcome {
+    Ok(tot) => {
+      let sub = Array.sum_by(items, fn(l) => Decimal.mul_int(l.unit_price, l.qty))
+      let tax = Decimal.mul(sub, tax_rate, to: 2, round: HalfEven)
+      tot == Usd.from_decimal(sub + tax)
+    },
+    Fail(_) => false,
+  }
+= {
+  let sub = Array.fold(
+    items,
+    init: 0.00d,
+    invariant (i, acc) =>
+      acc >= 0.00d
+      && acc <= Decimal.mul_int(100_000.00d, i)
+      && acc == Array.prefix_sum_by(items, i, fn(l) => Decimal.mul_int(l.unit_price, l.qty)),
+    step: fn(acc, l) => acc + Decimal.mul_int(l.unit_price, l.qty),
+  )
+  let tax = Decimal.mul(sub, tax_rate, to: 2, round: HalfEven)
+  Usd.from_decimal(sub + tax)
+}
+
+@complete
+pub fn per_line_tax_halfeven_ok(items: Array(Line), tax_rate: TaxRate) -> Usd
+  requires Array.len(items) <= 5
+  ensures match outcome {
+    Ok(tax) => tax == Usd.from_decimal(Array.sum_by(items, fn(l) => Decimal.mul(Decimal.mul_int(l.unit_price, l.qty), tax_rate, to: 2, round: HalfEven))),
+    Fail(_) => false,
+  }
+= {
+  let tax = Array.fold(
+    items,
+    init: 0.00d,
+    invariant (i, acc) =>
+      acc >= 0.00d
+      && acc <= Decimal.mul_int(100_000.00d, i)
+      && acc == Array.prefix_sum_by(items, i, fn(l) => Decimal.mul(Decimal.mul_int(l.unit_price, l.qty), tax_rate, to: 2, round: HalfEven)),
+    step: fn(acc, l) => acc + Decimal.mul(Decimal.mul_int(l.unit_price, l.qty), tax_rate, to: 2, round: HalfEven),
+  )
+  Usd.from_decimal(tax)
+}
+
+@complete
+pub fn total_wrong_round_false(items: Array(Line), tax_rate: TaxRate) -> Usd
+  requires Array.len(items) <= 5
+  ensures match outcome {
+    Ok(tot) => {
+      let sub = Array.sum_by(items, fn(l) => Decimal.mul_int(l.unit_price, l.qty))
+      let tax = Decimal.mul(sub, tax_rate, to: 2, round: Ceil)
+      tot == Usd.from_decimal(sub + tax)
+    },
+    Fail(_) => false,
+  }
+= {
+  let sub = Array.fold(
+    items,
+    init: 0.00d,
+    invariant (i, acc) =>
+      acc >= 0.00d
+      && acc <= Decimal.mul_int(100_000.00d, i)
+      && acc == Array.prefix_sum_by(items, i, fn(l) => Decimal.mul_int(l.unit_price, l.qty)),
+    step: fn(acc, l) => acc + Decimal.mul_int(l.unit_price, l.qty),
+  )
+  let tax = Decimal.mul(sub, tax_rate, to: 2, round: HalfEven)
+  Usd.from_decimal(sub + tax)
+}
+"#
+        let r_pr = verify_source("src/P01/Pricing.tt", pricing_src, opts)?
+        assert r_pr.functions.len() == 5u64
+        assert EvidenceStatus.as_str(test_fn_status(r_pr.functions.view_of(), "sum_halfeven_id_ok")) == "Proved"
+        assert EvidenceStatus.as_str(test_fn_status(r_pr.functions.view_of(), "sum_halfeven_vs_ceil_false")) == "Refuted"
+        assert EvidenceStatus.as_str(test_fn_status(r_pr.functions.view_of(), "total")) == "Proved"
+        assert EvidenceStatus.as_str(test_fn_status(r_pr.functions.view_of(), "per_line_tax_halfeven_ok")) == "Proved"
+        assert EvidenceStatus.as_str(test_fn_status(r_pr.functions.view_of(), "total_wrong_round_false")) == "Refuted"
+    }
+}

@@ -28,6 +28,17 @@ fn has_review_requiring_finding(fs: [taut_audit.AuditFinding]) -> bool {
     false
 }
 
+fn has_wire_incompat_issue(ws: [taut_audit.WireIssue]) -> bool {
+    let i: u64 = 0u64
+    while i < ws.len() {
+        if ws[i].kind == "WireIncompatible" {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
 fn bytes_has_bytes(hay: [u8], needle: view str) -> bool {
     let nb: [u8] = needle
     let nlen: u64 = nb.len()
@@ -114,12 +125,12 @@ fn run_audit_diff_combined(
     active_std_sha: view str,
     std_snap_opt: view Option<taut_core.StdSnapshot>,
 ) -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
-    let base_in = load_tt_inputs_auto_src(diff_base)?
+    let base_in = load_tt_inputs_auto_src_with_deps(diff_base, std_snap_opt)?
     if !base_in.ok {
         std.sys.Stdio.eprintln("tautc audit --diff: ${base_in.err_msg}")
         return 1u8
     }
-    let cur_in = load_tt_inputs_auto_src(root_path)?
+    let cur_in = load_tt_inputs_auto_src_with_deps(root_path, std_snap_opt)?
     if !cur_in.ok {
         std.sys.Stdio.eprintln("tautc audit --diff: ${cur_in.err_msg}")
         return 1u8
@@ -160,6 +171,7 @@ fn run_audit_diff_combined(
     let has_review: bool = has_review_requiring_finding(struct_findings.view_of())
     let diff_json = taut_audit.dump_audit_diff_json(struct_findings.view_of())
     let wire_issues = taut_audit.check_project_wire_compat(base_asts.view_of(), cur_asts.view_of())
+    let has_wire_incompat: bool = has_wire_incompat_issue(wire_issues.view_of())
     let wire_json = taut_audit.dump_wire_compat_json(wire_issues.view_of())
 
     let opts = taut_verify.VerifyOptions {
@@ -187,7 +199,12 @@ fn run_audit_diff_combined(
         old_std_sha,
         new_std_sha,
     )?
-    let final_approved: bool = combined.approved && !has_review
+    let final_approved: bool = combined.approved && !has_review && !has_wire_incompat
+    let approval_label: view str = if final_approved {
+        "[AUTO-APPROVED]"
+    } else {
+        "[BLOCKED — CODEOWNERS APPROVAL REQUIRED]"
+    }
     if emit_json {
         let j: str = taut_verify.dump_semantic_diff_json(combined)
         let out = std.bytes.Bytes.new()
@@ -199,6 +216,8 @@ fn run_audit_diff_combined(
         } else {
             out.push_str(body)
         }
+        out.push_str(",\"approval\":")
+        taut_audit.push_json_str(mut out, approval_label)
         out.push_str(",\"structural_diff\":")
         out.push_bytes(diff_json.view_of())
         out.push_str(",\"wire_compat\":")
@@ -207,8 +226,7 @@ fn run_audit_diff_combined(
         let out_s: str = try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "{\"verdict\":\"BLOCKED\"}\n" }
         std.sys.Stdio.write_out(out_s)?
     } else {
-        let verdict: view str = if final_approved { "AUTO-APPROVED" } else { "BLOCKED" }
-        std.sys.Stdio.write_out("${verdict} (${combined.functions.len()} functions, ${struct_findings.len()} structural findings, ${combined.total_duration_ms} ms)\n")?
+        std.sys.Stdio.write_out("${approval_label} (${combined.functions.len()} functions, ${struct_findings.len()} structural findings, ${wire_issues.len()} wire issues, ${combined.total_duration_ms} ms)\n")?
         let ri: u64 = 0u64
         while ri < combined.functions.len() {
             let f: view taut_verify.FunctionDiffReport = combined.functions[ri]
@@ -221,6 +239,12 @@ fn run_audit_diff_combined(
             let sf: view taut_audit.AuditFinding = struct_findings[sfi]
             std.sys.Stdio.write_out("  [${sf.kind}] ${sf.module}.${sf.symbol}: ${sf.detail}\n")?
             sfi = sfi + 1u64
+        }
+        let wi: u64 = 0u64
+        while wi < wire_issues.len() {
+            let w: view taut_audit.WireIssue = wire_issues[wi]
+            std.sys.Stdio.write_out("  [${w.kind}] ${w.module}.${w.symbol}: ${w.reason}\n")?
+            wi = wi + 1u64
         }
     }
     if final_approved { 0u8 } else { 1u8 }
@@ -448,7 +472,33 @@ pub fn run_cli(raw_args: Vec<str>) -> u8 needs { std.sys.Host } fails { std.sys.
             std.sys.Stdio.eprintln("tautc: '__diff-resolve' requires exactly one <project-root> argument")
             return 2u8
         }
-        let graph: taut_core.ModuleGraph = taut_core.resolve_project(args[1u64])?
+        let mres_dr = load_manifest_if_present(args[1u64])?
+        if !mres_dr.ok {
+            std.sys.Stdio.eprintln("tautc __diff-resolve: taut.toml:${mres_dr.error.line}: ${mres_dr.error.message}")
+            return 1u8
+        }
+        let graph: taut_core.ModuleGraph = if mres_dr.manifest.dependencies.len() > 0u64 {
+            let dr_snap_opt: Option<taut_core.StdSnapshot> = match resolve_active_std(std_args, false) {
+                StdResolveResult.Ok(s) => s,
+                StdResolveResult.Err(err) => {
+                    report_std_integrity_error(err, true)?
+                    return 1u8
+                },
+            }
+            let dr_src: str = if mres_dr.manifest.src_dir.len() > 0u64 { mres_dr.manifest.src_dir.clone() } else { "src" }
+            let dr_loaded = load_project_inputs_with_deps(args[1u64], dr_src, mres_dr.manifest, dr_snap_opt)?
+            if !dr_loaded.ok {
+                std.sys.Stdio.eprintln("tautc __diff-resolve: ${dr_loaded.err_msg}")
+                return 1u8
+            }
+            let std_pairs_dr: Vec<(str, str)> = match dr_snap_opt {
+                Option.Some(snap) => taut_core.StdSnapshot.tt_file_pairs(snap),
+                Option.None => Vec.new(),
+            }
+            taut_core.resolve_files_multi_root_with_deps(std_pairs_dr, dr_loaded.dep_roots, dr_loaded.project_pairs)
+        } else {
+            taut_core.resolve_project(args[1u64])?
+        }
         let json: str = taut_core.dump_resolve_json(graph)
         std.sys.Stdio.write_out(json)?
         std.sys.Stdio.write_out("\n")?
@@ -664,18 +714,30 @@ pub fn run_cli(raw_args: Vec<str>) -> u8 needs { std.sys.Host } fails { std.sys.
             return 1u8
         }
         let check_src_dir: str = if mres.manifest.has_file && mres.manifest.src_dir.len() > 0u64 { mres.manifest.src_dir.clone() } else { "src" }
-        let check_loaded = load_tt_inputs_with_src_dir(root_path, check_src_dir)?
-        let check_has_std: bool = if check_loaded.ok {
-            let (_cp, _cs, cstd) = augment_with_reachable_std(check_loaded.rel_paths, check_loaded.contents, check_std_snap)
-            cstd.len() > 0u64
-        } else {
-            false
+        let check_with_deps = load_project_inputs_with_deps(root_path, check_src_dir, mres.manifest, check_std_snap)?
+        if !check_with_deps.ok {
+            if emit_json {
+                let jb = std.bytes.Bytes.new()
+                jb.push_str("{\"ok\":false,\"fix\":false,\"fixed_files\":[],\"propagated_uses\":[],\"skipped_public\":[],\"diagnostics\":[{\"code\":\"ManifestError\",\"file\":\"taut.toml\",\"line\":1,\"col\":1,\"message\":")
+                taut_audit.push_json_str(mut jb, check_with_deps.err_msg)
+                jb.push_str("}]}\n")
+                let js: str = try { std.bytes.Bytes.into_str(move jb)? } catch { std.Malformed { .. } => "{\"ok\":false,\"diagnostics\":[]}\n" }
+                std.sys.Stdio.write_out(js)?
+            } else {
+                std.sys.Stdio.eprintln("tautc check: ${check_with_deps.err_msg}")
+            }
+            return 1u8
         }
-        let res: taut_audit.CheckFixResult = if !check_has_std {
+        let (check_all_p, check_all_s, check_std_pairs) = augment_with_reachable_std(
+            check_with_deps.combined_paths,
+            check_with_deps.combined_contents,
+            check_std_snap,
+        )
+        let check_use_inmem: bool = check_with_deps.has_deps || check_std_pairs.len() > 0u64
+        let res: taut_audit.CheckFixResult = if !check_use_inmem {
             taut_audit.check_project_with_fix_in_src(root_path, check_src_dir, do_fix)?
         } else if !do_fix {
-            let (all_p, all_s, _cstd2) = augment_with_reachable_std(check_loaded.rel_paths, check_loaded.contents, check_std_snap)
-            let tc = taut_typecheck.check_files(all_p, all_s)
+            let tc = taut_typecheck.check_files(check_all_p, check_all_s)
             taut_audit.CheckFixResult {
                 ok: tc.env.diagnostics.len() == 0u64,
                 fix: false,
@@ -686,9 +748,9 @@ pub fn run_cli(raw_args: Vec<str>) -> u8 needs { std.sys.Host } fails { std.sys.
             }
         } else {
             let fix_res = taut_audit.check_project_with_fix_in_src(root_path, check_src_dir, true)?
-            let post_loaded = load_tt_inputs_with_src_dir(root_path, check_src_dir)?
+            let post_loaded = load_project_inputs_with_deps(root_path, check_src_dir, mres.manifest, check_std_snap)?
             if post_loaded.ok {
-                let (all_p, all_s, _cstd3) = augment_with_reachable_std(post_loaded.rel_paths, post_loaded.contents, check_std_snap)
+                let (all_p, all_s, _cstd3) = augment_with_reachable_std(post_loaded.combined_paths, post_loaded.combined_contents, check_std_snap)
                 let tc = taut_typecheck.check_files(all_p, all_s)
                 taut_audit.CheckFixResult {
                     ok: tc.env.diagnostics.len() == 0u64,
@@ -927,14 +989,14 @@ pub fn run_cli(raw_args: Vec<str>) -> u8 needs { std.sys.Host } fails { std.sys.
             return 1u8
         }
         let run_src_dir: str = if mres_r.manifest.has_file && mres_r.manifest.src_dir.len() > 0u64 { mres_r.manifest.src_dir.clone() } else { "src" }
-        let run_loaded = load_tt_inputs_with_src_dir(root_path, run_src_dir)?
-        let (ok, json) = if run_loaded.ok {
-            let (all_p, all_s, rstd) = augment_with_reachable_std(run_loaded.rel_paths, run_loaded.contents, run_std_snap)
-            if rstd.len() > 0u64 {
-                taut_interp.eval_files_json(all_p, all_s, fn_path, args_json, check_contracts)
-            } else {
-                taut_audit.run_project_fn_in_src(root_path, run_src_dir, fn_path, args_json, check_contracts)?
-            }
+        let run_loaded = load_project_inputs_with_deps(root_path, run_src_dir, mres_r.manifest, run_std_snap)?
+        if !run_loaded.ok {
+            std.sys.Stdio.eprintln("tautc run: ${run_loaded.err_msg}")
+            return 1u8
+        }
+        let (all_p, all_s, rstd) = augment_with_reachable_std(run_loaded.combined_paths, run_loaded.combined_contents, run_std_snap)
+        let (ok, json) = if run_loaded.has_deps || rstd.len() > 0u64 {
+            taut_interp.eval_files_json(all_p, all_s, fn_path, args_json, check_contracts)
         } else {
             taut_audit.run_project_fn_in_src(root_path, run_src_dir, fn_path, args_json, check_contracts)?
         }
@@ -1047,17 +1109,17 @@ pub fn run_cli(raw_args: Vec<str>) -> u8 needs { std.sys.Host } fails { std.sys.
             "${root_path}/.taut-cache"
         }
         let test_src_dir: str = if mres.manifest.has_file && mres.manifest.src_dir.len() > 0u64 { mres.manifest.src_dir.clone() } else { "src" }
-        let test_loaded = load_tt_inputs_with_src_dir(root_path, test_src_dir)?
-        let (test_all_p, test_all_s, test_std): (Vec<str>, Vec<str>, Vec<(str, str)>) = if test_loaded.ok {
-            augment_with_reachable_std(test_loaded.rel_paths, test_loaded.contents, test_std_snap)
-        } else {
-            (Vec.new(), Vec.new(), Vec.new())
+        let test_loaded = load_project_inputs_with_deps(root_path, test_src_dir, mres.manifest, test_std_snap)?
+        if !test_loaded.ok {
+            std.sys.Stdio.eprintln("tautc test: ${test_loaded.err_msg}")
+            return 1u8
         }
-        let res: taut_audit.TestSuiteResult = if test_std.len() > 0u64 {
+        let (test_all_p, test_all_s, test_std) = augment_with_reachable_std(test_loaded.combined_paths, test_loaded.combined_contents, test_std_snap)
+        let res: taut_audit.TestSuiteResult = if test_loaded.has_deps || test_std.len() > 0u64 {
             run_project_tests_with_std(
                 root_path,
-                test_loaded.rel_paths,
-                test_loaded.contents,
+                test_loaded.combined_paths,
+                test_loaded.combined_contents,
                 test_all_p,
                 test_all_s,
                 sim_opts,
@@ -1187,7 +1249,7 @@ pub fn run_cli(raw_args: Vec<str>) -> u8 needs { std.sys.Host } fails { std.sys.
             std.sys.Stdio.eprintln("tautc audit: taut.toml:${mres_a.error.line}: ${mres_a.error.message}")
             return 1u8
         }
-        if diff_base.len() > 0u64 && (use_z3 || root_path.ends_with(".tt") || diff_base.ends_with(".tt")) {
+        if diff_base.len() > 0u64 && (use_z3 || ci_mode || root_path.ends_with(".tt") || diff_base.ends_with(".tt")) {
             return run_audit_diff_combined(root_path, diff_base, seed, rlimit, emit_json, audit_std_sha, audit_std_snap)?
         }
         let audit_src_dir: str = if mres_a.manifest.has_file && mres_a.manifest.src_dir.len() > 0u64 { mres_a.manifest.src_dir.clone() } else { "src" }
@@ -1296,18 +1358,40 @@ pub fn run_cli(raw_args: Vec<str>) -> u8 needs { std.sys.Host } fails { std.sys.
             empty.push_str("[]")
             empty
         }
+        let wire_issues_ord: Vec<taut_audit.WireIssue> = if has_diff {
+            taut_audit.check_project_wire_compat(base_asts, cur_asts)
+        } else {
+            Vec.new()
+        }
+        let has_wire_incompat_ord: bool = has_wire_incompat_issue(wire_issues_ord.view_of())
         let wire_json: std.bytes.Bytes = if has_diff {
-            let issues = taut_audit.check_project_wire_compat(base_asts, cur_asts)
-            taut_audit.dump_wire_compat_json(issues)
+            taut_audit.dump_wire_compat_json(wire_issues_ord.view_of())
         } else {
             let empty = std.bytes.Bytes.new()
             empty.push_str("[]")
             empty
         }
+        if has_diff && !emit_json && has_wire_incompat_ord {
+            std.sys.Stdio.write_out("[BLOCKED — CODEOWNERS APPROVAL REQUIRED] (${wire_issues_ord.len()} wire incompatibility finding(s))\n")?
+            let wi_o: u64 = 0u64
+            while wi_o < wire_issues_ord.len() {
+                let w: view taut_audit.WireIssue = wire_issues_ord[wi_o]
+                std.sys.Stdio.write_out("  [${w.kind}] ${w.module}.${w.symbol}: ${w.reason}\n")?
+                wi_o = wi_o + 1u64
+            }
+            return 1u8
+        }
         let out = std.bytes.Bytes.new()
         let ok: bool = diags.len() == 0u64
         out.push_str("{\"ok\":")
         out.push_str(if ok { "true" } else { "false" })
+        if has_diff {
+            out.push_str(",\"verdict\":")
+            taut_audit.push_json_str(mut out, if has_wire_incompat_ord { "BLOCKED" } else { "OK" })
+            if has_wire_incompat_ord {
+                out.push_str(",\"approval\":\"[BLOCKED — CODEOWNERS APPROVAL REQUIRED]\"")
+            }
+        }
         out.push_str(",\"project_root\":")
         taut_audit.push_json_str(mut out, root_path)
         out.push_str(",\"tcb\":")
@@ -1540,6 +1624,7 @@ pub fn run_cli(raw_args: Vec<str>) -> u8 needs { std.sys.Host } fails { std.sys.
         if root_path.len() == 0u64 && !use_stdin && std.sys.Fs.exists("taut.toml")? {
             root_path = "."
         }
+        let build_manifest: TautManifest = TautManifest.defaults()
         if !use_stdin && root_path.len() > 0u64 {
             let mres_b = load_manifest_if_present(root_path)?
             if !mres_b.ok {
@@ -1563,6 +1648,7 @@ pub fn run_cli(raw_args: Vec<str>) -> u8 needs { std.sys.Host } fails { std.sys.
                     out_dir = if mres_b.manifest.out_dir.starts_with("/") { mres_b.manifest.out_dir.clone() } else { "${root_path}/${mres_b.manifest.out_dir}" }
                 }
             }
+            build_manifest = mres_b.manifest
         }
         if erase_flag && !verified {
             std.sys.Stdio.eprintln("tautc build: --erase-proved-checks requires --verified")
@@ -1624,15 +1710,15 @@ pub fn run_cli(raw_args: Vec<str>) -> u8 needs { std.sys.Host } fails { std.sys.
                 std.sys.Stdio.eprintln("tautc build: specify '--stdin' or <project-root>")
                 return 2u8
             }
-            let loaded_c = load_tt_inputs_with_src_dir(root_path, manifest_src_dir)?
+            let loaded_c = load_project_inputs_with_deps(root_path, manifest_src_dir, build_manifest, std_snap_opt)?
             if !loaded_c.ok {
                 std.sys.Stdio.eprintln("tautc build: ${loaded_c.err_msg}")
                 return 1u8
             }
             let eff_cache_dir_c: str = if cache_dir.len() > 0u64 { cache_dir } else { "${root_path}/.taut-cache" }
             return run_c_build(
-                loaded_c.rel_paths,
-                loaded_c.contents,
+                loaded_c.combined_paths,
+                loaded_c.combined_contents,
                 out_dir,
                 emit_native,
                 verified,
@@ -1753,12 +1839,12 @@ pub fn run_cli(raw_args: Vec<str>) -> u8 needs { std.sys.Host } fails { std.sys.
         let opt_mode_label: str = if opt_flag && !verified { "opt" } else { "none" }
         let erased_fns_json: str = "[]"
         let skipped_modulo_count: u64 = 0u64
-        let loaded_proj = load_tt_inputs_with_src_dir(root_path, manifest_src_dir)?
+        let loaded_proj = load_project_inputs_with_deps(root_path, manifest_src_dir, build_manifest, std_snap_opt)?
         if !loaded_proj.ok {
             std.sys.Stdio.eprintln("tautc build: ${loaded_proj.err_msg}")
             return 1u8
         }
-        let (proj_all_p, proj_all_s, proj_std_pairs) = augment_with_reachable_std(loaded_proj.rel_paths, loaded_proj.contents, std_snap_opt)
+        let (proj_all_p, proj_all_s, proj_std_pairs) = augment_with_reachable_std(loaded_proj.combined_paths, loaded_proj.combined_contents, std_snap_opt)
         if verified {
             let vopts = taut_verify.VerifyOptions {
                 z3_only: z3_only || ci_mode,
@@ -1769,8 +1855,8 @@ pub fn run_cli(raw_args: Vec<str>) -> u8 needs { std.sys.Host } fails { std.sys.
                 replay_counterexamples: true,
             }
             let vres = verify_with_fp7_cache_std_snap(
-                loaded_proj.rel_paths.clone(),
-                loaded_proj.contents.clone(),
+                loaded_proj.combined_paths.clone(),
+                loaded_proj.combined_contents.clone(),
                 eff_cache_dir,
                 eff_cache_enabled && !ci_mode,
                 vopts,
@@ -1787,7 +1873,7 @@ pub fn run_cli(raw_args: Vec<str>) -> u8 needs { std.sys.Host } fails { std.sys.
                 return 1u8
             }
             if opt_flag {
-                let es = taut_verify.filter_erasure_set_pure_sync(taut_verify.extract_bare_proved_fns(vres.report), loaded_proj.contents.view_of())
+                let es = taut_verify.filter_erasure_set_pure_sync(taut_verify.extract_bare_proved_fns(vres.report), loaded_proj.combined_contents.view_of())
                 es_hash = taut_verify.format_erasure_set_hash(es)
                 erased_fns_json = taut_verify.format_erasure_set_json_array(es)
                 skipped_modulo_count = es.skipped_modulo_count
@@ -1800,7 +1886,7 @@ pub fn run_cli(raw_args: Vec<str>) -> u8 needs { std.sys.Host } fails { std.sys.
             }
             saved_verify = .Some(vres)
         }
-        let inc_res: taut_cache.IncrementalBuildResult = if proj_std_pairs.len() == 0u64 {
+        let inc_res: taut_cache.IncrementalBuildResult = if !loaded_proj.has_deps && proj_std_pairs.len() == 0u64 {
             taut_cache.build_project_incremental_with_std(
                 root_path,
                 out_dir,
