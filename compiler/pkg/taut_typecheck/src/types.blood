@@ -551,20 +551,160 @@ pub fn TypePool.var_name(pool: TypePool, id: u32) -> view str {
     pool.var_names[id.to_u64()]
 }
 
+@inline(never)
+pub fn dedup_sort_cap_strs(items: [str]) -> Vec<str> {
+    let tmp: Vec<str> = Vec.with_capacity(items.len())
+    let i: u64 = 0u64
+    while i < items.len() {
+        tmp.push(items[i].clone())
+        i = i + 1u64
+    }
+    let a: u64 = 1u64
+    while a < tmp.len() {
+        let cur: str = tmp[a].clone()
+        let b: u64 = a
+        while b > 0u64 && tmp[b - 1u64] > cur {
+            tmp[b] = tmp[b - 1u64].clone()
+            b = b - 1u64
+        }
+        tmp[b] = cur
+        a = a + 1u64
+    }
+    let out: Vec<str> = Vec.with_capacity(tmp.len())
+    let k: u64 = 0u64
+    while k < tmp.len() {
+        if out.len() == 0u64 || out[out.len() - 1u64] != tmp[k] {
+            out.push(tmp[k].clone())
+        }
+        k = k + 1u64
+    }
+    out
+}
+
+pub fn excl_has(excl: [str], cap: view str) -> bool {
+    let i: u64 = 0u64
+    while i < excl.len() {
+        if excl[i] == cap { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+pub fn excl_is_subset(sub: [str], sup: [str]) -> bool {
+    let i: u64 = 0u64
+    while i < sub.len() {
+        if !excl_has(sup, sub[i]) { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+pub fn excl_eq(a: [str], b: [str]) -> bool {
+    a.len() == b.len() && excl_is_subset(a, b) && excl_is_subset(b, a)
+}
+
+fn find_bang_byte(s: view str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < s.len() {
+        if s.byte(i) == 33u8 { return Option.Some(i) }
+        i = i + 1u64
+    }
+    Option.None
+}
+
 /// Decodes an interned `TypeKind.Fn.uses` symbol string into `(is_row, is_sync, name)`.
+/// Supports `$$sync_row:e`, `$$row:e`, and `$$row:e!C1,C2` (where `is_sync` is true iff `"Async"` is excluded).
 pub fn parse_uses_row_sym_str(s: view str) -> (bool, bool, view str) {
     if s.starts_with("$$sync_row:") {
         return (true, true, s[10u64..])
     }
     if s.starts_with("$$row:") {
-        return (true, false, s[5u64..])
+        let rest: view str = s[5u64..]
+        match find_bang_byte(rest) {
+            Option.Some(bi) => {
+                let ex = parse_uses_row_exclusions(s)
+                return (true, excl_has(ex.view_of(), "Async"), rest[0u64..bi])
+            },
+            Option.None => return (true, false, rest),
+        }
     }
     (false, false, s)
+}
+
+/// Extracts canonical sorted excluded capability names from an interned `TypeKind.Fn.uses` row symbol.
+@inline(never)
+pub fn parse_uses_row_exclusions(s: view str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    if s.starts_with("$$sync_row:") {
+        out.push("Async")
+        return out
+    }
+    if s.starts_with("$$row:") {
+        let rest: view str = s[5u64..]
+        match find_bang_byte(rest) {
+            Option.Some(bi) => {
+                let tail: view str = rest[(bi + 1u64)..]
+                let cur: u64 = 0u64
+                while cur < tail.len() {
+                    let start: u64 = cur
+                    while cur < tail.len() && tail.byte(cur) != 44u8 {
+                        cur = cur + 1u64
+                    }
+                    if cur > start {
+                        out.push(tail[start..cur].clone())
+                    }
+                    if cur < tail.len() && tail.byte(cur) == 44u8 {
+                        cur = cur + 1u64
+                    }
+                }
+            },
+            Option.None => {},
+        }
+    }
+    out
 }
 
 /// Encodes a `uses` row variable into the canonical interned symbol string stored in `TypeKind.Fn.uses`.
 pub fn encode_uses_row_sym_str(name: view str, is_sync: bool) -> str {
     if is_sync { "$$sync_row:${name}" } else { "$$row:${name}" }
+}
+
+/// Encodes a `uses` row variable with canonical excluded capabilities (`uses sync e` == `uses e without { Async }`).
+@inline(never)
+pub fn encode_uses_row_sym_excl(name: view str, excl: [str]) -> str {
+    let sorted = dedup_sort_cap_strs(excl)
+    if sorted.len() == 0u64 {
+        return "$$row:${name}"
+    }
+    if sorted.len() == 1u64 && sorted[0u64] == "Async" {
+        return "$$sync_row:${name}"
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("$$row:")
+    out.push_str(name)
+    out.push_byte(33u8)
+    let i: u64 = 0u64
+    while i < sorted.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        out.push_str(sorted[i])
+        i = i + 1u64
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "$$row:${name}" }
+}
+
+/// Extracts canonical excluded capability names from a `TypeKind.Fn`'s `uses` range.
+@inline(never)
+pub fn fn_uses_row_exclusions(pool: TypePool, it: taut_base.Interner, uses: TyRange) -> Vec<str> {
+    let i: u32 = 0u32
+    while i < uses.len {
+        let s: view str = it.resolve(taut_base.Sym { raw: pool.u32_at(uses, i) })
+        let (is_r, _, _) = parse_uses_row_sym_str(s)
+        if is_r {
+            return parse_uses_row_exclusions(s)
+        }
+        i = i + 1u32
+    }
+    Vec.new()
 }
 
 /// Creates a `TypeId` representing a `fails` row variable stored inside `TypeKind.Fn.fails`.

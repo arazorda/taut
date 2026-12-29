@@ -2739,6 +2739,30 @@ fn is_outcome_ty(ctx: JsEmitCtx, ty: taut_typecheck.TypeId) -> bool {
     }
 }
 
+fn is_interrupt_kind_ty(ctx: JsEmitCtx, ty: taut_typecheck.TypeId) -> bool {
+    if ty.raw == taut_typecheck.NO_TYPE { return false }
+    match ctx.type_env.pool.kind(unwrap_rep_ty(ctx.type_env, ty)) {
+        taut_typecheck.TypeKind.Adt { def, .. } => def.raw == ctx.type_env.interrupt_kind_def.raw,
+        _ => false,
+    }
+}
+
+fn is_exit_cause_ty(ctx: JsEmitCtx, ty: taut_typecheck.TypeId) -> bool {
+    if ty.raw == taut_typecheck.NO_TYPE { return false }
+    match ctx.type_env.pool.kind(unwrap_rep_ty(ctx.type_env, ty)) {
+        taut_typecheck.TypeKind.Adt { def, .. } => def.raw == ctx.type_env.exit_cause_def.raw,
+        _ => false,
+    }
+}
+
+fn is_ik_prefix(pre: view str) -> bool {
+    pre.is_empty() || pre == "InterruptKind" || pre == "Core.InterruptKind" || pre == "Scope.InterruptKind"
+}
+
+fn is_ec_prefix(pre: view str) -> bool {
+    pre.is_empty() || pre == "ExitCause" || pre == "Core.ExitCause" || pre == "Scope.ExitCause"
+}
+
 fn is_rounding_mode_ty(ctx: JsEmitCtx, ty: taut_typecheck.TypeId) -> bool {
     if ty.raw == taut_typecheck.NO_TYPE {
         return false
@@ -4072,6 +4096,30 @@ pub fn emit_pat_match_cond(
                 ctx.out.push_byte(41u8)
                 return
             }
+            if is_ik_prefix(pre) && (vname == "Caller" || vname == "Deadline") && is_interrupt_kind_ty(ctx, scrut_ty) {
+                jw3(mut ctx.out, "(", scrut_js, if vname == "Caller" { " === 0)" } else { " === 1)" })
+                return
+            }
+            if is_ec_prefix(pre) && is_exit_cause_ty(ctx, scrut_ty) {
+                let ec_tag: i64 = if vname == "Succeeded" { 0i64 } else if vname == "Failed" { 1i64 } else if vname == "Interrupted" { 2i64 } else if vname == "Defected" { 3i64 } else { -1i64 }
+                if ec_tag >= 0i64 {
+                    jw5(mut ctx.out, "(", scrut_js, " !== null && typeof ", scrut_js, " === \"object\" && ")
+                    jw2(mut ctx.out, scrut_js, "._tag === ")
+                    jwi(mut ctx.out, ec_tag)
+                    if args.len == 1u32 && ec_tag > 0i64 {
+                        ctx.out.push_str(" && ")
+                        let aid = ctx.ast.id_pool[args.start.to_u64()]
+                        let inner_ty = if ec_tag == 2i64 {
+                            ctx.type_env.pool.mk_adt(ctx.type_env.interrupt_kind_def, [], false)
+                        } else {
+                            taut_typecheck.TY_TEXT
+                        }
+                        emit_pat_match_cond(mut ctx, aid, "${scrut_js}._0", inner_ty)
+                    }
+                    ctx.out.push_byte(41u8)
+                    return
+                }
+            }
             // RoundingMode nullary SMI match.
             if (is_rounding_mode_ctor_prefix(pre) || (pre.is_empty() && (is_rounding_mode_ty(ctx, scrut_ty) || (scrut_ty.raw == taut_typecheck.NO_TYPE && lookup_variant(ctx, "", vname) is .None)))) && !(rounding_mode_smi(vname) is .None) {
                 match rounding_mode_smi(vname) {
@@ -4238,6 +4286,21 @@ pub fn emit_pat_bindings(
                 if vname == "Some" && args.len == 1u32 {
                     let aid = ctx.ast.id_pool[args.start.to_u64()]
                     let inner_ty = core_option_inner_ty(ctx, scrut_ty)
+                    emit_pat_bindings(mut ctx, aid, "${scrut_js}._0", inner_ty)
+                }
+                return
+            }
+            if is_ik_prefix(pre) && (vname == "Caller" || vname == "Deadline") && is_interrupt_kind_ty(ctx, scrut_ty) {
+                return
+            }
+            if is_ec_prefix(pre) && is_exit_cause_ty(ctx, scrut_ty) {
+                if args.len == 1u32 && (vname == "Failed" || vname == "Interrupted" || vname == "Defected") {
+                    let aid = ctx.ast.id_pool[args.start.to_u64()]
+                    let inner_ty = if vname == "Interrupted" {
+                        ctx.type_env.pool.mk_adt(ctx.type_env.interrupt_kind_def, [], false)
+                    } else {
+                        taut_typecheck.TY_TEXT
+                    }
                     emit_pat_bindings(mut ctx, aid, "${scrut_js}._0", inner_ty)
                 }
                 return
@@ -4442,6 +4505,20 @@ fn emit_pat_assigns(
             if is_option_ctor_prefix(pre) && (vname == "None" || vname == "Some") && is_core_option_ty(ctx, scrut_ty) {
                 if vname == "Some" && args.len == 1u32 {
                     let inner_ty = core_option_inner_ty(ctx, scrut_ty)
+                    emit_pat_assigns(mut ctx, ctx.ast.id_pool[args.start.to_u64()], "${scrut_js}._0", inner_ty)
+                }
+                return
+            }
+            if is_ik_prefix(pre) && (vname == "Caller" || vname == "Deadline") && is_interrupt_kind_ty(ctx, scrut_ty) {
+                return
+            }
+            if is_ec_prefix(pre) && is_exit_cause_ty(ctx, scrut_ty) {
+                if args.len == 1u32 && (vname == "Failed" || vname == "Interrupted" || vname == "Defected") {
+                    let inner_ty = if vname == "Interrupted" {
+                        ctx.type_env.pool.mk_adt(ctx.type_env.interrupt_kind_def, [], false)
+                    } else {
+                        taut_typecheck.TY_TEXT
+                    }
                     emit_pat_assigns(mut ctx, ctx.ast.id_pool[args.start.to_u64()], "${scrut_js}._0", inner_ty)
                 }
                 return
@@ -5269,7 +5346,15 @@ fn resolve_ann_ty_js(mut ctx: JsEmitCtx, ty_id: u32, depth: u32) -> taut_typeche
                 let up: u32 = ctx.ast.id_pool[(uses.start + ui_e).to_u64()]
                 let (ri_u, rnm_u) = taut_syntax.Ast.path_row_info(ctx.ast, up)
                 if ri_u.is_row {
-                    let enc_u = taut_typecheck.encode_uses_row_sym_str(rnm_u, ri_u.is_sync)
+                    let raw_ex = taut_syntax.Ast.path_row_exclusions(ctx.ast, up)
+                    let canon_ex: Vec<str> = Vec.with_capacity(raw_ex.len() + 1u64)
+                    if ri_u.is_sync { canon_ex.push("Async") }
+                    let rxi: u64 = 0u64
+                    while rxi < raw_ex.len() {
+                        canon_ex.push(taut_typecheck.resolve_cap_qname_env(ctx.type_env, raw_ex[rxi], ctx.mod_idx))
+                        rxi = rxi + 1u64
+                    }
+                    let enc_u = taut_typecheck.encode_uses_row_sym_excl(rnm_u, canon_ex.view_of())
                     let usym = ctx.type_env.interner.intern(enc_u)
                     ctx.type_env.pool.register_row_uses_sym(usym.raw)
                     use_syms.push(usym.raw)
@@ -5871,6 +5956,14 @@ fn emit_expr_js_inner(mut ctx: JsEmitCtx, expr_id: u32) {
                         ctx.out.push_str("({ tag: \"Decorative\" })")
                         return
                     }
+                    if (nm == "Caller" || nm == "Deadline") && is_interrupt_kind_ty(ctx, var_ty_h) {
+                        ctx.out.push_str(if nm == "Caller" { "0" } else { "1" })
+                        return
+                    }
+                    if nm == "Succeeded" && is_exit_cause_ty(ctx, var_ty_h) {
+                        ctx.out.push_str("({ _tag: 0 })")
+                        return
+                    }
                     if nm == "None" && (is_core_option_ty(ctx, var_ty_h) || (lookup_variant_for_ty(ctx, "", nm, var_ty_h) is .None && ctx.lookup_local_idx("None") is .None)) {
                         let (none_e, _) = ensure_p1_opt_ctors(mut ctx)
                         ctx.out.push_str(none_e)
@@ -6005,6 +6098,18 @@ fn emit_expr_js_inner(mut ctx: JsEmitCtx, expr_id: u32) {
             if (pre == "ImgAlt" || pre == "Core.Ui.ImgAlt" || pre.is_empty()) && last == "Decorative" {
                 if pre == "ImgAlt" || pre == "Core.Ui.ImgAlt" || is_img_alt_ty(ctx.type_env, path_ty_h) {
                     ctx.out.push_str("({ tag: \"Decorative\" })")
+                    return
+                }
+            }
+            if is_ik_prefix(pre) && (last == "Caller" || last == "Deadline") {
+                if !pre.is_empty() || is_interrupt_kind_ty(ctx, path_ty_h) {
+                    ctx.out.push_str(if last == "Caller" { "0" } else { "1" })
+                    return
+                }
+            }
+            if is_ec_prefix(pre) && last == "Succeeded" {
+                if !pre.is_empty() || is_exit_cause_ty(ctx, path_ty_h) {
+                    ctx.out.push_str("({ _tag: 0 })")
                     return
                 }
             }
@@ -8187,6 +8292,18 @@ fn emit_expr_js_inner(mut ctx: JsEmitCtx, expr_id: u32) {
             if (pre == "ImgAlt" || pre == "Core.Ui.ImgAlt" || pre.is_empty()) && last == "Decorative" {
                 if pre == "ImgAlt" || pre == "Core.Ui.ImgAlt" || is_img_alt_ty(ctx.type_env, path_ty_h) {
                     ctx.out.push_str("({ tag: \"Decorative\" })")
+                    return
+                }
+            }
+            if is_ik_prefix(pre) && (last == "Caller" || last == "Deadline") {
+                if !pre.is_empty() || is_interrupt_kind_ty(ctx, path_ty_h) {
+                    ctx.out.push_str(if last == "Caller" { "0" } else { "1" })
+                    return
+                }
+            }
+            if is_ec_prefix(pre) && last == "Succeeded" {
+                if !pre.is_empty() || is_exit_cause_ty(ctx, path_ty_h) {
+                    ctx.out.push_str("({ _tag: 0 })")
                     return
                 }
             }
@@ -13420,13 +13537,13 @@ fn emit_call_js(
                             ctx.out.push_str(")())(_wCaps(_sc, _lv)); }))")
                         } else {
                             let lv_eval: str = emit_layer_expr_js_str(mut ctx, l_arg, "_sc", "_sc", false)
-                            jw3(mut ctx.out, "((_p) => { const _fn = []; const _sc = { ..._p, onExit(f) { _fn.push([f, 1]); }, onAbort(f) { _fn.push([f, 0]); }, caps: _p ? _p.caps : undefined, withCaps(lv) { return Object.freeze({ ...this, caps: Object.freeze({ ...this.caps, ...lv }) }); } }; let _ab = 0, _pr, _r; try { const _lv = ", lv_eval, "; if (_lv && _lv._tautFail) { _ab = 1; _pr = _lv; return _lv; } const _ctx = _sc.withCaps(_lv); _r = (")
+                            jw3(mut ctx.out, "((_p) => { const _fn = []; const _sc = { ..._p, onExit(f) { _fn.push([f, 1]); }, onAbort(f) { _fn.push([f, 0]); }, onExitCause(f) { _fn.push([f, 2]); }, caps: _p ? _p.caps : undefined, withCaps(lv) { return Object.freeze({ ...this, caps: Object.freeze({ ...this.caps, ...lv }) }); } }; let _ab = 0, _th = 0, _pr, _r; try { const _lv = ", lv_eval, "; if (_lv && _lv._tautFail) { _ab = 1; _pr = _lv; return _lv; } const _ctx = _sc.withCaps(_lv); _r = (")
                             let saved_wl_a = ctx.in_async_fn
                             let saved_wl_b = ctx.box_async_return
                             ctx.in_async_fn = false
                             ctx.box_async_return = false
                             emit_expr_js(mut ctx, cb_arg)
-                            jw3(mut ctx.out, ")", wl_cb_call_args, "; if (_r && _r._tautFail) { _ab = 1; _pr = _r; } return _r; } catch (_e) { _ab = 1; _pr = _e; throw _e; } finally { let _fe; while (_fn.length) { const [f, ex] = _fn.pop(); if (_ab || ex) { try { f(); } catch (e) { if (_ab) { if (_pr && typeof _pr === \"object\") { try { (_pr.suppressed ??= []).push(e); } catch {} } } else if (_fe) { try { (_fe.suppressed ??= []).push(e); } catch {} } else { _fe = e; } } } } if (!_ab && _fe) throw _fe; } })(typeof _ctx !== \"undefined\" ? _ctx : null)")
+                            jw3(mut ctx.out, ")", wl_cb_call_args, "; if (_r && _r._tautFail) { _ab = 1; _pr = _r; } return _r; } catch (_e) { _ab = 1; _th = 1; _pr = _e; throw _e; } finally { const _cx = _th ? (_pr && _pr._tautTimeout ? { _tag: 2, _0: 1 } : _pr && _pr._tautInterrupt ? { _tag: 2, _0: 0 } : { _tag: 3, _0: \"\" + (_pr && _pr._tautDefect ? (_pr.tag || \"Defect\") : _pr && _pr.name === \"TautTrap\" ? (_pr.kind || \"Trap\") : (_pr && _pr.name) || \"Defect\") }) : (_ab ? { _tag: 1, _0: \"\" + ((_pr && _pr.error && (_pr.error._kind ?? _pr.error.tag)) ?? (_pr && _pr.name) ?? \"Fail\") } : { _tag: 0 }); let _fe; while (_fn.length) { const [f, ex] = _fn.pop(); if (_ab || ex) { try { ex > 1 ? f(_cx) : f(); } catch (e) { if (_ab) { if (_pr && typeof _pr === \"object\") { try { (_pr.suppressed ??= []).push(e); } catch {} } } else if (ex < 2) { if (_fe) { try { (_fe.suppressed ??= []).push(e); } catch {} } else { _fe = e; } } } } } if (!_ab && _fe) throw _fe; } })(typeof _ctx !== \"undefined\" ? _ctx : null)")
                             ctx.in_async_fn = saved_wl_a
                             ctx.box_async_return = saved_wl_b
                         }
@@ -14296,6 +14413,13 @@ fn emit_call_js(
             jw2(mut ctx.out, some_e, "(")
             emit_expr_js(mut ctx, arg_ids[0])
             ctx.out.push_byte(41u8)
+            return
+        }
+        if (unq_name == "Failed" || unq_name == "Interrupted" || unq_name == "Defected") && arg_ids.len() == 1u64 && (is_exit_cause_ty(ctx, exp_ty_in) || is_exit_cause_ty(ctx, call_ty_ok)) {
+            let tg: view str = if unq_name == "Failed" { "({ _tag: 1, _0: " } else if unq_name == "Interrupted" { "({ _tag: 2, _0: " } else { "({ _tag: 3, _0: " }
+            ctx.out.push_str(tg)
+            emit_expr_js(mut ctx, arg_ids[0])
+            ctx.out.push_str(" })")
             return
         }
         if ctx.lookup_local_idx(unq_name) is .None {
@@ -15332,6 +15456,12 @@ fn emit_debug_fmt_js(
             if def.raw == ctx.type_env.img_alt_def.raw {
                 return "(((${val_js}) === \"Decorative\" || (${val_js})?.tag === \"Decorative\") ? \"Decorative\" : \"Description(\" + _dbgStr(String((${val_js})?.value ?? \"\")) + \")\")"
             }
+            if def.raw == ctx.type_env.interrupt_kind_def.raw {
+                return "((${val_js}) === 1 ? \"Deadline\" : \"Caller\")"
+            }
+            if def.raw == ctx.type_env.exit_cause_def.raw {
+                return "((_ec) => _ec._tag === 0 ? \"Succeeded\" : _ec._tag === 1 ? \"Failed(\" + _dbgStr(String(_ec._0 ?? \"\")) + \")\" : _ec._tag === 2 ? \"Interrupted(\" + (_ec._0 === 1 ? \"Deadline\" : \"Caller\") + \")\" : \"Defected(\" + _dbgStr(String(_ec._0 ?? \"\")) + \")\")(${val_js})"
+            }
             match seen.get_view(ty.raw) {
                 .Some(fnm) => return "${fnm}(${val_js})",
                 .None => {}
@@ -15528,15 +15658,39 @@ fn emit_builtin_call(mut ctx: JsEmitCtx, ns: view str, fn_name: view str, arg_id
         },
         Option.None => {},
     }
+    // Built-in ExitCause qualified tuple constructors.
+    if (mod_ns == "ExitCause" || mod_ns == "Scope.ExitCause") && arg_ids.len() == 1u64 {
+        if fn_name == "Failed" || fn_name == "Interrupted" || fn_name == "Defected" {
+            let tg: view str = if fn_name == "Failed" { "({ _tag: 1, _0: " } else if fn_name == "Interrupted" { "({ _tag: 2, _0: " } else { "({ _tag: 3, _0: " }
+            ctx.out.push_str(tg)
+            emit_expr_js(mut ctx, arg_ids[0])
+            ctx.out.push_str(" })")
+            return true
+        }
+    }
     // Phase 3A/6A structured concurrency (`Scope.*`, `Task.join`, `Schedule.retry`).
     if mod_ns == "Scope" {
-        if (fn_name == "on_abort" || fn_name == "on_exit") && arg_ids.len() == 2u64 {
-            let js_m: view str = if fn_name == "on_exit" { ".onExit(" } else { ".onAbort(" }
+        if (fn_name == "on_abort" || fn_name == "on_exit" || fn_name == "on_exit_cause") && arg_ids.len() == 2u64 {
+            let is_cause: bool = fn_name == "on_exit_cause"
+            let js_m: view str = if is_cause { ".onExitCause(" } else if fn_name == "on_exit" { ".onExit(" } else { ".onAbort(" }
             emit_expr_js(mut ctx, arg_ids[0])
             ctx.out.push_str(js_m)
             if ctx.in_async_fn {
                 ctx.uses_async_runtime = true
-                emit_phase3a_cb(mut ctx, arg_ids[1], false, false, false, false)
+                if is_cause {
+                    let ucb = unwrap_paren_expr(ctx.ast, arg_ids[1])
+                    if ctx.ast.exprs[ucb.to_u64()].kind is taut_syntax.ExprKind.Lambda { .. } {
+                        emit_phase3a_cb(mut ctx, arg_ids[1], false, false, false, false)
+                    } else {
+                        let cb_a = expr_cb_uses_async(ctx, arg_ids[1])
+                        let cb_c = expr_fn_takes_ctx(ctx, arg_ids[1])
+                        ctx.out.push_str(if cb_a { "async (_x) => await (" } else { "(_x) => (" })
+                        emit_expr_js(mut ctx, arg_ids[1])
+                        ctx.out.push_str(if cb_c { ")(_ctx, _x)" } else { ")(_x)" })
+                    }
+                } else {
+                    emit_phase3a_cb(mut ctx, arg_ids[1], false, false, false, false)
+                }
                 ctx.out.push_str(", _ctx)")
             } else {
                 let saved_fin_a = ctx.in_async_fn
@@ -15545,7 +15699,7 @@ fn emit_builtin_call(mut ctx: JsEmitCtx, ns: view str, fn_name: view str, arg_id
                 ctx.box_async_return = false
                 let fin_takes_ctx: bool = expr_fn_takes_ctx(ctx, arg_ids[1])
                 if fin_takes_ctx {
-                    ctx.out.push_str("((_f, _c) => () => _f(_c))(")
+                    ctx.out.push_str(if is_cause { "((_f, _c) => (_x) => _f(_c, _x))(" } else { "((_f, _c) => () => _f(_c))(" })
                     emit_expr_js(mut ctx, arg_ids[1])
                     ctx.out.push_str(", _ctx)")
                 } else {

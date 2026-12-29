@@ -658,23 +658,70 @@ pub fn p_parse_fails_clause(mut p: Parser) -> (bool, SliceRange, NodeSpan) fails
     (false, r, NodeSpan.merge(NodeSpan.from_tok(kw), sp))
 }
 
+@inline(never)
+fn p_parse_opt_without_clause(mut p: Parser, base_sp: NodeSpan) -> (bool, str, NodeSpan) fails { SyntaxDiag } {
+    if !p_is_ctx(p, "without", 0i64) {
+        return (false, "", base_sp)
+    }
+    let _ = p_advance(mut p)
+    let open: Token = p_expect(mut p, TokenKind.LBrace, "'{' after 'without'")?
+    let ex_strs: Vec<str> = Vec.new()
+    let has_tc: bool = false
+    let first_sp: NodeSpan = NodeSpan.from_tok(open)
+    let last_sp: NodeSpan = first_sp
+    while !p_check(p, TokenKind.RBrace, 0i64) && !p_is_end(p) {
+        has_tc = false
+        let pid: u32 = p_parse_upper_path(mut p)?
+        let sp: NodeSpan = p.ast.paths[pid.to_u64()].span
+        if ex_strs.len() == 0u64 { first_sp = sp }
+        last_sp = sp
+        ex_strs.push(Ast.path_str(p.ast, pid))
+        if p_match(mut p, TokenKind.Comma) {
+            has_tc = true
+        } else {
+            break
+        }
+    }
+    let close: Token = p_expect(mut p, TokenKind.RBrace, "'}'")?
+    p_check_trailing_comma(mut p, "uses without capability set", open, close, ex_strs.len(), first_sp, last_sp, has_tc, false)?
+    let out = std.bytes.Bytes.new()
+    out.push_str(" without {")
+    if ex_strs.len() > 0u64 {
+        out.push_byte(32u8)
+        let i: u64 = 0u64
+        while i < ex_strs.len() {
+            if i > 0u64 { out.push_str(", ") }
+            out.push_str(ex_strs[i])
+            i = i + 1u64
+        }
+        out.push_byte(32u8)
+    }
+    out.push_byte(125u8)
+    let s: str = try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => " without {}" }
+    (true, s, NodeSpan.merge(base_sp, NodeSpan.from_tok(close)))
+}
+
 pub fn p_parse_uses_clause(mut p: Parser) -> (SliceRange, NodeSpan) fails { SyntaxDiag } {
     let kw: Token = p_expect(mut p, TokenKind.KwUses, "'uses'")?
     if p_is_ctx(p, "sync", 0i64) && p_check(p, TokenKind.Ident, 1i64) {
         let sync_tok: Token = p_advance(mut p)
         let rv_tok: Token = p_advance(mut p)
-        let rv_name: view str = p_text(p, rv_tok)
-        let sp: NodeSpan = NodeSpan.merge(NodeSpan.from_tok(sync_tok), NodeSpan.from_tok(rv_tok))
-        let pid: u32 = p_push_row_path(mut p, "sync ${rv_name}", sp)
+        let rv_name: str = p_text(p, rv_tok).to_owned()
+        let base_sp: NodeSpan = NodeSpan.merge(NodeSpan.from_tok(sync_tok), NodeSpan.from_tok(rv_tok))
+        let (has_w, w_suf, sp) = p_parse_opt_without_clause(mut p, base_sp)?
+        let enc: str = if has_w { "sync ${rv_name}${w_suf}" } else { "sync ${rv_name}" }
+        let pid: u32 = p_push_row_path(mut p, enc, sp)
         let pids: Vec<u32> = Vec.new()
         pids.push(pid)
         return (p_push_id_slice(mut p, pids), NodeSpan.merge(NodeSpan.from_tok(kw), sp))
     }
     if p_check(p, TokenKind.Ident, 0i64) {
         let rv_tok: Token = p_advance(mut p)
-        let rv_name: view str = p_text(p, rv_tok)
-        let sp: NodeSpan = NodeSpan.from_tok(rv_tok)
-        let pid: u32 = p_push_row_path(mut p, rv_name.to_owned(), sp)
+        let rv_name: str = p_text(p, rv_tok).to_owned()
+        let base_sp: NodeSpan = NodeSpan.from_tok(rv_tok)
+        let (has_w, w_suf, sp) = p_parse_opt_without_clause(mut p, base_sp)?
+        let enc: str = if has_w { "${rv_name}${w_suf}" } else { rv_name }
+        let pid: u32 = p_push_row_path(mut p, enc, sp)
         let pids: Vec<u32> = Vec.new()
         pids.push(pid)
         return (p_push_id_slice(mut p, pids), NodeSpan.merge(NodeSpan.from_tok(kw), sp))
@@ -693,9 +740,14 @@ pub fn p_parse_uses_clause(mut p: Parser) -> (SliceRange, NodeSpan) fails { Synt
                 let _ = p_advance(mut p)
             }
             let rv_tok: Token = p_expect(mut p, TokenKind.Ident, "effect row variable")?
-            let rv_name: view str = p_text(p, rv_tok)
-            let sp: NodeSpan = NodeSpan.merge(NodeSpan.from_tok(dd), NodeSpan.from_tok(rv_tok))
-            let enc: str = if is_sync { "..sync ${rv_name}" } else { "..${rv_name}" }
+            let rv_name: str = p_text(p, rv_tok).to_owned()
+            let base_sp: NodeSpan = NodeSpan.merge(NodeSpan.from_tok(dd), NodeSpan.from_tok(rv_tok))
+            let (has_w, w_suf, sp) = p_parse_opt_without_clause(mut p, base_sp)?
+            let enc: str = if is_sync {
+                if has_w { "..sync ${rv_name}${w_suf}" } else { "..sync ${rv_name}" }
+            } else {
+                if has_w { "..${rv_name}${w_suf}" } else { "..${rv_name}" }
+            }
             let pid: u32 = p_push_row_path(mut p, enc, sp)
             if pids.len() == 0u64 { first_sp = sp }
             last_sp = sp
@@ -1669,8 +1721,10 @@ fn parse_top_decl(mut p: Parser) -> TopDecl fails { SyntaxDiag } {
         })
     }
 
-    // Phase 1 L1 / Phase 6A v3.4 contextual `cap Name [in realm server | client | shared] [{ CapOpDecl* }]`
-    if p_is_ctx(p, "cap", 0i64) && p_check(p, TokenKind.UpperIdent, 1i64) {
+    // Phase 1 L1 / Phase 6A v3.4 / RFC-0002 contextual `[propagating] cap Name [in realm server | client | shared] [{ CapOpDecl* }]`
+    let is_prop_cap: bool = p_is_ctx(p, "propagating", 0i64) && p_is_ctx(p, "cap", 1i64) && p_check(p, TokenKind.UpperIdent, 2i64)
+    if is_prop_cap || (p_is_ctx(p, "cap", 0i64) && p_check(p, TokenKind.UpperIdent, 1i64)) {
+        if is_prop_cap { let _ = p_advance(mut p) }
         let _ = p_advance(mut p)
         let name: u32 = p_expect_upper(mut p, "capability name")?
         let end_sp: NodeSpan = p.ast.idents[name.to_u64()].span
@@ -1767,7 +1821,7 @@ fn parse_top_decl(mut p: Parser) -> TopDecl fails { SyntaxDiag } {
             p.ast.cap_ops.push(op_d)
         }
         let ops_sr = SliceRange { start: ops_start, len: ops_len }
-        return TopDecl.Cap(CapDecl { attrs, is_pub, name, has_realm, realm, realm_mask, ops: ops_sr, span: NodeSpan.merge(start_sp, end_sp) })
+        return TopDecl.Cap(CapDecl { attrs, is_pub, is_propagating: is_prop_cap, name, has_realm, realm, realm_mask, ops: ops_sr, span: NodeSpan.merge(start_sp, end_sp) })
     }
 
     if p_is_ctx(p, "view", 0i64) {

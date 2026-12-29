@@ -46,6 +46,7 @@ pub struct FunctionContractLock {
     pub contract_hash: str,
     pub contract_deps_hash: str,
     pub row_graph: str,
+    pub uses_row_exclusions: Vec<str>,
     pub is_transparent: bool,
     pub transparent_body_hash: str,
     pub remote_http_method: str,
@@ -76,6 +77,7 @@ pub struct CapOpLock {
 
 pub struct CapContractLock {
     pub name: str,
+    pub is_propagating: bool,
     pub realm_mask: u8,
     pub realm_str: str,
     pub ops: Vec<CapOpLock>,
@@ -1049,7 +1051,28 @@ priv fn find_fn_report(rep: ModuleVerifyReport, fn_name: view str) -> Option<u64
     Option.None
 }
 
-/// Builds the canonical deterministic row-occurrence graph string per `SPEC_V3_4_DRAFT.md` §B.6.
+priv fn push_row_graph_ur(mut out: std.bytes.Bytes, rnm: view str, excl: [str]) {
+    if excl.len() == 0u64 {
+        out.push_str("open:")
+        out.push_str(rnm)
+    } else if excl.len() == 1u64 && excl[0u64] == "Async" {
+        out.push_str("sync:")
+        out.push_str(rnm)
+    } else {
+        out.push_str("excl:")
+        out.push_str(rnm)
+        out.push_str("![")
+        let ei: u64 = 0u64
+        while ei < excl.len() {
+            if ei > 0u64 { out.push_byte(44u8) }
+            out.push_str(excl[ei])
+            ei = ei + 1u64
+        }
+        out.push_byte(93u8)
+    }
+}
+
+/// Builds the canonical deterministic row-occurrence graph string per `SPEC_V3_4_DRAFT.md` §B.6 & RFC-0002 §4.1.
 /// Returns `""` for functions with zero row variables (preserving Phase 1-5B lockfiles byte-for-byte).
 priv fn build_fn_row_graph(tenv: taut_typecheck.TypeEnv, fi: taut_typecheck.FnInfo) -> str {
     let has_any: bool = fi.uses_row_var.len() > 0u64 || fi.fails_row_var.len() > 0u64
@@ -1078,8 +1101,7 @@ priv fn build_fn_row_graph(tenv: taut_typecheck.TypeEnv, fi: taut_typecheck.FnIn
     while i < hdr_u.len() { if i > 0u64 { out.push_byte(44u8) }; out.push_str(hdr_u[i]); i = i + 1u64 }
     out.push_str("],ur=")
     if fi.uses_row_var.len() > 0u64 {
-        out.push_str(if fi.uses_row_is_sync { "sync:" } else { "open:" })
-        out.push_str(fi.uses_row_var)
+        push_row_graph_ur(mut out, fi.uses_row_var, fi.uses_row_exclusions.view_of())
     } else {
         out.push_byte(45u8)
     }
@@ -1098,13 +1120,17 @@ priv fn build_fn_row_graph(tenv: taut_typecheck.TypeEnv, fi: taut_typecheck.FnIn
                 out.push_str(":u=[")
                 let pu_fixed: Vec<str> = Vec.new()
                 let pu_row: str = ""
-                let pu_sync: bool = false
+                let pu_excl: Vec<str> = Vec.new()
                 let ui: u32 = 0u32
                 while ui < pu.len {
                     let s = tenv.interner.resolve(taut_base.Sym { raw: tenv.pool.u32_at(pu, ui) })
-                    let (ir, is_s, rnm) = taut_typecheck.parse_uses_row_sym_str(s)
-                    if ir { pu_row = rnm.to_owned(); pu_sync = is_s }
-                    else { pu_fixed.push(s.to_owned()) }
+                    let (ir, _, rnm) = taut_typecheck.parse_uses_row_sym_str(s)
+                    if ir {
+                        pu_row = rnm.to_owned()
+                        pu_excl = taut_typecheck.parse_uses_row_exclusions(s)
+                    } else {
+                        pu_fixed.push(s.to_owned())
+                    }
                     ui = ui + 1u32
                 }
                 let pu_sorted = dedup_sort_strs(pu_fixed.view_of())
@@ -1112,8 +1138,7 @@ priv fn build_fn_row_graph(tenv: taut_typecheck.TypeEnv, fi: taut_typecheck.FnIn
                 while j < pu_sorted.len() { if j > 0u64 { out.push_byte(44u8) }; out.push_str(pu_sorted[j]); j = j + 1u64 }
                 out.push_str("],ur=")
                 if pu_row.len() > 0u64 {
-                    out.push_str(if pu_sync { "sync:" } else { "open:" })
-                    out.push_str(pu_row)
+                    push_row_graph_ur(mut out, pu_row, pu_excl.view_of())
                 } else {
                     out.push_byte(45u8)
                 }
@@ -1317,7 +1342,7 @@ priv fn clone_cap_lock(c: CapContractLock) -> CapContractLock {
     let ops: Vec<CapOpLock> = Vec.with_capacity(c.ops.len())
     let i: u64 = 0u64
     while i < c.ops.len() { ops.push(clone_cap_op_lock(c.ops[i])); i = i + 1u64 }
-    CapContractLock { name: c.name.clone(), realm_mask: c.realm_mask, realm_str: c.realm_str.clone(), ops }
+    CapContractLock { name: c.name.clone(), is_propagating: c.is_propagating, realm_mask: c.realm_mask, realm_str: c.realm_str.clone(), ops }
 }
 
 priv fn clone_layer_lock(l: LayerContractLock) -> LayerContractLock {
@@ -1564,6 +1589,7 @@ pub fn build_module_lock(
                     contract_hash,
                     contract_deps_hash: deps_hash,
                     row_graph,
+                    uses_row_exclusions: clone_str_vec(fi.uses_row_exclusions.view_of()),
                     is_transparent,
                     transparent_body_hash,
                     remote_http_method: r_http_method,
@@ -1866,6 +1892,7 @@ pub fn build_module_lock(
                     }
                     cap_locks.push(CapContractLock {
                         name: cname,
+                        is_propagating: cd.is_propagating,
                         realm_mask: c_rmask,
                         realm_str: c_rstr,
                         ops: op_locks,
@@ -2403,6 +2430,7 @@ pub fn clone_fn_lock(fl: FunctionContractLock) -> FunctionContractLock {
         contract_hash: fl.contract_hash.clone(),
         contract_deps_hash: fl.contract_deps_hash.clone(),
         row_graph: fl.row_graph.clone(),
+        uses_row_exclusions: clone_str_vec(fl.uses_row_exclusions.view_of()),
         is_transparent: fl.is_transparent,
         transparent_body_hash: fl.transparent_body_hash.clone(),
         remote_http_method: fl.remote_http_method.clone(),
@@ -2603,6 +2631,9 @@ pub fn serialize_lockfile(lf: ContractLockfile) -> str {
             let cp = m.caps[cap_i]
             out.push_str("{\"name\":")
             push_ljson_str(mut out, cp.name)
+            if cp.is_propagating {
+                out.push_str(",\"propagating\":true")
+            }
             out.push_str(",\"realmMask\":")
             out.push_str("${cp.realm_mask}")
             out.push_str(",\"realm\":")
@@ -2777,6 +2808,10 @@ pub fn serialize_lockfile(lf: ContractLockfile) -> str {
             if f.row_graph.len() > 0u64 {
                 out.push_str(",\"rowGraph\":")
                 push_ljson_str(mut out, f.row_graph)
+            }
+            if f.uses_row_exclusions.len() > 0u64 {
+                out.push_str(",\"usesRowExclusions\":")
+                push_ljson_strs(mut out, f.uses_row_exclusions.view_of())
             }
             if f.is_transparent {
                 out.push_str(",\"isTransparent\":true,\"transparentBodyHash\":")
@@ -2953,7 +2988,7 @@ priv fn parse_fn_lock_obj(mut p: LJson) -> FunctionContractLock {
         params: Vec.new(), return_type: "", fails: Vec.new(), uses: Vec.new(),
         requires_hash: "", ensures_hash: "", signature_hash: "", body_hash: "",
         contract_hash: "", contract_deps_hash: "",
-        row_graph: "", is_transparent: false, transparent_body_hash: "",
+        row_graph: "", uses_row_exclusions: Vec.new(), is_transparent: false, transparent_body_hash: "",
         remote_http_method: "", remote_http_path: "", remote_auth_policy: "",
         remote_has_idempotent: false, remote_idempotent: false, remote_status_map: "",
         remote_is_stream: false, remote_auth_verifier_hash: "",
@@ -2986,6 +3021,7 @@ priv fn parse_fn_lock_obj(mut p: LJson) -> FunctionContractLock {
         else if key == "contractHash" { fl.contract_hash = p.read_str() ?? "" }
         else if key == "contractDepsHash" { fl.contract_deps_hash = p.read_str() ?? "" }
         else if key == "rowGraph" { fl.row_graph = p.read_str() ?? "" }
+        else if key == "usesRowExclusions" { fl.uses_row_exclusions = p.read_str_vec() }
         else if key == "isTransparent" { fl.is_transparent = p.read_bool() }
         else if key == "transparentBodyHash" { fl.transparent_body_hash = p.read_str() ?? "" }
         else if key == "remoteHttpMethod" { fl.remote_http_method = p.read_str() ?? "" }
@@ -3045,7 +3081,7 @@ priv fn parse_cap_op_lock_obj(mut p: LJson) -> CapOpLock {
 }
 
 priv fn parse_cap_lock_obj(mut p: LJson) -> CapContractLock {
-    let cp = CapContractLock { name: "", realm_mask: 0u8, realm_str: "", ops: Vec.new() }
+    let cp = CapContractLock { name: "", is_propagating: false, realm_mask: 0u8, realm_str: "", ops: Vec.new() }
     if !p.expect(123u8) { return cp }
     p.skip_ws()
     if p.pos < p.s.len() && p.s.byte(p.pos) == 125u8 { p.pos = p.pos + 1u64; return cp }
@@ -3053,6 +3089,7 @@ priv fn parse_cap_lock_obj(mut p: LJson) -> CapContractLock {
         let key = match p.read_str() { Option.Some(k) => k, Option.None => break }
         let _ = p.expect(58u8)
         if key == "name" { cp.name = p.read_str() ?? "" }
+        else if key == "propagating" { cp.is_propagating = p.read_bool() }
         else if key == "realmMask" { cp.realm_mask = p.read_u32().to_u8() }
         else if key == "realm" { cp.realm_str = p.read_str() ?? "" }
         else if key == "ops" {

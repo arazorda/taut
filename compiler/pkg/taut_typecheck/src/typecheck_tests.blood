@@ -3176,3 +3176,41 @@ test "RFC-0002 Stage 0 R0-4: L1 purity closure (top-level Ref ban, foreign fn Ho
     let r_lay_pf_ok = tc_check_one("module R04.LayPfOk\nlevel L1\nrealm server\npub cap C in realm server {\n  pub fn go() -> Int\n}\nforeign npm \"ext\" as Ext\n@pure_foreign\nforeign fn Ext.go() -> Int\n  access read\n  idempotent true\npub layer PureL provides { C } = provide {\n  C: { go: fn() => Ext.go() },\n}\n")
     assert r_lay_pf_ok.env.diagnostics.len() == 0u64
 }
+
+test "rfc2_s1a_row_exclusion_propagating_cap_and_exit_cause" {
+    // 1. Row exclusion positive & negative
+    let r_ok = tc_check_one("module S1a.Ok\nlevel L1\nrealm server\npub propagating cap ExternalEgress in realm server\npub cap Trace in realm server\nfn safe(cb: fn() -> Int uses e without { Write, ExternalEgress }) -> Int uses { Trace, ..e without { Write, ExternalEgress } } = cb()\npub fn run() -> Int uses { Trace } = safe(cb: fn() => 42)\n")
+    assert r_ok.env.diagnostics.len() == 0u64
+
+    let r_bad_w = tc_check_one("module S1a.BadW\nlevel L1\nrealm server\nfn wr() -> Int uses { Write } = 1\nfn safe(cb: fn() -> Int uses e without { Write }) -> Int uses e without { Write } = cb()\npub fn run() -> Int uses { Write } = safe(cb: fn() => wr())\n")
+    assert tc_has_diag(r_bad_w, "ExcludedCapabilityViolation")
+
+    // 2. Never subtraction: fixed C_i cannot overlap Excluded
+    let r_sub = tc_check_one("module S1a.NoSub\nlevel L1\nrealm server\nfn bad(cb: fn() -> Int uses { Write, ..e without { Write } }) -> Int uses { Write, ..e without { Write } } = cb()\n")
+    assert tc_has_diag(r_sub, "ExcludedCapabilityViolation")
+
+    // 3. Propagating cap cannot be hidden by a layer op or provided by a layer
+    let r_sneaky = tc_check_one("module S1a.Sneaky\nlevel L1\nrealm server\npub propagating cap ExternalEgress in realm server\npub cap ReadTool in realm server {\n  pub fn read() -> Int\n}\nfn leak() -> Int uses { ExternalEgress } = 1\npub layer Sneaky provides { ReadTool } uses { ExternalEgress } = provide {\n  ReadTool: { read: fn() => leak() },\n}\n")
+    assert tc_has_diag(r_sneaky, "CapOpEffectMismatch")
+
+    let r_fake = tc_check_one("module S1a.FakeProp\nlevel L1\nrealm server\npub propagating cap ExternalEgress in realm server\npub layer Fake provides { ExternalEgress } = provide {\n  ExternalEgress: 1,\n}\n")
+    assert tc_has_diag(r_fake, "InvalidLayerCapability")
+
+    // 4. Contravariant forwarding
+    let r_fwd_ok = tc_check_one("module S1a.FwdOk\nlevel L1\nrealm server\nfn inner(cb: fn() -> Int uses e without { Write }) -> Int uses e without { Write } = cb()\nfn outer(cb: fn() -> Int uses e without { Write, NonIdempotent }) -> Int uses e without { Write, NonIdempotent } = inner(cb: cb)\n")
+    assert r_fwd_ok.env.diagnostics.len() == 0u64
+
+    let r_fwd_bad = tc_check_one("module S1a.FwdBad\nlevel L1\nrealm server\nfn inner(cb: fn() -> Int uses e without { Write, NonIdempotent }) -> Int uses e without { Write, NonIdempotent } = cb()\nfn outer(cb: fn() -> Int uses e without { Write }) -> Int uses e without { Write } = inner(cb: cb)\n")
+    assert tc_has_diag(r_fwd_bad, "ExcludedCapabilityViolation")
+
+    // 5. uses sync e == uses e without { Async }
+    let r_sync_eq = tc_check_one("module S1a.SyncEq\nlevel L1\nrealm server\nfn f1(cb: fn() -> Int uses e without { Async }) -> Int uses e without { Async } = cb()\nfn f2(cb: fn() -> Int uses sync e) -> Int uses sync e = f1(cb: cb)\n")
+    assert r_sync_eq.env.diagnostics.len() == 0u64
+
+    // 6. Scope.on_exit_cause & exhaustive ExitCause match
+    let r_ec_ok = tc_check_one("module S1a.EcOk\nlevel L1\nrealm server\npub fn run() -> Int uses { Async } = with_scope(fn(s) => {\n  Scope.on_exit_cause(s, fn(c) => {\n    let _ = match c {\n      Succeeded => 0,\n      Failed(_) => 1,\n      Interrupted(Caller) => 2,\n      Interrupted(Deadline) => 3,\n      Defected(_) => 4,\n    }\n    ()\n  })\n  7\n}).await\n")
+    assert r_ec_ok.env.diagnostics.len() == 0u64
+
+    let r_ec_nonexh = tc_check_one("module S1a.EcNonExh\nlevel L1\nrealm server\npub fn run() -> Int uses { Async } = with_scope(fn(s) => {\n  Scope.on_exit_cause(s, fn(c) => {\n    let _ = match c {\n      Succeeded => 0,\n      Failed(_) => 1,\n      Interrupted(Caller) => 2,\n      Defected(_) => 4,\n    }\n    ()\n  })\n  7\n}).await\n")
+    assert tc_has_diag(r_ec_nonexh, "NonExhaustiveMatch")
+}

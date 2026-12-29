@@ -332,10 +332,11 @@ fn check_builtin_cb_assign(
             let aui: u32 = 0u32
             while aui < au.len {
                 let u_str: view str = ctx.env.interner.resolve(taut_base.Sym { raw: ctx.env.pool.u32_at(au, aui) })
-                let (is_r, is_s, rnm) = parse_uses_row_sym_str(u_str)
+                let (is_r, _, rnm) = parse_uses_row_sym_str(u_str)
                 if is_r {
                     cb_has_u_row = true
-                    if ctx.current_uses_row != rnm || (!is_s && ctx.current_uses_row_sync) {
+                    let cb_excl = parse_uses_row_exclusions(u_str)
+                    if ctx.current_uses_row != rnm || !excl_is_subset(ctx.current_uses_row_exclusions.view_of(), cb_excl.view_of()) {
                         ctx.diag("TypeMismatch", sp, "Callback forwards effect row '${rnm}' not permitted by enclosing 'uses'")
                     }
                 }
@@ -352,7 +353,7 @@ fn check_builtin_cb_assign(
                     aui2 = aui2 + 1u32
                 }
                 if ctx.current_uses_row.len() > 0u64 {
-                    r_uses.push(ctx.env.interner.intern(encode_uses_row_sym_str(ctx.current_uses_row, ctx.current_uses_row_sync)).raw)
+                    r_uses.push(ctx.env.interner.intern(encode_uses_row_sym_excl(ctx.current_uses_row, ctx.current_uses_row_exclusions.view_of())).raw)
                 }
             }
         },
@@ -503,10 +504,11 @@ fn check_callback_uses_and_fails(
             let req_cap: view str = ctx.env.interner.resolve(taut_base.Sym { raw: ctx.env.pool.u32_at(uses, ui) })
             let (is_row_u, is_sync_u, row_nm_u) = parse_uses_row_sym_str(req_cap)
             if is_row_u {
+                let cb_excl_u = parse_uses_row_exclusions(req_cap)
                 if !is_sync_u && !is_async_cb_reason(reason) {
                     ctx.diag("TypeMismatch", sp, "Synchronous '${reason}' callback cannot use unrestricted effect row '${row_nm_u}'")
                 }
-                if ctx.current_uses_row != row_nm_u || (!is_sync_u && ctx.current_uses_row_sync) {
+                if ctx.current_uses_row != row_nm_u || !excl_is_subset(ctx.current_uses_row_exclusions.view_of(), cb_excl_u.view_of()) {
                     ctx.diag("MissingCapability", sp, "${reason} callback requires effect row '${row_nm_u}' in 'uses'")
                 }
                 if ctx.infer_lam_uses_row {
@@ -2694,7 +2696,7 @@ fn check_builtin_call(
         if fn_name == "spawn" {
             return Option.Some(check_scope_spawn(mut ctx, args_sr, sp, expected))
         }
-        if fn_name == "on_abort" || fn_name == "on_exit" {
+        if fn_name == "on_abort" || fn_name == "on_exit" || fn_name == "on_exit_cause" {
             return Option.Some(check_scope_finalizer(mut ctx, fn_name, args_sr, sp))
         }
         if fn_name == "sleep" {
@@ -2889,6 +2891,21 @@ fn check_builtin_call(
         let t0: TypeId = check_expr(mut ctx, a0.value, TY_TEXT)
         let _ = ctx.check_assign(TY_TEXT, t0, a0.span, "ImgAlt.Description")
         return Option.Some(ctx.env.pool.mk_adt(ctx.env.img_alt_def, [], false))
+    }
+    if (q == "ExitCause" || q == "Core.ExitCause" || q == "Scope.ExitCause") && args_sr.len == 1u32 {
+        if fn_name == "Failed" || fn_name == "Defected" {
+            let a0: view taut_syntax.CallArg = ctx.ast.call_args[args_sr.start.to_u64()]
+            let t0: TypeId = check_expr(mut ctx, a0.value, TY_TEXT)
+            let _ = ctx.check_assign(TY_TEXT, t0, a0.span, "ExitCause.${fn_name}")
+            return Option.Some(ctx.env.pool.mk_adt(ctx.env.exit_cause_def, [], false))
+        }
+        if fn_name == "Interrupted" {
+            let ik_ty: TypeId = ctx.env.pool.mk_adt(ctx.env.interrupt_kind_def, [], false)
+            let a0: view taut_syntax.CallArg = ctx.ast.call_args[args_sr.start.to_u64()]
+            let t0: TypeId = check_expr(mut ctx, a0.value, ik_ty)
+            let _ = ctx.check_assign(ik_ty, t0, a0.span, "ExitCause.Interrupted")
+            return Option.Some(ctx.env.pool.mk_adt(ctx.env.exit_cause_def, [], false))
+        }
     }
 
     // --- ArrayBuilder.* ---
@@ -5073,8 +5090,11 @@ fn check_scope_finalizer(
             IMPLICIT_PARAM_REGION
         },
     }
-    let empty_p: [TypeId; 0] = []
-    let cb_hint: TypeId = mk_row_inferred_cb_hint(mut ctx, empty_p, TY_UNIT, false)
+    let cb_params: Vec<TypeId> = Vec.new()
+    if fn_name == "on_exit_cause" {
+        cb_params.push(ctx.env.pool.mk_adt(ctx.env.exit_cause_def, [], false))
+    }
+    let cb_hint: TypeId = mk_row_inferred_cb_hint(mut ctx, cb_params.view_of(), TY_UNIT, false)
     let cb_ty: TypeId = check_expr(mut ctx, a1.value, cb_hint)
     if ctx.in_sync_cb && fn_ty_uses_async_cap(ctx, cb_ty) {
         ctx.diag("TypeMismatch", sp, "Cannot use 'Async' in 'Scope.${fn_name}' inside a synchronous callback (use 'Array.map_seq_async' or 'Array.map_par_async')")
@@ -5083,7 +5103,7 @@ fn check_scope_finalizer(
     record_cb_fn_effects_into_enclosing(mut ctx, cb_ty, empty_excl_fin, false)
     match ctx.env.pool.kind(cb_ty) {
         TypeKind.Fn { params: _, ret: cb_ret, fails: _, uses: _, regions } => {
-            check_builtin_cb_assign(mut ctx, cb_ty, empty_p, TY_UNIT, false, false, a1.span, fn_name)
+            check_builtin_cb_assign(mut ctx, cb_ty, cb_params.view_of(), TY_UNIT, false, false, a1.span, fn_name)
             let scope_rs: RegionSetId = region_set_from_single(mut ctx.env.pool, s_reg)
             let ret_rs: RegionSetId = ctx.env.pool.union_regions(
                 collect_ty_regions(mut ctx.env.pool, cb_ret),
@@ -6829,6 +6849,26 @@ fn check_call_expr_inner(
                     }
                 }
             }
+            if segs.len() == 1u64 && (segs[0u64] == "Failed" || segs[0u64] == "Interrupted" || segs[0u64] == "Defected") && args_sr.len == 1u32 {
+                if expected.raw != NO_TYPE {
+                    match ctx.env.pool.kind(expected) {
+                        TypeKind.Adt { def, .. } => {
+                            if def.raw == ctx.env.exit_cause_def.raw {
+                                let a0: view taut_syntax.CallArg = ctx.ast.call_args[args_sr.start.to_u64()]
+                                let want_a0: TypeId = if segs[0u64] == "Interrupted" {
+                                    ctx.env.pool.mk_adt(ctx.env.interrupt_kind_def, [], false)
+                                } else {
+                                    TY_TEXT
+                                }
+                                let t0: TypeId = check_expr(mut ctx, a0.value, want_a0)
+                                let _ = ctx.check_assign(want_a0, t0, a0.span, segs[0u64])
+                                return expected
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+            }
             if segs.len() >= 1u64 {
                 let last_nm: str = segs[segs.len() - 1u64].clone()
                 let mod_pref: Vec<str> = Vec.new()
@@ -7193,9 +7233,10 @@ fn check_call_expr_inner(
                 let ui: u32 = 0u32
                 while ui < uses.len {
                     let req_cap: view str = ctx.env.interner.resolve(taut_base.Sym { raw: ctx.env.pool.u32_at(uses, ui) })
-                    let (is_row_u, is_sync_u, row_nm_u) = parse_uses_row_sym_str(req_cap)
+                    let (is_row_u, _, row_nm_u) = parse_uses_row_sym_str(req_cap)
                     if is_row_u {
-                        if ctx.current_uses_row != row_nm_u || (!is_sync_u && ctx.current_uses_row_sync) {
+                        let cb_excl_fc = parse_uses_row_exclusions(req_cap)
+                        if ctx.current_uses_row != row_nm_u || !excl_is_subset(ctx.current_uses_row_exclusions.view_of(), cb_excl_fc.view_of()) {
                             ctx.diag("MissingCapability", sp, "Calling row-polymorphic callback requires effect row '${row_nm_u}' in enclosing 'uses'")
                         }
                         if ctx.infer_lam_uses_row {
@@ -9473,14 +9514,34 @@ fn check_user_fn_call_pipe_ex(
                             let aui: u32 = 0u32
                             while aui < au_r.len {
                                 let au_s: str = ctx.env.interner.resolve(taut_base.Sym { raw: ctx.env.pool.u32_at(au_r, aui) }).to_owned()
-                                let (is_ar, is_as, _) = parse_uses_row_sym_str(au_s)
+                                let (is_ar, _, _) = parse_uses_row_sym_str(au_s)
                                 if is_ar {
                                     solved_e_fwd = true
-                                    if finfo.uses_row_is_sync && !is_as {
-                                        ctx.diag("AsyncCallbackForbiddenInSyncRow", arg_spans[rpi], "Cannot pass unrestricted effect-row callback to 'uses sync ${finfo.uses_row_var}' parameter of '${finfo.name}'")
+                                    // Contravariant forwarding (RFC-0002 §4.1): Excluded_callee ⊆ Excluded_caller
+                                    let arg_excl: Vec<str> = parse_uses_row_exclusions(au_s)
+                                    let ex_i: u64 = 0u64
+                                    while ex_i < finfo.uses_row_exclusions.len() {
+                                        let req_ex: view str = finfo.uses_row_exclusions[ex_i]
+                                        if !excl_has(arg_excl.view_of(), req_ex) {
+                                            if req_ex == "Async" {
+                                                ctx.diag("AsyncCallbackForbiddenInSyncRow", arg_spans[rpi], "Cannot pass unrestricted effect-row callback to 'uses sync ${finfo.uses_row_var}' parameter of '${finfo.name}'")
+                                            } else {
+                                                ctx.diag("ExcludedCapabilityViolation", arg_spans[rpi], "Cannot forward callback whose effect row does not exclude '${req_ex}' to '${finfo.name}' (requires 'without { ${req_ex} }')")
+                                            }
+                                        }
+                                        ex_i = ex_i + 1u64
                                     }
                                 } else {
                                     let au_q: str = ctx.resolve_cap_qname(au_s, ctx.mod_idx)
+                                    // Normative RFC-0002 §4.1: Exclusion is a constraint (never subtraction) —
+                                    // check EVERY concrete capability of every guarded callback against Excluded!
+                                    if finfo.uses_row_exclusions.len() > 0u64 && excl_has(finfo.uses_row_exclusions.view_of(), au_q) {
+                                        if au_q == "Async" {
+                                            ctx.diag("AsyncCallbackForbiddenInSyncRow", arg_spans[rpi], "Async callback is forbidden in synchronous effect row '${finfo.uses_row_var}' of '${finfo.name}'")
+                                        } else {
+                                            ctx.diag("ExcludedCapabilityViolation", arg_spans[rpi], "Callback using capability '${au_s}' is forbidden by 'without' exclusion on '${finfo.name}'")
+                                        }
+                                    }
                                     let in_ci: bool = false
                                     let ci_k: u64 = 0u64
                                     while ci_k < c_i.len() {
@@ -9566,16 +9627,6 @@ fn check_user_fn_call_pipe_ex(
                 }
             }
             rpi = rpi + 1u64
-        }
-        if finfo.uses_row_is_sync {
-            let sei: u64 = 0u64
-            while sei < solved_e.len() {
-                if solved_e[sei] == "Async" {
-                    ctx.diag("AsyncCallbackForbiddenInSyncRow", sp, "Async callback is forbidden in synchronous effect row 'uses sync ${finfo.uses_row_var}' of '${finfo.name}'")
-                    break
-                }
-                sei = sei + 1u64
-            }
         }
         let r_async: bool = false
         let r_has_caps: bool = false
@@ -10966,9 +11017,10 @@ fn check_pipe_fn_value_call(
                 let ui_l: u32 = 0u32
                 while ui_l < uses.len {
                     let req_cap_l: view str = ctx.env.interner.resolve(taut_base.Sym { raw: ctx.env.pool.u32_at(uses, ui_l) })
-                    let (is_row_pl, is_sync_pl, rnm_pl) = parse_uses_row_sym_str(req_cap_l)
+                    let (is_row_pl, _, rnm_pl) = parse_uses_row_sym_str(req_cap_l)
                     if is_row_pl {
-                        if ctx.current_uses_row != rnm_pl || (!is_sync_pl && ctx.current_uses_row_sync) {
+                        let cb_excl_pl = parse_uses_row_exclusions(req_cap_l)
+                        if ctx.current_uses_row != rnm_pl || !excl_is_subset(ctx.current_uses_row_exclusions.view_of(), cb_excl_pl.view_of()) {
                             ctx.diag("MissingCapability", sp, "Piped call requires effect row '${rnm_pl}' in 'uses'")
                         }
                         if ctx.infer_lam_uses_row {
@@ -12684,9 +12736,10 @@ pub fn check_pipe_call_rhs_ex(
                         let ui: u32 = 0u32
                         while ui < uses.len {
                             let req_cap: view str = ctx.env.interner.resolve(taut_base.Sym { raw: ctx.env.pool.u32_at(uses, ui) })
-                            let (is_row_pe, is_sync_pe, rnm_pe) = parse_uses_row_sym_str(req_cap)
+                            let (is_row_pe, _, rnm_pe) = parse_uses_row_sym_str(req_cap)
                             if is_row_pe {
-                                if ctx.current_uses_row != rnm_pe || (!is_sync_pe && ctx.current_uses_row_sync) {
+                                let cb_excl_pe = parse_uses_row_exclusions(req_cap)
+                                if ctx.current_uses_row != rnm_pe || !excl_is_subset(ctx.current_uses_row_exclusions.view_of(), cb_excl_pe.view_of()) {
                                     ctx.diag("MissingCapability", sp, "Piped call requires effect row '${rnm_pe}' in 'uses'")
                                 }
                                 if ctx.infer_lam_uses_row {

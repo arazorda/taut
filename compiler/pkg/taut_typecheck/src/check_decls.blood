@@ -94,6 +94,43 @@ fn is_builtin_type_name(name: view str) -> bool {
         || name == "Secret" || name == "Schema" || name == "ConfigSchema" || name == "Outcome"
         || name == "View" || name == "ButtonKind" || name == "ImgAlt"
         || name == "Url" || name == "ClassList"
+        || name == "InterruptKind" || name == "ExitCause"
+}
+
+@inline(never)
+fn resolve_row_exclusions_decl(
+    mut env: TypeEnv,
+    ast: taut_syntax.Ast,
+    cur_mod_idx: u32,
+    file: view str,
+    path_id: u32,
+    is_sync: bool,
+    sp: taut_syntax.NodeSpan,
+) -> Vec<str> {
+    let raw_excl: Vec<str> = taut_syntax.Ast.path_row_exclusions(ast, path_id)
+    let out: Vec<str> = Vec.with_capacity(raw_excl.len() + 1u64)
+    if is_sync {
+        out.push("Async")
+    }
+    let i: u64 = 0u64
+    while i < raw_excl.len() {
+        let rc: view str = raw_excl[i]
+        let segs: Vec<str> = split_dot_path(rc)
+        if segs.len() == 1u64 && is_mandatory_effect_marker(rc) {
+            out.push(rc.to_owned())
+        } else {
+            let clk: SymbolLookup = resolve_symbol_path(env, cur_mod_idx, segs)
+            if clk.found && !clk.is_private && clk.kind == DECL_KIND_CAP {
+                out.push(env.cap_qname(clk.idx))
+            } else if segs.len() == 1u64 && is_builtin_cap(rc) {
+                out.push(rc.to_owned())
+            } else {
+                env.push_diag("UnknownCapability", file, sp.line, sp.col, "Unknown capability '${rc}' in 'without' exclusion clause")
+            }
+        }
+        i = i + 1u64
+    }
+    dedup_sort_cap_strs(out.view_of())
 }
 
 /// Returns the canonical `DefId` of `Core.Option.Option` (`| None | Some(a)`):
@@ -647,7 +684,8 @@ fn resolve_type_node_ex(
                     if !allow_top_row_vars {
                         env.push_diag("InvalidRowVarPosition", file, sp.line, sp.col, "Effect row variable '${rnm_u}' is only allowed on top-level callback parameters and function headers")
                     } else {
-                        let enc_u: str = encode_uses_row_sym_str(rnm_u, rinfo_u.is_sync)
+                        let excl_u: Vec<str> = resolve_row_exclusions_decl(mut env, ast, cur_mod_idx, file, up, rinfo_u.is_sync, sp)
+                        let enc_u: str = encode_uses_row_sym_excl(rnm_u, excl_u.view_of())
                         let sym: taut_base.Sym = env.interner.intern(enc_u)
                         env.pool.register_row_uses_sym(sym.raw)
                         uses_v.push(sym.raw)
@@ -858,6 +896,12 @@ fn resolve_type_node_ex(
                 if name == "ImgAlt" && args.len == 0u32 {
                     return env.pool.mk_adt(env.img_alt_def, [], false)
                 }
+                if name == "InterruptKind" && args.len == 0u32 {
+                    return env.pool.mk_adt(env.interrupt_kind_def, [], false)
+                }
+                if name == "ExitCause" && args.len == 0u32 {
+                    return env.pool.mk_adt(env.exit_cause_def, [], false)
+                }
                 if name == "Url" && args.len == 0u32 {
                     return env.pool.mk_opaque(env.url_def, [])
                 }
@@ -909,6 +953,14 @@ fn resolve_type_node_ex(
                 }
                 if segs[1u64] == "EncodeError" {
                     return schema_encode_error_ty(mut env)
+                }
+            }
+            if segs.len() == 2u64 && (segs[0u64] == "Core" || segs[0u64] == "Scope") && args.len == 0u32 {
+                if segs[1u64] == "InterruptKind" {
+                    return env.pool.mk_adt(env.interrupt_kind_def, [], false)
+                }
+                if segs[1u64] == "ExitCause" {
+                    return env.pool.mk_adt(env.exit_cause_def, [], false)
                 }
             }
             // User nominal declaration (local or imported)
@@ -2342,6 +2394,7 @@ fn check_files_decls_from_graph(
                         mod_idx,
                         name: name.to_owned(),
                         is_pub: c.is_pub,
+                        is_propagating: c.is_propagating,
                         has_realm: c.has_realm,
                         realm: eff_realm,
                         realm_mask: eff_mask,
@@ -2450,6 +2503,7 @@ fn check_files_decls_from_graph(
                         span: f.span,
                         uses_row_var: "",
                         uses_row_is_sync: false,
+                        uses_row_exclusions: Vec.new(),
                         fails_row_var: "",
                         is_transparent: has_attr(ast, f.attrs, "transparent"),
                         cb_param_has_uses_row: Vec.new(),
@@ -2521,6 +2575,7 @@ fn check_files_decls_from_graph(
                         span: ff.span,
                         uses_row_var: "",
                         uses_row_is_sync: false,
+                        uses_row_exclusions: Vec.new(),
                         fails_row_var: "",
                         is_transparent: false,
                         cb_param_has_uses_row: Vec.new(),
@@ -3168,6 +3223,7 @@ fn check_files_decls_from_graph(
                     let unames: Vec<str> = Vec.new()
                     let hdr_uses_row: str = ""
                     let hdr_uses_sync: bool = false
+                    let hdr_uses_excl: Vec<str> = Vec.new()
                     let ui: u32 = 0u32
                     while ui < f.uses.len {
                         let up: u32 = ast.id_pool[(f.uses.start + ui).to_u64()]
@@ -3178,7 +3234,8 @@ fn check_files_decls_from_graph(
                                 env.push_diag("InvalidRowVarPosition", mpath, upsp.line, upsp.col, "At most one effect row variable is allowed per function")
                             } else {
                                 hdr_uses_row = rnm_hu
-                                hdr_uses_sync = rinfo_hu.is_sync
+                                hdr_uses_excl = resolve_row_exclusions_decl(mut env, ast, mod_idx, mpath, up, rinfo_hu.is_sync, upsp)
+                                hdr_uses_sync = excl_has(hdr_uses_excl.view_of(), "Async")
                             }
                         } else {
                             let usegs: Vec<str> = path_to_segs(ast, up)
@@ -3216,6 +3273,7 @@ fn check_files_decls_from_graph(
                     let cb_has_f: Vec<bool> = Vec.with_capacity(ptys.len())
                     let seen_cb_u_row: str = ""
                     let seen_cb_u_sync: bool = false
+                    let seen_cb_u_excl: Vec<str> = Vec.new()
                     let seen_cb_f_row: str = ""
                     let cpi_r: u64 = 0u64
                     while cpi_r < ptys.len() {
@@ -3226,22 +3284,41 @@ fn check_files_decls_from_graph(
                             TypeKind.Fn { uses: p_uses, fails: p_fails, .. } => {
                                 let (hu_p, is_s_p, unm_p) = fn_uses_row_info(env.pool, env.interner, p_uses)
                                 if hu_p {
+                                    let p_excl: Vec<str> = fn_uses_row_exclusions(env.pool, env.interner, p_uses)
                                     p_has_u = true
                                     p_u_s = is_s_p
                                     if seen_cb_u_row.len() == 0u64 {
                                         seen_cb_u_row = unm_p.clone()
                                         seen_cb_u_sync = is_s_p
+                                        seen_cb_u_excl = p_excl.clone()
                                     } else if seen_cb_u_row != unm_p {
                                         env.push_diag("InvalidRowVarPosition", mpath, f.span.line, f.span.col, "Function '${fname}' cannot declare more than one effect row variable ('${seen_cb_u_row}' vs '${unm_p}')")
-                                    } else if seen_cb_u_sync != is_s_p {
-                                        env.push_diag("InvalidRowVarPosition", mpath, f.span.line, f.span.col, "Effect row variable '${unm_p}' in '${fname}' must use consistent 'sync' kinding across all parameters")
+                                    } else if !excl_eq(seen_cb_u_excl.view_of(), p_excl.view_of()) {
+                                        env.push_diag("InvalidRowVarPosition", mpath, f.span.line, f.span.col, "Effect row variable '${unm_p}' in '${fname}' must use consistent 'without'/'sync' exclusions across all parameters")
                                     }
                                     if hdr_uses_row.len() == 0u64 {
                                         env.push_diag("DroppedEffectRow", mpath, f.span.line, f.span.col, "Callback effect row variable '${unm_p}' in '${fname}' must appear in the enclosing function's 'uses' clause")
                                     } else if hdr_uses_row != unm_p {
                                         env.push_diag("InvalidRowVarPosition", mpath, f.span.line, f.span.col, "Callback effect row variable '${unm_p}' does not match function header row variable '${hdr_uses_row}'")
-                                    } else if hdr_uses_sync != is_s_p {
-                                        env.push_diag("InvalidRowVarPosition", mpath, f.span.line, f.span.col, "Effect row variable '${unm_p}' in '${fname}' has mismatched 'sync' kind between callback parameter and function header")
+                                    } else if !excl_eq(hdr_uses_excl.view_of(), p_excl.view_of()) {
+                                        env.push_diag("InvalidRowVarPosition", mpath, f.span.line, f.span.col, "Effect row variable '${unm_p}' in '${fname}' has mismatched 'without'/'sync' exclusions between callback parameter and function header")
+                                    }
+                                    // Normative RFC-0002 §4.1: Exclusion is a constraint (never subtraction) —
+                                    // every guarded callback's fixed capability set C_i must satisfy C_i ∩ Excluded = ∅.
+                                    if p_excl.len() > 0u64 {
+                                        let pui_c: u32 = 0u32
+                                        while pui_c < p_uses.len {
+                                            let c_s: view str = env.interner.resolve(taut_base.Sym { raw: env.pool.u32_at(p_uses, pui_c) })
+                                            let (is_cr, _, _) = parse_uses_row_sym_str(c_s)
+                                            if !is_cr {
+                                                let c_q: str = resolve_cap_qname_env(env, c_s, mod_idx)
+                                                if excl_has(p_excl.view_of(), c_q) {
+                                                    let dcode: view str = if c_q == "Async" { "AsyncCallbackForbiddenInSyncRow" } else { "ExcludedCapabilityViolation" }
+                                                    env.push_diag(dcode, mpath, f.span.line, f.span.col, "Guarded callback parameter in '${fname}' cannot include fixed capability '${c_s}' excluded by 'without'")
+                                                }
+                                            }
+                                            pui_c = pui_c + 1u32
+                                        }
                                     }
                                 }
                                 let (hf_p, fnm_p) = fn_fails_row_info(env.pool, p_fails)
@@ -3322,6 +3399,7 @@ fn check_files_decls_from_graph(
                             env.fns[fidx].where_bits = wbits
                             env.fns[fidx].uses_row_var = hdr_uses_row
                             env.fns[fidx].uses_row_is_sync = hdr_uses_sync
+                            env.fns[fidx].uses_row_exclusions = hdr_uses_excl
                             env.fns[fidx].fails_row_var = hdr_fails_row
                             env.fns[fidx].cb_param_has_uses_row = cb_has_u
                             env.fns[fidx].cb_param_uses_row_sync = cb_u_sync
