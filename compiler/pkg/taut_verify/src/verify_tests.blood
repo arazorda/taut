@@ -4910,3 +4910,727 @@ pub fn total_wrong_round_false(items: Array(Line), tax_rate: TaxRate) -> Usd
         assert EvidenceStatus.as_str(test_fn_status(r_pr.functions.view_of(), "total_wrong_round_false")) == "Refuted"
     }
 }
+
+test "gap008_cross_module_contract_closures" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let opts = VerifyOptions.default()
+        // Callee has many AST nodes before `apportion_pos` so its `sum_by` lambda expr_id >> Caller's AST size.
+        let callee_src = r#"module Gap8.Callee
+level L3
+realm shared
+
+import Core.Array
+import Core.Int
+
+fn pad1(x: Int) -> Int
+  requires -1000 <= x && x <= 1000
+= x + 1 + 2 + 3 + 4 + 5 + 6 + 7 + 8 + 9 + 10
+
+fn pad2(x: Int) -> Int
+  requires -1000 <= x && x <= 1000
+= pad1(x: x) + pad1(x: x) + pad1(x: x) + pad1(x: x)
+
+fn pad3(x: Int) -> Int
+  requires -1000 <= x && x <= 1000
+= pad2(x: x) + pad2(x: x) + pad2(x: x) + pad2(x: x)
+
+fn pad4(x: Int) -> Int
+  requires -1000 <= x && x <= 1000
+= pad3(x: x) + pad3(x: x) + pad3(x: x) + pad3(x: x)
+
+fn pad5(x: Int) -> Int
+  requires -1000 <= x && x <= 1000
+= pad4(x: x) + pad4(x: x) + pad4(x: x) + pad4(x: x)
+
+pub fn sum_pos_weights(weights: Array(Int)) -> Int
+  uses {}
+  requires Array.len(weights) >= 1 && Array.len(weights) <= 20
+  requires Array.sum_by(weights, fn(w) => if 0 <= w && w <= 1000 { 0 } else { 1 }) == 0
+  ensures match outcome {
+    Ok(s) => 0 <= s && s <= Array.len(weights) * 1000 && s == Array.sum_by(weights, fn(w) => if 0 < w && w <= 1000 { w } else { 0 }),
+    Fail(_) => false,
+  }
+= Array.fold(
+  weights,
+  init: 0,
+  invariant (i, acc) => 0 <= acc && acc <= i * 1000 && acc == Array.prefix_sum_by(weights, i, fn(w) => if 0 < w && w <= 1000 { w } else { 0 }),
+  step: fn(acc, w) => acc + (if 0 < w && w <= 1000 { w } else { 0 }),
+)
+
+pub fn exact_sum(xs: Array(Int)) -> Int
+  uses {}
+  requires Array.len(xs) <= 20
+  ensures match outcome {
+    Ok(s) => 0 <= s && s <= Array.len(xs) * 1000 && s == Array.sum_by(xs, fn(x) => if 0 <= x && x <= 1000 { x } else { 0 }),
+    Fail(_) => false,
+  }
+= Array.fold(
+  xs,
+  init: 0,
+  invariant (i, acc) => 0 <= acc && acc <= i * 1000 && acc == Array.prefix_sum_by(xs, i, fn(x) => if 0 <= x && x <= 1000 { x } else { 0 }),
+  step: fn(acc, x) => acc + (if 0 <= x && x <= 1000 { x } else { 0 }),
+)
+"#
+        // Caller is tiny (small AST) and uses identical `Array.sum_by(...)` closures in its own `ensures`
+        // AND calls `Callee.exact_sum` / `Callee.sum_pos_weights` (triggers the old GAP-008 OOB panic!).
+        let caller_src = r#"module Gap8.Caller
+level L3
+realm shared
+
+import Core.Array
+import Gap8.Callee
+
+pub fn call_sum_ok(xs: Array(Int)) -> Int
+  uses {}
+  requires Array.len(xs) <= 20
+  ensures match outcome {
+    Ok(s) => s == Array.sum_by(xs, fn(x) => if 0 <= x && x <= 1000 { x } else { 0 }),
+    Fail(_) => false,
+  }
+= Gap8.Callee.exact_sum(xs: xs)
+
+pub fn call_pos_ok(weights: Array(Int)) -> Int
+  uses {}
+  requires Array.len(weights) >= 1 && Array.len(weights) <= 20
+  requires Array.sum_by(weights, fn(w) => if 0 <= w && w <= 1000 { 0 } else { 1 }) == 0
+  ensures match outcome {
+    Ok(s) => s == Array.sum_by(weights, fn(w) => if 0 < w && w <= 1000 { w } else { 0 }),
+    Fail(_) => false,
+  }
+= Gap8.Callee.sum_pos_weights(weights: weights)
+
+pub fn call_pos_bad_req(weights: Array(Int)) -> Int
+  uses {}
+  requires Array.len(weights) >= 1 && Array.len(weights) <= 20
+= Gap8.Callee.sum_pos_weights(weights: weights)
+
+pub fn call_sum_bad_ens(xs: Array(Int)) -> Int
+  uses {}
+  requires Array.len(xs) <= 20
+  ensures match outcome {
+    Ok(s) => s == Array.sum_by(xs, fn(x) => if 0 <= x && x <= 1000 { x } else { 0 }) + 1,
+    Fail(_) => false,
+  }
+= Gap8.Callee.exact_sum(xs: xs)
+"#
+        let paths: Vec<str> = Vec.new()
+        paths.push("src/Gap8/Callee.tt")
+        paths.push("src/Gap8/Caller.tt")
+        let srcs: Vec<str> = Vec.new()
+        srcs.push(callee_src)
+        srcs.push(caller_src)
+        let rep = verify_project(paths, srcs, opts)?
+        let caller_mod_i: u64 = 0u64
+        while caller_mod_i < rep.modules.len() && rep.modules[caller_mod_i].module_name != "Gap8.Caller" {
+            caller_mod_i = caller_mod_i + 1u64
+        }
+        assert caller_mod_i < rep.modules.len()
+        let fns = rep.modules[caller_mod_i].functions.view_of()
+        assert EvidenceStatus.as_str(test_fn_status(fns, "call_sum_ok")) == "Proved"
+        assert EvidenceStatus.as_str(test_fn_status(fns, "call_pos_ok")) == "Proved"
+        assert EvidenceStatus.as_str(test_fn_status(fns, "call_pos_bad_req")) == "Refuted"
+        assert EvidenceStatus.as_str(test_fn_status(fns, "call_sum_bad_ens")) == "Refuted"
+    }
+}
+
+test "gap004_array_struct_bounds_and_invariants" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let opts = VerifyOptions.default()
+        let src = r#"module Gap4.Shares
+level L3
+realm shared
+
+import Core.Array
+import Core.Text
+
+pub struct Participant {
+  id: Text,
+  shares: Int,
+}
+  invariant !Text.is_empty(self.id) && 0 <= self.shares && self.shares <= 1_000_000_000
+
+pub struct Share {
+  participant_id: Text,
+  amount: Int,
+}
+  invariant !Text.is_empty(self.participant_id) && 0 <= self.amount && self.amount <= 1_000_000_000
+
+pub struct Expense {
+  paid_for: Array(Participant),
+}
+  invariant Array.len(self.paid_for) <= 100
+
+pub struct RawBox {
+  val: Int,
+}
+
+pub fn build_shares(ps: Array(Participant)) -> Array(Share)
+  uses {}
+  requires Array.len(ps) <= 50
+  ensures match outcome {
+    Ok(out) => Array.len(out) == Array.len(ps),
+    Fail(_) => false,
+  }
+= {
+  let empty: Array(Share) = []
+  Array.fold(
+    ps,
+    init: empty,
+    invariant (i, acc) => Array.len(acc) == i,
+    step: fn(acc, p) => Array.push(acc, value: Share { participant_id: p.id, amount: p.shares }),
+  )
+}
+
+pub fn push_and_set_shares(ps: Array(Participant), extra: Participant) -> Array(Share)
+  uses {}
+  requires Array.len(ps) >= 1 && Array.len(ps) <= 50
+  ensures match outcome {
+    Ok(out) => Array.len(out) == Array.len(ps) + 1 && Array.get(out, 0).amount == extra.shares && Array.get(out, Array.len(ps)).amount == extra.shares,
+    Fail(_) => false,
+  }
+= {
+  let base = build_shares(ps: ps)
+  let pushed = Array.push(base, value: Share { participant_id: extra.id, amount: extra.shares })
+  Array.set(pushed, 0, value: Share { participant_id: extra.id, amount: extra.shares })
+}
+
+pub fn nested_expense_read(e: Expense) -> Int
+  uses {}
+  requires Array.len(e.paid_for) >= 1
+  ensures match outcome {
+    Ok(r) => 0 <= r && r <= 1_000_000_000,
+    Fail(_) => false,
+  }
+= Array.get(e.paid_for, 0).shares
+
+pub fn concat_shares_ok(a: Array(Share), b: Array(Share)) -> Array(Share)
+  uses {}
+  requires Array.len(a) <= 50 && Array.len(b) <= 50
+  ensures match outcome {
+    Ok(out) => Array.len(out) == Array.len(a) + Array.len(b),
+    Fail(_) => false,
+  }
+= Array.concat(a, ys: b)
+
+pub fn bad_push_neg_share(xs: Array(Share), p: Participant) -> Array(Share)
+  uses {}
+  requires Array.len(xs) <= 50
+= Array.push(xs, value: Share { participant_id: p.id, amount: -1 })
+
+pub fn bad_raw_overflow(xs: Array(RawBox)) -> Array(RawBox)
+  uses {}
+  requires Array.len(xs) >= 1 && Array.len(xs) <= 50
+= {
+  let cur = Array.get(xs, 0)
+  Array.set(xs, 0, value: RawBox { val: cur.val + 1 })
+}
+
+pub fn bad_overstrong_ens(xs: Array(Share)) -> Array(Share)
+  uses {}
+  requires Array.len(xs) >= 1
+  ensures match outcome {
+    Ok(out) => Array.get(out, 0).amount > 0,
+    Fail(_) => false,
+  }
+= xs
+"#
+        let rep = verify_source("src/Gap4/Shares.tt", src, opts)?
+        let fns = rep.functions.view_of()
+        assert EvidenceStatus.as_str(test_fn_status(fns, "build_shares")) == "Proved"
+        assert EvidenceStatus.as_str(test_fn_status(fns, "push_and_set_shares")) == "Proved"
+        assert EvidenceStatus.as_str(test_fn_status(fns, "nested_expense_read")) == "Proved"
+        assert EvidenceStatus.as_str(test_fn_status(fns, "concat_shares_ok")) == "Proved"
+        assert EvidenceStatus.as_str(test_fn_status(fns, "bad_push_neg_share")) == "Refuted"
+        assert EvidenceStatus.as_str(test_fn_status(fns, "bad_raw_overflow")) == "Refuted"
+        assert EvidenceStatus.as_str(test_fn_status(fns, "bad_overstrong_ens")) == "Refuted"
+    }
+}
+
+test "gap007_fold_in_if_match_and_same_mod_helpers" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let opts = VerifyOptions.default()
+        let src = r#"module Gap7.Branches
+level L3
+realm shared
+
+import Core.Array
+
+pub type Mode =
+  | Zeros
+  | Ones
+
+fn helper_zeros(xs: Array(Int)) -> Int
+  uses {}
+  requires Array.len(xs) <= 20
+  ensures match outcome {
+    Ok(s) => s == 0,
+    Fail(_) => false,
+  }
+= Array.fold(
+  xs,
+  init: 0,
+  invariant (i, acc) => acc == 0,
+  step: fn(acc, _w) => acc,
+)
+
+fn helper_ones(xs: Array(Int)) -> Int
+  uses {}
+  requires Array.len(xs) <= 20
+  ensures match outcome {
+    Ok(s) => s == Array.len(xs),
+    Fail(_) => false,
+  }
+= Array.fold(
+  xs,
+  init: 0,
+  invariant (i, acc) => acc == i,
+  step: fn(acc, _w) => acc + 1,
+)
+
+pub fn fold_direct_in_if(xs: Array(Int), flag: Bool) -> Int
+  uses {}
+  requires Array.len(xs) <= 20
+  ensures match outcome {
+    Ok(s) => s == (if flag { 0 } else { Array.len(xs) }),
+    Fail(_) => false,
+  }
+= if flag {
+  Array.fold(
+    xs,
+    init: 0,
+    invariant (i, acc) => acc == 0,
+    step: fn(acc, _w) => acc,
+  )
+} else {
+  Array.fold(
+    xs,
+    init: 0,
+    invariant (i, acc) => acc == i,
+    step: fn(acc, _w) => acc + 1,
+  )
+}
+
+pub fn fold_direct_in_match(xs: Array(Int), mode: Mode) -> Int
+  uses {}
+  requires Array.len(xs) <= 20
+  ensures match outcome {
+    Ok(s) => s == match mode {
+      Zeros => 0,
+      Ones => Array.len(xs),
+    },
+    Fail(_) => false,
+  }
+= match mode {
+  Zeros => Array.fold(
+    xs,
+    init: 0,
+    invariant (i, acc) => acc == 0,
+    step: fn(acc, _w) => acc,
+  ),
+  Ones => Array.fold(
+    xs,
+    init: 0,
+    invariant (i, acc) => acc == i,
+    step: fn(acc, _w) => acc + 1,
+  ),
+}
+
+pub fn dispatch_same_mod_helpers(xs: Array(Int), flag: Bool) -> Int
+  uses {}
+  requires Array.len(xs) <= 20
+  ensures match outcome {
+    Ok(s) => s == (if flag { 0 } else { Array.len(xs) }),
+    Fail(_) => false,
+  }
+= if flag {
+  helper_zeros(xs: xs)
+} else {
+  helper_ones(xs: xs)
+}
+
+pub fn bad_fold_in_if(xs: Array(Int), flag: Bool) -> Int
+  uses {}
+  requires Array.len(xs) <= 20
+  ensures match outcome {
+    Ok(s) => s == 0,
+    Fail(_) => false,
+  }
+= if flag {
+  helper_zeros(xs: xs)
+} else {
+  helper_ones(xs: xs)
+}
+"#
+        let rep = verify_source("src/Gap7/Branches.tt", src, opts)?
+        let fns = rep.functions.view_of()
+        assert EvidenceStatus.as_str(test_fn_status(fns, "helper_zeros")) == "Proved"
+        assert EvidenceStatus.as_str(test_fn_status(fns, "helper_ones")) == "Proved"
+        assert EvidenceStatus.as_str(test_fn_status(fns, "fold_direct_in_if")) == "Proved"
+        assert EvidenceStatus.as_str(test_fn_status(fns, "fold_direct_in_match")) == "Proved"
+        assert EvidenceStatus.as_str(test_fn_status(fns, "dispatch_same_mod_helpers")) == "Proved"
+        assert EvidenceStatus.as_str(test_fn_status(fns, "bad_fold_in_if")) == "Refuted"
+    }
+}
+
+test "gap003_wrap_int32_bv32_semantics" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        // 1. Direct Z3 verification of smt_int2bv32, smt_bv2int_signed32, and all bv32 ops vs JS `| 0` / shifts
+        let sess = Z3Session.open(Z3SessionOptions.default())?
+        let p = SmtPool.new()
+        let b_neg1 = smt_int2bv32(mut p, smt_int(mut p, -1i64))
+        let b_2p31 = smt_int2bv32(mut p, smt_int(mut p, 2147483648i64))
+        let b_2p32 = smt_int2bv32(mut p, smt_int(mut p, 4294967296i64))
+        let b_max = smt_bv32(mut p, 2147483647i64)
+        let b_min = smt_bv32(mut p, -2147483648i64)
+        let b_one = smt_bv32(mut p, 1i64)
+        let b_31 = smt_bv32(mut p, 31i64)
+        let b_33 = smt_bv32(mut p, 33i64)
+        let b_neg_sh = smt_int2bv32(mut p, smt_int(mut p, -1i64))
+
+        let checks: Vec<SmtExpr> = Vec.new()
+        // from_int / to_int signed two's complement
+        checks.push(smt_eq(mut p, smt_bv2int_signed32(mut p, b_neg1, "__t0"), smt_int(mut p, -1i64)))
+        checks.push(smt_eq(mut p, smt_bv2int_signed32(mut p, b_2p31, "__t1"), smt_int(mut p, -2147483648i64)))
+        checks.push(smt_eq(mut p, smt_bv2int_signed32(mut p, b_2p32, "__t2"), smt_int(mut p, 0i64)))
+        checks.push(smt_eq(mut p, smt_bv2int_signed32(mut p, b_max, "__t3"), smt_int(mut p, 2147483647i64)))
+        checks.push(smt_eq(mut p, smt_bv2int_signed32(mut p, b_min, "__t4"), smt_int(mut p, -2147483648i64)))
+        // Bitwise not/and/or/xor
+        checks.push(smt_eq(mut p, smt_bv_not(mut p, b_neg1), smt_bv32(mut p, 0i64)))
+        checks.push(smt_eq(mut p, smt_bv_xor(mut p, b_max, b_min), b_neg1))
+        checks.push(smt_eq(mut p, smt_bv_and(mut p, b_max, b_min), smt_bv32(mut p, 0i64)))
+        checks.push(smt_eq(mut p, smt_bv_or(mut p, b_max, b_min), b_neg1))
+        // Shifts with `& 31` masking: 1 << 31 == MIN, 1 << 33 == 2, 1 << -1 == MIN, MIN >> 31 == -1, MIN >>> 31 == 1
+        checks.push(smt_eq(mut p, smt_bv_shl(mut p, b_one, b_31), b_min))
+        checks.push(smt_eq(mut p, smt_bv_shl(mut p, b_one, b_33), smt_bv32(mut p, 2i64)))
+        checks.push(smt_eq(mut p, smt_bv_shl(mut p, b_one, b_neg_sh), b_min))
+        checks.push(smt_eq(mut p, smt_bv_ashr(mut p, b_min, b_31), b_neg1))
+        checks.push(smt_eq(mut p, smt_bv_lshr(mut p, b_min, b_31), b_one))
+
+        let sc = SmtScript.new()
+        sc.omit_options = true
+        sc.assertions.push(smt_not(mut p, smt_and(mut p, checks.view_of())))
+        let zr = Z3Session.check(mut sess, z3_query("gap003_bv32", serialize_script(p, sc), false, 0u64))
+        assert zr.status is Z3SatStatus.Unsat
+        Z3Session.close(move sess)
+
+        // 2. End-to-end vcgen routing test via `Std.WrapInt32` module stub
+        let opts = VerifyOptions.default()
+        let stub_src = r#"module Std.WrapInt32
+level L3
+realm shared
+
+pub fn from_int(x: Int) -> WrapInt32 uses {} = 0
+pub fn to_int(x: WrapInt32) -> Int uses {} = 0
+pub fn not(x: WrapInt32) -> WrapInt32 uses {} = 0
+pub fn and(a: WrapInt32, b: WrapInt32) -> WrapInt32 uses {} = 0
+pub fn or(a: WrapInt32, b: WrapInt32) -> WrapInt32 uses {} = 0
+pub fn xor(a: WrapInt32, b: WrapInt32) -> WrapInt32 uses {} = 0
+pub fn shl(a: WrapInt32, b: Int) -> WrapInt32 uses {} = 0
+pub fn shr(a: WrapInt32, b: Int) -> WrapInt32 uses {} = 0
+pub fn ushr(a: WrapInt32, b: Int) -> WrapInt32 uses {} = 0
+"#
+        let user_src = r#"module Gap3.User
+level L3
+realm shared
+
+import Std.WrapInt32
+
+pub fn xor_self_zero(x: WrapInt32) -> Int
+  uses {}
+  ensures match outcome { Ok(r) => r == 0, Fail(_) => false }
+= WrapInt32.to_int(x: WrapInt32.xor(a: x, b: x))
+
+pub fn shift_mask_ok(x: Int) -> Int
+  uses {}
+  requires x == 1
+  ensures match outcome { Ok(r) => r == 2, Fail(_) => false }
+= WrapInt32.to_int(x: WrapInt32.shl(a: WrapInt32.from_int(x: x), b: 33))
+
+pub fn ushr_vs_shr_ok() -> Int
+  uses {}
+  ensures match outcome { Ok(r) => r == 2, Fail(_) => false }
+= {
+  let min_v = WrapInt32.from_int(x: -2147483648)
+  let u = WrapInt32.to_int(x: WrapInt32.ushr(a: min_v, b: 31))
+  let s = WrapInt32.to_int(x: WrapInt32.shr(a: min_v, b: 31))
+  u - s
+}
+
+pub fn not_and_or_ok(a: WrapInt32, b: WrapInt32) -> Bool
+  uses {}
+  ensures match outcome { Ok(ok) => ok, Fail(_) => false }
+= WrapInt32.not(x: WrapInt32.and(a: a, b: b)) == WrapInt32.or(a: WrapInt32.not(x: a), b: WrapInt32.not(x: b))
+
+pub fn bad_shift_false(x: WrapInt32) -> Bool
+  uses {}
+  ensures match outcome { Ok(ok) => ok, Fail(_) => false }
+= WrapInt32.ushr(a: x, b: 1) == WrapInt32.shr(a: x, b: 1)
+"#
+        let paths: Vec<str> = Vec.new()
+        paths.push("src/Std/WrapInt32.tt")
+        paths.push("src/Gap3/User.tt")
+        let srcs: Vec<str> = Vec.new()
+        srcs.push(stub_src)
+        srcs.push(user_src)
+        let rep = verify_project(paths, srcs, opts)?
+        let ui: u64 = 0u64
+        while ui < rep.modules.len() && rep.modules[ui].module_name != "Gap3.User" {
+            ui = ui + 1u64
+        }
+        assert ui < rep.modules.len()
+        let fns = rep.modules[ui].functions.view_of()
+        assert EvidenceStatus.as_str(test_fn_status(fns, "xor_self_zero")) == "Proved"
+        assert EvidenceStatus.as_str(test_fn_status(fns, "shift_mask_ok")) == "Proved"
+        assert EvidenceStatus.as_str(test_fn_status(fns, "ushr_vs_shr_ok")) == "Proved"
+        assert EvidenceStatus.as_str(test_fn_status(fns, "not_and_or_ok")) == "Proved"
+        assert EvidenceStatus.as_str(test_fn_status(fns, "bad_shift_false")) == "Refuted"
+    }
+}
+
+test "gap001_sequential_struct_invariant_wd" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let opts = VerifyOptions.default()
+        let ok_src = r#"module Gap1.CalOk
+level L3
+realm shared
+
+spec fn days_in_month(year: Int, month: Int) -> Int
+  requires year >= 0 && year <= 9999
+  requires month >= 1 && month <= 12
+= if month == 2 {
+  if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) { 29 } else { 28 }
+} else if month == 4 || month == 6 || month == 9 || month == 11 {
+  30
+} else {
+  31
+}
+
+pub struct CalDate {
+  year: Int,
+  month: Int,
+  day: Int,
+}
+  invariant self.year >= 0 && self.year <= 9999
+  invariant self.month >= 1 && self.month <= 12
+  invariant self.day >= 1 && self.day <= days_in_month(year: self.year, month: self.month)
+
+pub fn make_jan1(y: Int) -> CalDate
+  uses {}
+  requires y >= 0 && y <= 9999
+  ensures match outcome { Ok(d) => d.day == 1, Fail(_) => false }
+= CalDate { year: y, month: 1, day: 1 }
+"#
+        let r_ok = verify_source("src/Gap1/CalOk.tt", ok_src, opts)?
+        assert r_ok.all_proved
+        assert EvidenceStatus.as_str(test_fn_status(r_ok.functions.view_of(), "make_jan1")) == "Proved"
+
+        // Reversed order: `days_in_month` called BEFORE `year`/`month` bounds -> WD MUST fail!
+        let bad_src = r#"module Gap1.CalBad
+level L3
+realm shared
+
+spec fn days_in_month(year: Int, month: Int) -> Int
+  requires year >= 0 && year <= 9999
+  requires month >= 1 && month <= 12
+= if month == 2 { 28 } else { 31 }
+
+pub struct BadDate {
+  year: Int,
+  month: Int,
+  day: Int,
+}
+  invariant self.day >= 1 && self.day <= days_in_month(year: self.year, month: self.month)
+  invariant self.year >= 0 && self.year <= 9999
+  invariant self.month >= 1 && self.month <= 12
+
+pub fn dummy(d: BadDate) -> Int uses {} = d.day
+"#
+        let r_bad = verify_source("src/Gap1/CalBad.tt", bad_src, opts)?
+        assert !r_bad.all_proved
+    }
+}
+
+test "gap006_text_scalars_and_unknown_reasons" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let opts = VerifyOptions.default()
+        let src = r#"module Gap6.TextScalars
+level L3
+realm shared
+
+import Core.Array
+import Core.Text
+
+pub fn scalars_in_range(s: Text) -> Int
+  uses {}
+  requires !Text.is_empty(s)
+  ensures match outcome {
+    Ok(cp) => 0 <= cp && cp <= 1_114_111,
+    Fail(_) => false,
+  }
+= {
+  let cps = Text.scalars(s)
+  Array.get(cps, 0)
+}
+
+pub fn bad_scalars_bmp_only(s: Text) -> Int
+  uses {}
+  requires !Text.is_empty(s)
+  ensures match outcome {
+    Ok(cp) => cp <= 65_535,
+    Fail(_) => false,
+  }
+= {
+  let cps = Text.scalars(s)
+  Array.get(cps, 0)
+}
+
+pub fn unknown_with_reason(s: Text) -> Int
+  uses {}
+= {
+  let p1 = Text.split(s, ",")
+  let p2 = Text.split(s, ";")
+  Array.len(p1) + Array.len(p2)
+}
+"#
+        let rep = verify_source("src/Gap6/TextScalars.tt", src, opts)?
+        let fns = rep.functions.view_of()
+        assert EvidenceStatus.as_str(test_fn_status(fns, "scalars_in_range")) == "Proved"
+        assert EvidenceStatus.as_str(test_fn_status(fns, "bad_scalars_bmp_only")) == "Refuted"
+        assert EvidenceStatus.as_str(test_fn_status(fns, "unknown_with_reason")) == "Unknown"
+        let found_reason = false
+        let reason_count: u64 = 0u64
+        let fi: u64 = 0u64
+        while fi < fns.len() {
+            if fns[fi].fn_name == "unknown_with_reason" {
+                reason_count = fns[fi].modular_spec_gaps.len()
+                let gi: u64 = 0u64
+                while gi < fns[fi].modular_spec_gaps.len() {
+                    if fns[fi].modular_spec_gaps[gi].contains("Text.split") {
+                        found_reason = true
+                    }
+                    gi = gi + 1u64
+                }
+            }
+            fi = fi + 1u64
+        }
+        assert found_reason
+        assert reason_count == 1u64
+    }
+}
+
+test "gap005_self_recursive_ensures_ih" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let opts = VerifyOptions.default()
+        let src = r#"module Gap5.Rec
+level L3
+realm shared
+
+pub fn sum_to(n: Int) -> Int
+  uses {}
+  requires 0 <= n && n <= 1000
+  decreases n
+  ensures match outcome {
+    Ok(r) => r == n * (n + 1) / 2,
+    Fail(_) => false,
+  }
+= if n == 0 {
+  0
+} else {
+  n + sum_to(n: n - 1)
+}
+
+pub fn countdown_step(start: Int, k: Int) -> Int
+  uses {}
+  requires 0 <= start && 0 <= k && start + k <= 10_000
+  decreases k
+  ensures match outcome {
+    Ok(r) => r == start + k,
+    Fail(_) => false,
+  }
+= if k == 0 {
+  start
+} else {
+  countdown_step(start: start + 1, k: k - 1)
+}
+
+pub fn bad_base_case(n: Int) -> Int
+  uses {}
+  requires 0 <= n && n <= 100
+  decreases n
+  ensures match outcome {
+    Ok(r) => r == n + 1,
+    Fail(_) => false,
+  }
+= if n == 0 {
+  0
+} else {
+  1 + bad_base_case(n: n - 1)
+}
+
+pub fn bad_inductive_step(n: Int) -> Int
+  uses {}
+  requires 0 <= n && n <= 100
+  decreases n
+  ensures match outcome {
+    Ok(r) => r == n * 2,
+    Fail(_) => false,
+  }
+= if n == 0 {
+  0
+} else {
+  1 + bad_inductive_step(n: n - 1)
+}
+
+pub fn bad_non_decreasing(n: Int) -> Int
+  uses {}
+  requires 0 <= n && n <= 100
+  decreases n
+  ensures match outcome {
+    Ok(r) => r == 0,
+    Fail(_) => false,
+  }
+= if n == 0 {
+  0
+} else {
+  bad_non_decreasing(n: n)
+}
+
+pub fn bad_unsat_ensures(n: Int) -> Int
+  uses {}
+  requires 0 <= n && n <= 100
+  decreases n
+  ensures match outcome {
+    Ok(_) => false,
+    Fail(_) => false,
+  }
+= if n == 0 {
+  0
+} else {
+  bad_unsat_ensures(n: n - 1)
+}
+
+pub fn bad_sneaky_branch(n: Int) -> Int
+  uses {}
+  requires 0 <= n && n <= 100
+  decreases n
+  ensures match outcome {
+    Ok(_) => false,
+    Fail(_) => false,
+  }
+= if n == 10 {
+  bad_sneaky_branch(n: n - 1)
+} else {
+  0
+}
+"#
+        let rep = verify_source("src/Gap5/Rec.tt", src, opts)?
+        let fns = rep.functions.view_of()
+        assert EvidenceStatus.as_str(test_fn_status(fns, "sum_to")) == "Proved"
+        assert EvidenceStatus.as_str(test_fn_status(fns, "countdown_step")) == "Proved"
+        assert EvidenceStatus.as_str(test_fn_status(fns, "bad_base_case")) == "Refuted"
+        assert EvidenceStatus.as_str(test_fn_status(fns, "bad_inductive_step")) == "Refuted"
+        assert EvidenceStatus.as_str(test_fn_status(fns, "bad_non_decreasing")) == "Refuted"
+        assert EvidenceStatus.as_str(test_fn_status(fns, "bad_unsat_ensures")) == "Refuted"
+        assert EvidenceStatus.as_str(test_fn_status(fns, "bad_sneaky_branch")) == "Refuted"
+    }
+}
