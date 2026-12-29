@@ -10,6 +10,7 @@ export type DecodeOutcome<T> =
   | { readonly ok: true; readonly value: T }
   | {
       readonly ok: false;
+      readonly error?: unknown;
       readonly errors?: readonly Partial<DecodeIssue>[];
       readonly issues?: readonly Partial<DecodeIssue>[];
       readonly message?: string;
@@ -111,12 +112,18 @@ export interface HttpRouteDescriptor<
   Principal = unknown,
   Result = unknown,
 > {
+  readonly name?: string;
   readonly method: HttpRouteMethod;
   readonly path: string;
-  readonly auth?: string;
+  readonly pathParams?: readonly string[];
+  readonly queryParams?: readonly string[];
+  readonly bodyMode?: "none" | "single" | "object";
+  readonly bodyParamNames?: readonly string[];
+  readonly auth?: string | null;
   readonly authPolicy?: string;
   readonly cookieAuth?: boolean;
   readonly idempotent?: boolean;
+  readonly okStatus?: number;
   readonly status?: Readonly<Record<string, number>>;
   readonly statusMap?: Readonly<Record<string, number>>;
   readonly sse?: boolean;
