@@ -49,11 +49,12 @@ foreign fn CronRt.store_get_lease(
   idempotent true
 
 @pure_foreign
-foreign fn CronRt.store_set_lease(
+foreign fn CronRt.store_compare_and_swap(
   store_id: Int,
-  job_id: Text,
-  lease: TautCron.Lease.CronLease,
-) -> Unit
+  key: Text,
+  expected_fence: Int,
+  next_lease: TautCron.Lease.CronLease,
+) -> Bool
   access read
   idempotent true
 
@@ -84,10 +85,11 @@ pub cap LeaseStore in realm shared {
   pub fn read_lease(
     job_id: Text,
   ) -> TautCron.Lease.CronLease
-  pub fn write_lease(
-    job_id: Text,
-    lease: TautCron.Lease.CronLease,
-  ) -> Unit
+  pub fn compare_and_swap(
+    key: Text,
+    expected_fence: Int,
+    next_lease: TautCron.Lease.CronLease,
+  ) -> Bool
   pub fn record_fire(
     tick: FiredTick,
   ) -> Unit
@@ -98,7 +100,7 @@ pub cap LeaseStore in realm shared {
 
 -- Shared in-memory lease store scoped to `Scope(r)`.
 -- All fibers spawned inside `with_scoped_layer(InMemoryLeaseStore, ...)` share
--- the exact same atomic lease state and clean up deterministically on scope exit.
+-- the exact same atomic CAS lease state and clean up deterministically on scope exit.
 pub layer InMemoryLeaseStore(scope: Scope(r)) provides { LeaseStore } = {
   let sid = CronRt.store_create()
   Scope.on_exit(scope, fn() => CronRt.store_destroy(store_id: sid))
@@ -112,17 +114,24 @@ pub layer InMemoryLeaseStore(scope: Scope(r)) provides { LeaseStore } = {
         }
         CronRt.store_get_lease(store_id: sid, job_id: safe_id, default_lease: TautCron.Lease.empty_lease(job_id: safe_id))
       },
-      write_lease: fn(job_id, lease) => CronRt.store_set_lease(store_id: sid, job_id: job_id, lease: lease),
+      compare_and_swap: fn(key, expected_fence, next_lease) => {
+        let safe_key = if Text.is_empty(key) {
+          "default"
+        } else {
+          key
+        }
+        CronRt.store_compare_and_swap(store_id: sid, key: safe_key, expected_fence: expected_fence, next_lease: next_lease)
+      },
       record_fire: fn(tick) => CronRt.store_record_fire(store_id: sid, tick: tick),
       fired_ticks: fn(job_id) => CronRt.store_get_fires(store_id: sid, job_id: job_id),
     },
   }
 }
 
--- Performs a single atomic lease acquire/renew + due-tick claim check at `now_ms`.
+-- Performs a single atomic CAS lease acquire/renew + due-tick claim check at `now_ms`.
 -- Returns `Some(FiredTick)` iff this node holds the active lease and atomically
--- claimed `scheduled_tick_ms`; returns `None` if another node holds the lease or
--- the tick was already claimed.
+-- claimed `scheduled_tick_ms` via `LeaseStore.compare_and_swap`; returns `None` if
+-- another node holds the lease, won a concurrent CAS race, or already claimed the tick.
 pub fn try_execute_due_tick(
   cfg: RunnerConfig,
   scheduled_tick_ms: Int,
@@ -136,17 +145,21 @@ pub fn try_execute_due_tick(
   let cur = LeaseStore.read_lease(job_id: cfg.job_id)
   let (lease_after_auth, active_tok) = if current_token > 0 && TautCron.Lease.is_lease_holder(lease: cur, node_id: cfg.node_id, now_ms: now_ms) && cur.fencing_token == current_token {
     match TautCron.Lease.renew_lease(lease: cur, node_id: cfg.node_id, token: current_token, now_ms: now_ms, ttl_ms: cfg.lease_ttl_ms) {
-      TautCron.Lease.LeaseRenewOutcome.Renewed { lease: nl } => {
-        LeaseStore.write_lease(job_id: cfg.job_id, lease: nl)
+      TautCron.Lease.LeaseRenewOutcome.Renewed { lease: nl } => if nl.expires_at_ms <= cur.expires_at_ms {
+        (cur, current_token)
+      } else if LeaseStore.compare_and_swap(key: cfg.job_id, expected_fence: cur.fencing_token, next_lease: nl) {
         (nl, current_token)
+      } else {
+        (cur, 0)
       },
       TautCron.Lease.LeaseRenewOutcome.LeaseLost { lease: nl } => (nl, 0),
     }
   } else if cur.fencing_token <= 9007199254740990 {
     match TautCron.Lease.acquire_lease(lease: cur, node_id: cfg.node_id, now_ms: now_ms, ttl_ms: cfg.lease_ttl_ms) {
-      TautCron.Lease.LeaseAcquireOutcome.Acquired { lease: nl, token: tok } => {
-        LeaseStore.write_lease(job_id: cfg.job_id, lease: nl)
+      TautCron.Lease.LeaseAcquireOutcome.Acquired { lease: nl, token: tok } => if LeaseStore.compare_and_swap(key: cfg.job_id, expected_fence: cur.fencing_token, next_lease: nl) {
         (nl, tok)
+      } else {
+        (cur, 0)
       },
       TautCron.Lease.LeaseAcquireOutcome.HeldByOther { lease: nl, .. } => (nl, 0),
     }
@@ -157,11 +170,12 @@ pub fn try_execute_due_tick(
     (active_tok, Core.Option.Option.None)
   } else {
     match TautCron.Lease.try_claim_tick(lease: lease_after_auth, node_id: cfg.node_id, token: active_tok, tick_ms: scheduled_tick_ms, now_ms: now_ms) {
-      TautCron.Lease.TickClaimOutcome.Claimed { lease: nl, token: tok, tick_ms: tm } => {
-        LeaseStore.write_lease(job_id: cfg.job_id, lease: nl)
+      TautCron.Lease.TickClaimOutcome.Claimed { lease: nl, token: tok, tick_ms: tm } => if LeaseStore.compare_and_swap(key: cfg.job_id, expected_fence: active_tok, next_lease: nl) {
         let fired = FiredTick { node_id: cfg.node_id, job_id: cfg.job_id, tick_ms: tm, fencing_token: tok }
         LeaseStore.record_fire(tick: fired)
         (tok, Core.Option.Option.Some(fired))
+      } else {
+        (0, Core.Option.Option.None)
       },
       TautCron.Lease.TickClaimOutcome.AlreadyFired { .. } => (active_tok, Core.Option.Option.None),
       TautCron.Lease.TickClaimOutcome.NotLeader { .. } => (0, Core.Option.Option.None),

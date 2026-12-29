@@ -48,6 +48,7 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, request as httpRequest, type IncomingMessage, type ServerResponse } from "node:http";
+import { connect as netConnect } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -81,8 +82,10 @@ import {
   decodeVlq,
   encodeVlq,
   formatSentryEnvelope,
+  formatWebhookPayload,
   parseSourceMapV3,
   parseStackFrames,
+  sanitizeUrl,
   scrubHttpHeaders,
   toClientSafeError,
 } from "../../packages/taut-errors/runtime/taut_errors.mjs";
@@ -622,6 +625,115 @@ pub fn bad() -> Bool
     );
     check(portAuthRight.allowed && portAuthRight.status === 200, "§2 separatePortOnly allows internal port 9091");
 
+    // Opus P1-25 regression: NEVER trust Host header / req.url port when meta.localPort is absent or mismatched!
+    const spoofedNoMeta = authorizeScrapeRequest(
+      new Request("http://public:9464/metrics", { headers: { host: "public:9464" } }),
+      { separatePortOnly: true, scrapePort: 9464 },
+    );
+    check(
+      !spoofedNoMeta.allowed && spoofedNoMeta.status === 403 && spoofedNoMeta.reason === "WrongScrapePort",
+      `§2 P1-25 missing meta.localPort MUST fail closed with 403 even with Host: public:9464 (got=${JSON.stringify(spoofedNoMeta)})`,
+    );
+    const spoofedWrongLocal = authorizeScrapeRequest(
+      new Request("http://public:9464/metrics", { headers: { host: "public:9464" } }),
+      { separatePortOnly: true, scrapePort: 9464 },
+      { localPort: 8080 },
+    );
+    check(
+      !spoofedWrongLocal.allowed && spoofedWrongLocal.status === 403,
+      "§2 P1-25 spoofed Host: public:9464 on localPort 8080 MUST fail closed with 403",
+    );
+    const portHandler = createPromHandler(reg, { separatePortOnly: true, scrapePort: 9464 });
+    check(
+      portHandler(new Request("http://public:9464/metrics")).status === 403,
+      "§2 P1-25 createPromHandler without meta.localPort MUST return 403",
+    );
+    check(
+      portHandler(new Request("http://public:80/metrics"), { localPort: 9464 }).status === 200,
+      "§2 P1-25 createPromHandler allows request when meta.localPort matches scrapePort",
+    );
+
+    // Opus P2 regression: Metric name collisions (`a.b` vs `a_b`, cross-type, suffix collisions, duplicate series)
+    const expectCollision = (label: string, fn: () => unknown) => {
+      let threw = false;
+      try {
+        fn();
+      } catch (err) {
+        threw = /Metric(Name|Series)Collision/.test(String((err as Error)?.message ?? err));
+      }
+      check(threw, `§2 P2 ${label} must throw deterministic MetricName/SeriesCollision`);
+    };
+    expectCollision("a.b vs a_b counter collision", () =>
+      renderPrometheusText({
+        counters: [
+          { name: "a.b", value: 1 },
+          { name: "a_b", value: 2 },
+        ],
+      }),
+    );
+    expectCollision("x-y vs x_y gauge collision", () =>
+      renderPrometheusText({
+        gauges: { "x-y|": 3, "x_y|": 4 },
+      }),
+    );
+    expectCollision("counter a.b vs gauge a_b cross-type collision", () =>
+      renderPrometheusText(
+        {
+          counters: [{ name: "a.b", value: 1 }],
+          gauges: [{ name: "a_b", value: 2 }],
+        },
+        { onCollision: "merge" },
+      ),
+    );
+    expectCollision("counter req vs gauge req_total sample collision", () =>
+      renderPrometheusText({
+        counters: [{ name: "req", value: 1 }],
+        gauges: [{ name: "req_total", value: 2 }],
+      }),
+    );
+    expectCollision("histogram lat vs gauge lat_sum sample collision", () =>
+      renderPrometheusText({
+        histograms: [{ name: "lat", bounds: [10], counts: [1, 0], sum: 5, count: 1 }],
+        gauges: [{ name: "lat_sum", value: 99 }],
+      }),
+    );
+    expectCollision("duplicate series within same counter", () =>
+      renderPrometheusText({
+        counters: [
+          { name: "dup_c", labels: { env: "prod" }, value: 1 },
+          { name: "dup_c", labels: { env: "prod" }, value: 2 },
+        ],
+      }),
+    );
+
+    // Explicit `onCollision: "merge"` merges same-type collisions cleanly with ONE # TYPE and zero duplicates
+    const mergedText = renderPrometheusText(
+      {
+        counters: [
+          { name: "a.b", labels: { env: "prod" }, value: 2 },
+          { name: "a_b", labels: { env: "prod" }, value: 5 },
+        ],
+      },
+      { onCollision: "merge" },
+    );
+    const typeLines = mergedText.split("\n").filter((l) => l.startsWith("# TYPE a_b "));
+    const parsedMerged = parsePrometheusText(mergedText);
+    const mergedSamples = parsedMerged.samples.filter((s) => s.name === "a_b_total");
+    check(
+      typeLines.length === 1 && mergedSamples.length === 1 && mergedSamples[0].value === 7,
+      `§2 P2 onCollision="merge" emits single # TYPE and merged value 7 (got=${mergedText})`,
+    );
+
+    // createPromHandler returns 500 instead of emitting corrupt duplicate # TYPE exposition on collision
+    const collidingHandler = createPromHandler(
+      () => ({ counters: [{ name: "a.b", value: 1 }, { name: "a_b", value: 2 }] }),
+      { allowPublicUnauthenticated: true },
+    );
+    check(
+      collidingHandler(new Request("http://127.0.0.1:8080/metrics")).status === 500,
+      "§2 P2 createPromHandler returns 500 on metric name collision",
+    );
+
     // Explicit public opt-in
     const pubHandler = createPromHandler(reg, { allowPublicUnauthenticated: true });
     check(pubHandler(new Request("http://127.0.0.1:8080/metrics")).status === 200, "§2 explicit public opt-in allowed");
@@ -746,6 +858,104 @@ export fn explode_on_zero(
 
     const scrubbed = scrubHttpHeaders({ Authorization: "Bearer xyz", "Set-Cookie": "a=b", "X-Safe": "ok" });
     check(Object.keys(scrubbed).length === 1 && scrubbed["x-safe"] === "ok", "§3 scrubHttpHeaders strips sensitive headers");
+
+    // Opus P1-24 regression: registered secrets & URL query/fragment tokens NEVER leak in
+    // exit_cause.code, exception.type, request.url, headers, breadcrumbs, suppressed, or pre-built events!
+    {
+      const leakSecret = "sk_prod_p1_24_ultra_secret_value_XYZ";
+      const leakyErr = new Error(`boom ${leakSecret}`);
+      leakyErr.name = `CustomErr_${leakSecret}`;
+      (leakyErr as unknown as { suppressed: Array<{ name: string; message: string }> }).suppressed = [
+        { name: `SupName_${leakSecret}`, message: `SupMsg_${leakSecret}` },
+      ];
+      const p24Event = buildCauseEvent(
+        {
+          error: leakyErr,
+          exitCause: { tag: "Failed", _0: `FAIL_CODE_${leakSecret}` },
+          request: {
+            method: "GET",
+            url: `https://api.example.com/v1/oauth/callback?token=unregistered_qs_token_777&k=${leakSecret}#access_token=frag_tok_888`,
+            headers: {
+              referer: "https://app.example/reset?reset_token=ref_tok_999#h=1",
+              "x-note": `hdr_${leakSecret}`,
+              "x-safe": "ok",
+            },
+          },
+          breadcrumbs: [
+            {
+              category: "http",
+              url: `https://svc.internal/pay?api_key=bc_q_tok_111#sec=2`,
+              message: `bc_msg_${leakSecret}`,
+              data: {
+                url: `/internal/auth?code=bc_data_tok_222#frag`,
+                note: `data_${leakSecret}`,
+                token: "raw_bc_token_333",
+              },
+            },
+          ],
+          tags: { info: `tag_${leakSecret}` },
+          extra: { nested: { val: `extra_${leakSecret}` } },
+        },
+        { secretValues: [leakSecret], serviceName: `svc_${leakSecret}` },
+      );
+
+      const p24Json = JSON.stringify(p24Event);
+      const p24Env = formatSentryEnvelope(p24Event);
+      const p24Hook = formatWebhookPayload(p24Event);
+      for (const [label, blob] of [
+        ["event", p24Json],
+        ["sentry", p24Env],
+        ["webhook", p24Hook],
+      ] as const) {
+        check(!blob.includes(leakSecret), `§3 P1-24 ${label} must NOT leak registered secret anywhere`);
+        check(!blob.includes("unregistered_qs_token_777"), `§3 P1-24 ${label} must strip request URL query token`);
+        check(!blob.includes("frag_tok_888"), `§3 P1-24 ${label} must strip request URL fragment`);
+        check(!blob.includes("ref_tok_999"), `§3 P1-24 ${label} must strip referer URL query`);
+        check(!blob.includes("bc_q_tok_111"), `§3 P1-24 ${label} must strip breadcrumb URL query`);
+        check(!blob.includes("bc_data_tok_222"), `§3 P1-24 ${label} must strip breadcrumb data.url query`);
+        check(!blob.includes("raw_bc_token_333"), `§3 P1-24 ${label} must redact sensitive breadcrumb data key`);
+      }
+      check(
+        p24Event.request?.url === "https://api.example.com/v1/oauth/callback",
+        `§3 P1-24 request.url stripped cleanly (got=${p24Event.request?.url})`,
+      );
+      check(
+        p24Event.exit_cause.code === `FAIL_CODE_${SECRET_REDACTED}`,
+        `§3 P1-24 exit_cause.code redacted (got=${p24Event.exit_cause.code})`,
+      );
+      check(
+        p24Event.exception.type === `CustomErr_${SECRET_REDACTED}`,
+        `§3 P1-24 exception.type redacted (got=${p24Event.exception.type})`,
+      );
+      check(
+        sanitizeUrl("https://u:pw@host.test/p?a=1#b") === `https://u:${SECRET_REDACTED}@host.test/p`,
+        "§3 P1-24 sanitizeUrl strips query/fragment and redacts basic-auth password",
+      );
+
+      // Even pre-built events passed directly to reporter.capture() are recursively redacted!
+      const preBuiltRep = createErrorReporter({ secretValues: [leakSecret], autoFlush: false });
+      const capRes = preBuiltRep.capture({
+        event_id: "0123456789abcdef0123456789abcdef",
+        timestamp: "2026-01-01T00:00:00.000Z",
+        level: "error",
+        service: "svc",
+        environment: "prod",
+        release: "",
+        trace_id: "",
+        span_id: "",
+        exit_cause: { kind: EXIT_CAUSE_KIND.ExpectedFail, code: `PRE_${leakSecret}` },
+        cause: { kind: EXIT_CAUSE_KIND.ExpectedFail, type: `T_${leakSecret}`, message: "m", suppressed: [] },
+        exception: { type: `T_${leakSecret}`, value: "m", frames: [] },
+        request: { method: "GET", url: "https://ex.com/x?token=pre_tok_555#f", headers: {} },
+        tags: {},
+        extra: {},
+      });
+      const capStr = JSON.stringify(capRes.event);
+      check(
+        capRes.accepted && !capStr.includes(leakSecret) && !capStr.includes("pre_tok_555"),
+        "§3 P1-24 capture() redacts pre-built events before enqueueing",
+      );
+    }
 
     // Client-safe response leaks ZERO stack frames, `.tt` paths, or sourcemap content!
     const clientSafe = toClientSafeError(ev);
@@ -1314,6 +1524,347 @@ pub fn range_schema_ok(
       );
       await new Promise((r) => setTimeout(r, 85));
       check(hbPings >= 2 && cHb.isClosed() && cHb.closeInfo()?.code === WS_CLOSE_CODES.HEARTBEAT_TIMEOUT, `§5 heartbeat timeout closed with 4000 (pings=${hbPings}, info=${JSON.stringify(cHb.closeInfo())})`);
+
+      // Opus P1-19 regression: backpressure enforcement with `autoFlush: true` (the default!)
+      // (a) `sendText()` returning `false` awaiting `onDrain` enforces Fail / DropOldest / DropNewest / Suspend!
+      {
+        const createBackpressuredTx = () => {
+          const sent: string[] = [];
+          let paused = false;
+          let drainCb: (() => void) | null = null;
+          return {
+            sent,
+            triggerDrain() {
+              paused = false;
+              drainCb?.();
+            },
+            tx: {
+              sendText(t: string) {
+                sent.push(t);
+                paused = true;
+                return false;
+              },
+              isBackpressured: () => paused,
+              onDrain(cb: () => void) {
+                drainCb = cb;
+              },
+              onMessage() {},
+              close() {},
+            },
+          };
+        };
+
+        // Fail policy with autoFlush=true, maxOutboundQueue=2: 100 sends -> 1 flushed to socket, 2 queued, 97 FailedFull!
+        const bpFail = createBackpressuredTx();
+        const connFail = createScopedWsConnection(bpFail.tx, {
+          maxOutboundQueue: 2,
+          overflowPolicy: OVERFLOW_POLICY.Fail,
+        });
+        let okCount = 0;
+        let failCount = 0;
+        for (let i = 0; i < 100; i++) {
+          const r = connFail.trySend({ i });
+          if (r.ok) okCount++;
+          else if (r.status === "FailedFull") failCount++;
+        }
+        check(
+          bpFail.sent.length === 1 && okCount === 3 && failCount === 97 && connFail.outboundStats().queued === 2 && connFail.outboundStats().backpressured === true,
+          `§5 P1-19 Fail backpressure with autoFlush=true enforced (sent=${bpFail.sent.length}, ok=${okCount}, fail=${failCount}, stats=${JSON.stringify(connFail.outboundStats())})`,
+        );
+        bpFail.triggerDrain();
+        bpFail.triggerDrain();
+        check(bpFail.sent.length === 3 && connFail.outboundStats().queued === 0, "§5 P1-19 queued items flush on drain");
+        connFail.close();
+
+        // DropOldest policy with autoFlush=true, maxOutboundQueue=2
+        const bpOld = createBackpressuredTx();
+        const connOld = createScopedWsConnection(bpOld.tx, {
+          maxOutboundQueue: 2,
+          overflowPolicy: OVERFLOW_POLICY.DropOldest,
+        });
+        for (let i = 0; i < 10; i++) connOld.trySend({ i });
+        check(
+          bpOld.sent.length === 1 && connOld.outboundStats().queued === 2 && connOld.outboundStats().droppedOldest === 7,
+          `§5 P1-19 DropOldest with autoFlush=true kept queue=2 (stats=${JSON.stringify(connOld.outboundStats())})`,
+        );
+        bpOld.triggerDrain();
+        bpOld.triggerDrain();
+        check(
+          bpOld.sent.length === 3 && JSON.parse(bpOld.sent[1]).i === 8 && JSON.parse(bpOld.sent[2]).i === 9,
+          "§5 P1-19 DropOldest delivered newest [8, 9] after drain",
+        );
+        connOld.close();
+
+        // DropNewest policy with autoFlush=true, maxOutboundQueue=2
+        const bpNew = createBackpressuredTx();
+        const connNew = createScopedWsConnection(bpNew.tx, {
+          maxOutboundQueue: 2,
+          overflowPolicy: OVERFLOW_POLICY.DropNewest,
+        });
+        for (let i = 0; i < 10; i++) connNew.trySend({ i });
+        check(
+          bpNew.sent.length === 1 && connNew.outboundStats().queued === 2 && connNew.outboundStats().droppedNewest === 7,
+          `§5 P1-19 DropNewest with autoFlush=true kept queue=2 (stats=${JSON.stringify(connNew.outboundStats())})`,
+        );
+        bpNew.triggerDrain();
+        bpNew.triggerDrain();
+        check(
+          bpNew.sent.length === 3 && JSON.parse(bpNew.sent[1]).i === 1 && JSON.parse(bpNew.sent[2]).i === 2,
+          "§5 P1-19 DropNewest delivered oldest [1, 2] after drain",
+        );
+        connNew.close();
+
+        // Suspend policy with autoFlush=true, maxOutboundQueue=2
+        const bpSusp = createBackpressuredTx();
+        const connSusp = createScopedWsConnection(bpSusp.tx, {
+          maxOutboundQueue: 2,
+          overflowPolicy: OVERFLOW_POLICY.Suspend,
+        });
+        check((await connSusp.send({ i: 0 })).ok, "§5 P1-19 Suspend msg 0 sent");
+        check((await connSusp.send({ i: 1 })).ok, "§5 P1-19 Suspend msg 1 queued");
+        check((await connSusp.send({ i: 2 })).ok, "§5 P1-19 Suspend msg 2 queued");
+        let suspResolved = false;
+        const p3 = connSusp.send({ i: 3 }).then((r) => {
+          suspResolved = true;
+          return r;
+        });
+        await Promise.resolve();
+        check(!suspResolved && bpSusp.sent.length === 1, "§5 P1-19 Suspend blocks 4th send while congested");
+        bpSusp.triggerDrain();
+        const r3 = await p3;
+        check(r3.ok && suspResolved, "§5 P1-19 Suspend wakes on drain");
+        bpSusp.triggerDrain();
+        bpSusp.triggerDrain();
+        check(
+          bpSusp.sent.length === 4 && bpSusp.sent.map((x) => JSON.parse(x).i).join(",") === "0,1,2,3",
+          `§5 P1-19 Suspend delivered FIFO [0,1,2,3] (got=${bpSusp.sent.join("|")})`,
+        );
+        connSusp.close();
+
+        // (b) WHATWG WebSocket bufferedAmount backpressure with autoFlush=true & highWaterMarkBytes
+        let fakeBufAmt = 0;
+        const wgSent: string[] = [];
+        const wgTx = {
+          get bufferedAmount() {
+            return fakeBufAmt;
+          },
+          send(t: string) {
+            wgSent.push(t);
+            fakeBufAmt += t.length;
+          },
+          addEventListener() {},
+          close() {},
+        };
+        const connWg = createScopedWsConnection(wgTx, {
+          maxOutboundQueue: 2,
+          highWaterMarkBytes: 10,
+          overflowPolicy: OVERFLOW_POLICY.Fail,
+        });
+        check(connWg.trySend({ pad: "0123456789" }).ok, "§5 P1-19 WHATWG send 1 pushes bufferedAmount >= HWM");
+        check(connWg.trySend({ n: 2 }).ok, "§5 P1-19 WHATWG send 2 queues");
+        check(connWg.trySend({ n: 3 }).ok, "§5 P1-19 WHATWG send 3 queues");
+        check(connWg.trySend({ n: 4 }).status === "FailedFull", "§5 P1-19 WHATWG send 4 rejected FailedFull");
+        check(wgSent.length === 1 && connWg.outboundStats().queued === 2, "§5 P1-19 WHATWG socket not flooded");
+        fakeBufAmt = 0;
+        await new Promise((r) => setTimeout(r, 25));
+        check(wgSent.length === 3 && connWg.outboundStats().queued === 0, "§5 P1-19 WHATWG queued items drained once bufferedAmount dropped");
+        connWg.close();
+      }
+
+      // (c) Real localhost RFC 6455 server + paused TCP peer socket: 10,000 sends with maxOutboundQueue=2 MUST hit FailedFull!
+      {
+        let burstResult: { accepted: number; failedFull: number } | null = null;
+        const bpSrv = await startScopedWsServer({
+          host: "127.0.0.1",
+          port: 0,
+          maxOutboundQueue: 2,
+          highWaterMarkBytes: 1024,
+          overflowPolicy: OVERFLOW_POLICY.Fail,
+          onConnection(conn) {
+            let accepted = 0;
+            let failedFull = 0;
+            const payload = { d: "X".repeat(512) };
+            for (let i = 0; i < 10_000; i++) {
+              const r = conn.trySend(payload);
+              if (r.ok) accepted++;
+              else if (r.status === "FailedFull") failedFull++;
+            }
+            burstResult = { accepted, failedFull };
+          },
+        });
+        try {
+          await new Promise<void>((resolveTest, rejectTest) => {
+            const sock = netConnect(bpSrv.port, "127.0.0.1", () => {
+              sock.write(
+                "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+              );
+              sock.pause(); // stop reading so server's TCP send buffer fills and triggers backpressure!
+            });
+            sock.on("error", () => {});
+            const poll = setInterval(() => {
+              if (burstResult) {
+                clearInterval(poll);
+                sock.destroy();
+                resolveTest();
+              }
+            }, 10);
+            setTimeout(() => {
+              clearInterval(poll);
+              sock.destroy();
+              rejectTest(new Error("Timed out waiting for P1-19 live socket burst"));
+            }, 5000);
+          });
+          check(
+            burstResult !== null && burstResult.failedFull > 5000 && burstResult.accepted < 5000,
+            `§5 P1-19 live RFC6455 10,000-send burst enforced backpressure (got=${JSON.stringify(burstResult)})`,
+          );
+        } finally {
+          await bpSrv.close();
+        }
+      }
+
+      // Opus P1-20 regression: healthy WHATWG WebSocket (no .ping() method!) MUST NOT be closed by heartbeat!
+      {
+        const hbSrv = await startScopedWsServer({
+          host: "127.0.0.1",
+          port: 0,
+          onConnection(conn) {
+            conn.onMessage((msg) => conn.trySend({ echo: msg }));
+          },
+        });
+        try {
+          const wgClient = await connectScopedWs(hbSrv.url, {
+            heartbeatIntervalMs: 15,
+            maxMissedPongs: 2,
+          });
+          // Wait well past 2 * 15 ms = 30 ms (100 ms = 6+ intervals)
+          await new Promise((r) => setTimeout(r, 100));
+          check(
+            !wgClient.isClosed(),
+            `§5 P1-20 healthy WHATWG WebSocket MUST stay open past heartbeat intervals (closeInfo=${JSON.stringify(wgClient.closeInfo())})`,
+          );
+          const echoed = new Promise<unknown>((res, rej) => {
+            const tm = setTimeout(() => rej(new Error("P1-20 echo timeout")), 2000);
+            wgClient.onMessage((m) => {
+              clearTimeout(tm);
+              res(m);
+            });
+          });
+          const sendRes = await wgClient.send({ ok: 1 });
+          check(sendRes.ok, "§5 P1-20 WHATWG client can still send after 100ms");
+          if (sendRes.ok) {
+            const gotEcho = await echoed;
+            check(JSON.stringify(gotEcho) === JSON.stringify({ echo: { ok: 1 } }), "§5 P1-20 WHATWG client still receives echo");
+          }
+          wgClient.close();
+        } finally {
+          await hbSrv.close();
+        }
+
+        // App-level opt-in sendHeartbeat on a transport without .ping() DOES enforce missed pongs!
+        let appPings = 0;
+        const cAppHb = createScopedWsConnection(
+          { send() {}, addEventListener() {}, close() {} },
+          { heartbeatIntervalMs: 15, maxMissedPongs: 2, sendHeartbeat: () => { appPings++; return true; } },
+        );
+        await new Promise((r) => setTimeout(r, 85));
+        check(
+          appPings >= 2 && cAppHb.isClosed() && cAppHb.closeInfo()?.code === WS_CLOSE_CODES.HEARTBEAT_TIMEOUT,
+          `§5 P1-20 explicit app-level sendHeartbeat opt-in closes unresponsive peer with 4000 (appPings=${appPings})`,
+        );
+      }
+
+      // Opus P1-21 regression: 0-byte continuation frame flood -> 1009 TooManyFragments; 0-byte ping flood -> 1008 RateLimitExceeded!
+      {
+        const mkMaskedClientFrame = (fin: boolean, opcode: number, payload: Uint8Array) => {
+          const out = new Uint8Array(2 + 4 + payload.byteLength);
+          out[0] = (fin ? 0x80 : 0x00) | (opcode & 0x0f);
+          out[1] = 0x80 | payload.byteLength;
+          out[2] = 0x12;
+          out[3] = 0x34;
+          out[4] = 0x56;
+          out[5] = 0x78;
+          for (let i = 0; i < payload.byteLength; i++) out[6 + i] = payload[i] ^ out[2 + (i & 3)];
+          return out;
+        };
+
+        const runRawFrameAttack = async (
+          srvOpts: Record<string, unknown>,
+          frames: Uint8Array[],
+        ): Promise<{ code: number; reason: string }> => {
+          let closedInfo: { code: number; reason: string } | null = null;
+          const srv = await startScopedWsServer({
+            host: "127.0.0.1",
+            port: 0,
+            ...srvOpts,
+            onConnection(conn) {
+              conn.onClose((info) => {
+                closedInfo = info;
+              });
+            },
+          });
+          try {
+            await new Promise<void>((resolveAtk, rejectAtk) => {
+              const sock = netConnect(srv.port, "127.0.0.1", () => {
+                sock.write(
+                  "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+                );
+              });
+              let upgraded = false;
+              let respBuf = "";
+              sock.on("data", (chunk) => {
+                if (!upgraded) {
+                  respBuf += chunk.toString("latin1");
+                  if (respBuf.includes("\r\n\r\n")) {
+                    upgraded = true;
+                    sock.write(Buffer.concat(frames));
+                  }
+                }
+              });
+              sock.on("error", () => {});
+              const poll = setInterval(() => {
+                if (closedInfo) {
+                  clearInterval(poll);
+                  sock.destroy();
+                  resolveAtk();
+                }
+              }, 10);
+              setTimeout(() => {
+                clearInterval(poll);
+                sock.destroy();
+                rejectAtk(new Error("Timed out waiting for server close on P1-21 attack"));
+              }, 4000);
+            });
+            return closedInfo ?? { code: 0, reason: "" };
+          } finally {
+            await srv.close();
+          }
+        };
+
+        // 1. Empty continuation frame flood (initial non-FIN 0-byte text frame + 200 0-byte continuation frames)
+        const emptyContFrames: Uint8Array[] = [mkMaskedClientFrame(false, 0x1, new Uint8Array(0))];
+        for (let i = 0; i < 200; i++) emptyContFrames.push(mkMaskedClientFrame(false, 0x0, new Uint8Array(0)));
+        const contClose = await runRawFrameAttack(
+          { maxFrameBytes: 1024, maxFragmentsPerMessage: 8, maxFramesPerSec: 1000 },
+          emptyContFrames,
+        );
+        check(
+          contClose.code === WS_CLOSE_CODES.MESSAGE_TOO_BIG && contClose.reason === "TooManyFragments",
+          `§5 P1-21 0-byte continuation flood closed with 1009 TooManyFragments (got=${JSON.stringify(contClose)})`,
+        );
+
+        // 2. 0-byte ping flood must be rate-limited per frame and closed with 1008 RateLimitExceeded!
+        const pingFloodFrames: Uint8Array[] = [];
+        for (let i = 0; i < 30; i++) pingFloodFrames.push(mkMaskedClientFrame(true, 0x9, new Uint8Array(0)));
+        const pingClose = await runRawFrameAttack(
+          { maxFrameBytes: 1024, maxFramesPerSec: 10 },
+          pingFloodFrames,
+        );
+        check(
+          pingClose.code === WS_CLOSE_CODES.POLICY_VIOLATION && pingClose.reason === "RateLimitExceeded",
+          `§5 P1-21 0-byte ping flood closed with 1008 RateLimitExceeded (got=${JSON.stringify(pingClose)})`,
+        );
+      }
     }
 
     // 6. Model B: Stateless Durable Object Hibernatable WebSocket surviving TRUE hibernation!

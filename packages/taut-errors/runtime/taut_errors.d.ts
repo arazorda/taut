@@ -104,6 +104,7 @@ export interface CauseEvent {
     url: string;
     headers: Record<string, string>;
   };
+  breadcrumbs?: Array<Record<string, unknown>>;
   tags: Record<string, unknown>;
   extra: Record<string, unknown>;
 }
@@ -122,6 +123,9 @@ export interface BuildCauseOptions {
   sensitiveHeaders?: string[];
   sourceMaps?: SourceMapRegistry | null;
   maxFrames?: number;
+  maxBreadcrumbs?: number;
+  stripUrlQuery?: boolean;
+  stripUrlFragment?: boolean;
   now?: () => number;
 }
 
@@ -170,13 +174,31 @@ export declare function resolveSourcePosition(
 export declare function parseStackFrames(stackString: string, maxFrames?: number): ParsedStackFrame[];
 export declare function createSourceMapRegistry(): SourceMapRegistry;
 export declare function redactString(input: string, secretValues?: SecretLike[]): string;
+export declare function sanitizeUrl(
+  rawUrl: unknown,
+  secretValues?: SecretLike[],
+  opts?: { stripUrlQuery?: boolean; stripUrlFragment?: boolean },
+): string;
 export declare function redactSecrets<T = unknown>(value: T, secretValues?: SecretLike[], maxDepth?: number): unknown;
+export declare function redactEventPayload<T extends Record<string, unknown>>(
+  event: T,
+  secretValues?: SecretLike[],
+  opts?: BuildCauseOptions,
+): T;
 export declare function scrubHttpHeaders(
   headers: Headers | Record<string, unknown> | null | undefined,
   extraSensitive?: string[],
+  secretValues?: SecretLike[],
+  opts?: { stripUrlQuery?: boolean; stripUrlFragment?: boolean },
 ): Record<string, string>;
 export declare function buildCauseEvent(input?: Record<string, unknown>, opts?: BuildCauseOptions): CauseEvent;
 export declare function toClientSafeError(event: CauseEvent | null | undefined): ClientSafeError;
-export declare function formatSentryEnvelope(event: CauseEvent, opts?: { dsn?: string }): string;
-export declare function formatWebhookPayload(event: CauseEvent): string;
+export declare function formatSentryEnvelope(
+  event: CauseEvent,
+  opts?: { dsn?: string; secretValues?: SecretLike[]; stripUrlQuery?: boolean; stripUrlFragment?: boolean },
+): string;
+export declare function formatWebhookPayload(
+  event: CauseEvent,
+  opts?: { secretValues?: SecretLike[]; stripUrlQuery?: boolean; stripUrlFragment?: boolean },
+): string;
 export declare function createErrorReporter(opts?: ErrorReporterOptions): ErrorReporter;

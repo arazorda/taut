@@ -19,10 +19,40 @@ export function store_get_lease(storeId, jobId, defaultLease) {
   return st.leases.get(jobId) ?? defaultLease;
 }
 
-export function store_set_lease(storeId, jobId, lease) {
+export function store_compare_and_swap(storeId, key, expectedFence, nextLease) {
   const st = _stores.get(storeId);
-  if (!st) return;
-  st.leases.set(jobId, lease);
+  if (!st || !nextLease || typeof nextLease !== "object") return false;
+  const safeKey = typeof key === "string" && key.length > 0 ? key : "default";
+  const cur = st.leases.get(safeKey);
+  const curFence = cur ? Number(cur.fencing_token ?? 0) : 0;
+  const curLastFired = cur ? Number(cur.last_fired_tick_ms ?? -1) : -1;
+  const curHolder = cur ? String(cur.holder_id ?? "") : "";
+  const curExpires = cur ? Number(cur.expires_at_ms ?? 0) : 0;
+
+  if (curFence !== Number(expectedFence)) return false;
+
+  const nextFence = Number(nextLease.fencing_token ?? -1);
+  const nextLastFired = Number(nextLease.last_fired_tick_ms ?? -1);
+  const nextHolder = String(nextLease.holder_id ?? "");
+  const nextExpires = Number(nextLease.expires_at_ms ?? 0);
+
+  if (nextFence < curFence || nextLastFired < curLastFired) return false;
+
+  if (nextFence > curFence) {
+    // Acquisition / failover: fence advances strictly by 1.
+    if (nextFence !== curFence + 1) return false;
+  } else {
+    // Same fence: must strictly advance tick claim, extend active holder expiry, or release.
+    const isTickClaim = nextLastFired > curLastFired && nextHolder === curHolder && curHolder !== "";
+    const isRenew =
+      nextLastFired === curLastFired && nextHolder === curHolder && curHolder !== "" && nextExpires > curExpires;
+    const isRelease =
+      nextLastFired === curLastFired && curHolder !== "" && nextHolder === "" && nextExpires === 0;
+    if (!isTickClaim && !isRenew && !isRelease) return false;
+  }
+
+  st.leases.set(safeKey, nextLease);
+  return true;
 }
 
 export function store_record_fire(storeId, tick) {

@@ -30,6 +30,8 @@ export const OVERFLOW_POLICY = Object.freeze({
 });
 
 export const DEFAULT_MAX_FRAME_BYTES = 65536; // 64 KiB (§5.3)
+export const DEFAULT_MAX_FRAGMENTS_PER_MESSAGE = 64;
+export const DEFAULT_HIGH_WATER_MARK_BYTES = 16384; // 16 KiB socket backpressure HWM
 export const DO_MAX_ATTACHMENT_BYTES = 2048; // Cloudflare DO serializeAttachment limit
 
 const TE = new TextEncoder();
@@ -222,7 +224,7 @@ export function createWsScope(parentSignal = null) {
   };
 }
 
-function createBoundedOutboundChannel(capacity, policy, onFlushItem) {
+function createBoundedOutboundChannel(capacity, policy, onFlushItem, canFlush = null) {
   const cap = Math.max(1, Math.trunc(capacity));
   const buf = new Array(cap);
   let head = 0;
@@ -262,11 +264,13 @@ function createBoundedOutboundChannel(capacity, policy, onFlushItem) {
   function drain(maxItems = 64) {
     let sentNow = 0;
     while (size > 0 && sentNow < maxItems && !closed) {
+      if (canFlush && !canFlush()) break;
       const item = shiftRaw();
-      onFlushItem(item);
+      const canContinue = onFlushItem(item);
       stats.sent++;
       sentNow++;
       wakeWaiter();
+      if (canContinue === false) break;
     }
     return sentNow;
   }
@@ -333,10 +337,15 @@ export function createScopedWsConnection(transport, opts = {}) {
   const outSchema = opts.outSchema ?? null;
   const maxFrameBytes = Math.max(1, Math.trunc(opts.maxFrameBytes ?? DEFAULT_MAX_FRAME_BYTES));
   const maxOutboundQueue = Math.max(1, Math.trunc(opts.maxOutboundQueue ?? 128));
+  const highWaterMarkBytes = Math.max(
+    1,
+    Math.trunc(opts.highWaterMarkBytes ?? transport.highWaterMarkBytes ?? DEFAULT_HIGH_WATER_MARK_BYTES),
+  );
   const overflowPolicy = opts.overflowPolicy || OVERFLOW_POLICY.Fail;
   const maxFramesPerSec = Math.max(1, Math.trunc(opts.maxFramesPerSec ?? 200));
   const heartbeatIntervalMs = Math.max(0, Math.trunc(opts.heartbeatIntervalMs ?? 0));
   const maxMissedPongs = Math.max(1, Math.trunc(opts.maxMissedPongs ?? 2));
+  const sendHeartbeatFn = typeof opts.sendHeartbeat === "function" ? opts.sendHeartbeat : null;
   const now = opts.now || Date.now;
   const autoFlush = opts.autoFlush !== false;
 
@@ -346,18 +355,85 @@ export function createScopedWsConnection(transport, opts = {}) {
   let tokens = maxFramesPerSec;
   let lastRefill = now();
   let hbTimer = null;
+  let drainPollTimer = null;
+  let transportPaused = false;
+  const hasDrainEvent = typeof transport.onDrain === "function";
+  const hasFrameLevelAccounting = typeof transport.onFrame === "function";
 
   const messageHandlers = [];
   const closeHandlers = [];
   const errorHandlers = [];
 
+  function getBufferedAmount() {
+    return typeof transport.bufferedAmount === "number" ? transport.bufferedAmount : 0;
+  }
+
+  function isTransportBackpressured() {
+    if (transportPaused) return true;
+    if (typeof transport.isBackpressured === "function" && transport.isBackpressured()) return true;
+    if (typeof transport.bufferedAmount === "number" && transport.bufferedAmount >= highWaterMarkBytes) return true;
+    return false;
+  }
+
   const sendRaw = (text) => {
-    if (closed) return;
-    if (typeof transport.sendText === "function") transport.sendText(text);
-    else if (typeof transport.send === "function") transport.send(text);
+    if (closed) return false;
+    let ok = true;
+    if (typeof transport.sendText === "function") {
+      const res = transport.sendText(text);
+      if (res === false) {
+        transportPaused = true;
+        ok = false;
+      }
+    } else if (typeof transport.send === "function") {
+      transport.send(text);
+    }
+    if (isTransportBackpressured()) ok = false;
+    return ok;
   };
 
-  const channel = createBoundedOutboundChannel(maxOutboundQueue, overflowPolicy, sendRaw);
+  const channel = createBoundedOutboundChannel(
+    maxOutboundQueue,
+    overflowPolicy,
+    sendRaw,
+    () => !isTransportBackpressured(),
+  );
+
+  function scheduleDrainPoll() {
+    if (closed || !autoFlush || drainPollTimer || channel.size() === 0) return;
+    // If the transport has an explicit onDrain event and is paused awaiting drain,
+    // wait for onDrain instead of polling unless only bufferedAmount HWM is blocking.
+    if (hasDrainEvent && transportPaused) return;
+    drainPollTimer = setTimeout(() => {
+      drainPollTimer = null;
+      if (closed) return;
+      if (
+        !hasDrainEvent &&
+        transportPaused &&
+        (typeof transport.isBackpressured !== "function" || !transport.isBackpressured()) &&
+        getBufferedAmount() < highWaterMarkBytes
+      ) {
+        transportPaused = false;
+      }
+      if (!isTransportBackpressured()) {
+        flushWhileReady();
+      } else if (channel.size() > 0) {
+        scheduleDrainPoll();
+      }
+    }, 5);
+    drainPollTimer.unref?.();
+  }
+
+  function flushWhileReady(maxItems = Math.max(64, maxOutboundQueue)) {
+    if (closed || isTransportBackpressured()) {
+      if (autoFlush && channel.size() > 0 && !closed) scheduleDrainPoll();
+      return 0;
+    }
+    const sentNow = channel.drain(maxItems);
+    if (autoFlush && channel.size() > 0 && !closed) {
+      scheduleDrainPoll();
+    }
+    return sentNow;
+  }
 
   function consumeIngressToken() {
     const t = now();
@@ -380,6 +456,10 @@ export function createScopedWsConnection(transport, opts = {}) {
     if (hbTimer) {
       clearInterval(hbTimer);
       hbTimer = null;
+    }
+    if (drainPollTimer) {
+      clearTimeout(drainPollTimer);
+      drainPollTimer = null;
     }
     channel.close();
     try {
@@ -406,7 +486,7 @@ export function createScopedWsConnection(transport, opts = {}) {
 
   function handleIncomingRaw(rawPayload) {
     if (closed) return;
-    if (!consumeIngressToken()) {
+    if (!hasFrameLevelAccounting && !consumeIngressToken()) {
       close(WS_CLOSE_CODES.POLICY_VIOLATION, "RateLimitExceeded");
       return;
     }
@@ -442,6 +522,13 @@ export function createScopedWsConnection(transport, opts = {}) {
     transport.onMessage(handleIncomingRaw);
     transport.onPong?.(handlePong);
     transport.onClose?.((code, reason) => close(code, reason));
+    transport.onDrain?.(() => {
+      transportPaused = false;
+      if (autoFlush) flushWhileReady();
+    });
+    if (hasFrameLevelAccounting) {
+      transport.onFrame(() => consumeIngressToken());
+    }
   } else if (typeof transport.addEventListener === "function") {
     transport.addEventListener("message", (ev) => handleIncomingRaw(ev.data));
     transport.addEventListener("close", (ev) => close(ev.code || WS_CLOSE_CODES.NORMAL, ev.reason || ""));
@@ -454,17 +541,31 @@ export function createScopedWsConnection(transport, opts = {}) {
     });
   }
 
-  if (heartbeatIntervalMs > 0) {
+  const isWhatwgSocket =
+    typeof transport.addEventListener === "function" &&
+    typeof transport.onMessage !== "function" &&
+    typeof transport.onPong !== "function";
+  const supportsTransportPing = typeof transport.ping === "function" && !isWhatwgSocket;
+  if (heartbeatIntervalMs > 0 && (supportsTransportPing || sendHeartbeatFn !== null)) {
     hbTimer = setInterval(() => {
       if (closed) return;
       if (missedPongs >= maxMissedPongs) {
         close(WS_CLOSE_CODES.HEARTBEAT_TIMEOUT, "HeartbeatTimeout");
         return;
       }
-      missedPongs++;
+      let pingSent = false;
       try {
-        if (typeof transport.ping === "function") transport.ping();
-      } catch {}
+        if (supportsTransportPing) {
+          pingSent = transport.ping() !== false;
+        } else if (sendHeartbeatFn) {
+          pingSent = sendHeartbeatFn() !== false;
+        }
+      } catch {
+        pingSent = false;
+      }
+      if (pingSent) {
+        missedPongs++;
+      }
     }, heartbeatIntervalMs);
     hbTimer.unref?.();
   }
@@ -475,22 +576,31 @@ export function createScopedWsConnection(transport, opts = {}) {
     principal: opts.principal ?? null,
     trySend(msg) {
       if (closed) return { ok: false, status: "ConnectionClosed" };
+      if (autoFlush && channel.size() > 0 && !isTransportBackpressured()) {
+        flushWhileReady();
+      }
       const enc = encodeSchemaFrame(outSchema, msg, { maxFrameBytes });
       if (!enc.ok) return { ok: false, status: "SchemaEncodeFailed", reason: enc.reason };
       const res = channel.tryEnqueue(enc.text);
-      if (autoFlush && res.ok) channel.drain(1);
+      if (autoFlush && res.ok) flushWhileReady();
+      else if (autoFlush && channel.size() > 0) scheduleDrainPoll();
       return res;
     },
     async send(msg) {
       if (closed) return { ok: false, status: "ConnectionClosed" };
+      if (autoFlush && channel.size() > 0 && !isTransportBackpressured()) {
+        flushWhileReady();
+      }
       const enc = encodeSchemaFrame(outSchema, msg, { maxFrameBytes });
       if (!enc.ok) return { ok: false, status: "SchemaEncodeFailed", reason: enc.reason };
-      const res = await channel.enqueue(enc.text);
-      if (autoFlush && res.ok) channel.drain(1);
+      const pending = channel.enqueue(enc.text);
+      if (autoFlush && channel.size() > 0) scheduleDrainPoll();
+      const res = await pending;
+      if (autoFlush && res.ok) flushWhileReady();
       return res;
     },
     flushOutbound(maxItems = 64) {
-      return channel.drain(maxItems);
+      return flushWhileReady(maxItems);
     },
     onMessage(fn) {
       if (typeof fn === "function") messageHandlers.push(fn);
@@ -505,7 +615,11 @@ export function createScopedWsConnection(transport, opts = {}) {
     close,
     isClosed: () => closed,
     closeInfo: () => closeInfo,
-    outboundStats: () => channel.stats(),
+    outboundStats: () => ({
+      ...channel.stats(),
+      backpressured: isTransportBackpressured(),
+      bufferedAmount: getBufferedAmount(),
+    }),
   };
 }
 
@@ -545,24 +659,46 @@ function encodeServerFrame(opcode, payloadBytes) {
   return out;
 }
 
-function createRfc6455SocketTransport(socket, headBytes, maxFrameBytes) {
+function createRfc6455SocketTransport(socket, headBytes, maxFrameBytes, opts = {}) {
+  const maxFragmentsPerMessage = Math.max(
+    1,
+    Math.trunc(opts.maxFragmentsPerMessage ?? DEFAULT_MAX_FRAGMENTS_PER_MESSAGE),
+  );
+  const highWaterMarkBytes = Math.max(
+    1,
+    Math.trunc(opts.highWaterMarkBytes ?? socket.writableHighWaterMark ?? DEFAULT_HIGH_WATER_MARK_BYTES),
+  );
   let buf = headBytes && headBytes.length > 0 ? new Uint8Array(headBytes) : new Uint8Array(0);
   let closed = false;
+  let writePaused = false;
   let msgCb = null;
   let pongCb = null;
   let closeCb = null;
+  let drainCb = null;
+  let frameCb = null;
   let fragOpcode = 0;
   let fragChunks = [];
   let fragLen = 0;
+  let fragCount = 0;
+
+  const isBackpressured = () =>
+    writePaused || (typeof socket.writableLength === "number" && socket.writableLength >= highWaterMarkBytes);
 
   const writeFrame = (opcode, bytes) => {
-    if (closed || socket.destroyed) return;
-    socket.write(encodeServerFrame(opcode, bytes));
+    if (closed || socket.destroyed) return false;
+    const ok = socket.write(encodeServerFrame(opcode, bytes));
+    if (ok === false) writePaused = true;
+    return ok !== false && !isBackpressured();
   };
 
   const sendClose = (code = 1000, reason = "") => {
     if (closed) return;
     closed = true;
+    buf = new Uint8Array(0);
+    fragOpcode = 0;
+    fragChunks = [];
+    fragLen = 0;
+    fragCount = 0;
     const safeCode = sanitizeCloseCode(code);
     const rBytes = TE.encode(String(reason ?? "").slice(0, 120));
     const payload = new Uint8Array(2 + rBytes.byteLength);
@@ -590,13 +726,24 @@ function createRfc6455SocketTransport(socket, headBytes, maxFrameBytes) {
       const b0 = buf[0];
       const b1 = buf[1];
       const fin = (b0 & 0x80) !== 0;
+      const rsv = b0 & 0x70;
       const opcode = b0 & 0x0f;
       const masked = (b1 & 0x80) !== 0;
       let payloadLen = b1 & 0x7f;
       let offset = 2;
 
+      if (rsv !== 0) {
+        sendClose(WS_CLOSE_CODES.PROTOCOL_ERROR, "UnsupportedRsvBits");
+        return;
+      }
+
       if (!masked) {
         sendClose(WS_CLOSE_CODES.PROTOCOL_ERROR, "ClientFramesMustBeMasked");
+        return;
+      }
+
+      if (opcode >= 0x8 && (!fin || payloadLen > 125)) {
+        sendClose(WS_CLOSE_CODES.PROTOCOL_ERROR, "InvalidControlFrame");
         return;
       }
 
@@ -644,6 +791,13 @@ function createRfc6455SocketTransport(socket, headBytes, maxFrameBytes) {
         sendClose(code, reason);
         return;
       }
+
+      // Account for EVERY incoming frame (data, 0-byte continuation, ping, pong) in rate limiter!
+      if (frameCb && frameCb(opcode, payloadLen) === false) {
+        sendClose(WS_CLOSE_CODES.POLICY_VIOLATION, "RateLimitExceeded");
+        return;
+      }
+
       if (opcode === 0x9) {
         // Ping -> automatic RFC 6455 Pong with identical payload
         writeFrame(0xa, payload);
@@ -654,16 +808,32 @@ function createRfc6455SocketTransport(socket, headBytes, maxFrameBytes) {
         continue;
       }
       if (opcode === 0x1 || opcode === 0x2) {
+        if (fragOpcode !== 0) {
+          sendClose(WS_CLOSE_CODES.PROTOCOL_ERROR, "UnexpectedDataFrameDuringFragmentation");
+          return;
+        }
         if (fin) {
-          msgCb?.(opcode === 0x1 ? payload : payload);
+          msgCb?.(payload);
         } else {
+          if (maxFragmentsPerMessage <= 1) {
+            sendClose(WS_CLOSE_CODES.MESSAGE_TOO_BIG, "TooManyFragments");
+            return;
+          }
           fragOpcode = opcode;
-          fragChunks = [payload];
+          fragChunks = payload.byteLength > 0 ? [payload] : [];
           fragLen = payload.byteLength;
+          fragCount = 1;
         }
       } else if (opcode === 0x0 && fragOpcode !== 0) {
-        fragChunks.push(payload);
-        fragLen += payload.byteLength;
+        fragCount++;
+        if (fragCount > maxFragmentsPerMessage) {
+          sendClose(WS_CLOSE_CODES.MESSAGE_TOO_BIG, "TooManyFragments");
+          return;
+        }
+        if (payload.byteLength > 0) {
+          fragChunks.push(payload);
+          fragLen += payload.byteLength;
+        }
         if (fin) {
           const full = new Uint8Array(fragLen);
           let p = 0;
@@ -674,6 +844,7 @@ function createRfc6455SocketTransport(socket, headBytes, maxFrameBytes) {
           fragOpcode = 0;
           fragChunks = [];
           fragLen = 0;
+          fragCount = 0;
           msgCb?.(full);
         }
       } else {
@@ -684,19 +855,28 @@ function createRfc6455SocketTransport(socket, headBytes, maxFrameBytes) {
   };
 
   socket.on("data", (chunk) => {
+    if (closed) return;
     const u8 = chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk);
     buf = buf.byteLength === 0 ? u8 : concatBytes(buf, u8);
     processBuffer();
   });
+  socket.on("drain", () => {
+    writePaused = false;
+    drainCb?.();
+  });
   socket.on("close", () => {
     if (!closed) {
       closed = true;
+      buf = new Uint8Array(0);
+      fragChunks = [];
       closeCb?.(WS_CLOSE_CODES.NORMAL, "SocketClosed");
     }
   });
   socket.on("error", () => {
     if (!closed) {
       closed = true;
+      buf = new Uint8Array(0);
+      fragChunks = [];
       closeCb?.(WS_CLOSE_CODES.INTERNAL_ERROR, "SocketError");
     }
   });
@@ -704,11 +884,18 @@ function createRfc6455SocketTransport(socket, headBytes, maxFrameBytes) {
   if (buf.byteLength > 0) queueMicrotask(processBuffer);
 
   return {
+    highWaterMarkBytes,
+    get bufferedAmount() {
+      return typeof socket.writableLength === "number" ? socket.writableLength : 0;
+    },
+    isBackpressured,
     sendText(text) {
-      writeFrame(0x1, TE.encode(String(text)));
+      return writeFrame(0x1, TE.encode(String(text)));
     },
     ping(payload = new Uint8Array(0)) {
+      if (closed || socket.destroyed) return false;
       writeFrame(0x9, payload);
+      return true;
     },
     close: sendClose,
     onMessage(cb) {
@@ -719,6 +906,12 @@ function createRfc6455SocketTransport(socket, headBytes, maxFrameBytes) {
     },
     onClose(cb) {
       closeCb = cb;
+    },
+    onDrain(cb) {
+      drainCb = cb;
+    },
+    onFrame(cb) {
+      frameCb = cb;
     },
   };
 }
@@ -790,7 +983,10 @@ export async function startScopedWsServer(opts = {}) {
           `Sec-WebSocket-Accept: ${accept}\r\n\r\n`,
       );
 
-      const transport = createRfc6455SocketTransport(socket, head, maxFrameBytes);
+      const transport = createRfc6455SocketTransport(socket, head, maxFrameBytes, {
+        maxFragmentsPerMessage: opts.maxFragmentsPerMessage,
+        highWaterMarkBytes: opts.highWaterMarkBytes,
+      });
       const conn = createScopedWsConnection(transport, {
         ...opts,
         maxFrameBytes,

@@ -376,15 +376,30 @@ function isSecretWrapper(v) {
 
 const BEARER_RE = /\bBearer\s+[A-Za-z0-9._~+/=-]{8,}\b/gi;
 const BASIC_AUTH_URL_RE = /([a-z][a-z0-9+.-]*:\/\/)([^/\s:@]+):([^/\s@]+)@/gi;
+const URL_HEADER_NAMES = new Set(["referer", "referrer", "location"]);
+
+function normalizeSecretList(secretValues) {
+  if (!secretValues) return [];
+  const rawList = Array.isArray(secretValues)
+    ? secretValues
+    : typeof secretValues[Symbol.iterator] === "function"
+      ? Array.from(secretValues)
+      : [];
+  const out = [];
+  for (const raw of rawList) {
+    const s = isSecretWrapper(raw) ? String(raw._secret ?? raw.value ?? "") : String(raw ?? "");
+    if (s.length > 0) out.push(s);
+  }
+  out.sort((a, b) => b.length - a.length);
+  return out;
+}
 
 export function redactString(input, secretValues = []) {
   let out = String(input ?? "");
-  if (Array.isArray(secretValues)) {
-    for (const raw of secretValues) {
-      const s = isSecretWrapper(raw) ? String(raw._secret ?? raw.value ?? "") : String(raw ?? "");
-      if (s.length > 0 && out.includes(s)) {
-        out = out.split(s).join(SECRET_REDACTED);
-      }
+  const secrets = normalizeSecretList(secretValues);
+  for (const s of secrets) {
+    if (out.includes(s)) {
+      out = out.split(s).join(SECRET_REDACTED);
     }
   }
   out = out.replace(BEARER_RE, `Bearer ${SECRET_REDACTED}`);
@@ -393,15 +408,37 @@ export function redactString(input, secretValues = []) {
 }
 
 /**
+ * Strips query strings (`?...`) and URL fragments (`#...`) by default and
+ * redacts credentials / registered secrets from request or breadcrumb URLs.
+ */
+export function sanitizeUrl(rawUrl, secretValues = [], opts = {}) {
+  if (isSecretWrapper(rawUrl)) return SECRET_REDACTED;
+  let out = String(rawUrl ?? "");
+  if (!out) return "";
+  const stripFragment = opts.stripUrlFragment !== false;
+  const stripQuery = opts.stripUrlQuery !== false;
+  if (stripFragment) {
+    const hashIdx = out.indexOf("#");
+    if (hashIdx >= 0) out = out.slice(0, hashIdx);
+  }
+  if (stripQuery) {
+    const qIdx = out.indexOf("?");
+    if (qIdx >= 0) out = out.slice(0, qIdx);
+  }
+  return redactString(out, secretValues);
+}
+
+/**
  * Recursively clones & redacts Taut `Secret` wrappers and registered secret values.
  */
 export function redactSecrets(value, secretValues = [], maxDepth = 8) {
   const seen = new WeakSet();
+  const secrets = normalizeSecretList(secretValues);
   const walk = (v, depth) => {
     if (v === null || v === undefined) return v;
     if (isSecretWrapper(v)) return SECRET_REDACTED;
     const t = typeof v;
-    if (t === "string") return redactString(v, secretValues);
+    if (t === "string") return redactString(v, secrets);
     if (t === "number" || t === "boolean") return v;
     if (t === "bigint") return v.toString();
     if (t !== "object") return undefined;
@@ -430,8 +467,9 @@ export function redactSecrets(value, secretValues = [], maxDepth = 8) {
  * Strips/redacts sensitive HTTP headers (case-insensitive) so cookies, Bearer tokens,
  * API keys, and CSRF tokens NEVER leave the process in error events.
  */
-export function scrubHttpHeaders(headers, extraSensitive = []) {
+export function scrubHttpHeaders(headers, extraSensitive = [], secretValues = [], opts = {}) {
   const extra = new Set(Array.isArray(extraSensitive) ? extraSensitive.map((h) => String(h).toLowerCase()) : []);
+  const secrets = normalizeSecretList(secretValues);
   const out = {};
   if (!headers) return out;
   const entries =
@@ -446,9 +484,94 @@ export function scrubHttpHeaders(headers, extraSensitive = []) {
       // Explicitly omit sensitive headers (never transmit raw credential values).
       continue;
     }
-    out[lk] = isSecretWrapper(v) ? SECRET_REDACTED : String(v ?? "").slice(0, 512);
+    if (isSecretWrapper(v)) {
+      out[lk] = SECRET_REDACTED;
+    } else if (URL_HEADER_NAMES.has(lk)) {
+      out[lk] = sanitizeUrl(v, secrets, opts).slice(0, 512);
+    } else {
+      out[lk] = redactString(v, secrets).slice(0, 512);
+    }
   }
   return out;
+}
+
+function sanitizeBreadcrumbs(breadcrumbs, secretValues = [], opts = {}) {
+  if (!Array.isArray(breadcrumbs)) return undefined;
+  const maxBreadcrumbs = Math.max(0, Math.min(100, Math.trunc(opts.maxBreadcrumbs ?? 30)));
+  const secrets = normalizeSecretList(secretValues);
+  return breadcrumbs.slice(-maxBreadcrumbs).map((raw) => {
+    if (!raw || typeof raw !== "object") {
+      return { message: redactString(raw, secrets) };
+    }
+    const out = {};
+    for (const [k, val] of Object.entries(raw)) {
+      if (k === "url") {
+        out.url = sanitizeUrl(val, secrets, opts);
+      } else if (k === "data" && val && typeof val === "object" && !Array.isArray(val) && !isSecretWrapper(val)) {
+        const cleanData = {};
+        for (const [dk, dv] of Object.entries(val)) {
+          if (dk === "url" || dk === "from" || dk === "to") {
+            cleanData[dk] = sanitizeUrl(dv, secrets, opts);
+          } else if (SENSITIVE_HEADERS.has(dk.toLowerCase()) || /secret|password|passwd|token|api[_-]?key/i.test(dk)) {
+            cleanData[dk] = SECRET_REDACTED;
+          } else {
+            cleanData[dk] = redactSecrets(dv, secrets, 4);
+          }
+        }
+        out.data = cleanData;
+      } else {
+        out[k] = redactSecrets(val, secrets, 4);
+      }
+    }
+    return out;
+  });
+}
+
+/**
+ * Recursively redacts registered secrets, Secret wrappers, sensitive headers,
+ * and URL query/fragment credentials across an ENTIRE finalized event payload.
+ */
+export function redactEventPayload(event, secretValues = [], opts = {}) {
+  if (!event || typeof event !== "object") return event;
+  const secrets = normalizeSecretList(secretValues);
+  const seen = new WeakSet();
+
+  const walk = (v, depth, parentKey) => {
+    if (v === null || v === undefined) return v;
+    if (isSecretWrapper(v)) return SECRET_REDACTED;
+    const t = typeof v;
+    if (t === "string") {
+      return parentKey === "url" ? sanitizeUrl(v, secrets, opts) : redactString(v, secrets);
+    }
+    if (t === "number" || t === "boolean") return v;
+    if (t === "bigint") return v.toString();
+    if (t !== "object") return undefined;
+    if (depth >= 12) return "[Truncated]";
+    if (seen.has(v)) return "[Circular]";
+    seen.add(v);
+    if (Array.isArray(v)) {
+      return v.slice(0, 128).map((item) => walk(item, depth + 1, ""));
+    }
+    const out = {};
+    for (const [k, val] of Object.entries(v)) {
+      if (k === "headers" && parentKey === "request") {
+        out.headers = scrubHttpHeaders(val, opts.sensitiveHeaders, secrets, opts);
+      } else if (k === "breadcrumbs" && Array.isArray(val)) {
+        out.breadcrumbs = sanitizeBreadcrumbs(val, secrets, opts);
+      } else if (k === "tags" || k === "extra") {
+        out[k] = redactSecrets(val, secrets, k === "tags" ? 3 : 6);
+      } else if (k === "url") {
+        out.url = sanitizeUrl(val, secrets, opts);
+      } else if (SENSITIVE_HEADERS.has(k.toLowerCase()) || /secret|password|passwd|token|api[_-]?key/i.test(k)) {
+        out[k] = SECRET_REDACTED;
+      } else {
+        out[k] = walk(val, depth + 1, k);
+      }
+    }
+    return out;
+  };
+
+  return walk(event, 0, "");
 }
 
 // ---------------------------------------------------------------------------
@@ -539,12 +662,16 @@ export function buildCauseEvent(input = {}, opts = {}) {
   const req = input.request
     ? {
         method: String(input.request.method ?? "GET").toUpperCase(),
-        url: redactString(input.request.url ?? "", secretValues),
-        headers: scrubHttpHeaders(input.request.headers, opts.sensitiveHeaders),
+        url: sanitizeUrl(input.request.url ?? "", secretValues, opts),
+        headers: scrubHttpHeaders(input.request.headers, opts.sensitiveHeaders, secretValues, opts),
       }
     : undefined;
 
-  return {
+  const breadcrumbs = Array.isArray(input.breadcrumbs)
+    ? sanitizeBreadcrumbs(input.breadcrumbs, secretValues, opts)
+    : undefined;
+
+  const event = {
     event_id: input.eventId || genEventId(),
     timestamp: new Date(typeof opts.now === "function" ? opts.now() : Date.now()).toISOString(),
     level: input.level || (exitCause.kind === EXIT_CAUSE_KIND.ExpectedFail ? "warning" : "error"),
@@ -566,9 +693,12 @@ export function buildCauseEvent(input = {}, opts = {}) {
       frames: sanitizedFrames,
     },
     ...(req ? { request: req } : {}),
+    ...(breadcrumbs ? { breadcrumbs } : {}),
     tags: redactSecrets(input.tags ?? {}, secretValues, 3),
     extra: redactSecrets(input.extra ?? {}, secretValues, 6),
   };
+
+  return redactEventPayload(event, secretValues, opts);
 }
 
 /**
@@ -592,33 +722,36 @@ export function toClientSafeError(event) {
  * item header with exact UTF-8 byte length, and Sentry event JSON).
  */
 export function formatSentryEnvelope(event, opts = {}) {
+  const safeEvent =
+    opts.secretValues && opts.secretValues.length > 0 ? redactEventPayload(event, opts.secretValues, opts) : event;
   const sentryEvent = {
-    event_id: event.event_id,
-    timestamp: event.timestamp,
+    event_id: safeEvent.event_id,
+    timestamp: safeEvent.timestamp,
     platform: "javascript",
-    level: event.level,
-    server_name: event.service,
-    environment: event.environment,
-    ...(event.release ? { release: event.release } : {}),
+    level: safeEvent.level,
+    server_name: safeEvent.service,
+    environment: safeEvent.environment,
+    ...(safeEvent.release ? { release: safeEvent.release } : {}),
     tags: {
-      ...event.tags,
-      ...(event.trace_id ? { "taut.trace_id": event.trace_id } : {}),
-      "taut.exit_cause": event.exit_cause.kind,
+      ...safeEvent.tags,
+      ...(safeEvent.trace_id ? { "taut.trace_id": safeEvent.trace_id } : {}),
+      "taut.exit_cause": safeEvent.exit_cause.kind,
     },
-    extra: event.extra,
-    ...(event.request ? { request: event.request } : {}),
+    extra: safeEvent.extra,
+    ...(safeEvent.request ? { request: safeEvent.request } : {}),
+    ...(Array.isArray(safeEvent.breadcrumbs) ? { breadcrumbs: { values: safeEvent.breadcrumbs } } : {}),
     contexts: {
-      taut_cause: event.cause,
-      ...(event.trace_id ? { trace: { trace_id: event.trace_id, span_id: event.span_id } } : {}),
+      taut_cause: safeEvent.cause,
+      ...(safeEvent.trace_id ? { trace: { trace_id: safeEvent.trace_id, span_id: safeEvent.span_id } } : {}),
     },
     exception: {
       values: [
         {
-          type: event.exception.type,
-          value: event.exception.value,
+          type: safeEvent.exception.type,
+          value: safeEvent.exception.value,
           stacktrace: {
             // Sentry convention: outermost frame first, innermost frame last.
-            frames: [...event.exception.frames].reverse().map((f) => ({
+            frames: [...safeEvent.exception.frames].reverse().map((f) => ({
               filename: f.file,
               function: f.fn,
               lineno: f.line,
@@ -634,8 +767,8 @@ export function formatSentryEnvelope(event, opts = {}) {
   const bodyJson = JSON.stringify(sentryEvent);
   const bodyBytes = TE.encode(bodyJson).byteLength;
   const envHeader = JSON.stringify({
-    event_id: event.event_id,
-    sent_at: event.timestamp,
+    event_id: safeEvent.event_id,
+    sent_at: safeEvent.timestamp,
     ...(opts.dsn ? { dsn: String(opts.dsn) } : {}),
   });
   const itemHeader = JSON.stringify({
@@ -649,10 +782,14 @@ export function formatSentryEnvelope(event, opts = {}) {
 /**
  * Formats an error event as a structured JSON webhook payload (`taut.error.v1`).
  */
-export function formatWebhookPayload(event) {
+export function formatWebhookPayload(event, opts = {}) {
+  const safeEvent =
+    opts && opts.secretValues && opts.secretValues.length > 0
+      ? redactEventPayload(event, opts.secretValues, opts)
+      : event;
   return JSON.stringify({
     schema: "taut.error.v1",
-    ...event,
+    ...safeEvent,
   });
 }
 
@@ -772,7 +909,11 @@ export function createErrorReporter(opts = {}) {
 
   function capture(input) {
     try {
-      const ev = input && typeof input === "object" && input.event_id && input.exception ? input : buildCauseEvent(input, opts);
+      const built =
+        input && typeof input === "object" && input.event_id && input.exception
+          ? redactEventPayload(input, opts.secretValues ?? [], opts)
+          : buildCauseEvent(input, opts);
+      const ev = built;
       if (ev.exit_cause?.kind === EXIT_CAUSE_KIND.Succeeded) {
         statsObj.skippedSucceeded++;
         return { accepted: false, reason: "SucceededSkipped", event: ev };

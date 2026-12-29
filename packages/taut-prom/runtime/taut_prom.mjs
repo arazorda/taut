@@ -275,6 +275,41 @@ function normalizeSnapshotInputs(snapshot, opts = {}) {
   const counterFamilies = new Map();
   const gaugeFamilies = new Map();
   const histFamilies = new Map();
+  const familyRegistry = new Map(); // familyName -> { kind, rawNames: Set<string> }
+  const sampleOwners = new Map(); // sampleName -> { familyName, kind }
+  const collisionPolicy = opts.onCollision === "merge" ? "merge" : "error";
+
+  const registerMetricName = (kind, rawName, familyName, ownedSampleNames) => {
+    const rawKey = String(rawName ?? "").trim();
+    const existing = familyRegistry.get(familyName);
+    if (existing) {
+      if (existing.kind !== kind) {
+        throw new Error(
+          `MetricNameCollision: metric "${rawKey}" (${kind}) collides with existing ${existing.kind} family "${familyName}"`,
+        );
+      }
+      if (!existing.rawNames.has(rawKey)) {
+        if (collisionPolicy === "error") {
+          const prevRaw = existing.rawNames.values().next().value;
+          throw new Error(
+            `MetricNameCollision: distinct metrics "${prevRaw}" and "${rawKey}" both normalize to "${familyName}"`,
+          );
+        }
+        existing.rawNames.add(rawKey);
+      }
+    } else {
+      familyRegistry.set(familyName, { kind, rawNames: new Set([rawKey]) });
+    }
+    for (const sName of ownedSampleNames) {
+      const owner = sampleOwners.get(sName);
+      if (owner && (owner.familyName !== familyName || owner.kind !== kind)) {
+        throw new Error(
+          `MetricNameCollision: sample name "${sName}" from ${kind} "${rawKey}" collides with ${owner.kind} family "${owner.familyName}"`,
+        );
+      }
+      sampleOwners.set(sName, { familyName, kind });
+    }
+  };
 
   const addCounter = (rawName, labels, value) => {
     const n = Number(value);
@@ -282,6 +317,7 @@ function normalizeSnapshotInputs(snapshot, opts = {}) {
     const baseName = sanitizeMetricName(rawName);
     const totalName = baseName.endsWith("_total") ? baseName : `${baseName}_total`;
     const familyName = opts.format === "openmetrics" ? totalName.slice(0, -6) : totalName;
+    registerMetricName("counter", rawName, familyName, [familyName, totalName]);
     if (!counterFamilies.has(familyName)) counterFamilies.set(familyName, { totalName, samples: [] });
     counterFamilies.get(familyName).samples.push({ labels, value: n });
   };
@@ -290,6 +326,7 @@ function normalizeSnapshotInputs(snapshot, opts = {}) {
     const n = Number(value);
     if (!Number.isFinite(n)) return;
     const name = sanitizeMetricName(rawName);
+    registerMetricName("gauge", rawName, name, [name]);
     if (!gaugeFamilies.has(name)) gaugeFamilies.set(name, []);
     gaugeFamilies.get(name).push({ labels, value: n });
   };
@@ -297,6 +334,7 @@ function normalizeSnapshotInputs(snapshot, opts = {}) {
   const addHistogram = (rawName, labels, h) => {
     if (!h || typeof h !== "object") return;
     const name = sanitizeMetricName(rawName);
+    registerMetricName("histogram", rawName, name, [name, `${name}_bucket`, `${name}_sum`, `${name}_count`]);
     const rawBounds = Array.isArray(h.bounds) || ArrayBuffer.isView(h.bounds) ? Array.from(h.bounds, Number) : [];
     const bounds = rawBounds.filter(Number.isFinite).sort((a, b) => a - b);
     const rawCounts = Array.isArray(h.counts) || ArrayBuffer.isView(h.counts) ? Array.from(h.counts, Number) : [];
@@ -390,6 +428,7 @@ export function renderPrometheusText(snapshot, opts = {}) {
   const format = opts.format === "prometheus" ? "prometheus" : "openmetrics";
   const maxLabelLen = Math.max(1, Math.min(256, Math.trunc(opts.maxLabelLen ?? 128)));
   const helpMap = opts.help && typeof opts.help === "object" ? opts.help : {};
+  const collisionPolicy = opts.onCollision === "merge" ? "merge" : "error";
   const { counterFamilies, gaugeFamilies, histFamilies } = normalizeSnapshotInputs(snapshot, {
     ...opts,
     format,
@@ -402,12 +441,22 @@ export function renderPrometheusText(snapshot, opts = {}) {
     const help = helpMap[familyName] ?? helpMap[fam.totalName] ?? `Counter ${familyName}`;
     lines.push(`# HELP ${familyName} ${escapeHelpText(help)}`);
     lines.push(`# TYPE ${familyName} counter`);
-    const rendered = fam.samples.map((s) => {
+    const bySeries = new Map();
+    for (const s of fam.samples) {
       const pairs = normalizeLabelPairs(s.labels, maxLabelLen);
-      return `${fam.totalName}${formatLabelsBlock(pairs)} ${formatPromNumber(s.value)}`;
-    });
-    rendered.sort();
-    for (const l of rendered) lines.push(l);
+      const lbl = formatLabelsBlock(pairs);
+      if (bySeries.has(lbl)) {
+        if (collisionPolicy === "error") {
+          throw new Error(`MetricSeriesCollision: duplicate counter series "${fam.totalName}${lbl}"`);
+        }
+        bySeries.set(lbl, bySeries.get(lbl) + s.value);
+      } else {
+        bySeries.set(lbl, s.value);
+      }
+    }
+    for (const lbl of [...bySeries.keys()].sort()) {
+      lines.push(`${fam.totalName}${lbl} ${formatPromNumber(bySeries.get(lbl))}`);
+    }
   }
 
   for (const name of [...gaugeFamilies.keys()].sort()) {
@@ -415,12 +464,18 @@ export function renderPrometheusText(snapshot, opts = {}) {
     const help = helpMap[name] ?? `Gauge ${name}`;
     lines.push(`# HELP ${name} ${escapeHelpText(help)}`);
     lines.push(`# TYPE ${name} gauge`);
-    const rendered = samples.map((s) => {
+    const bySeries = new Map();
+    for (const s of samples) {
       const pairs = normalizeLabelPairs(s.labels, maxLabelLen);
-      return `${name}${formatLabelsBlock(pairs)} ${formatPromNumber(s.value)}`;
-    });
-    rendered.sort();
-    for (const l of rendered) lines.push(l);
+      const lbl = formatLabelsBlock(pairs);
+      if (bySeries.has(lbl) && collisionPolicy === "error") {
+        throw new Error(`MetricSeriesCollision: duplicate gauge series "${name}${lbl}"`);
+      }
+      bySeries.set(lbl, s.value);
+    }
+    for (const lbl of [...bySeries.keys()].sort()) {
+      lines.push(`${name}${lbl} ${formatPromNumber(bySeries.get(lbl))}`);
+    }
   }
 
   for (const name of [...histFamilies.keys()].sort()) {
@@ -428,14 +483,36 @@ export function renderPrometheusText(snapshot, opts = {}) {
     const help = helpMap[name] ?? `Histogram ${name}`;
     lines.push(`# HELP ${name} ${escapeHelpText(help)}`);
     lines.push(`# TYPE ${name} histogram`);
-    const sorted = samples
-      .map((s) => ({ ...s, pairs: normalizeLabelPairs(s.labels, maxLabelLen) }))
-      .sort((a, b) => {
-        const ka = formatLabelsBlock(a.pairs);
-        const kb = formatLabelsBlock(b.pairs);
-        return ka < kb ? -1 : ka > kb ? 1 : 0;
-      });
-    for (const s of sorted) {
+    const bySeries = new Map();
+    for (const s of samples) {
+      const pairs = normalizeLabelPairs(s.labels, maxLabelLen);
+      const lbl = formatLabelsBlock(pairs);
+      if (bySeries.has(lbl)) {
+        if (collisionPolicy === "error") {
+          throw new Error(`MetricSeriesCollision: duplicate histogram series "${name}${lbl}"`);
+        }
+        const prev = bySeries.get(lbl);
+        if (
+          prev.bounds.length !== s.bounds.length ||
+          prev.bounds.some((b, idx) => b !== s.bounds[idx])
+        ) {
+          throw new Error(`MetricSeriesCollision: incompatible histogram bounds for "${name}${lbl}"`);
+        }
+        prev.cumCounts = prev.cumCounts.map((c, idx) => c + s.cumCounts[idx]);
+        prev.count += s.count;
+        prev.sum += s.sum;
+      } else {
+        bySeries.set(lbl, {
+          pairs,
+          bounds: s.bounds,
+          cumCounts: [...s.cumCounts],
+          count: s.count,
+          sum: s.sum,
+        });
+      }
+    }
+    for (const lbl of [...bySeries.keys()].sort()) {
+      const s = bySeries.get(lbl);
       for (let i = 0; i < s.bounds.length; i++) {
         const le = formatPromNumber(s.bounds[i]);
         lines.push(`${name}_bucket${formatLabelsBlock(s.pairs, ["le", le])} ${formatPromNumber(s.cumCounts[i])}`);
@@ -539,11 +616,12 @@ export function authorizeScrapeRequest(req, opts = {}, meta = {}) {
   const path = String(opts.path || "/metrics");
   const method = String(req?.method || "GET").toUpperCase();
   let reqPath = "/";
-  let reqPort = Number.isInteger(meta.localPort) ? meta.localPort : 0;
+  // SECURITY: NEVER parse port from untrusted `req.url` / `Host` header!
+  // Only trust the server-supplied `meta.localPort`; fail closed when absent/invalid.
+  const localPort = meta && Number.isInteger(meta.localPort) ? meta.localPort : 0;
   try {
     const u = new URL(req.url, "http://127.0.0.1");
     reqPath = u.pathname;
-    if (!reqPort && u.port) reqPort = Number(u.port);
   } catch {
     return { allowed: false, status: 400, reason: "InvalidRequestUrl" };
   }
@@ -569,7 +647,14 @@ export function authorizeScrapeRequest(req, opts = {}, meta = {}) {
 
   if (separatePortOnly) {
     const allowedPort = Number(opts.scrapePort);
-    if (!Number.isInteger(allowedPort) || allowedPort < 1 || allowedPort > 65535 || reqPort !== allowedPort) {
+    if (
+      !Number.isInteger(allowedPort) ||
+      allowedPort < 1 ||
+      allowedPort > 65535 ||
+      localPort < 1 ||
+      localPort > 65535 ||
+      localPort !== allowedPort
+    ) {
       return { allowed: false, status: 403, reason: "WrongScrapePort" };
     }
   }
@@ -675,7 +760,18 @@ export function createPromHandler(registryOrSnapshotFn, opts = {}) {
     }
     const fmt = selectExpositionFormat(req.headers?.get?.("accept"), opts.defaultFormat || "openmetrics");
     const contentType = fmt === "openmetrics" ? CONTENT_TYPE_OPENMETRICS : CONTENT_TYPE_PROMETHEUS;
-    const body = renderFn(fmt);
+    let body;
+    try {
+      body = renderFn(fmt);
+    } catch (err) {
+      return new Response(`${err?.message ?? "MetricsRenderError"}\n`, {
+        status: 500,
+        headers: new Headers({
+          "content-type": "text/plain; charset=utf-8",
+          "cache-control": "no-store",
+        }),
+      });
+    }
     const headers = new Headers({
       "content-type": contentType,
       "cache-control": "no-store",

@@ -24,6 +24,8 @@ export declare const OVERFLOW_POLICY: Readonly<{
 export type OverflowPolicyValue = (typeof OVERFLOW_POLICY)[keyof typeof OVERFLOW_POLICY];
 
 export declare const DEFAULT_MAX_FRAME_BYTES: 65536;
+export declare const DEFAULT_MAX_FRAGMENTS_PER_MESSAGE: 64;
+export declare const DEFAULT_HIGH_WATER_MARK_BYTES: 16384;
 export declare const DO_MAX_ATTACHMENT_BYTES: 2048;
 
 export interface SchemaLike<T = unknown> {
@@ -51,6 +53,8 @@ export interface OutboundStats {
   queued: number;
   capacity: number;
   closed: boolean;
+  backpressured: boolean;
+  bufferedAmount: number;
 }
 
 export interface ScopedWsConnection<InMsg = unknown, OutMsg = unknown> {
@@ -77,11 +81,14 @@ export interface ScopedWsOptions<InMsg = unknown, OutMsg = unknown> {
   inSchema?: SchemaLike<InMsg> | null;
   outSchema?: SchemaLike<OutMsg> | null;
   maxFrameBytes?: number;
+  maxFragmentsPerMessage?: number;
   maxOutboundQueue?: number;
+  highWaterMarkBytes?: number;
   overflowPolicy?: OverflowPolicyValue;
   maxFramesPerSec?: number;
   heartbeatIntervalMs?: number;
   maxMissedPongs?: number;
+  sendHeartbeat?: () => boolean | void;
   autoFlush?: boolean;
   now?: () => number;
 }

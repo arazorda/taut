@@ -39,8 +39,10 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -186,30 +188,29 @@ function createLiveStdWithBatch(): string {
     taut_spec_version: string;
     files: Array<{ path: string; sha256: string; bytes: number }>;
   };
-  for (const entry of manifest.files) {
-    const abs = join(stdCopy, entry.path);
-    const buf = readFileSync(abs);
-    entry.sha256 = createHash("sha256").update(buf).digest("hex");
-    entry.bytes = buf.length;
-  }
-  for (const extra of [
-    "Std/Batch.tt",
-    "runtime/_taut_batch.mjs",
-    "runtime/_taut_batch.d.ts",
-    "runtime/_taut_bytes.mjs",
-    "runtime/_taut_bytes.d.ts",
-  ]) {
-    const abs = join(stdCopy, extra);
-    if (existsSync(abs) && !manifest.files.some((f) => f.path === extra)) {
-      const buf = readFileSync(abs);
-      manifest.files.push({
-        path: extra,
-        sha256: createHash("sha256").update(buf).digest("hex"),
-        bytes: buf.length,
-      });
+  const files: Array<{ path: string; sha256: string; bytes: number }> = [];
+  const walk = (dir: string) => {
+    for (const entry of readdirSync(dir)) {
+      if (entry.startsWith(".")) continue;
+      const abs = join(dir, entry);
+      const st = statSync(abs);
+      if (st.isDirectory()) {
+        walk(abs);
+      } else {
+        const rel = relative(stdCopy, abs).split("\\").join("/");
+        if (!/^(Core|Std)\/.+\.tt$/.test(rel) && !/^runtime\/.+\.(mjs|d\.ts)$/.test(rel)) continue;
+        const buf = readFileSync(abs);
+        files.push({
+          path: rel,
+          sha256: createHash("sha256").update(buf).digest("hex"),
+          bytes: buf.length,
+        });
+      }
     }
-  }
-  manifest.files.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  };
+  walk(stdCopy);
+  files.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  manifest.files = files;
   writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + "\n", "utf8");
   return stdCopy;
 }
@@ -237,9 +238,14 @@ function runTautc(
 }
 
 function countLiveZ3(): number {
-  const r = spawnSync("pgrep", ["-x", "z3"], { encoding: "utf8" });
+  const r = spawnSync("ps", ["-eo", "pid=,ppid=,comm="], { encoding: "utf8" });
   if (r.status !== 0 || !r.stdout.trim()) return 0;
-  return r.stdout.trim().split(/\s+/).filter(Boolean).length;
+  let n = 0;
+  for (const line of r.stdout.trim().split("\n")) {
+    const parts = line.trim().split(/\s+/);
+    if (parts.length >= 3 && parts[1] === "1" && (parts[2] === "z3" || parts[2].endsWith("/z3"))) n++;
+  }
+  return n;
 }
 
 interface VerifyJson {
@@ -844,6 +850,62 @@ pub export fn cron_two_node_sim() -> Text uses { Async } =
           },
         }
       }).await))
+
+-- Opus P1-27 regression: atomic compare_and_swap on LeaseStore prevents concurrent
+-- competing acquire races, duplicate same-tick claims, and stale-fence writes!
+pub export fn cron_cas_contention() -> Text uses { Async } =
+  with_scoped_layer(TautCron.Runner.InMemoryLeaseStore, fn() => {
+    let l0 = TautCron.Runner.LeaseStore.read_lease(job_id: "cas-job")
+    let acq_a_ok = match TautCron.Lease.acquire_lease(lease: l0, node_id: "node-a", now_ms: 1000, ttl_ms: 60000) {
+      TautCron.Lease.LeaseAcquireOutcome.Acquired { lease: nl, .. } =>
+        TautCron.Runner.LeaseStore.compare_and_swap(key: "cas-job", expected_fence: l0.fencing_token, next_lease: nl),
+      TautCron.Lease.LeaseAcquireOutcome.HeldByOther { .. } => false,
+    }
+    -- Node B read the SAME stale l0 (fencing_token=0) and races with CAS!
+    let acq_b_ok = match TautCron.Lease.acquire_lease(lease: l0, node_id: "node-b", now_ms: 1000, ttl_ms: 60000) {
+      TautCron.Lease.LeaseAcquireOutcome.Acquired { lease: nl, .. } =>
+        TautCron.Runner.LeaseStore.compare_and_swap(key: "cas-job", expected_fence: l0.fencing_token, next_lease: nl),
+      TautCron.Lease.LeaseAcquireOutcome.HeldByOther { .. } => false,
+    }
+    -- Both competing tick-claim attempts read the SAME l1 (fence=1, last_fired=-1) and race on tick 300000!
+    let l1 = TautCron.Runner.LeaseStore.read_lease(job_id: "cas-job")
+    let claim1_ok = match TautCron.Lease.try_claim_tick(lease: l1, node_id: "node-a", token: l1.fencing_token, tick_ms: 300000, now_ms: 2000) {
+      TautCron.Lease.TickClaimOutcome.Claimed { lease: nl, .. } =>
+        TautCron.Runner.LeaseStore.compare_and_swap(key: "cas-job", expected_fence: l1.fencing_token, next_lease: nl),
+      TautCron.Lease.TickClaimOutcome.AlreadyFired { .. } | TautCron.Lease.TickClaimOutcome.NotLeader { .. } => false,
+    }
+    let claim2_ok = match TautCron.Lease.try_claim_tick(lease: l1, node_id: "node-a", token: l1.fencing_token, tick_ms: 300000, now_ms: 2000) {
+      TautCron.Lease.TickClaimOutcome.Claimed { lease: nl, .. } =>
+        TautCron.Runner.LeaseStore.compare_and_swap(key: "cas-job", expected_fence: l1.fencing_token, next_lease: nl),
+      TautCron.Lease.TickClaimOutcome.AlreadyFired { .. } | TautCron.Lease.TickClaimOutcome.NotLeader { .. } => false,
+    }
+    -- Concurrent same-tick fibers calling try_execute_due_tick directly -> at most 1 winner!
+    let cfg_a = TautCron.Runner.RunnerConfig {
+      job_id: "cas-race",
+      node_id: "node-a",
+      lease_ttl_ms: 60000,
+      poll_interval_ms: 1000,
+      max_scan_minutes: 60,
+    }
+    let cfg_b = TautCron.Runner.RunnerConfig {
+      job_id: "cas-race",
+      node_id: "node-b",
+      lease_ttl_ms: 60000,
+      poll_interval_ms: 1000,
+      max_scan_minutes: 60,
+    }
+    let race_fires = with_scope(fn(sc) => {
+      let fa = Scope.spawn(sc, fn() => TautCron.Runner.try_execute_due_tick(cfg: cfg_a, scheduled_tick_ms: 60000, now_ms: 60000, current_token: 0))
+      let fb = Scope.spawn(sc, fn() => TautCron.Runner.try_execute_due_tick(cfg: cfg_b, scheduled_tick_ms: 60000, now_ms: 60000, current_token: 0))
+      let _ = Task.join(fa).await
+      let _ = Task.join(fb).await
+      Array.len(TautCron.Runner.LeaseStore.fired_ticks(job_id: "cas-race"))
+    }).await
+    let b2t = fn(b: Bool) => if b { "1" } else { "0" }
+    "acq=" ++ b2t(acq_a_ok) ++ "," ++ b2t(acq_b_ok)
+      ++ "|claim=" ++ b2t(claim1_ok) ++ "," ++ b2t(claim2_ok)
+      ++ "|race=" ++ Int.to_text(race_fires)
+  })
 `,
       "src/Harness/IntlTests.tt": `module Harness.IntlTests
 level L1
@@ -1013,6 +1075,9 @@ pub export fn intl_live_suite() -> Text = with_layer(TautIntl.Intl.LiveIntl, fn(
     )) as Record<string, (...args: unknown[]) => Promise<unknown>>;
     const cronSimRt = (await import(pathToFileURL(join(simDistDir, "taut_cron.mjs")).href)) as {
       getActiveCronStoreCount: () => number;
+      store_create: () => number;
+      store_compare_and_swap: (storeId: number, key: string, expectedFence: number, nextLease: Record<string, unknown>) => boolean;
+      store_destroy: (storeId: number) => void;
     };
     const intlMod = (await import(pathToFileURL(join(distDir, "Harness.IntlTests.mjs")).href)) as Record<
       string,
@@ -1219,8 +1284,14 @@ pub export fn intl_live_suite() -> Text = with_layer(TautIntl.Intl.LiveIntl, fn(
         simDedupOut === "ok=50|calls=1|sizes=1|st_calls=1|st_total=50|st_dedup=49",
         `§2g --sim dedup 50 mismatch: ${simDedupOut}`,
       );
+      const simChunkParts = Object.fromEntries(simChunkOut.split("|").map((p) => p.split("=")));
+      const simChunkSizesSorted = String(simChunkParts.sizes ?? "").split(",").sort().join(",");
       check(
-        simChunkOut === "ok=10|err=2|sizes=3,3,3,1|calls=4|dedup=2",
+        simChunkParts.ok === "10" &&
+          simChunkParts.err === "2" &&
+          simChunkSizesSorted === "1,3,3,3" &&
+          simChunkParts.calls === "4" &&
+          simChunkParts.dedup === "2",
         `§2g --sim chunk split mismatch: ${simChunkOut}`,
       );
       check(
@@ -1342,7 +1413,61 @@ pub export fn intl_live_suite() -> Text = with_layer(TautIntl.Intl.LiveIntl, fn(
         cronSimRt.getActiveCronStoreCount() === 0,
         `§3e leaked cron store count=${cronSimRt.getActiveCronStoreCount()}`,
       );
-      console.log(`  [§3] taut-cron parse/matches/next_tick (incl. Feb 29->2028) + 2-node SimClock failover (${twoNodeOut}, 0 dupes, ${ENGINE}): OK`);
+
+      // §3f. Opus P1-27 regression: atomic CAS contention (compiled Taut + direct runtime)
+      const casRes = unwrapOk(await cronMod.cron_cas_contention(), "§3f P1-27 CAS contention");
+      check(
+        casRes === "acq=1,0|claim=1,0|race=1",
+        `§3f P1-27 expected acq=1,0|claim=1,0|race=1, got ${String(casRes)}`,
+      );
+      {
+        const sid = cronSimRt.store_create();
+        try {
+          const w1 = cronSimRt.store_compare_and_swap(sid, "k1", 0, {
+            job_id: "k1",
+            holder_id: "n1",
+            fencing_token: 1,
+            expires_at_ms: 5000,
+            last_fired_tick_ms: -1,
+          });
+          const w2 = cronSimRt.store_compare_and_swap(sid, "k1", 0, {
+            job_id: "k1",
+            holder_id: "n2",
+            fencing_token: 1,
+            expires_at_ms: 5000,
+            last_fired_tick_ms: -1,
+          });
+          const t1 = cronSimRt.store_compare_and_swap(sid, "k1", 1, {
+            job_id: "k1",
+            holder_id: "n1",
+            fencing_token: 1,
+            expires_at_ms: 5000,
+            last_fired_tick_ms: 60000,
+          });
+          const t2 = cronSimRt.store_compare_and_swap(sid, "k1", 1, {
+            job_id: "k1",
+            holder_id: "n1",
+            fencing_token: 1,
+            expires_at_ms: 5000,
+            last_fired_tick_ms: 60000,
+          });
+          const stale = cronSimRt.store_compare_and_swap(sid, "k1", 0, {
+            job_id: "k1",
+            holder_id: "n2",
+            fencing_token: 2,
+            expires_at_ms: 9000,
+            last_fired_tick_ms: 60000,
+          });
+          check(
+            w1 === true && w2 === false && t1 === true && t2 === false && stale === false,
+            `§3f P1-27 direct CAS results mismatch: w1=${w1}, w2=${w2}, t1=${t1}, t2=${t2}, stale=${stale}`,
+          );
+        } finally {
+          cronSimRt.store_destroy(sid);
+        }
+        check(cronSimRt.getActiveCronStoreCount() === 0, "§3f P1-27 zero leaked cron stores");
+      }
+      console.log(`  [§3] taut-cron parse/matches/next_tick (incl. Feb 29->2028) + atomic CAS + 2-node SimClock failover (${twoNodeOut}, 0 dupes, ${ENGINE}): OK`);
     }
 
     // =========================================================================

@@ -74,6 +74,7 @@ export interface RenderPromOptions {
   maxLabelLen?: number;
   includeCollectorStats?: boolean;
   includeEof?: boolean;
+  onCollision?: "error" | "merge";
   pools?: Record<string, PoolStats>;
   caches?: Record<string, CacheStats>;
   help?: Record<string, string>;
