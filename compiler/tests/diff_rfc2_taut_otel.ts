@@ -1297,29 +1297,115 @@ pub fn bad() -> Bool
         `§4.5 concurrent 1-body daily cap MUST forward exactly 1 upstream request, got ${collector.requests.length}`,
       );
 
-      // Opus P2: omitting `o.key` MUST NOT collapse distinct clients into one global bucket
+      // Opus P2-5: rotating spoofed `x-forwarded-for` MUST NOT bypass burst rate limit by default!
       collector.reset();
-      const noKeyRelay = createOtlpRelay({
+      const untrustedXffRelay = createOtlpRelay({
         enabled: true,
         upstream: collector.url,
-        origins: ["https://a.example", "https://b.example"],
-        burst: 1,
+        origins: ["https://a.example"],
+        burst: 30,
         rps: 0.0001,
+        fetch: async () => new Response("{}", { status: 200 }),
         now: () => budgetNow,
       });
+      let spoofPassed = 0;
+      let spoofLimited = 0;
+      for (let i = 0; i < 500; i++) {
+        const r = await untrustedXffRelay.handle(
+          new Request("https://a.example/v1/logs", {
+            method: "POST",
+            headers: {
+              origin: "https://a.example",
+              "content-type": "application/json",
+              "x-forwarded-for": `203.0.113.${(i % 250) + 1}`,
+            },
+            body: tinyLog,
+          }),
+        );
+        if (r.status === 202) spoofPassed++;
+        else if (r.status === 429) spoofLimited++;
+      }
+      check(
+        spoofPassed === 30 && spoofLimited === 470,
+        `§4.5 P2-5 rotating x-forwarded-for without trustProxy MUST enforce burst=30 (expected 30/470, got ${spoofPassed}/${spoofLimited})`,
+      );
+
+      // Non-boolean truthy `trustProxy: "true"` MUST NOT opt in (strict `=== true`)!
+      const nonBoolTrustRelay = createOtlpRelay({
+        enabled: true,
+        upstream: collector.url,
+        origins: ["https://a.example"],
+        burst: 1,
+        rps: 0.0001,
+        trustProxy: "true",
+        fetch: async () => new Response("{}", { status: 200 }),
+        now: () => budgetNow,
+      } as never);
+      const rNb1 = await nonBoolTrustRelay.handle(
+        new Request("https://a.example/v1/logs", {
+          method: "POST",
+          headers: { origin: "https://a.example", "content-type": "application/json", "x-forwarded-for": "198.51.100.1" },
+          body: tinyLog,
+        }),
+      );
+      const rNb2 = await nonBoolTrustRelay.handle(
+        new Request("https://a.example/v1/logs", {
+          method: "POST",
+          headers: { origin: "https://a.example", "content-type": "application/json", "x-forwarded-for": "198.51.100.2" },
+          body: tinyLog,
+        }),
+      );
+      check(
+        rNb1.status === 202 && rNb2.status === 429,
+        `§4.5 P2-5 non-boolean trustProxy="true" must still ignore x-forwarded-for (expected 202/429, got ${rNb1.status}/${rNb2.status})`,
+      );
+
+      // Explicit `trustProxy: true` opts into per-client `x-forwarded-for` bucketing
+      const trustedXffRelay = createOtlpRelay({
+        enabled: true,
+        upstream: collector.url,
+        origins: ["https://a.example"],
+        burst: 1,
+        rps: 0.0001,
+        trustProxy: true,
+        fetch: async () => new Response("{}", { status: 200 }),
+        now: () => budgetNow,
+      } as never);
       const mkXffReq = (origin: string, xff?: string) =>
         new Request(`${origin}/v1/logs`, {
           method: "POST",
           headers: { origin, "content-type": "application/json", ...(xff ? { "x-forwarded-for": xff } : {}) },
           body: tinyLog,
         });
-      const rClientA1 = await noKeyRelay.handle(mkXffReq("https://a.example", "198.51.100.1"));
-      const rClientA2 = await noKeyRelay.handle(mkXffReq("https://a.example", "198.51.100.1"));
-      const rClientB1 = await noKeyRelay.handle(mkXffReq("https://a.example", "198.51.100.2"));
-      const rOriginB1 = await noKeyRelay.handle(mkXffReq("https://b.example"));
+      const rClientA1 = await trustedXffRelay.handle(mkXffReq("https://a.example", "198.51.100.1"));
+      const rClientA2 = await trustedXffRelay.handle(mkXffReq("https://a.example", "198.51.100.1"));
+      const rClientB1 = await trustedXffRelay.handle(mkXffReq("https://a.example", "198.51.100.2"));
       check(
-        rClientA1.status === 202 && rClientA2.status === 429 && rClientB1.status === 202 && rOriginB1.status === 202,
-        `§4.5 P2 omitted o.key must isolate per-client fallback keys (expected 202/429/202/202), got ${rClientA1.status}/${rClientA2.status}/${rClientB1.status}/${rOriginB1.status}`,
+        rClientA1.status === 202 && rClientA2.status === 429 && rClientB1.status === 202,
+        `§4.5 P2-5 trustProxy:true must isolate x-forwarded-for buckets (expected 202/429/202), got ${rClientA1.status}/${rClientA2.status}/${rClientB1.status}`,
+      );
+
+      // Explicit `req.socket.remoteAddress` / `o.peerIp` isolates peers while ignoring spoofed `x-forwarded-for`
+      const peerRelay = createOtlpRelay({
+        enabled: true,
+        upstream: collector.url,
+        origins: ["https://a.example"],
+        burst: 1,
+        rps: 0.0001,
+        fetch: async () => new Response("{}", { status: 200 }),
+        now: () => budgetNow,
+      });
+      const mkSockReq = (ip: string, xff: string) => {
+        const r = mkXffReq("https://a.example", xff);
+        Object.defineProperty(r, "socket", { value: { remoteAddress: ip } });
+        return r;
+      };
+      const rPeer1a = await peerRelay.handle(mkSockReq("10.0.0.1", "1.1.1.1"));
+      const rPeer1b = await peerRelay.handle(mkSockReq("10.0.0.1", "2.2.2.2"));
+      const rPeer2a = await peerRelay.handle(mkSockReq("10.0.0.2", "3.3.3.3"));
+      check(
+        rPeer1a.status === 202 && rPeer1b.status === 429 && rPeer2a.status === 202,
+        `§4.5 P2-5 req.socket.remoteAddress must isolate peers while ignoring xff (expected 202/429/202), got ${rPeer1a.status}/${rPeer1b.status}/${rPeer2a.status}`,
       );
 
       // Opus P2: 4,096-key cap MUST evict ONLY the oldest key (FIFO), NEVER map.clear() resetting active clients!

@@ -261,7 +261,7 @@ export function validateWithTautSchema(tautSchema, rawValue, capsIn = DEFAULT_IN
         {
           kind: "SchemaException",
           path: "$",
-          message: err instanceof Error ? err.message : String(err),
+          message: "Schema validation error",
         },
       ],
     };
@@ -608,9 +608,13 @@ export function createMcpToolkitServer(options = {}) {
     if (!req || typeof req !== "object" || Array.isArray(req)) {
       return makeRpcErr(null, JSONRPC_ERR.INVALID_REQUEST, "JSON-RPC request must be an object");
     }
-    const id = Object.prototype.hasOwnProperty.call(req, "id") ? req.id : null;
+    const hasId = Object.prototype.hasOwnProperty.call(req, "id") && req.id !== undefined;
+    const id = hasId ? req.id : null;
     if (req.jsonrpc !== "2.0" || typeof req.method !== "string") {
       return makeRpcErr(id, JSONRPC_ERR.INVALID_REQUEST, "Invalid JSON-RPC 2.0 envelope");
+    }
+    if (!hasId) {
+      return null;
     }
 
     if (req.method === "initialize") {
@@ -765,10 +769,8 @@ export function createMcpToolkitServer(options = {}) {
           isError: false,
           ...(opKey ? { _meta: { op_key: opKey, arg_hash: argHash } } : {}),
         });
-      } catch (err) {
-        const safeErr = redactSecrets({
-          error: err instanceof Error ? err.message : String(err),
-        });
+      } catch {
+        const safeErr = { error: "Internal tool execution error" };
         return makeRpcOk(id, {
           content: [{ type: "text", text: JSON.stringify(safeErr) }],
           structuredContent: safeErr,
@@ -788,7 +790,7 @@ export function createMcpToolkitServer(options = {}) {
       if (err instanceof McpIngressError) {
         return makeRpcErr(null, err.code, err.message, { kind: err.kind });
       }
-      return makeRpcErr(null, JSONRPC_ERR.INTERNAL_ERROR, err instanceof Error ? err.message : String(err));
+      return makeRpcErr(null, JSONRPC_ERR.INTERNAL_ERROR, "Internal server error");
     }
   }
 

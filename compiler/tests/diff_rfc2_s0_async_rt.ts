@@ -1317,6 +1317,182 @@ async function runSuite(): Promise<void> {
     );
   }
 
+  // =========================================================================
+  // §6. Opus 5.6 High M2 P2-4: ExitCause Tag Sanitization & Finalizer-Throw Recomputation
+  // =========================================================================
+  {
+    const fmtCause = (c: any) =>
+      c._tag === 0
+        ? "Succeeded"
+        : c._tag === 1
+          ? `Failed:${c._0}`
+          : c._tag === 2
+            ? `Interrupted:${c._0 === 1 ? "Deadline" : "Caller"}`
+            : `Defected:${c._0}`;
+
+    const runCase = async (mode: "async" | "sim", fn: (s: any) => Promise<any>) => {
+      if (mode === "async") {
+        let ret: any = null,
+          err: any = null;
+        try {
+          ret = await asyncRt.runAsync(fn);
+        } catch (e) {
+          err = e;
+        }
+        return { ret, err };
+      } else {
+        let ret: any = null,
+          err: any = null;
+        await simRt.runSimulation(
+          async (ctx: any) => {
+            try {
+              ret = await ctx.withScope(fn);
+            } catch (e) {
+              err = e;
+            }
+            return true;
+          },
+          { seed: 3, maxSchedules: 1, dpor: false, shrink: false },
+        );
+        return { ret, err };
+      }
+    };
+
+    for (const mode of ["async", "sim"] as const) {
+      const DefCls = mode === "async" ? asyncRt.TautDefect : simRt.TautDefect;
+
+      // 6a. Raw foreign err.kind / err.name / err.tag containing secrets/emails/spaces/long strings -> ForeignDefect
+      const badDefectInputs: Array<[string, () => unknown]> = [
+        ["kind with space & secret", () => Object.assign(new Error("x"), { kind: "db password=hunter2" })],
+        ["name with email", () => Object.assign(new Error("x"), { name: "alice@secret.corp" })],
+        ["tag with colon token", () => Object.assign(new Error("x"), { tag: "tok:sk_live_999" })],
+        ["65-char identifier", () => Object.assign(new Error("x"), { kind: "A".repeat(65) })],
+        ["leading digit", () => Object.assign(new Error("x"), { kind: "123BadTag" })],
+        ["leading dot", () => Object.assign(new Error("x"), { kind: ".HiddenTag" })],
+        ["symbol kind (no throw)", () => Object.assign(new Error("x"), { kind: Symbol("secret_sym") })],
+        ["empty string name", () => Object.assign(new Error("x"), { name: "" })],
+      ];
+      for (const [label, mkErr] of badDefectInputs) {
+        const seen: string[] = [];
+        const r = await runCase(mode, async (s) => {
+          s.onExitCause((c: any) => seen.push(fmtCause(c)));
+          throw mkErr();
+        });
+        check(
+          r.err !== null && JSON.stringify(seen) === JSON.stringify(["Defected:ForeignDefect"]),
+          `§6a ${mode} (${label}): expected ['Defected:ForeignDefect'], got ${JSON.stringify(seen)}`,
+        );
+      }
+
+      // Valid nominal identifier (including dotted & exact 64-char cap) is preserved
+      const ok64 = "A".repeat(64);
+      for (const validTag of ["DivByZero", "App.Mod.IntOverflow", "_Internal_0", ok64]) {
+        const seen: string[] = [];
+        await runCase(mode, async (s) => {
+          s.onExitCause((c: any) => seen.push(fmtCause(c)));
+          throw Object.assign(new Error("secret_msg"), { kind: validTag });
+        });
+        check(
+          JSON.stringify(seen) === JSON.stringify([`Defected:${validTag}`]),
+          `§6a ${mode} valid defect tag '${validTag}' mismatch: ${JSON.stringify(seen)}`,
+        );
+      }
+
+      // 6b. Foreign _Fail with unsafe _kind -> ForeignError
+      for (const badKind of ["user@example.com", "token=secret_123", "E".repeat(65), ""]) {
+        const seen: string[] = [];
+        await runCase(mode, async (s) => {
+          s.onExitCause((c: any) => seen.push(fmtCause(c)));
+          return { _tautFail: true, error: { _kind: badKind } };
+        });
+        check(
+          JSON.stringify(seen) === JSON.stringify(["Failed:ForeignError"]),
+          `§6b ${mode} unsafe fail _kind '${badKind}' expected ForeignError, got ${JSON.stringify(seen)}`,
+        );
+      }
+
+      // 6c. Finalizer throwing defect upgrades ExitCause for earlier-registered onExitCause observers!
+      {
+        const seen: string[] = [];
+        const r = await runCase(mode, async (s) => {
+          s.onExitCause((c: any) => seen.push("earlier:" + fmtCause(c)));
+          s.onExit(() => {
+            seen.push("later_fin_throws");
+            throw new DefCls("CleanupBoom");
+          });
+          return 42;
+        });
+        check(
+          r.err?.tag === "CleanupBoom" &&
+            JSON.stringify(seen) === JSON.stringify(["later_fin_throws", "earlier:Defected:CleanupBoom"]),
+          `§6c ${mode} finalizer throw must upgrade ExitCause to Defected(CleanupBoom): err=${String(r.err)} seen=${JSON.stringify(seen)}`,
+        );
+      }
+
+      // Finalizer throwing unsanitized foreign Error upgrades ExitCause to Defected(ForeignDefect)!
+      {
+        const seen: string[] = [];
+        const r = await runCase(mode, async (s) => {
+          s.onExitCause((c: any) => seen.push("earlier:" + fmtCause(c)));
+          s.onExit(() => {
+            throw Object.assign(new Error("db pass=hunter2"), { kind: "raw pass=hunter2" });
+          });
+          return 42;
+        });
+        check(
+          r.err !== null &&
+            JSON.stringify(seen) === JSON.stringify(["earlier:Defected:ForeignDefect"]) &&
+            !JSON.stringify(seen).includes("hunter2"),
+          `§6c ${mode} finalizer foreign throw must sanitize to ForeignDefect: seen=${JSON.stringify(seen)}`,
+        );
+      }
+
+      // Observer throwing defect stays isolated (earlier observer still sees Succeeded, scope still returns 42!)
+      {
+        const seen: string[] = [];
+        const r = await runCase(mode, async (s) => {
+          s.onExitCause((c: any) => seen.push("earlier:" + fmtCause(c)));
+          s.onExitCause((c: any) => {
+            seen.push("later:" + fmtCause(c));
+            throw new Error("observer_only_bug");
+          });
+          return 42;
+        });
+        check(
+          r.err === null &&
+            r.ret === 42 &&
+            JSON.stringify(seen) === JSON.stringify(["later:Succeeded", "earlier:Succeeded"]),
+          `§6c ${mode} isolated observer throw must keep Succeeded: ret=${r.ret} err=${r.err} seen=${JSON.stringify(seen)}`,
+        );
+      }
+
+      // Primary _Fail + later finalizer throwing defect preserves primary Failed(...) cause & attaches suppressed!
+      {
+        const seen: string[] = [];
+        const prim = makeFail("Billing.Declined");
+        const r = await runCase(mode, async (s) => {
+          s.onExitCause((c: any) => seen.push("earlier:" + fmtCause(c)));
+          s.onExit(() => {
+            throw new DefCls("CleanupBoom");
+          });
+          return prim;
+        });
+        check(
+          r.err === null &&
+            r.ret === prim &&
+            Array.isArray((prim as any).suppressed) &&
+            (prim as any).suppressed[0]?.tag === "CleanupBoom" &&
+            JSON.stringify(seen) === JSON.stringify(["earlier:Failed:Billing.Declined"]),
+          `§6c ${mode} primary _Fail + finalizer throw must preserve Failed cause: seen=${JSON.stringify(seen)}`,
+        );
+      }
+    }
+
+    console.log(
+      `  [§6] Opus 5.6 High M2 P2-4 (ExitCause tag sanitization + finalizer-throw recomputation, async & sim, ${engine}): OK`,
+    );
+  }
+
   console.log(`PASS diff_rfc2_s0_async_rt (${engine}): ${checks}/${checks} checks`);
 }
 

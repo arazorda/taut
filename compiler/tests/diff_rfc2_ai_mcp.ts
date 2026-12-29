@@ -1580,6 +1580,124 @@ pub export fn run_model_and_mcp_compiled_suite() -> Text
         );
 
         console.log(`  [§5h] Opus 5.6 High regression suite (P1-14, P1-15, P1-16, P1-17, P1-18, ${ENGINE}): OK`);
+
+        // =====================================================================
+        // §5i. Opus 5.6 High M2 P2-1 Regression: Error Sanitization & JSON-RPC Notifications
+        // =====================================================================
+        {
+          let leakyToolCalls = 0;
+          const p2Server = createMcpToolkitServer({
+            name: "p2-mcp",
+            tools: [
+              {
+                name: "leaky_tool",
+                policy: "ReadOnly",
+                handler() {
+                  leakyToolCalls++;
+                  throw new Error("db password=hunter2 host=10.0.0.5");
+                },
+              },
+              {
+                name: "ok_tool",
+                policy: "ReadOnly",
+                handler: () => ({ status: "ok" }),
+              },
+            ],
+          });
+
+          // 1. Raw exception from throwing tool MUST be sanitized (NEVER leak secrets/details!)
+          const errResp = (await p2Server.handleRequest({
+            jsonrpc: "2.0",
+            id: "err-1",
+            method: "tools/call",
+            params: { name: "leaky_tool", arguments: {} },
+          })) as { result?: { isError?: boolean; structuredContent?: { error?: string }; content?: Array<{ text: string }> } };
+          const errWire = JSON.stringify(errResp);
+          check(
+            errResp?.result?.isError === true &&
+              errResp?.result?.structuredContent?.error === "Internal tool execution error" &&
+              !errWire.includes("hunter2") &&
+              !errWire.includes("password") &&
+              !errWire.includes("10.0.0.5"),
+            `§5i P2-1 throwing tool leaked raw error message: ${errWire}`,
+          );
+
+          // Same over HTTP transport
+          const p2Http = createMcpHttpHandler(p2Server);
+          const httpErrResp = await p2Http(
+            new Request("http://127.0.0.1:8787/mcp", {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({
+                jsonrpc: "2.0",
+                id: "err-http-1",
+                method: "tools/call",
+                params: { name: "leaky_tool", arguments: {} },
+              }),
+            }),
+          );
+          const httpErrText = await httpErrResp.text();
+          check(
+            httpErrResp.status === 200 &&
+              httpErrText.includes("Internal tool execution error") &&
+              !httpErrText.includes("hunter2") &&
+              !httpErrText.includes("password"),
+            `§5i P2-1 HTTP throwing tool leaked raw error: ${httpErrText}`,
+          );
+
+          // 2. JSON-RPC notifications (messages without "id" or with id === undefined) MUST NOT emit any response!
+          const notifications = [
+            { jsonrpc: "2.0", method: "notifications/initialized" },
+            { jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: "r-1" } },
+            { jsonrpc: "2.0", method: "ping" },
+            { jsonrpc: "2.0", method: "unknown/notification", params: { x: 1 } },
+            { jsonrpc: "2.0", id: undefined, method: "custom/event" },
+            { jsonrpc: "2.0", method: "tools/call", params: { name: "leaky_tool", arguments: {} } },
+          ];
+          const callsBeforeNotif = leakyToolCalls;
+          for (const notif of notifications) {
+            const directRes = await p2Server.handleRequest(notif);
+            check(directRes === null, `§5i P2-1 notification '${notif.method}' received direct response: ${JSON.stringify(directRes)}`);
+
+            const rawRes = await p2Server.handleRawJson(JSON.stringify(notif));
+            check(rawRes === null, `§5i P2-1 notification '${notif.method}' received handleRawJson response: ${JSON.stringify(rawRes)}`);
+
+            const httpNotifResp = await p2Http(
+              new Request("http://127.0.0.1:8787/mcp", {
+                method: "POST",
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify(notif),
+              }),
+            );
+            const httpNotifBody = await httpNotifResp.text();
+            check(
+              (httpNotifResp.status === 204 || httpNotifResp.status === 202) && httpNotifBody === "",
+              `§5i P2-1 HTTP notification '${notif.method}' expected 204/202 empty body, got ${httpNotifResp.status} '${httpNotifBody}'`,
+            );
+          }
+          check(leakyToolCalls === callsBeforeNotif, `§5i P2-1 notification tools/call must not invoke handler`);
+
+          // 3. Stdio transport (both Content-Length & JSONL): notifications emit 0 frames; normal requests still reply!
+          const emittedFrames: Uint8Array[] = [];
+          const stdioNotifParser = createStdioFrameParser({
+            async onMessage(msg, detected) {
+              const resp = await p2Server.handleRequest(msg);
+              if (resp === null) return;
+              emittedFrames.push(detected === "jsonl" ? encodeJsonlFrame(resp) : encodeContentLengthFrame(resp));
+            },
+          });
+          stdioNotifParser.push(encodeContentLengthFrame({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: "x" } }));
+          stdioNotifParser.push(encodeJsonlFrame({ jsonrpc: "2.0", method: "ping" }));
+          stdioNotifParser.push(encodeContentLengthFrame({ jsonrpc: "2.0", id: "req-after-notif", method: "ping" }));
+          await new Promise((r) => setTimeout(r, 20));
+          check(
+            emittedFrames.length === 1 &&
+              new TextDecoder().decode(emittedFrames[0]).includes('"id":"req-after-notif"'),
+            `§5i P2-1 stdio notifications must emit 0 frames (expected 1 total frame for follow-up req, got ${emittedFrames.length})`,
+          );
+
+          console.log(`  [§5i] Opus 5.6 High M2 P2-1 regression (error sanitization + notification silence, ${ENGINE}): OK`);
+        }
       }
     }
 
