@@ -1,0 +1,107 @@
+module Checkout.Payment
+level L3
+realm shared
+
+import Core.Array
+import Checkout.Pricing
+
+pub domain OrderId = Int in 1..=10000000
+pub domain OpSeq = Int in 1..=1000000000
+
+pub struct OpKey {
+  install_id: Text,
+  seq: OpSeq,
+}
+
+pub struct Intent {
+  order_id: OrderId,
+  attempt: OpKey,
+  amount: Checkout.Pricing.Usd,
+}
+
+pub type State =
+  | Ready(Intent)
+  | Sending(Intent)
+  | Uncertain(Intent)
+  | Paid { intent: Intent, receipt: Text }
+  | Declined { intent: Intent, reason: Text }
+
+pub type UiMsg =
+  | PayPressed
+  | CheckStatus
+
+pub type Reply =
+  | Accepted(Text)
+  | Refused(Text)
+  | StillUnknown
+
+pub struct ServerMsg {
+  intent: Intent,
+  reply: Reply,
+}
+
+pub type Cmd =
+  | Submit(Intent)
+  | LookUp(Intent)
+
+pub fn on_ui(state: State, msg: UiMsg) -> (State, Array(Cmd))
+  ensures match outcome {
+    Ok(res) => match state {
+      Ready(i) => match msg {
+        PayPressed => res.0 == Sending(i) && Array.len(res.1) == 1 && res.1[0] == Submit(i),
+        CheckStatus => res.0 == state && Array.len(res.1) == 0,
+      },
+      Uncertain(i) => match msg {
+        CheckStatus => res.0 == Sending(i) && Array.len(res.1) == 1 && res.1[0] == LookUp(i),
+        PayPressed => res.0 == state && Array.len(res.1) == 0,
+      },
+      Sending(_) | Paid { .. } | Declined { .. } => res.0 == state && Array.len(res.1) == 0,
+    },
+    Fail(_) => false,
+  }
+= match (state, msg) {
+  (Ready(i), PayPressed) => (Sending(i), [Submit(i)]),
+  (Uncertain(i), CheckStatus) => (Sending(i), [LookUp(i)]),
+  (Ready(_), CheckStatus) => (state, []),
+  (Uncertain(_), PayPressed) => (state, []),
+  (Sending(_) | Paid { .. } | Declined { .. }, PayPressed | CheckStatus) => (state, []),
+}
+
+pub fn on_server(state: State, msg: ServerMsg) -> (State, Array(Cmd))
+  ensures match outcome {
+    Ok(res) => Array.len(res.1) == 0 && match state {
+      Sending(i) | Uncertain(i) => if msg.intent != i {
+        res.0 == state
+      } else {
+        match msg.reply {
+          Accepted(r) => res.0 == Paid { intent: i, receipt: r },
+          Refused(reason) => res.0 == Declined { intent: i, reason: reason },
+          StillUnknown => res.0 == Uncertain(i),
+        }
+      },
+      Ready(_) | Paid { .. } | Declined { .. } => res.0 == state,
+    },
+    Fail(_) => false,
+  }
+= match state {
+  Sending(i) | Uncertain(i) => if msg.intent != i {
+    (state, [])
+  } else {
+    match msg.reply {
+      Accepted(r) => (Paid { intent: i, receipt: r }, []),
+      Refused(reason) => (Declined { intent: i, reason: reason }, []),
+      StillUnknown => (Uncertain(i), []),
+    }
+  },
+  Ready(_) | Paid { .. } | Declined { .. } => (state, []),
+}
+
+pub export machine CheckoutFlow {
+  state: State,
+  ui_msg: UiMsg,
+  server_msg: ServerMsg,
+  cmd: Cmd,
+  init: Ready(Intent { order_id: 42, attempt: OpKey { install_id: "inst-1", seq: 1 }, amount: 19.99d }),
+  on_ui: on_ui,
+  on_server: on_server,
+}
