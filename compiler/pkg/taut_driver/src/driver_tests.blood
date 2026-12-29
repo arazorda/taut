@@ -418,3 +418,164 @@ pub fn tick() -> Int uses { Clock } = 1
     assert wbad.diagnostics[0u64].code == "UnsupportedTargetFeature"
     assert wbad.diagnostics[0u64].message.contains("not supported in --wasm")
 }
+
+test "rfc2 s1a taut.lock serialize, parse, tamper detection, and relative paths" {
+    assert relativize_posix_path("/repo/app", "/repo/packages/taut-money") == "../packages/taut-money"
+    assert relativize_posix_path("/a/b/c", "/a/b/c") == "."
+    assert relativize_posix_path("/a/b", "/a/b/sub/pkg") == "sub/pkg"
+
+    provide { std.sys.Host } {
+        let base: str = "/tmp/taut-rfc2-pkglock-unit"
+        let _ = try { std.sys.Fs.remove_tree(base)? } catch { std.sys.IoError { .. } => {} }
+        try {
+            std.sys.Fs.make_dir_all("${base}/pkg_b/src/PkgB")?
+            std.sys.Fs.make_dir_all("${base}/pkg_b/runtime")?
+            std.sys.Fs.make_dir_all("${base}/pkg_b/.blood/ignored")?
+            std.sys.Fs.make_dir_all("${base}/pkg_b/node_modules/foo")?
+            std.sys.Fs.make_dir_all("${base}/pkg_b/dist")?
+            std.sys.Fs.make_dir_all("${base}/pkg_a/src/PkgA")?
+            std.sys.Fs.make_dir_all("${base}/app/src/App")?
+
+            std.sys.Fs.write_atomic("${base}/pkg_b/taut.toml", std.bytes.of_str("[package]\nname = \"pkg_b\"\nversion = \"0.2.0\"\n").view_of())?
+            std.sys.Fs.write_atomic("${base}/pkg_b/src/PkgB/Core.tt", std.bytes.of_str("module PkgB.Core\nlevel L1\npub fn x() -> Int = 1\n").view_of())?
+            std.sys.Fs.write_atomic("${base}/pkg_b/runtime/helper.mjs", std.bytes.of_str("export const v = 1;\n").view_of())?
+            std.sys.Fs.write_atomic("${base}/pkg_b/runtime/helper.d.ts", std.bytes.of_str("export declare const v: number;\n").view_of())?
+            // Excluded dirs must NOT affect hash or file_count
+            std.sys.Fs.write_atomic("${base}/pkg_b/.blood/ignored/skip.tt", std.bytes.of_str("ignore").view_of())?
+            std.sys.Fs.write_atomic("${base}/pkg_b/node_modules/foo/skip.mjs", std.bytes.of_str("ignore").view_of())?
+            std.sys.Fs.write_atomic("${base}/pkg_b/dist/out.mjs", std.bytes.of_str("ignore").view_of())?
+
+            std.sys.Fs.write_atomic("${base}/pkg_a/taut.toml", std.bytes.of_str("[package]\nname = \"pkg_a\"\nversion = \"0.3.0\"\n[dependencies]\npkg_b = { path = \"../pkg_b\" }\n").view_of())?
+            std.sys.Fs.write_atomic("${base}/pkg_a/src/PkgA/Lib.tt", std.bytes.of_str("module PkgA.Lib\nlevel L1\npub fn y() -> Int = 2\n").view_of())?
+
+            std.sys.Fs.write_atomic("${base}/app/taut.toml", std.bytes.of_str("[package]\nname = \"my-app\"\nversion = \"1.0.0\"\n[dependencies]\npkg_a = { path = \"../pkg_a\" }\n").view_of())?
+
+            let mres = load_manifest_if_present("${base}/app")?
+            assert mres.ok
+            let (ok1, _e1, lf1) = compute_project_pkg_lockfile("${base}/app", mres.manifest)?
+            assert ok1
+            assert lf1.packages.len() == 2u64
+            assert lf1.packages[0u64].name == "pkg_a"
+            assert lf1.packages[0u64].version == "0.3.0"
+            assert lf1.packages[0u64].path == "../pkg_a"
+            assert lf1.packages[0u64].file_count == 2u64
+            assert lf1.packages[1u64].name == "pkg_b"
+            assert lf1.packages[1u64].version == "0.2.0"
+            assert lf1.packages[1u64].path == "../pkg_b"
+            assert lf1.packages[1u64].file_count == 4u64
+
+            let ser1: str = serialize_pkg_lockfile(lf1)
+            let ser2: str = serialize_pkg_lockfile(lf1)
+            assert ser1 == ser2
+            let parsed = parse_pkg_lockfile(ser1)
+            assert parsed.ok
+            assert verify_pkg_lockfile_entries(parsed.lockfile, lf1).ok
+
+            // Tampering runtime/*.mjs changes hash and fails with LockfileMismatch
+            std.sys.Fs.write_atomic("${base}/pkg_b/runtime/helper.mjs", std.bytes.of_str("export const v = 999;\n").view_of())?
+            let (ok2, _e2, lf2) = compute_project_pkg_lockfile("${base}/app", mres.manifest)?
+            assert ok2
+            let chk_tamper = verify_pkg_lockfile_entries(parsed.lockfile, lf2)
+            assert !chk_tamper.ok
+            assert chk_tamper.code == "LockfileMismatch"
+        } catch {
+            std.sys.IoError { .. } => assert false,
+        }
+        let _ = try { std.sys.Fs.remove_tree(base)? } catch { std.sys.IoError { .. } => {} }
+    }
+}
+
+test "rfc2 s3 sql manifest extraction: static queries, let bindings, concat, nested when, cap 64" {
+    assert count_sql_placeholders("SELECT '?' AS q, name FROM users WHERE id = ? AND org = ? -- ?") == 2u64
+    assert count_sql_placeholders("SELECT id FROM items WHERE a = $1 AND b = $2") == 2u64
+
+    let src: str = r#"module App.Repo
+level L1
+realm server
+
+pub fn get_user(id: Int) -> Int = {
+  let base = Sql.frag("SELECT id, email FROM users WHERE org_id = ?", [id])
+  let opt1 = Sql.when(true, Sql.frag("AND active = ?", [1]))
+  let opt2 = Sql.when(false, Sql.frag("AND role = ?", [2]))
+  let full = Sql.concat([base, opt1, opt2])
+  Sql.query(full, row: User.schema)
+}
+
+pub fn delete_user(id: Int) -> Int =
+  Sql.exec("DELETE FROM users WHERE id = ?", [id])
+
+pub fn stream_events(org: Int) -> Int = {
+  let q = Sql.sql("SELECT id, kind FROM events WHERE org_id = ?", [org])
+  SqlAsync.stream(q, row: Event.schema)
+}
+
+pub fn helper_frag() -> Int =
+  Sql.frag("SELECT count(*) FROM audit_log", [])
+
+pub fn many_whens() -> Int = {
+  let q = Sql.concat([
+    Sql.frag("SELECT id FROM t WHERE 1 = 1", []),
+    Sql.when(true, Sql.frag("AND a = ?", [1])),
+    Sql.when(true, Sql.frag("AND b = ?", [2])),
+    Sql.when(true, Sql.frag("AND c = ?", [3])),
+    Sql.when(true, Sql.frag("AND d = ?", [4])),
+    Sql.when(true, Sql.frag("AND e = ?", [5])),
+    Sql.when(true, Sql.frag("AND f = ?", [6])),
+    Sql.when(true, Sql.frag("AND g = ?", [7])),
+  ])
+  Sql.query(q, row: Row.schema)
+}
+"#
+    let ps: Vec<str> = Vec.new(); ps.push("src/App/Repo.tt")
+    let cs: Vec<str> = Vec.new(); cs.push(src)
+    let rep = extract_project_sql_manifest("demo-app", ps, cs)
+    assert rep.schema_version == 1u64
+    assert rep.project == "demo-app"
+    assert rep.queries.len() == 5u64
+
+    // Query 0: get_user (4 variants from 2 Sql.when clauses)
+    assert rep.queries[0u64].fn_name == "get_user"
+    assert rep.queries[0u64].mode == "query"
+    assert rep.queries[0u64].has_when
+    assert !rep.queries[0u64].truncated
+    assert rep.queries[0u64].variants.len() == 4u64
+    assert rep.queries[0u64].variants[0u64].branch_bits == "00"
+    assert rep.queries[0u64].variants[0u64].param_count == 1u64
+    assert rep.queries[0u64].variants[3u64].branch_bits == "11"
+    assert rep.queries[0u64].variants[3u64].param_count == 3u64
+    match rep.queries[0u64].row_schema {
+        .Some(rs) => assert rs == "User.schema",
+        .None => assert false,
+    }
+
+    // Query 1: delete_user (exec, row_schema = null)
+    assert rep.queries[1u64].fn_name == "delete_user"
+    assert rep.queries[1u64].mode == "exec"
+    assert rep.queries[1u64].param_count == 1u64
+    assert rep.queries[1u64].row_schema is .None
+
+    // Query 2: stream_events (SqlAsync.stream)
+    assert rep.queries[2u64].fn_name == "stream_events"
+    assert rep.queries[2u64].mode == "stream"
+    match rep.queries[2u64].row_schema {
+        .Some(rs) => assert rs == "Event.schema",
+        .None => assert false,
+    }
+
+    // Query 3: helper_frag (standalone frag)
+    assert rep.queries[3u64].fn_name == "helper_frag"
+    assert rep.queries[3u64].mode == "frag"
+
+    // Query 4: many_whens (2^7 = 128 > 64 -> capped at 64 with truncated = true)
+    assert rep.queries[4u64].fn_name == "many_whens"
+    assert rep.queries[4u64].truncated
+    assert rep.queries[4u64].variants.len() == 64u64
+
+    let j1: str = format_sql_manifest_json(rep)
+    let j2: str = format_sql_manifest_json(rep)
+    assert j1 == j2
+    assert j1.contains("\"schema_version\": 1")
+    assert j1.contains("\"truncated\": true")
+    assert j1.contains("\"row_schema\": \"User.schema\"")
+    assert j1.contains("\"row_schema\": null")
+}

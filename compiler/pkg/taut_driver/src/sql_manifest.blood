@@ -1,0 +1,1243 @@
+namespace taut_driver
+
+// RFC-0002 Stage 3 — Static SQL Manifest Extractor (`tautc check --emit-sql-manifest <path>`).
+// Walks parsed/checked project `taut_syntax.Ast` modules with 0 B `libsqlite3` in `tautc`,
+// statically resolving `Sql.{query,exec,frag,concat,when,sql,read,write,all,one,maybe_one,execute,all_writing,as_write,named}`
+// and `SqlAsync.{query,exec,stream,frag,concat,when,sql,read,write,named}` including local
+// `let` bindings and boolean `Sql.when` variant enumeration (capped at 64 variants).
+
+pub const SQL_MANIFEST_SCHEMA_VERSION: u64 = 1u64
+pub const SQL_MANIFEST_MAX_VARIANTS: u64 = 64u64
+
+pub struct SqlManifestVariant {
+    pub sql: str,
+    pub param_count: u64,
+    pub branch_bits: str,
+}
+
+pub struct SqlManifestQuery {
+    pub module_name: str,
+    pub fn_name: str,
+    pub file: str,
+    pub line: u32,
+    pub mode: str,
+    pub sql: str,
+    pub param_count: u64,
+    pub row_schema: Option<str>,
+    pub has_when: bool,
+    pub truncated: bool,
+    pub variants: Vec<SqlManifestVariant>,
+}
+
+pub struct SqlManifestReport {
+    pub schema_version: u64,
+    pub project: str,
+    pub queries: Vec<SqlManifestQuery>,
+}
+
+struct SqlFragVariant {
+    sql: str,
+    param_count: u64,
+    branch_bits: str,
+    is_empty: bool,
+}
+
+struct SqlFragVal {
+    variants: Vec<SqlFragVariant>,
+    has_when: bool,
+    truncated: bool,
+    line: u32,
+}
+
+struct SqlLetEnv {
+    frag_names: Vec<str>,
+    frag_vals: Vec<SqlFragVal>,
+    str_names: Vec<str>,
+    str_vals: Vec<str>,
+}
+
+fn sql_env_empty() -> SqlLetEnv {
+    SqlLetEnv {
+        frag_names: Vec.new(),
+        frag_vals: Vec.new(),
+        str_names: Vec.new(),
+        str_vals: Vec.new(),
+    }
+}
+
+@inline(never)
+fn clone_sql_frag(f: view SqlFragVal) -> SqlFragVal {
+    let vs: Vec<SqlFragVariant> = Vec.with_capacity(f.variants.len())
+    let i: u64 = 0u64
+    while i < f.variants.len() {
+        let v: view SqlFragVariant = f.variants[i]
+        vs.push(SqlFragVariant {
+            sql: v.sql.clone(),
+            param_count: v.param_count,
+            branch_bits: v.branch_bits.clone(),
+            is_empty: v.is_empty,
+        })
+        i = i + 1u64
+    }
+    SqlFragVal {
+        variants: vs,
+        has_when: f.has_when,
+        truncated: f.truncated,
+        line: f.line,
+    }
+}
+
+@inline(never)
+fn clone_sql_env(e: view SqlLetEnv) -> SqlLetEnv {
+    let fns: Vec<str> = Vec.with_capacity(e.frag_names.len())
+    let fvs: Vec<SqlFragVal> = Vec.with_capacity(e.frag_vals.len())
+    let i: u64 = 0u64
+    while i < e.frag_names.len() {
+        fns.push(e.frag_names[i].clone())
+        fvs.push(clone_sql_frag(e.frag_vals[i]))
+        i = i + 1u64
+    }
+    let sns: Vec<str> = Vec.with_capacity(e.str_names.len())
+    let svs: Vec<str> = Vec.with_capacity(e.str_vals.len())
+    let j: u64 = 0u64
+    while j < e.str_names.len() {
+        sns.push(e.str_names[j].clone())
+        svs.push(e.str_vals[j].clone())
+        j = j + 1u64
+    }
+    SqlLetEnv {
+        frag_names: fns,
+        frag_vals: fvs,
+        str_names: sns,
+        str_vals: svs,
+    }
+}
+
+fn sql_env_get_frag(e: view SqlLetEnv, name: view str) -> Option<SqlFragVal> {
+    let i: u64 = e.frag_names.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if e.frag_names[i] == name {
+            return .Some(clone_sql_frag(e.frag_vals[i]))
+        }
+    }
+    .None
+}
+
+fn sql_env_set_frag(mut e: SqlLetEnv, name: view str, move val: SqlFragVal) {
+    e.frag_names.push(name.to_owned())
+    e.frag_vals.push(move val)
+}
+
+fn sql_env_get_str(e: view SqlLetEnv, name: view str) -> Option<str> {
+    let i: u64 = e.str_names.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if e.str_names[i] == name {
+            return .Some(e.str_vals[i].clone())
+        }
+    }
+    .None
+}
+
+fn sql_env_set_str(mut e: SqlLetEnv, name: view str, val: view str) {
+    e.str_names.push(name.to_owned())
+    e.str_vals.push(val.to_owned())
+}
+
+fn unwrap_sql_expr(ast: view taut_syntax.Ast, eid: u32) -> u32 {
+    let cur: u32 = eid
+    while cur != taut_syntax.NO_ID && cur.to_u64() < ast.exprs.len() {
+        match ast.exprs[cur.to_u64()].kind {
+            taut_syntax.ExprKind.Paren { inner } => { cur = inner },
+            taut_syntax.ExprKind.TryProp { target } => { cur = target },
+            taut_syntax.ExprKind.Await { target } => { cur = target },
+            _ => break,
+        }
+    }
+    cur
+}
+
+/// Counts SQL `?` placeholders outside quotes/comments (or max `$N` placeholder if no `?`).
+@inline(never)
+pub fn count_sql_placeholders(sql: view str) -> u64 {
+    let n: u64 = sql.len()
+    let i: u64 = 0u64
+    let qmarks: u64 = 0u64
+    let max_dollar: u64 = 0u64
+    while i < n {
+        let b: u8 = sql.byte(i)
+        if b == 39u8 {
+            // Single-quoted SQL literal ('...')
+            i = i + 1u64
+            while i < n {
+                if sql.byte(i) == 39u8 {
+                    if i + 1u64 < n && sql.byte(i + 1u64) == 39u8 { i = i + 2u64 }
+                    else { i = i + 1u64; break }
+                } else {
+                    i = i + 1u64
+                }
+            }
+        } else if b == 34u8 {
+            // Double-quoted SQL identifier ("...")
+            i = i + 1u64
+            while i < n {
+                if sql.byte(i) == 34u8 {
+                    if i + 1u64 < n && sql.byte(i + 1u64) == 34u8 { i = i + 2u64 }
+                    else { i = i + 1u64; break }
+                } else {
+                    i = i + 1u64
+                }
+            }
+        } else if b == 45u8 && i + 1u64 < n && sql.byte(i + 1u64) == 45u8 {
+            // Line comment --...\n
+            i = i + 2u64
+            while i < n && sql.byte(i) != 10u8 { i = i + 1u64 }
+        } else if b == 47u8 && i + 1u64 < n && sql.byte(i + 1u64) == 42u8 {
+            // Block comment /* ... */
+            i = i + 2u64
+            while i + 1u64 < n && !(sql.byte(i) == 42u8 && sql.byte(i + 1u64) == 47u8) {
+                i = i + 1u64
+            }
+            if i + 1u64 < n { i = i + 2u64 }
+        } else if b == 63u8 {
+            qmarks = qmarks + 1u64
+            i = i + 1u64
+        } else if b == 36u8 && i + 1u64 < n && sql.byte(i + 1u64) >= 49u8 && sql.byte(i + 1u64) <= 57u8 {
+            i = i + 1u64
+            let acc: u64 = 0u64
+            while i < n && sql.byte(i) >= 48u8 && sql.byte(i) <= 57u8 {
+                acc = acc * 10u64 + (sql.byte(i) - 48u8).to_u64()
+                i = i + 1u64
+            }
+            if acc > max_dollar { max_dollar = acc }
+        } else {
+            i = i + 1u64
+        }
+    }
+    if qmarks > 0u64 { qmarks } else { max_dollar }
+}
+
+@inline(never)
+fn expr_dotted_path(ast: view taut_syntax.Ast, eid: u32) -> Option<str> {
+    let cur: u32 = unwrap_sql_expr(ast, eid)
+    if cur == taut_syntax.NO_ID || cur.to_u64() >= ast.exprs.len() {
+        return .None
+    }
+    match ast.exprs[cur.to_u64()].kind {
+        taut_syntax.ExprKind.Var { name } => .Some(ast.idents[name.to_u64()].name.clone()),
+        taut_syntax.ExprKind.PathExpr { path } => .Some(taut_syntax.Ast.path_str(ast, path)),
+        taut_syntax.ExprKind.Field { target, field } => {
+            match expr_dotted_path(ast, target) {
+                .Some(lhs) => {
+                    let f: view str = ast.idents[field.to_u64()].name
+                    .Some("${lhs}.${f}")
+                },
+                .None => .None,
+            }
+        },
+        _ => .None,
+    }
+}
+
+fn is_sql_qualifier(qual: view str) -> bool {
+    qual == "Sql"
+        || qual == "Std.Sql"
+        || qual == "SqlAsync"
+        || qual == "Std.Sql.Async"
+        || qual == "Sql.Async"
+        || qual.ends_with(".Sql")
+        || qual.ends_with(".SqlAsync")
+}
+
+@inline(never)
+fn sql_callee_method(ast: view taut_syntax.Ast, callee_id: u32) -> Option<str> {
+    let full: str = match expr_dotted_path(ast, callee_id) {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    let last_dot: i64 = -1i64
+    let i: u64 = 0u64
+    while i < full.len() {
+        if full.byte(i) == 46u8 { last_dot = i.to_i64() }
+        i = i + 1u64
+    }
+    if last_dot <= 0i64 { return .None }
+    let d: u64 = last_dot.to_u64()
+    let qual: view str = full[0u64..d]
+    if !is_sql_qualifier(qual) { return .None }
+    let m: view str = full[(d + 1u64)..full.len()]
+    .Some(m.to_owned())
+}
+
+@inline(never)
+fn eval_static_str(ast: view taut_syntax.Ast, eid: u32, env: view SqlLetEnv) -> Option<str> {
+    let cur: u32 = unwrap_sql_expr(ast, eid)
+    if cur == taut_syntax.NO_ID || cur.to_u64() >= ast.exprs.len() {
+        return .None
+    }
+    match ast.exprs[cur.to_u64()].kind {
+        taut_syntax.ExprKind.StrLit { val } => .Some(val.clone()),
+        taut_syntax.ExprKind.MultilineStrLit { val, .. } => .Some(val.clone()),
+        taut_syntax.ExprKind.Var { name } => sql_env_get_str(env, ast.idents[name.to_u64()].name),
+        taut_syntax.ExprKind.Binary { op, left, right } => {
+            if op == taut_syntax.BinOp.Concat {
+                match (eval_static_str(ast, left, env), eval_static_str(ast, right, env)) {
+                    (.Some(l), .Some(r)) => .Some("${l}${r}"),
+                    _ => .None,
+                }
+            } else {
+                .None
+            }
+        },
+        _ => .None,
+    }
+}
+
+fn eval_params_array_len(ast: view taut_syntax.Ast, eid: u32) -> Option<u64> {
+    let cur: u32 = unwrap_sql_expr(ast, eid)
+    if cur == taut_syntax.NO_ID || cur.to_u64() >= ast.exprs.len() {
+        return .None
+    }
+    match ast.exprs[cur.to_u64()].kind {
+        taut_syntax.ExprKind.Array { elems } => .Some(elems.len.to_u64()),
+        _ => .None,
+    }
+}
+
+fn extract_schema_label(ast: view taut_syntax.Ast, eid: u32, allow_any_dotted: bool) -> Option<str> {
+    match expr_dotted_path(ast, eid) {
+        .Some(p) => {
+            if allow_any_dotted || p.ends_with(".schema") {
+                .Some(p)
+            } else {
+                .None
+            }
+        },
+        .None => .None,
+    }
+}
+
+@inline(never)
+fn sql_frag_single(sql: view str, param_count: u64, line: u32) -> SqlFragVal {
+    let vs: Vec<SqlFragVariant> = Vec.with_capacity(1u64)
+    let empty: bool = sql.len() == 0u64
+    vs.push(SqlFragVariant {
+        sql: sql.to_owned(),
+        param_count,
+        branch_bits: "",
+        is_empty: empty,
+    })
+    SqlFragVal {
+        variants: vs,
+        has_when: false,
+        truncated: false,
+        line,
+    }
+}
+
+@inline(never)
+fn sql_frag_concat_pair(a: view SqlFragVal, b: view SqlFragVal) -> SqlFragVal {
+    let out_vs: Vec<SqlFragVariant> = Vec.new()
+    let trunc: bool = a.truncated || b.truncated
+    let i: u64 = 0u64
+    while i < a.variants.len() {
+        let va: view SqlFragVariant = a.variants[i]
+        let j: u64 = 0u64
+        while j < b.variants.len() {
+            if out_vs.len() >= SQL_MANIFEST_MAX_VARIANTS {
+                trunc = true
+                break
+            }
+            let vb: view SqlFragVariant = b.variants[j]
+            let joined_sql: str = if va.is_empty {
+                vb.sql.clone()
+            } else if vb.is_empty {
+                va.sql.clone()
+            } else {
+                "${va.sql} ${vb.sql}"
+            }
+            let joined_empty: bool = va.is_empty && vb.is_empty
+            let bits: str = "${va.branch_bits}${vb.branch_bits}"
+            out_vs.push(SqlFragVariant {
+                sql: joined_sql,
+                param_count: va.param_count + vb.param_count,
+                branch_bits: bits,
+                is_empty: joined_empty,
+            })
+            j = j + 1u64
+        }
+        if out_vs.len() >= SQL_MANIFEST_MAX_VARIANTS {
+            if i + 1u64 < a.variants.len() {
+                trunc = true
+            }
+            break
+        }
+        i = i + 1u64
+    }
+    SqlFragVal {
+        variants: out_vs,
+        has_when: a.has_when || b.has_when,
+        truncated: trunc,
+        line: if a.line > 0u32 { a.line } else { b.line },
+    }
+}
+
+@inline(never)
+fn sql_frag_apply_when(inner: view SqlFragVal, line: u32) -> SqlFragVal {
+    let out_vs: Vec<SqlFragVariant> = Vec.new()
+    let trunc: bool = inner.truncated
+    out_vs.push(SqlFragVariant {
+        sql: "",
+        param_count: 0u64,
+        branch_bits: "0",
+        is_empty: true,
+    })
+    let i: u64 = 0u64
+    while i < inner.variants.len() {
+        if out_vs.len() >= SQL_MANIFEST_MAX_VARIANTS {
+            trunc = true
+            break
+        }
+        let v: view SqlFragVariant = inner.variants[i]
+        out_vs.push(SqlFragVariant {
+            sql: v.sql.clone(),
+            param_count: v.param_count,
+            branch_bits: "1${v.branch_bits}",
+            is_empty: v.is_empty,
+        })
+        i = i + 1u64
+    }
+    SqlFragVal {
+        variants: out_vs,
+        has_when: true,
+        truncated: trunc,
+        line,
+    }
+}
+
+@inline(never)
+fn sql_frag_merge_if(then_f: view SqlFragVal, else_f: view SqlFragVal, line: u32) -> SqlFragVal {
+    let out_vs: Vec<SqlFragVariant> = Vec.new()
+    let trunc: bool = then_f.truncated || else_f.truncated
+    let ei: u64 = 0u64
+    while ei < else_f.variants.len() {
+        if out_vs.len() >= SQL_MANIFEST_MAX_VARIANTS {
+            trunc = true
+            break
+        }
+        let v: view SqlFragVariant = else_f.variants[ei]
+        out_vs.push(SqlFragVariant {
+            sql: v.sql.clone(),
+            param_count: v.param_count,
+            branch_bits: "0${v.branch_bits}",
+            is_empty: v.is_empty,
+        })
+        ei = ei + 1u64
+    }
+    let ti: u64 = 0u64
+    while ti < then_f.variants.len() {
+        if out_vs.len() >= SQL_MANIFEST_MAX_VARIANTS {
+            trunc = true
+            break
+        }
+        let v: view SqlFragVariant = then_f.variants[ti]
+        out_vs.push(SqlFragVariant {
+            sql: v.sql.clone(),
+            param_count: v.param_count,
+            branch_bits: "1${v.branch_bits}",
+            is_empty: v.is_empty,
+        })
+        ti = ti + 1u64
+    }
+    SqlFragVal {
+        variants: out_vs,
+        has_when: true,
+        truncated: trunc,
+        line,
+    }
+}
+
+struct ArgListView {
+    labels: Vec<str>,
+    values: Vec<u32>,
+}
+
+@inline(never)
+fn collect_call_args_flat(
+    ast: view taut_syntax.Ast,
+    args: taut_syntax.SliceRange,
+    pipe_lhs: u32,
+) -> ArgListView {
+    let labels: Vec<str> = Vec.new()
+    let values: Vec<u32> = Vec.new()
+    if pipe_lhs != taut_syntax.NO_ID {
+        labels.push("")
+        values.push(pipe_lhs)
+    }
+    let i: u32 = 0u32
+    while i < args.len {
+        let a: view taut_syntax.CallArg = ast.call_args[(args.start + i).to_u64()]
+        if a.kind == 1u8 && a.label != taut_syntax.NO_ID {
+            labels.push(ast.idents[a.label.to_u64()].name.clone())
+        } else {
+            labels.push("")
+        }
+        values.push(a.value)
+        i = i + 1u32
+    }
+    ArgListView { labels, values }
+}
+
+fn find_named_arg(al: view ArgListView, name: view str) -> u32 {
+    let i: u64 = 0u64
+    while i < al.labels.len() {
+        if al.labels[i] == name {
+            return al.values[i]
+        }
+        i = i + 1u64
+    }
+    taut_syntax.NO_ID
+}
+
+fn find_pos_arg(al: view ArgListView, pos_idx: u64) -> u32 {
+    let seen: u64 = 0u64
+    let i: u64 = 0u64
+    while i < al.labels.len() {
+        if al.labels[i].len() == 0u64 {
+            if seen == pos_idx { return al.values[i] }
+            seen = seen + 1u64
+        }
+        i = i + 1u64
+    }
+    taut_syntax.NO_ID
+}
+
+@inline(never)
+fn eval_sql_frag_call(
+    ast: view taut_syntax.Ast,
+    callee: u32,
+    args: taut_syntax.SliceRange,
+    pipe_lhs: u32,
+    line: u32,
+    env: view SqlLetEnv,
+) -> Option<SqlFragVal> {
+    let method: str = match sql_callee_method(ast, callee) {
+        .Some(m) => m,
+        .None => return .None,
+    }
+    let al = collect_call_args_flat(ast, args, pipe_lhs)
+    if method == "frag" || method == "sql" || method == "read" || method == "write" {
+        let sql_e: u32 = find_named_arg(al, "sql")
+        if sql_e == taut_syntax.NO_ID { sql_e = find_pos_arg(al, 0u64) }
+        if sql_e == taut_syntax.NO_ID { return .None }
+        let sql_s: str = match eval_static_str(ast, sql_e, env) {
+            .Some(s) => s,
+            .None => return .None,
+        }
+        let params_e: u32 = find_named_arg(al, "params")
+        if params_e == taut_syntax.NO_ID { params_e = find_named_arg(al, "args") }
+        if params_e == taut_syntax.NO_ID { params_e = find_pos_arg(al, 1u64) }
+        let pcount: u64 = if params_e != taut_syntax.NO_ID {
+            match eval_params_array_len(ast, params_e) {
+                .Some(n) => n,
+                .None => count_sql_placeholders(sql_s),
+            }
+        } else {
+            count_sql_placeholders(sql_s)
+        }
+        return .Some(sql_frag_single(sql_s, pcount, line))
+    }
+    if method == "concat" {
+        let parts_e: u32 = find_named_arg(al, "parts")
+        if parts_e == taut_syntax.NO_ID { parts_e = find_pos_arg(al, 0u64) }
+        let arr_id: u32 = unwrap_sql_expr(ast, parts_e)
+        if arr_id == taut_syntax.NO_ID || arr_id.to_u64() >= ast.exprs.len() { return .None }
+        let elems: taut_syntax.SliceRange = match ast.exprs[arr_id.to_u64()].kind {
+            taut_syntax.ExprKind.Array { elems } => elems,
+            _ => return .None,
+        }
+        let acc: SqlFragVal = sql_frag_single("", 0u64, line)
+        let ei: u32 = 0u32
+        while ei < elems.len {
+            let elem_id: u32 = ast.id_pool[(elems.start + ei).to_u64()]
+            match eval_sql_frag(ast, elem_id, env) {
+                .Some(ef) => { acc = sql_frag_concat_pair(acc, ef) },
+                .None => return .None,
+            }
+            ei = ei + 1u32
+        }
+        acc.line = line
+        return .Some(acc)
+    }
+    if method == "when" {
+        let piece_e: u32 = find_named_arg(al, "piece")
+        if piece_e == taut_syntax.NO_ID { piece_e = find_named_arg(al, "frag") }
+        if piece_e == taut_syntax.NO_ID { piece_e = find_named_arg(al, "then") }
+        if piece_e == taut_syntax.NO_ID { piece_e = find_pos_arg(al, 1u64) }
+        if piece_e == taut_syntax.NO_ID { return .None }
+        match eval_sql_frag(ast, piece_e, env) {
+            .Some(inner) => return .Some(sql_frag_apply_when(inner, line)),
+            .None => return .None,
+        }
+    }
+    if method == "as_write" {
+        let q_e: u32 = find_named_arg(al, "q")
+        if q_e == taut_syntax.NO_ID { q_e = find_pos_arg(al, 0u64) }
+        return eval_sql_frag(ast, q_e, env)
+    }
+    if method == "named" {
+        let q_e: u32 = find_named_arg(al, "q")
+        if q_e == taut_syntax.NO_ID { q_e = find_named_arg(al, "query") }
+        if q_e == taut_syntax.NO_ID { q_e = find_pos_arg(al, 1u64) }
+        return eval_sql_frag(ast, q_e, env)
+    }
+    .None
+}
+
+@inline(never)
+fn eval_sql_frag(ast: view taut_syntax.Ast, eid: u32, env: view SqlLetEnv) -> Option<SqlFragVal> {
+    let cur: u32 = unwrap_sql_expr(ast, eid)
+    if cur == taut_syntax.NO_ID || cur.to_u64() >= ast.exprs.len() {
+        return .None
+    }
+    let node: view taut_syntax.ExprNode = ast.exprs[cur.to_u64()]
+    let line: u32 = node.span.line
+    match node.kind {
+        taut_syntax.ExprKind.Var { name } => sql_env_get_frag(env, ast.idents[name.to_u64()].name),
+        taut_syntax.ExprKind.Call { callee, args, .. } => eval_sql_frag_call(ast, callee, args, taut_syntax.NO_ID, line, env),
+        taut_syntax.ExprKind.Pipe { left, right } => {
+            let r_id: u32 = unwrap_sql_expr(ast, right)
+            if r_id != taut_syntax.NO_ID && r_id.to_u64() < ast.exprs.len() {
+                match ast.exprs[r_id.to_u64()].kind {
+                    taut_syntax.ExprKind.Call { callee, args, .. } => eval_sql_frag_call(ast, callee, args, left, line, env),
+                    _ => .None,
+                }
+            } else {
+                .None
+            }
+        },
+        taut_syntax.ExprKind.If { then_blk, else_expr, .. } => {
+            if else_expr == taut_syntax.NO_ID { return .None }
+            match (eval_sql_frag(ast, then_blk, env), eval_sql_frag(ast, else_expr, env)) {
+                (.Some(tf), .Some(ef)) => .Some(sql_frag_merge_if(tf, ef, line)),
+                _ => .None,
+            }
+        },
+        taut_syntax.ExprKind.Block { stmts, tail, .. } => {
+            let sub_env: SqlLetEnv = clone_sql_env(env)
+            let si: u32 = 0u32
+            while si < stmts.len {
+                let st: view taut_syntax.StmtNode = ast.stmts[(stmts.start + si).to_u64()]
+                match st.kind {
+                    taut_syntax.StmtKind.Let { pat, value, .. } => {
+                        match ast.pats[pat.to_u64()].kind {
+                            taut_syntax.PatKind.Var { name } => {
+                                let vname: view str = ast.idents[name.to_u64()].name
+                                match eval_sql_frag(ast, value, sub_env) {
+                                    .Some(fv) => sql_env_set_frag(mut sub_env, vname, move fv),
+                                    .None => {
+                                        match eval_static_str(ast, value, sub_env) {
+                                            .Some(sv) => sql_env_set_str(mut sub_env, vname, sv),
+                                            .None => {},
+                                        }
+                                    },
+                                }
+                            },
+                            _ => {},
+                        }
+                    },
+                    _ => {},
+                }
+                si = si + 1u32
+            }
+            if tail == taut_syntax.NO_ID { return .None }
+            eval_sql_frag(ast, tail, sub_env)
+        },
+        _ => .None,
+    }
+}
+
+fn sql_exec_mode_of_method(method: view str) -> Option<str> {
+    if method == "query" || method == "all" || method == "one" || method == "maybe_one" || method == "all_writing" {
+        return .Some("query")
+    }
+    if method == "exec" || method == "execute" {
+        return .Some("exec")
+    }
+    if method == "stream" {
+        return .Some("stream")
+    }
+    .None
+}
+
+@inline(never)
+fn build_manifest_query_record(
+    mod_name: view str,
+    fn_name: view str,
+    file: view str,
+    line: u32,
+    mode: view str,
+    frag: view SqlFragVal,
+    row_schema: Option<str>,
+) -> SqlManifestQuery {
+    let vars: Vec<SqlManifestVariant> = Vec.with_capacity(frag.variants.len())
+    let i: u64 = 0u64
+    while i < frag.variants.len() {
+        let v: view SqlFragVariant = frag.variants[i]
+        vars.push(SqlManifestVariant {
+            sql: v.sql.clone(),
+            param_count: v.param_count,
+            branch_bits: v.branch_bits.clone(),
+        })
+        i = i + 1u64
+    }
+    // Primary `sql`/`param_count`: use last (all-enabled) variant when non-empty, else first.
+    let rep_sql: str = ""
+    let rep_params: u64 = 0u64
+    if vars.len() > 0u64 {
+        let last_idx: u64 = vars.len() - 1u64
+        if vars[last_idx].sql.len() > 0u64 {
+            rep_sql = vars[last_idx].sql.clone()
+            rep_params = vars[last_idx].param_count
+        } else {
+            rep_sql = vars[0u64].sql.clone()
+            rep_params = vars[0u64].param_count
+        }
+    }
+    let rs_out: Option<str> = match row_schema {
+        .Some(s) => .Some(s.clone()),
+        .None => .None,
+    }
+    SqlManifestQuery {
+        module_name: mod_name.to_owned(),
+        fn_name: fn_name.to_owned(),
+        file: file.to_owned(),
+        line,
+        mode: mode.to_owned(),
+        sql: rep_sql,
+        param_count: rep_params,
+        row_schema: rs_out,
+        has_when: frag.has_when,
+        truncated: frag.truncated,
+        variants: vars,
+    }
+}
+
+@inline(never)
+fn try_extract_exec_call(
+    ast: view taut_syntax.Ast,
+    callee: u32,
+    args: taut_syntax.SliceRange,
+    pipe_lhs: u32,
+    line: u32,
+    mod_name: view str,
+    fn_name: view str,
+    file: view str,
+    env: view SqlLetEnv,
+    mut out: Vec<SqlManifestQuery>,
+) -> bool {
+    let method: str = match sql_callee_method(ast, callee) {
+        .Some(m) => m,
+        .None => return false,
+    }
+    let mode: str = match sql_exec_mode_of_method(method) {
+        .Some(m) => m,
+        .None => return false,
+    }
+    let al = collect_call_args_flat(ast, args, pipe_lhs)
+
+    // 1. Extract optional row_schema (named row/row_schema/schema/codec, or positional `*.schema`).
+    let row_schema: Option<str> = .None
+    let schema_named: u32 = find_named_arg(al, "row")
+    if schema_named == taut_syntax.NO_ID { schema_named = find_named_arg(al, "row_schema") }
+    if schema_named == taut_syntax.NO_ID { schema_named = find_named_arg(al, "schema") }
+    if schema_named == taut_syntax.NO_ID { schema_named = find_named_arg(al, "codec") }
+    if schema_named != taut_syntax.NO_ID {
+        row_schema = extract_schema_label(ast, schema_named, true)
+    } else {
+        let si: u64 = 0u64
+        while si < al.values.len() {
+            if al.labels[si].len() == 0u64 {
+                match extract_schema_label(ast, al.values[si], false) {
+                    .Some(s) => { row_schema = .Some(s); break },
+                    .None => {},
+                }
+            }
+            si = si + 1u64
+        }
+    }
+
+    // 2. Extract SQL fragment (from fragment arg OR inline SQL string literal + optional params).
+    let frag_opt: Option<SqlFragVal> = .None
+    let named_q: u32 = find_named_arg(al, "q")
+    if named_q == taut_syntax.NO_ID { named_q = find_named_arg(al, "query") }
+    if named_q == taut_syntax.NO_ID { named_q = find_named_arg(al, "frag") }
+    if named_q == taut_syntax.NO_ID { named_q = find_named_arg(al, "sql") }
+    if named_q != taut_syntax.NO_ID {
+        match eval_sql_frag(ast, named_q, env) {
+            .Some(f) => { frag_opt = .Some(f) },
+            .None => {
+                match eval_static_str(ast, named_q, env) {
+                    .Some(s) => {
+                        let pe: u32 = find_named_arg(al, "params")
+                        if pe == taut_syntax.NO_ID { pe = find_named_arg(al, "args") }
+                        let pc: u64 = if pe != taut_syntax.NO_ID {
+                            match eval_params_array_len(ast, pe) {
+                                .Some(n) => n,
+                                .None => count_sql_placeholders(s),
+                            }
+                        } else {
+                            count_sql_placeholders(s)
+                        }
+                        frag_opt = .Some(sql_frag_single(s, pc, line))
+                    },
+                    .None => {},
+                }
+            },
+        }
+    }
+    if frag_opt is .None {
+        // Scan positional args for either a resolved SqlFragVal or an inline static SQL string.
+        let pi: u64 = 0u64
+        while pi < al.values.len() {
+            if al.labels[pi].len() == 0u64 {
+                let arg_e: u32 = al.values[pi]
+                match eval_sql_frag(ast, arg_e, env) {
+                    .Some(f) => { frag_opt = .Some(f); break },
+                    .None => {
+                        match eval_static_str(ast, arg_e, env) {
+                            .Some(s) => {
+                                let pe: u32 = find_named_arg(al, "params")
+                                if pe == taut_syntax.NO_ID { pe = find_named_arg(al, "args") }
+                                let pcount_opt: Option<u64> = if pe != taut_syntax.NO_ID {
+                                    eval_params_array_len(ast, pe)
+                                } else {
+                                    // Check subsequent positional arg for an array literal
+                                    let next_p: Option<u64> = .None
+                                    let pj: u64 = pi + 1u64
+                                    while pj < al.values.len() {
+                                        if al.labels[pj].len() == 0u64 {
+                                            match eval_params_array_len(ast, al.values[pj]) {
+                                                .Some(n) => { next_p = .Some(n); break },
+                                                .None => {},
+                                            }
+                                        }
+                                        pj = pj + 1u64
+                                    }
+                                    next_p
+                                }
+                                let pc: u64 = match pcount_opt {
+                                    .Some(n) => n,
+                                    .None => count_sql_placeholders(s),
+                                }
+                                frag_opt = .Some(sql_frag_single(s, pc, line))
+                                break
+                            },
+                            .None => {},
+                        }
+                    },
+                }
+            }
+            pi = pi + 1u64
+        }
+    }
+
+    match frag_opt {
+        .Some(f) => {
+            out.push(build_manifest_query_record(mod_name, fn_name, file, line, mode, f, row_schema))
+            true
+        },
+        .None => false,
+    }
+}
+
+@inline(never)
+fn walk_expr_for_sql(
+    ast: view taut_syntax.Ast,
+    eid: u32,
+    mod_name: view str,
+    fn_name: view str,
+    file: view str,
+    env: view SqlLetEnv,
+    mut out: Vec<SqlManifestQuery>,
+) {
+    if eid == taut_syntax.NO_ID || eid.to_u64() >= ast.exprs.len() {
+        return
+    }
+    let node: view taut_syntax.ExprNode = ast.exprs[eid.to_u64()]
+    match node.kind {
+        taut_syntax.ExprKind.Paren { inner } => walk_expr_for_sql(ast, inner, mod_name, fn_name, file, env, mut out),
+        taut_syntax.ExprKind.TryProp { target } => walk_expr_for_sql(ast, target, mod_name, fn_name, file, env, mut out),
+        taut_syntax.ExprKind.Await { target } => walk_expr_for_sql(ast, target, mod_name, fn_name, file, env, mut out),
+        taut_syntax.ExprKind.Fail { error } => walk_expr_for_sql(ast, error, mod_name, fn_name, file, env, mut out),
+        taut_syntax.ExprKind.Assume { body, .. } => walk_expr_for_sql(ast, body, mod_name, fn_name, file, env, mut out),
+        taut_syntax.ExprKind.Unary { operand, .. } => walk_expr_for_sql(ast, operand, mod_name, fn_name, file, env, mut out),
+        taut_syntax.ExprKind.Field { target, .. } => walk_expr_for_sql(ast, target, mod_name, fn_name, file, env, mut out),
+        taut_syntax.ExprKind.TupleIndex { target, .. } => walk_expr_for_sql(ast, target, mod_name, fn_name, file, env, mut out),
+        taut_syntax.ExprKind.Index { target, index } => {
+            walk_expr_for_sql(ast, target, mod_name, fn_name, file, env, mut out)
+            walk_expr_for_sql(ast, index, mod_name, fn_name, file, env, mut out)
+        },
+        taut_syntax.ExprKind.Binary { left, right, .. } => {
+            walk_expr_for_sql(ast, left, mod_name, fn_name, file, env, mut out)
+            walk_expr_for_sql(ast, right, mod_name, fn_name, file, env, mut out)
+        },
+        taut_syntax.ExprKind.Pipe { left, right } => {
+            let r_id: u32 = unwrap_sql_expr(ast, right)
+            let handled: bool = false
+            if r_id != taut_syntax.NO_ID && r_id.to_u64() < ast.exprs.len() {
+                match ast.exprs[r_id.to_u64()].kind {
+                    taut_syntax.ExprKind.Call { callee, args, .. } => {
+                        handled = try_extract_exec_call(ast, callee, args, left, node.span.line, mod_name, fn_name, file, env, mut out)
+                    },
+                    _ => {},
+                }
+            }
+            if !handled {
+                walk_expr_for_sql(ast, left, mod_name, fn_name, file, env, mut out)
+                walk_expr_for_sql(ast, right, mod_name, fn_name, file, env, mut out)
+            }
+        },
+        taut_syntax.ExprKind.Call { callee, args, trailing_block } => {
+            let hit: bool = try_extract_exec_call(ast, callee, args, taut_syntax.NO_ID, node.span.line, mod_name, fn_name, file, env, mut out)
+            if !hit {
+                walk_expr_for_sql(ast, callee, mod_name, fn_name, file, env, mut out)
+                let ai: u32 = 0u32
+                while ai < args.len {
+                    let arg_v: u32 = ast.call_args[(args.start + ai).to_u64()].value
+                    walk_expr_for_sql(ast, arg_v, mod_name, fn_name, file, env, mut out)
+                    ai = ai + 1u32
+                }
+            }
+            if trailing_block != taut_syntax.NO_ID {
+                walk_expr_for_sql(ast, trailing_block, mod_name, fn_name, file, env, mut out)
+            }
+        },
+        taut_syntax.ExprKind.Tuple { elems } => {
+            let i: u32 = 0u32
+            while i < elems.len {
+                walk_expr_for_sql(ast, ast.id_pool[(elems.start + i).to_u64()], mod_name, fn_name, file, env, mut out)
+                i = i + 1u32
+            }
+        },
+        taut_syntax.ExprKind.Array { elems } => {
+            let i: u32 = 0u32
+            while i < elems.len {
+                walk_expr_for_sql(ast, ast.id_pool[(elems.start + i).to_u64()], mod_name, fn_name, file, env, mut out)
+                i = i + 1u32
+            }
+        },
+        taut_syntax.ExprKind.RecordLit { spread, fields } => {
+            if spread != taut_syntax.NO_ID { walk_expr_for_sql(ast, spread, mod_name, fn_name, file, env, mut out) }
+            let i: u32 = 0u32
+            while i < fields.len {
+                walk_expr_for_sql(ast, ast.field_inits[(fields.start + i).to_u64()].value, mod_name, fn_name, file, env, mut out)
+                i = i + 1u32
+            }
+        },
+        taut_syntax.ExprKind.StructLit { spread, fields, .. } => {
+            if spread != taut_syntax.NO_ID { walk_expr_for_sql(ast, spread, mod_name, fn_name, file, env, mut out) }
+            let i: u32 = 0u32
+            while i < fields.len {
+                walk_expr_for_sql(ast, ast.field_inits[(fields.start + i).to_u64()].value, mod_name, fn_name, file, env, mut out)
+                i = i + 1u32
+            }
+        },
+        taut_syntax.ExprKind.If { cond, then_blk, else_expr } => {
+            walk_expr_for_sql(ast, cond, mod_name, fn_name, file, env, mut out)
+            walk_expr_for_sql(ast, then_blk, mod_name, fn_name, file, env, mut out)
+            if else_expr != taut_syntax.NO_ID {
+                walk_expr_for_sql(ast, else_expr, mod_name, fn_name, file, env, mut out)
+            }
+        },
+        taut_syntax.ExprKind.Match { scrutinee, arms } => {
+            walk_expr_for_sql(ast, scrutinee, mod_name, fn_name, file, env, mut out)
+            let i: u32 = 0u32
+            while i < arms.len {
+                walk_expr_for_sql(ast, ast.match_arms[(arms.start + i).to_u64()].body, mod_name, fn_name, file, env, mut out)
+                i = i + 1u32
+            }
+        },
+        taut_syntax.ExprKind.For { iter, body, .. } => {
+            walk_expr_for_sql(ast, iter, mod_name, fn_name, file, env, mut out)
+            walk_expr_for_sql(ast, body, mod_name, fn_name, file, env, mut out)
+        },
+        taut_syntax.ExprKind.TryCatch { body, arms } => {
+            walk_expr_for_sql(ast, body, mod_name, fn_name, file, env, mut out)
+            let i: u32 = 0u32
+            while i < arms.len {
+                walk_expr_for_sql(ast, ast.match_arms[(arms.start + i).to_u64()].body, mod_name, fn_name, file, env, mut out)
+                i = i + 1u32
+            }
+        },
+        taut_syntax.ExprKind.Lambda { body, .. } => {
+            walk_expr_for_sql(ast, body, mod_name, fn_name, file, env, mut out)
+        },
+        taut_syntax.ExprKind.Block { stmts, tail, .. } => {
+            let sub_env: SqlLetEnv = clone_sql_env(env)
+            let si: u32 = 0u32
+            while si < stmts.len {
+                let st: view taut_syntax.StmtNode = ast.stmts[(stmts.start + si).to_u64()]
+                match st.kind {
+                    taut_syntax.StmtKind.Let { pat, value, .. } => {
+                        let bound_frag: bool = false
+                        match ast.pats[pat.to_u64()].kind {
+                            taut_syntax.PatKind.Var { name } => {
+                                let vname: view str = ast.idents[name.to_u64()].name
+                                match eval_sql_frag(ast, value, sub_env) {
+                                    .Some(fv) => {
+                                        sql_env_set_frag(mut sub_env, vname, move fv)
+                                        bound_frag = true
+                                    },
+                                    .None => {
+                                        match eval_static_str(ast, value, sub_env) {
+                                            .Some(sv) => sql_env_set_str(mut sub_env, vname, sv),
+                                            .None => {},
+                                        }
+                                    },
+                                }
+                            },
+                            _ => {},
+                        }
+                        if !bound_frag {
+                            walk_expr_for_sql(ast, value, mod_name, fn_name, file, sub_env, mut out)
+                        }
+                    },
+                    taut_syntax.StmtKind.Expr { expr } => {
+                        walk_expr_for_sql(ast, expr, mod_name, fn_name, file, sub_env, mut out)
+                    },
+                }
+                si = si + 1u32
+            }
+            if tail != taut_syntax.NO_ID {
+                walk_expr_for_sql(ast, tail, mod_name, fn_name, file, sub_env, mut out)
+            }
+        },
+        _ => {},
+    }
+}
+
+fn sql_frag_has_nonempty_variant(f: view SqlFragVal) -> bool {
+    let i: u64 = 0u64
+    while i < f.variants.len() {
+        if !f.variants[i].is_empty { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+@inline(never)
+fn extract_module_sql_queries(
+    ast: view taut_syntax.Ast,
+    file: view str,
+    mut out: Vec<SqlManifestQuery>,
+) {
+    let mod_name: str = taut_syntax.Ast.path_str(ast, ast.header.name)
+    if taut_core.is_std_namespace(mod_name) {
+        return
+    }
+    // Pass 1: collect top-level `let` SQL fragments / static strings.
+    let top_env: SqlLetEnv = sql_env_empty()
+    let di0: u64 = 0u64
+    while di0 < ast.decls.len() {
+        match ast.decls[di0] {
+            taut_syntax.TopDecl.Let(ld) => {
+                let lname: view str = ast.idents[ld.name.to_u64()].name
+                match eval_sql_frag(ast, ld.value, top_env) {
+                    .Some(fv) => sql_env_set_frag(mut top_env, lname, move fv),
+                    .None => {
+                        match eval_static_str(ast, ld.value, top_env) {
+                            .Some(sv) => sql_env_set_str(mut top_env, lname, sv),
+                            .None => {},
+                        }
+                    },
+                }
+            },
+            _ => {},
+        }
+        di0 = di0 + 1u64
+    }
+
+    // Pass 2: walk every function, test, simulate, and layer declaration.
+    let di: u64 = 0u64
+    while di < ast.decls.len() {
+        match ast.decls[di] {
+            taut_syntax.TopDecl.Fn(fd) => {
+                if fd.body != taut_syntax.NO_ID {
+                    let fn_name: str = ast.idents[fd.name.to_u64()].name.clone()
+                    let before: u64 = out.len()
+                    walk_expr_for_sql(ast, fd.body, mod_name, fn_name, file, top_env, mut out)
+                    if out.len() == before {
+                        // Standalone fragment-constructing function (no exec call inside).
+                        match eval_sql_frag(ast, fd.body, top_env) {
+                            .Some(fv) => {
+                                if sql_frag_has_nonempty_variant(fv) {
+                                    let ln: u32 = if fv.line > 0u32 { fv.line } else { fd.span.line }
+                                    out.push(build_manifest_query_record(mod_name, fn_name, file, ln, "frag", fv, .None))
+                                }
+                            },
+                            .None => {},
+                        }
+                    }
+                }
+            },
+            taut_syntax.TopDecl.Test(td) => {
+                walk_expr_for_sql(ast, td.body, mod_name, "test:${td.name}", file, top_env, mut out)
+            },
+            taut_syntax.TopDecl.Simulate(sd) => {
+                walk_expr_for_sql(ast, sd.body, mod_name, "simulate:${sd.name}", file, top_env, mut out)
+            },
+            taut_syntax.TopDecl.Layer(ld) => {
+                let lname: str = ast.idents[ld.name.to_u64()].name.clone()
+                if ld.has_body_expr && ld.body_expr != taut_syntax.NO_ID {
+                    walk_expr_for_sql(ast, ld.body_expr, mod_name, "layer:${lname}", file, top_env, mut out)
+                }
+            },
+            _ => {},
+        }
+        di = di + 1u64
+    }
+}
+
+fn sql_query_lt(a: view SqlManifestQuery, b: view SqlManifestQuery) -> bool {
+    if a.module_name != b.module_name { return a.module_name < b.module_name }
+    if a.file != b.file { return a.file < b.file }
+    if a.line != b.line { return a.line < b.line }
+    if a.fn_name != b.fn_name { return a.fn_name < b.fn_name }
+    if a.mode != b.mode { return a.mode < b.mode }
+    a.sql < b.sql
+}
+
+@inline(never)
+fn clone_sql_query_rec(q: view SqlManifestQuery) -> SqlManifestQuery {
+    let vs: Vec<SqlManifestVariant> = Vec.with_capacity(q.variants.len())
+    let i: u64 = 0u64
+    while i < q.variants.len() {
+        vs.push(SqlManifestVariant {
+            sql: q.variants[i].sql.clone(),
+            param_count: q.variants[i].param_count,
+            branch_bits: q.variants[i].branch_bits.clone(),
+        })
+        i = i + 1u64
+    }
+    let rs: Option<str> = match q.row_schema {
+        .Some(s) => .Some(s.clone()),
+        .None => .None,
+    }
+    SqlManifestQuery {
+        module_name: q.module_name.clone(),
+        fn_name: q.fn_name.clone(),
+        file: q.file.clone(),
+        line: q.line,
+        mode: q.mode.clone(),
+        sql: q.sql.clone(),
+        param_count: q.param_count,
+        row_schema: rs,
+        has_when: q.has_when,
+        truncated: q.truncated,
+        variants: vs,
+    }
+}
+
+@inline(never)
+fn sort_sql_manifest_queries(mut qs: Vec<SqlManifestQuery>) {
+    let i: u64 = 1u64
+    while i < qs.len() {
+        let cur = clone_sql_query_rec(qs[i])
+        let j: u64 = i
+        while j > 0u64 && sql_query_lt(cur, qs[j - 1u64]) {
+            qs[j] = clone_sql_query_rec(qs[j - 1u64])
+            j = j - 1u64
+        }
+        qs[j] = cur
+        i = i + 1u64
+    }
+}
+
+@inline(never)
+pub fn extract_project_sql_manifest(
+    project_name: view str,
+    rel_paths: view Vec<str>,
+    contents: view Vec<str>,
+) -> SqlManifestReport {
+    let queries: Vec<SqlManifestQuery> = Vec.new()
+    let i: u64 = 0u64
+    while i < rel_paths.len() && i < contents.len() {
+        let ast_opt: Option<taut_syntax.Ast> = try {
+            Option.Some(taut_syntax.parse_module(contents[i], false)?)
+        } catch {
+            taut_syntax.SyntaxDiag { .. } => Option.None,
+        }
+        match ast_opt {
+            Option.Some(ast) => extract_module_sql_queries(ast, rel_paths[i], mut queries),
+            Option.None => {},
+        }
+        i = i + 1u64
+    }
+    sort_sql_manifest_queries(mut queries)
+    SqlManifestReport {
+        schema_version: SQL_MANIFEST_SCHEMA_VERSION,
+        project: project_name.to_owned(),
+        queries,
+    }
+}
+
+@inline(never)
+pub fn format_sql_manifest_json(rep: view SqlManifestReport) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\n  \"schema_version\": ")
+    out.push_u64(rep.schema_version)
+    out.push_str(",\n  \"project\": ")
+    taut_audit.push_json_str(mut out, rep.project)
+    out.push_str(",\n  \"queries\": [")
+    let i: u64 = 0u64
+    while i < rep.queries.len() {
+        let q: view SqlManifestQuery = rep.queries[i]
+        if i > 0u64 { out.push_str(",") }
+        out.push_str("\n    {\n      \"module\": ")
+        taut_audit.push_json_str(mut out, q.module_name)
+        out.push_str(",\n      \"fn\": ")
+        taut_audit.push_json_str(mut out, q.fn_name)
+        out.push_str(",\n      \"file\": ")
+        taut_audit.push_json_str(mut out, q.file)
+        out.push_str(",\n      \"line\": ")
+        out.push_u64(q.line.to_u64())
+        out.push_str(",\n      \"mode\": ")
+        taut_audit.push_json_str(mut out, q.mode)
+        out.push_str(",\n      \"sql\": ")
+        taut_audit.push_json_str(mut out, q.sql)
+        out.push_str(",\n      \"param_count\": ")
+        out.push_u64(q.param_count)
+        out.push_str(",\n      \"row_schema\": ")
+        match q.row_schema {
+            .Some(rs) => taut_audit.push_json_str(mut out, rs),
+            .None => out.push_str("null"),
+        }
+        out.push_str(",\n      \"has_when\": ")
+        out.push_str(if q.has_when { "true" } else { "false" })
+        if q.truncated {
+            out.push_str(",\n      \"truncated\": true")
+        }
+        out.push_str(",\n      \"variants\": [")
+        let vi: u64 = 0u64
+        while vi < q.variants.len() {
+            let v: view SqlManifestVariant = q.variants[vi]
+            if vi > 0u64 { out.push_str(",") }
+            out.push_str("\n        { \"sql\": ")
+            taut_audit.push_json_str(mut out, v.sql)
+            out.push_str(", \"param_count\": ")
+            out.push_u64(v.param_count)
+            out.push_str(", \"branch_bits\": ")
+            taut_audit.push_json_str(mut out, v.branch_bits)
+            out.push_str(" }")
+            vi = vi + 1u64
+        }
+        if q.variants.len() > 0u64 { out.push_str("\n      ") }
+        out.push_str("]\n    }")
+        i = i + 1u64
+    }
+    if rep.queries.len() > 0u64 { out.push_str("\n  ") }
+    out.push_str("]\n}\n")
+    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed => "{\"schema_version\":1,\"project\":\"\",\"queries\":[]}\n" }
+}

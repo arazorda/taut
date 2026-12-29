@@ -1,0 +1,846 @@
+namespace taut_driver
+
+// RFC-0002 Stage 1a — `taut.lock` SHA-256 Package Lockfile Pinning.
+// Pins every transitive resolved `[dependencies]` package (`name`, `version`,
+// `path`, `sha256`, `file_count`) where `sha256` is the canonical SHA-256 over
+// sorted relative paths + contents of `taut.toml`, `<src_dir>/**/*.tt`, and
+// `runtime/**/*.{mjs,d.ts}` (excluding `.blood/`, `node_modules/`, `dist/`).
+
+pub const PKG_LOCKFILE_VERSION: u64 = 1u64
+
+pub struct LockedPkgEntry {
+    pub name: str,
+    pub version: str,
+    pub path: str,
+    pub sha256: str,
+    pub file_count: u64,
+}
+
+pub struct PkgLockfile {
+    pub lockfile_version: u64,
+    pub package_name: str,
+    pub packages: Vec<LockedPkgEntry>,
+}
+
+pub struct PkgLockParseResult {
+    pub ok: bool,
+    pub err_msg: str,
+    pub lockfile: PkgLockfile,
+}
+
+pub struct PkgLockCheckResult {
+    pub ok: bool,
+    pub code: str,
+    pub message: str,
+}
+
+fn empty_pkg_lockfile() -> PkgLockfile {
+    PkgLockfile {
+        lockfile_version: PKG_LOCKFILE_VERSION,
+        package_name: "",
+        packages: Vec.new(),
+    }
+}
+
+fn is_excluded_pkg_dir(name: view str) -> bool {
+    name == ".blood" || name == "node_modules" || name == "dist" || name == ".git" || name == ".taut-cache"
+}
+
+@inline(never)
+fn collect_pkg_hash_files_rec(
+    abs_dir: view str,
+    rel_prefix: view str,
+    want_tt: bool,
+    want_rt: bool,
+    mut out: Vec<str>,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(abs_dir.to_owned())?
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let e: view std.sys.DirEntry = entries[i]
+        let name: view str = e.name
+        if name == "." || name == ".." {
+            i = i + 1u64
+            continue
+        }
+        if e.kind == std.sys.FileKind.Dir {
+            if !is_excluded_pkg_dir(name) {
+                let child_abs: str = "${abs_dir}/${name}"
+                let child_rel: str = if rel_prefix.len() == 0u64 { name.to_owned() } else { "${rel_prefix}/${name}" }
+                collect_pkg_hash_files_rec(child_abs, child_rel, want_tt, want_rt, mut out)?
+            }
+        } else {
+            let match_tt: bool = want_tt && name.ends_with(".tt")
+            let match_rt: bool = want_rt && (name.ends_with(".mjs") || name.ends_with(".d.ts"))
+            if match_tt || match_rt {
+                let child_rel: str = if rel_prefix.len() == 0u64 { name.to_owned() } else { "${rel_prefix}/${name}" }
+                out.push(child_rel)
+            }
+        }
+        i = i + 1u64
+    }
+}
+
+/// Computes canonical `(sha256_hex, file_count)` over sorted relative paths + contents
+/// of `taut.toml`, `<src_dir>/**/*.tt`, and `runtime/**/*.{mjs,d.ts}` under `dep_root`.
+@inline(never)
+pub fn compute_pkg_dir_hash(
+    dep_root: view str,
+    src_dir: view str,
+) -> (str, u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let clean_root: str = strip_trailing_slash(dep_root)
+    let raw_files: Vec<str> = Vec.new()
+    if std.sys.Fs.exists("${clean_root}/taut.toml")? {
+        raw_files.push("taut.toml")
+    }
+    let clean_src: view str = src_dir
+    while clean_src.len() > 1u64 && clean_src.byte(clean_src.len() - 1u64) == 47u8 {
+        clean_src = clean_src[0u64..(clean_src.len() - 1u64)]
+    }
+    if clean_src.len() == 0u64 { clean_src = "src" }
+    let full_src: str = if clean_src == "." { clean_root.clone() } else { "${clean_root}/${clean_src}" }
+    if std.sys.Fs.exists(full_src)? {
+        let pfx: view str = if clean_src == "." { "" } else { clean_src }
+        collect_pkg_hash_files_rec(full_src, pfx, true, false, mut raw_files)?
+    }
+    let rt_dir: str = "${clean_root}/runtime"
+    if std.sys.Fs.exists(rt_dir)? {
+        collect_pkg_hash_files_rec(rt_dir, "runtime", false, true, mut raw_files)?
+    }
+    taut_core.sort_strs(mut raw_files)
+    let files: Vec<str> = Vec.with_capacity(raw_files.len())
+    let ri: u64 = 0u64
+    while ri < raw_files.len() {
+        if ri == 0u64 || raw_files[ri] != raw_files[ri - 1u64] {
+            files.push(raw_files[ri].clone())
+        }
+        ri = ri + 1u64
+    }
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("taut.lock/v1\n")
+    let fi: u64 = 0u64
+    while fi < files.len() {
+        let rel: view str = files[fi]
+        let data: Vec<u8> = std.sys.Fs.read("${clean_root}/${rel}")?
+        buf.push_str(rel)
+        buf.push_byte(0u8)
+        buf.push_u64(data.len())
+        buf.push_byte(0u8)
+        buf.push_bytes(data.view_of())
+        buf.push_byte(10u8)
+        fi = fi + 1u64
+    }
+    let digest: [u8; 32] = taut_base.sha256_bytes(buf.view_of())
+    let hex: str = try { taut_base.hex32(digest)? } catch { std.Malformed => "" }
+    (hex, files.len())
+}
+
+@inline(never)
+fn split_posix_segments(p: view str) -> Vec<str> {
+    let segs: Vec<str> = Vec.new()
+    let i: u64 = 0u64
+    let n: u64 = p.len()
+    while i < n {
+        while i < n && p.byte(i) == 47u8 { i = i + 1u64 }
+        let end: u64 = i
+        while end < n && p.byte(end) != 47u8 { end = end + 1u64 }
+        if end > i {
+            let seg: view str = p[i..end]
+            segs.push(seg.to_owned())
+        }
+        i = end
+    }
+    segs
+}
+
+@inline(never)
+pub fn relativize_posix_path(base_abs: view str, target_abs: view str) -> str {
+    let b_segs: Vec<str> = split_posix_segments(normalize_lexical_path(base_abs))
+    let t_segs: Vec<str> = split_posix_segments(normalize_lexical_path(target_abs))
+    let common: u64 = 0u64
+    while common < b_segs.len() && common < t_segs.len() && b_segs[common] == t_segs[common] {
+        common = common + 1u64
+    }
+    let out = std.bytes.Bytes.new()
+    let wrote: bool = false
+    let bi: u64 = common
+    while bi < b_segs.len() {
+        if wrote { out.push_byte(47u8) }
+        out.push_str("..")
+        wrote = true
+        bi = bi + 1u64
+    }
+    let ti: u64 = common
+    while ti < t_segs.len() {
+        if wrote { out.push_byte(47u8) }
+        out.push_str(t_segs[ti])
+        wrote = true
+        ti = ti + 1u64
+    }
+    if !wrote {
+        return "."
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed => target_abs.to_owned() }
+}
+
+@inline(never)
+fn resolve_abs_project_root(root_dir: view str) -> str needs { std.sys.Env } {
+    if root_dir.len() > 0u64 && root_dir.byte(0u64) == 47u8 {
+        return normalize_lexical_path(root_dir)
+    }
+    let base: view str = if root_dir.len() > 0u64 { root_dir } else { "." }
+    match std.sys.Env.var("PWD") {
+        Option.Some(pwd) => {
+            if pwd.len() > 0u64 && pwd.byte(0u64) == 47u8 {
+                normalize_lexical_path("${pwd}/${base}")
+            } else {
+                normalize_lexical_path(base)
+            }
+        },
+        Option.None => normalize_lexical_path(base),
+    }
+}
+
+fn pkg_entry_lt(a: view LockedPkgEntry, b: view LockedPkgEntry) -> bool {
+    if a.name != b.name {
+        return a.name < b.name
+    }
+    a.path < b.path
+}
+
+@inline(never)
+fn sort_locked_pkg_entries(mut entries: Vec<LockedPkgEntry>) {
+    let i: u64 = 1u64
+    while i < entries.len() {
+        let cur = LockedPkgEntry {
+            name: entries[i].name.clone(),
+            version: entries[i].version.clone(),
+            path: entries[i].path.clone(),
+            sha256: entries[i].sha256.clone(),
+            file_count: entries[i].file_count,
+        }
+        let j: u64 = i
+        while j > 0u64 && pkg_entry_lt(cur, entries[j - 1u64]) {
+            entries[j] = LockedPkgEntry {
+                name: entries[j - 1u64].name.clone(),
+                version: entries[j - 1u64].version.clone(),
+                path: entries[j - 1u64].path.clone(),
+                sha256: entries[j - 1u64].sha256.clone(),
+                file_count: entries[j - 1u64].file_count,
+            }
+            j = j - 1u64
+        }
+        entries[j] = cur
+        i = i + 1u64
+    }
+}
+
+@inline(never)
+pub fn compute_project_pkg_lockfile(
+    root_dir: view str,
+    manifest: view TautManifest,
+) -> (bool, str, PkgLockfile) needs { std.sys.Host } fails { std.sys.IoError } {
+    let dep_res = resolve_manifest_dependencies(root_dir, manifest)?
+    if !dep_res.ok {
+        return (false, dep_res.err_msg, empty_pkg_lockfile())
+    }
+    let abs_root: str = resolve_abs_project_root(root_dir)
+    let entries: Vec<LockedPkgEntry> = Vec.with_capacity(dep_res.deps.len())
+    let di: u64 = 0u64
+    while di < dep_res.deps.len() {
+        let d: view ResolvedDepRoot = dep_res.deps[di]
+        let (sha, fcount) = compute_pkg_dir_hash(d.root_dir, d.src_dir)?
+        let rel_p: str = relativize_posix_path(abs_root, d.root_dir)
+        entries.push(LockedPkgEntry {
+            name: d.name.clone(),
+            version: d.version.clone(),
+            path: rel_p,
+            sha256: sha,
+            file_count: fcount,
+        })
+        di = di + 1u64
+    }
+    sort_locked_pkg_entries(mut entries)
+    (
+        true,
+        "",
+        PkgLockfile {
+            lockfile_version: PKG_LOCKFILE_VERSION,
+            package_name: manifest.name.clone(),
+            packages: entries,
+        },
+    )
+}
+
+@inline(never)
+fn push_toml_quoted(mut out: std.bytes.Bytes, s: view str) {
+    out.push_byte(34u8)
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b == 34u8 { out.push_str("\\\"") }
+        else if b == 92u8 { out.push_str("\\\\") }
+        else if b == 10u8 { out.push_str("\\n") }
+        else if b == 13u8 { out.push_str("\\r") }
+        else if b == 9u8 { out.push_str("\\t") }
+        else { out.push_byte(b) }
+        i = i + 1u64
+    }
+    out.push_byte(34u8)
+}
+
+@inline(never)
+pub fn serialize_pkg_lockfile(lf: view PkgLockfile) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("# This file is automatically generated by `tautc lock`.\n")
+    out.push_str("# Do not edit manually.\n")
+    out.push_str("lockfile_version = ")
+    out.push_u64(lf.lockfile_version)
+    out.push_str("\npackage = ")
+    push_toml_quoted(mut out, lf.package_name)
+    out.push_byte(10u8)
+    let i: u64 = 0u64
+    while i < lf.packages.len() {
+        let p: view LockedPkgEntry = lf.packages[i]
+        out.push_str("\n[[package]]\nname = ")
+        push_toml_quoted(mut out, p.name)
+        out.push_str("\nversion = ")
+        push_toml_quoted(mut out, p.version)
+        out.push_str("\npath = ")
+        push_toml_quoted(mut out, p.path)
+        out.push_str("\nsha256 = ")
+        push_toml_quoted(mut out, p.sha256)
+        out.push_str("\nfile_count = ")
+        out.push_u64(p.file_count)
+        out.push_byte(10u8)
+        i = i + 1u64
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed => "" }
+}
+
+fn is_lower_hex64(s: view str) -> bool {
+    if s.len() != 64u64 { return false }
+    let i: u64 = 0u64
+    while i < 64u64 {
+        let b: u8 = s.byte(i)
+        let ok: bool = (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)
+        if !ok { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+fn pkg_lock_parse_err(msg: view str) -> PkgLockParseResult {
+    PkgLockParseResult {
+        ok: false,
+        err_msg: msg.to_owned(),
+        lockfile: empty_pkg_lockfile(),
+    }
+}
+
+@inline(never)
+fn finish_parsed_pkg_entry(
+    has_name: bool,
+    has_ver: bool,
+    has_path: bool,
+    has_sha: bool,
+    has_fc: bool,
+    name: view str,
+    ver: view str,
+    path: view str,
+    sha: view str,
+    fc: u64,
+    mut seen_names: std.Set<str>,
+    mut out: Vec<LockedPkgEntry>,
+) -> Option<str> {
+    if !has_name || !has_ver || !has_path || !has_sha || !has_fc {
+        return .Some("incomplete [[package]] entry in taut.lock (requires name, version, path, sha256, file_count)")
+    }
+    if !is_lower_hex64(sha) {
+        return .Some("invalid sha256 digest for package '${name}' in taut.lock")
+    }
+    let key: str = "${name}\0${path}"
+    if ts_set_has(seen_names, key) {
+        return .Some("duplicate [[package]] entry '${name}' (${path}) in taut.lock")
+    }
+    ts_set_add(mut seen_names, key)
+    out.push(LockedPkgEntry {
+        name: name.to_owned(),
+        version: ver.to_owned(),
+        path: path.to_owned(),
+        sha256: sha.to_owned(),
+        file_count: fc,
+    })
+    .None
+}
+
+@inline(never)
+pub fn parse_pkg_lockfile(src: view str) -> PkgLockParseResult {
+    let ver: u64 = 0u64
+    let has_ver_hdr: bool = false
+    let pkg_name: str = ""
+    let in_pkg: bool = false
+    let cur_name: str = ""
+    let cur_ver: str = ""
+    let cur_path: str = ""
+    let cur_sha: str = ""
+    let cur_fc: u64 = 0u64
+    let has_name: bool = false
+    let has_ver: bool = false
+    let has_path: bool = false
+    let has_sha: bool = false
+    let has_fc: bool = false
+    let seen_keys: std.Set<str> = std.Set.new()
+    let pkgs: Vec<LockedPkgEntry> = Vec.new()
+
+    let line_num: u32 = 1u32
+    let pos: u64 = 0u64
+    let n: u64 = src.len()
+    while pos <= n {
+        let end: u64 = pos
+        while end < n && src.byte(end) != 10u8 { end = end + 1u64 }
+        let no_c: view str = match strip_toml_comment(src[pos..end]) {
+            .Some(v) => v,
+            .None => return pkg_lock_parse_err("taut.lock:${line_num}: unterminated string literal"),
+        }
+        let line: view str = trim_ws(no_c)
+        if line.len() > 0u64 {
+            if line == "[[package]]" {
+                if in_pkg {
+                    match finish_parsed_pkg_entry(has_name, has_ver, has_path, has_sha, has_fc, cur_name, cur_ver, cur_path, cur_sha, cur_fc, mut seen_keys, mut pkgs) {
+                        .Some(em) => return pkg_lock_parse_err(em),
+                        .None => {},
+                    }
+                }
+                in_pkg = true
+                cur_name = ""
+                cur_ver = ""
+                cur_path = ""
+                cur_sha = ""
+                cur_fc = 0u64
+                has_name = false
+                has_ver = false
+                has_path = false
+                has_sha = false
+                has_fc = false
+            } else {
+                let eq_i: i64 = -1i64
+                let ki: u64 = 0u64
+                while ki < line.len() {
+                    if line.byte(ki) == 61u8 { eq_i = ki.to_i64(); break }
+                    ki = ki + 1u64
+                }
+                if eq_i < 0i64 {
+                    return pkg_lock_parse_err("taut.lock:${line_num}: expected 'key = value'")
+                }
+                let eq_u: u64 = eq_i.to_u64()
+                let k: view str = trim_ws(line[0u64..eq_u])
+                let v: view str = trim_ws(line[(eq_u + 1u64)..line.len()])
+                if !in_pkg {
+                    if k == "lockfile_version" {
+                        match parse_toml_u64(v) {
+                            .Some(lv) => { ver = lv; has_ver_hdr = true },
+                            .None => return pkg_lock_parse_err("taut.lock:${line_num}: invalid lockfile_version"),
+                        }
+                    } else if k == "package" {
+                        match parse_toml_string(v) {
+                            .Some(s) => pkg_name = s,
+                            .None => return pkg_lock_parse_err("taut.lock:${line_num}: invalid package string"),
+                        }
+                    } else {
+                        return pkg_lock_parse_err("taut.lock:${line_num}: unknown header key '${k}'")
+                    }
+                } else {
+                    if k == "name" {
+                        match parse_toml_string(v) {
+                            .Some(s) => { cur_name = s; has_name = true },
+                            .None => return pkg_lock_parse_err("taut.lock:${line_num}: expected string for name"),
+                        }
+                    } else if k == "version" {
+                        match parse_toml_string(v) {
+                            .Some(s) => { cur_ver = s; has_ver = true },
+                            .None => return pkg_lock_parse_err("taut.lock:${line_num}: expected string for version"),
+                        }
+                    } else if k == "path" {
+                        match parse_toml_string(v) {
+                            .Some(s) => { cur_path = s; has_path = true },
+                            .None => return pkg_lock_parse_err("taut.lock:${line_num}: expected string for path"),
+                        }
+                    } else if k == "sha256" {
+                        match parse_toml_string(v) {
+                            .Some(s) => { cur_sha = s; has_sha = true },
+                            .None => return pkg_lock_parse_err("taut.lock:${line_num}: expected string for sha256"),
+                        }
+                    } else if k == "file_count" {
+                        match parse_toml_u64(v) {
+                            .Some(fc) => { cur_fc = fc; has_fc = true },
+                            .None => return pkg_lock_parse_err("taut.lock:${line_num}: expected integer for file_count"),
+                        }
+                    } else {
+                        return pkg_lock_parse_err("taut.lock:${line_num}: unknown key '${k}' in [[package]]")
+                    }
+                }
+            }
+        }
+        if end >= n { break }
+        pos = end + 1u64
+        line_num = line_num + 1u32
+    }
+    if in_pkg {
+        match finish_parsed_pkg_entry(has_name, has_ver, has_path, has_sha, has_fc, cur_name, cur_ver, cur_path, cur_sha, cur_fc, mut seen_keys, mut pkgs) {
+            .Some(em) => return pkg_lock_parse_err(em),
+            .None => {},
+        }
+    }
+    if !has_ver_hdr || ver != PKG_LOCKFILE_VERSION {
+        return pkg_lock_parse_err("unsupported or missing lockfile_version in taut.lock (expected ${PKG_LOCKFILE_VERSION})")
+    }
+    sort_locked_pkg_entries(mut pkgs)
+    PkgLockParseResult {
+        ok: true,
+        err_msg: "",
+        lockfile: PkgLockfile {
+            lockfile_version: ver,
+            package_name: pkg_name,
+            packages: pkgs,
+        },
+    }
+}
+
+@inline(never)
+pub fn verify_pkg_lockfile_entries(
+    locked: view PkgLockfile,
+    actual: view PkgLockfile,
+) -> PkgLockCheckResult {
+    let locked_idx: std.Map<str, u64> = std.Map.new()
+    let li: u64 = 0u64
+    while li < locked.packages.len() {
+        ts_map_u64_set(mut locked_idx, locked.packages[li].name, li)
+        li = li + 1u64
+    }
+    let actual_names: std.Set<str> = std.Set.new()
+    let ai: u64 = 0u64
+    while ai < actual.packages.len() {
+        let act: view LockedPkgEntry = actual.packages[ai]
+        ts_set_add(mut actual_names, act.name)
+        match ts_map_u64_get(locked_idx, act.name) {
+            .None => {
+                return PkgLockCheckResult {
+                    ok: false,
+                    code: "LockfileStale",
+                    message: "dependency '${act.name}' is missing from taut.lock (run 'tautc lock' or pass '--update-lock')",
+                }
+            },
+            .Some(idx) => {
+                let lck: view LockedPkgEntry = locked.packages[idx]
+                if lck.sha256 != act.sha256 || lck.file_count != act.file_count {
+                    return PkgLockCheckResult {
+                        ok: false,
+                        code: "LockfileMismatch",
+                        message: "dependency '${act.name}' changed since taut.lock was generated (locked sha256=${lck.sha256} files=${lck.file_count}, actual sha256=${act.sha256} files=${act.file_count}; run 'tautc lock' or pass '--update-lock')",
+                    }
+                }
+                if lck.version != act.version || lck.path != act.path {
+                    return PkgLockCheckResult {
+                        ok: false,
+                        code: "LockfileStale",
+                        message: "dependency '${act.name}' metadata changed (locked version=${lck.version} path=${lck.path}, actual version=${act.version} path=${act.path}; run 'tautc lock' or pass '--update-lock')",
+                    }
+                }
+            },
+        }
+        ai = ai + 1u64
+    }
+    let lchk: u64 = 0u64
+    while lchk < locked.packages.len() {
+        let lck: view LockedPkgEntry = locked.packages[lchk]
+        if !ts_set_has(actual_names, lck.name) {
+            return PkgLockCheckResult {
+                ok: false,
+                code: "LockfileStale",
+                message: "stale dependency '${lck.name}' in taut.lock is no longer declared in taut.toml (run 'tautc lock' or pass '--update-lock')",
+            }
+        }
+        lchk = lchk + 1u64
+    }
+    if locked.packages.len() != actual.packages.len() {
+        return PkgLockCheckResult {
+            ok: false,
+            code: "LockfileStale",
+            message: "taut.lock package count (${locked.packages.len()}) does not match resolved dependencies (${actual.packages.len()}); run 'tautc lock' or pass '--update-lock'",
+        }
+    }
+    PkgLockCheckResult { ok: true, code: "", message: "" }
+}
+
+@inline(never)
+fn report_pkg_lock_error(
+    cmd: view str,
+    code: view str,
+    file: view str,
+    message: view str,
+    emit_json: bool,
+) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if emit_json {
+        let jb = std.bytes.Bytes.new()
+        jb.push_str("{\"ok\":false,\"error\":")
+        taut_audit.push_json_str(mut jb, code)
+        jb.push_str(",\"diagnostics\":[{\"code\":")
+        taut_audit.push_json_str(mut jb, code)
+        jb.push_str(",\"file\":")
+        taut_audit.push_json_str(mut jb, file)
+        jb.push_str(",\"line\":1,\"col\":1,\"message\":")
+        taut_audit.push_json_str(mut jb, message)
+        jb.push_str("}]}\n")
+        let js: str = try { std.bytes.Bytes.into_str(move jb)? } catch { std.Malformed => "{\"ok\":false}\n" }
+        std.sys.Stdio.write_out(js)?
+    } else {
+        std.sys.Stdio.eprintln("tautc ${cmd}: [${code}] ${file}: ${message}")
+    }
+}
+
+/// Enforces `taut.lock` integrity for `check`, `build`, and `verify`:
+/// - Zero overhead when `!locked && !update_lock && !exists(taut.lock)`.
+/// - When `locked`: requires `taut.lock` to exist and match all resolved deps.
+/// - Even without `locked`: if `taut.lock` exists, fails closed unless `update_lock` is true.
+@inline(never)
+pub fn enforce_pkg_lockfile_for_cmd(
+    cmd: view str,
+    root_dir: view str,
+    manifest: view TautManifest,
+    locked: bool,
+    update_lock: bool,
+    emit_json: bool,
+) -> bool needs { std.sys.Host } fails { std.sys.IoError } {
+    let clean_dir: str = strip_trailing_slash(root_dir)
+    let lock_path: str = "${clean_dir}/taut.lock"
+    let lock_exists: bool = std.sys.Fs.exists(lock_path)?
+    if !locked && !update_lock && !lock_exists {
+        return true
+    }
+    if locked && !lock_exists {
+        report_pkg_lock_error(
+            cmd,
+            "LockfileMissing",
+            "taut.lock",
+            "--locked requires 'taut.lock' to exist (run 'tautc lock' to generate it)",
+            emit_json,
+        )?
+        return false
+    }
+    let (comp_ok, comp_err, actual_lf) = compute_project_pkg_lockfile(clean_dir, manifest)?
+    if !comp_ok {
+        report_pkg_lock_error(cmd, "ManifestError", "taut.toml", comp_err, emit_json)?
+        return false
+    }
+    if update_lock {
+        let serialized: str = serialize_pkg_lockfile(actual_lf)
+        std.sys.Fs.write_atomic(lock_path, std.bytes.of_str(serialized).view_of())?
+        return true
+    }
+    let raw_txt: str = try {
+        std.sys.Fs.read_text(lock_path)?
+    } catch {
+        std.Malformed { .. } => {
+            report_pkg_lock_error(cmd, "LockfileMismatch", "taut.lock", "taut.lock is not valid UTF-8", emit_json)?
+            return false
+        },
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+    }
+    let parsed = parse_pkg_lockfile(raw_txt)
+    if !parsed.ok {
+        report_pkg_lock_error(cmd, "LockfileMismatch", "taut.lock", parsed.err_msg, emit_json)?
+        return false
+    }
+    let chk = verify_pkg_lockfile_entries(parsed.lockfile, actual_lf)
+    if !chk.ok {
+        report_pkg_lock_error(cmd, chk.code, "taut.lock", chk.message, emit_json)?
+        return false
+    }
+    true
+}
+
+@inline(never)
+fn format_pkg_lock_summary_json(
+    status: view str,
+    lock_path: view str,
+    lock_sha256: view str,
+    lf: view PkgLockfile,
+) -> str {
+    let jb = std.bytes.Bytes.new()
+    jb.push_str("{\"ok\":true,\"status\":")
+    taut_audit.push_json_str(mut jb, status)
+    jb.push_str(",\"path\":")
+    taut_audit.push_json_str(mut jb, lock_path)
+    jb.push_str(",\"lockfile_version\":")
+    jb.push_u64(lf.lockfile_version)
+    jb.push_str(",\"package\":")
+    taut_audit.push_json_str(mut jb, lf.package_name)
+    jb.push_str(",\"package_count\":")
+    jb.push_u64(lf.packages.len())
+    jb.push_str(",\"lock_sha256\":")
+    taut_audit.push_json_str(mut jb, lock_sha256)
+    jb.push_str(",\"packages\":[")
+    let i: u64 = 0u64
+    while i < lf.packages.len() {
+        if i > 0u64 { jb.push_byte(44u8) }
+        let p: view LockedPkgEntry = lf.packages[i]
+        jb.push_str("{\"name\":")
+        taut_audit.push_json_str(mut jb, p.name)
+        jb.push_str(",\"version\":")
+        taut_audit.push_json_str(mut jb, p.version)
+        jb.push_str(",\"path\":")
+        taut_audit.push_json_str(mut jb, p.path)
+        jb.push_str(",\"sha256\":")
+        taut_audit.push_json_str(mut jb, p.sha256)
+        jb.push_str(",\"file_count\":")
+        jb.push_u64(p.file_count)
+        jb.push_byte(125u8)
+        i = i + 1u64
+    }
+    jb.push_str("]}\n")
+    try { std.bytes.Bytes.into_str(move jb)? } catch { std.Malformed => "{\"ok\":true}\n" }
+}
+
+/// Decides whether `tautc lock` should run SHA-256 package lockfile mode (`taut.lock`)
+/// vs legacy contract lockfile mode (`taut.contracts.lock`), ensuring zero regressions
+/// on all existing contract-lockfile tests.
+@inline(never)
+pub fn should_use_pkg_lock_cli(args: view Vec<str>) -> bool needs { std.sys.Host } fails { std.sys.IoError } {
+    let out_path: str = ""
+    let target_path: str = ""
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a: view str = args[i]
+        if a == "--deps" || a == "--packages" {
+            return true
+        }
+        if a == "--contracts" || a == "--z3-only" || a == "--no-z3-only" || a == "--seed" || a == "--rlimit" {
+            return false
+        }
+        if a == "--out" && i + 1u64 < args.len() {
+            out_path = args[i + 1u64].clone()
+            i = i + 2u64
+            continue
+        }
+        if a == "--check" || a == "--json" {
+            i = i + 1u64
+            continue
+        }
+        if a.len() > 0u64 && a.byte(0u64) != 45u8 && target_path.len() == 0u64 {
+            target_path = a.to_owned()
+        }
+        i = i + 1u64
+    }
+    if out_path.len() > 0u64 && !(out_path == "taut.lock" || out_path.ends_with("/taut.lock")) {
+        return false
+    }
+    if target_path.ends_with(".tt") {
+        return false
+    }
+    let eff_dir: str = if target_path.len() > 0u64 {
+        strip_trailing_slash(target_path)
+    } else if std.sys.Fs.exists("taut.toml")? {
+        "."
+    } else {
+        ""
+    }
+    if eff_dir.len() == 0u64 {
+        return false
+    }
+    if std.sys.Fs.exists("${eff_dir}/taut.lock")? {
+        return true
+    }
+    if std.sys.Fs.exists("${eff_dir}/taut.toml")? {
+        let mres = load_manifest_if_present(eff_dir)?
+        if mres.ok && mres.manifest.dependencies.len() > 0u64 {
+            return true
+        }
+    }
+    false
+}
+
+/// Runs `tautc lock [--deps] [--check] [--out <path>] [--json] [<dir>]` for `taut.lock`.
+@inline(never)
+pub fn run_pkg_lock_cli(args: Vec<str>) -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
+    let do_check: bool = false
+    let emit_json: bool = false
+    let out_path: str = ""
+    let target_dir: str = ""
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a: view str = args[i]
+        if a == "--deps" || a == "--packages" {
+            // explicit package lock mode
+        } else if a == "--check" {
+            do_check = true
+        } else if a == "--json" {
+            emit_json = true
+        } else if a == "--out" && i + 1u64 < args.len() {
+            out_path = args[i + 1u64].clone()
+            i = i + 1u64
+        } else if target_dir.len() == 0u64 && a.len() > 0u64 && a.byte(0u64) != 45u8 {
+            target_dir = a.to_owned()
+        } else {
+            std.sys.Stdio.eprintln("tautc lock: unexpected argument '${a}'")
+            return 2u8
+        }
+        i = i + 1u64
+    }
+    target_dir = match require_root_or_cwd("lock", target_dir, "<dir> is required (or run inside a directory containing taut.toml)")? {
+        .Some(p) => strip_trailing_slash(p),
+        .None => return 2u8,
+    }
+    let man: TautManifest = match load_manifest_cli("lock", target_dir)? {
+        .Some(m) => m,
+        .None => return 1u8,
+    }
+    let lock_path: str = if out_path.len() > 0u64 { out_path } else { "${target_dir}/taut.lock" }
+    let (ok_c, err_c, actual_lf) = compute_project_pkg_lockfile(target_dir, man)?
+    if !ok_c {
+        report_pkg_lock_error("lock", "ManifestError", "taut.toml", err_c, emit_json)?
+        return 1u8
+    }
+    let serialized: str = serialize_pkg_lockfile(actual_lf)
+    let lock_sha: str = try { taut_base.sha256_hex(serialized)? } catch { std.Malformed => "" }
+
+    if do_check {
+        if !std.sys.Fs.exists(lock_path)? {
+            report_pkg_lock_error("lock", "LockfileMissing", lock_path, "missing lockfile '${lock_path}'", emit_json)?
+            return 1u8
+        }
+        let existing_txt: str = try {
+            std.sys.Fs.read_text(lock_path)?
+        } catch {
+            std.Malformed { .. } => {
+                report_pkg_lock_error("lock", "LockfileMismatch", lock_path, "lockfile '${lock_path}' is not valid UTF-8", emit_json)?
+                return 1u8
+            },
+            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+        }
+        let parsed = parse_pkg_lockfile(existing_txt)
+        if !parsed.ok {
+            report_pkg_lock_error("lock", "LockfileMismatch", lock_path, parsed.err_msg, emit_json)?
+            return 1u8
+        }
+        let chk = verify_pkg_lockfile_entries(parsed.lockfile, actual_lf)
+        if !chk.ok {
+            report_pkg_lock_error("lock", chk.code, lock_path, chk.message, emit_json)?
+            return 1u8
+        }
+        if emit_json {
+            std.sys.Stdio.write_out(format_pkg_lock_summary_json("ok", lock_path, lock_sha, actual_lf))?
+        } else {
+            std.sys.Stdio.write_out("ok ${lock_path} (${actual_lf.packages.len()} packages, ${lock_sha})\n")?
+        }
+        return 0u8
+    }
+
+    std.sys.Fs.write_atomic(lock_path, std.bytes.of_str(serialized).view_of())?
+    if emit_json {
+        std.sys.Stdio.write_out(format_pkg_lock_summary_json("written", lock_path, lock_sha, actual_lf))?
+    } else {
+        std.sys.Stdio.write_out("wrote ${lock_path} (${actual_lf.packages.len()} packages, ${lock_sha})\n")?
+    }
+    0u8
+}

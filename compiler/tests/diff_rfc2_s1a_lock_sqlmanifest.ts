@@ -1,0 +1,767 @@
+/**
+ * Taut RFC-0002 Stage 1a / Stage 3 Driver Tooling Suite (`diff_rfc2_s1a_lock_sqlmanifest.ts`)
+ *
+ * Verifies on BOTH Bun and Node:
+ *   §1. `taut.lock` SHA-256 Package Lockfile Pinning:
+ *       - `tautc lock` on multi-package `[dependencies]` referencing real
+ *         `packages/taut-money`, `packages/taut-otel`, `packages/taut-ai`
+ *       - Deterministic & byte-identical `taut.lock` across repeated runs
+ *       - `tautc lock --check --json`, `tautc check --locked`, `tautc build --js --locked`,
+ *         and `tautc verify --locked`
+ *       - Transitive dependency pinning (`app -> pkg_a -> pkg_b`)
+ *       - Excluded directories (`.blood/`, `node_modules/`, `dist/`) ignored by SHA-256
+ *       - Fail-closed tamper detection (modifying a dep `.tt` or `runtime/*.mjs` fails
+ *         `check`/`build`/`verify` BOTH with AND without `--locked` with `LockfileMismatch`)
+ *       - Stale/missing/extra dep detection (`LockfileStale`) and `--update-lock` recovery
+ *       - Missing `taut.lock` with `--locked` fails closed (`LockfileMissing`); without
+ *         `--locked` has zero impact on existing projects
+ *       - Legacy `tautc lock` contract-lockfile preservation for non-dep projects
+ *   §2. `tautc check --emit-sql-manifest <path>` (and `--emit-sql-manifest=-`):
+ *       - Real `Std.Sql` project (`Sql.read`, `Sql.write`, `Sql.all`, `Sql.one`, `Sql.maybe_one`,
+ *         `Sql.execute`, `Sql.concat`, `Sql.when`, `let` fragment bindings, `Sql.transaction`)
+ *       - `Sql.{query,exec,frag,sql,concat,when}` & `SqlAsync.{query,exec,stream}` extraction
+ *       - Exact 2^N `Sql.when` variant enumeration, nested `Sql.when`, and `<= 64` cap (`truncated: true`)
+ *       - Row schema extraction (`"User.schema"` vs `null`)
+ *       - Byte-for-byte JSON determinism across repeated runs
+ *       - Typecheck failure writes no manifest file
+ *   §3. Binary hygiene (`0 B` `libsqlite3` in `tautc`).
+ *
+ * Usage:
+ *   bun run compiler/tests/diff_rfc2_s1a_lock_sqlmanifest.ts [--bin <path-to-tautc>]
+ *   node compiler/tests/diff_rfc2_s1a_lock_sqlmanifest.ts [--bin <path-to-tautc>]
+ */
+
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, relative, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = resolve(__dirname, "../..");
+const COMPILER_DIR = resolve(REPO_ROOT, "compiler");
+const STD_DIR = resolve(REPO_ROOT, "std");
+
+const PKG_MONEY = resolve(REPO_ROOT, "packages/taut-money");
+const PKG_OTEL = resolve(REPO_ROOT, "packages/taut-otel");
+const PKG_AI = resolve(REPO_ROOT, "packages/taut-ai");
+
+const isBun = typeof (globalThis as { Bun?: unknown }).Bun !== "undefined";
+const ENGINE = isBun
+  ? `Bun ${(globalThis as { Bun: { version: string } }).Bun.version}`
+  : `Node ${process.version}`;
+
+let passed = 0;
+let failed = 0;
+const temps: string[] = [];
+
+function check(cond: unknown, msg: string): void {
+  if (cond) {
+    passed++;
+  } else {
+    failed++;
+    console.error(`FAIL (${ENGINE}): ${msg}`);
+  }
+}
+
+function mkTmp(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  temps.push(dir);
+  return dir;
+}
+
+function writeFiles(root: string, files: Record<string, string>): void {
+  for (const [rel, content] of Object.entries(files)) {
+    const abs = join(root, rel);
+    mkdirSync(dirname(abs), { recursive: true });
+    writeFileSync(abs, content, "utf8");
+  }
+}
+
+function resolveBin(): string {
+  const args = process.argv.slice(2);
+  let bin = process.env.TAUTC_BIN ?? "";
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === "--bin" && i + 1 < args.length) {
+      bin = resolve(args[++i]);
+    } else if (!args[i].startsWith("--") && !bin && existsSync(args[i])) {
+      bin = resolve(args[i]);
+    }
+  }
+  if (bin && existsSync(bin)) return bin;
+  for (const cand of [
+    resolve(COMPILER_DIR, ".blood/bin/tautc"),
+    resolve(COMPILER_DIR, "tautc"),
+  ]) {
+    if (existsSync(cand)) return cand;
+  }
+  throw new Error("Could not find tautc binary; build it or pass --bin <path>");
+}
+
+let ACTIVE_STD_DIR = STD_DIR;
+
+/**
+ * Returns `STD_DIR` directly when all files match `std/manifest.json`.
+ * If running mid-branch while `std/` has unpinned updates ahead of manifest re-pinning,
+ * materializes a temp pinned `std` directory from git history so strict verification
+ * runs with zero `--allow-unpinned-std` bypasses.
+ */
+function resolvePinnedStd(baseTmp: string): string {
+  const manifestPath = join(STD_DIR, "manifest.json");
+  const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as {
+    files: Array<{ path: string; sha256: string }>;
+  };
+  let allMatch = true;
+  for (const entry of manifest.files) {
+    const p = join(STD_DIR, entry.path);
+    if (!existsSync(p)) {
+      allMatch = false;
+      break;
+    }
+    const h = createHash("sha256").update(readFileSync(p)).digest("hex");
+    if (h !== entry.sha256) {
+      allMatch = false;
+      break;
+    }
+  }
+  if (allMatch) return STD_DIR;
+
+  const pinStd = join(baseTmp, "pin_std");
+  mkdirSync(pinStd, { recursive: true });
+  cpSync(manifestPath, join(pinStd, "manifest.json"));
+  for (const entry of manifest.files) {
+    const dst = join(pinStd, entry.path);
+    mkdirSync(dirname(dst), { recursive: true });
+    const livePath = join(STD_DIR, entry.path);
+    const liveBuf = existsSync(livePath) ? readFileSync(livePath) : null;
+    if (liveBuf && createHash("sha256").update(liveBuf).digest("hex") === entry.sha256) {
+      writeFileSync(dst, liveBuf);
+      continue;
+    }
+    const revList = spawnSync("git", ["rev-list", "-n", "20", "HEAD", "--", `std/${entry.path}`], {
+      cwd: REPO_ROOT,
+      encoding: "utf8",
+    });
+    const commits = revList.status === 0 ? revList.stdout.trim().split(/\s+/).filter(Boolean) : [];
+    let matched: Buffer | null = null;
+    for (const sha of commits) {
+      const blob = spawnSync("git", ["show", `${sha}:std/${entry.path}`], {
+        cwd: REPO_ROOT,
+        maxBuffer: 16 * 1024 * 1024,
+      });
+      if (blob.status === 0 && blob.stdout) {
+        if (createHash("sha256").update(blob.stdout).digest("hex") === entry.sha256) {
+          matched = blob.stdout;
+          break;
+        }
+      }
+    }
+    if (!matched) {
+      throw new Error(`Could not resolve pinned git blob for std/${entry.path} (${entry.sha256})`);
+    }
+    writeFileSync(dst, matched);
+  }
+  return pinStd;
+}
+
+function runTautc(bin: string, args: string[], cwd?: string) {
+  const r = spawnSync(bin, ["--std-dir", ACTIVE_STD_DIR, ...args], {
+    cwd: cwd ?? REPO_ROOT,
+    encoding: "utf8",
+    maxBuffer: 64 * 1024 * 1024,
+    timeout: 120_000,
+  });
+  if (r.error) throw r.error;
+  return {
+    status: r.status,
+    stdout: r.stdout ?? "",
+    stderr: r.stderr ?? "",
+  };
+}
+
+interface SqlManifestJson {
+  schema_version: number;
+  project: string;
+  queries: Array<{
+    module: string;
+    fn: string;
+    file: string;
+    line: number;
+    mode: string;
+    sql: string;
+    param_count: number;
+    row_schema: string | null;
+    has_when: boolean;
+    truncated?: boolean;
+    variants: Array<{
+      sql: string;
+      param_count: number;
+      branch_bits: string;
+    }>;
+  }>;
+}
+
+function main(): void {
+  const bin = resolveBin();
+  const stdTmp = mkTmp("taut_rfc2_pinstd_");
+  ACTIVE_STD_DIR = resolvePinnedStd(stdTmp);
+  console.log(
+    `=== RFC-0002 S1a/S3 Lockfile & SQL Manifest Suite (${ENGINE}, bin=${bin}) ===`,
+  );
+
+  // =========================================================================
+  // §1a. Real Multi-Package `[dependencies]` (`taut-money`, `taut-otel`, `taut-ai`)
+  // =========================================================================
+  const realRoot = mkTmp("taut_rfc2_lock_real_");
+  const relMoney = relative(realRoot, PKG_MONEY).split("\\").join("/");
+  const relOtel = relative(realRoot, PKG_OTEL).split("\\").join("/");
+  const relAi = relative(realRoot, PKG_AI).split("\\").join("/");
+
+  writeFiles(realRoot, {
+    "taut.toml": `[package]
+name = "multi_pkg_app"
+version = "0.1.0"
+edition = "2026"
+
+[dependencies]
+taut-money = { path = "${relMoney}", version = "0.1.0" }
+taut-otel = { path = "${relOtel}", version = "0.1.0" }
+taut-ai = { path = "${relAi}", version = "0.1.0" }
+`,
+    "src/App/Main.tt": `module App.Main
+level L3
+realm shared
+
+import Money.Kernel
+import Otel.Policy
+import TautAi.Permit
+
+pub export fn demo_money() -> Int
+  uses {}
+  ensures match outcome {
+    Ok(v) => v == 64,
+    Fail(_) => false,
+  }
+= {
+  let cfg = Otel.Policy.default_relay_config()
+  let _ = TautAi.Permit.propose(value: "read", source_model: "m", arg_hash: "h", has_untrusted_input: false)
+  let _ = Money.Kernel.split_even_base(total: Money.Kernel.WasmMinor.from_int(100), parts: Money.Kernel.WasmParts.from_int(4))
+  cfg.max_batch_items
+}
+`,
+  });
+
+  // Missing taut.lock with --locked MUST fail closed on check, build, verify
+  const chkMiss = runTautc(bin, ["check", "--locked", "--json", realRoot]);
+  check(
+    chkMiss.status === 1 && chkMiss.stdout.includes("LockfileMissing"),
+    `§1a check --locked without taut.lock must fail with LockfileMissing: ${chkMiss.stdout} ${chkMiss.stderr}`,
+  );
+  const bldMiss = runTautc(bin, [
+    "build",
+    "--js",
+    "--locked",
+    "--out",
+    join(realRoot, "dist-miss"),
+    "--json",
+    realRoot,
+  ]);
+  check(
+    bldMiss.status === 1 && bldMiss.stdout.includes("LockfileMissing"),
+    `§1a build --locked without taut.lock must fail with LockfileMissing: ${bldMiss.stdout} ${bldMiss.stderr}`,
+  );
+  const verMiss = runTautc(bin, ["verify", "--locked", "--json", realRoot]);
+  check(
+    verMiss.status === 1 && verMiss.stdout.includes("LockfileMissing"),
+    `§1a verify --locked without taut.lock must fail with LockfileMissing: ${verMiss.stdout} ${verMiss.stderr}`,
+  );
+
+  // Without --locked and without taut.lock -> check passes normally (zero impact)
+  const chkUnlocked = runTautc(bin, ["check", realRoot]);
+  check(
+    chkUnlocked.status === 0,
+    `§1a check without taut.lock must succeed: ${chkUnlocked.stdout}\n${chkUnlocked.stderr}`,
+  );
+
+  // `tautc lock --json <dir>` writes deterministic `taut.lock`
+  const lock1 = runTautc(bin, ["lock", "--json", realRoot]);
+  check(
+    lock1.status === 0,
+    `§1a tautc lock --json failed: ${lock1.stdout}\n${lock1.stderr}`,
+  );
+  const lockFile = join(realRoot, "taut.lock");
+  check(existsSync(lockFile), "§1a taut.lock must exist next to taut.toml");
+  const lockTxt1 = readFileSync(lockFile, "utf8");
+  const lockJson1 = JSON.parse(lock1.stdout.trim()) as {
+    ok: boolean;
+    status: string;
+    package_count: number;
+    lock_sha256: string;
+    packages: Array<{
+      name: string;
+      version: string;
+      path: string;
+      sha256: string;
+      file_count: number;
+    }>;
+  };
+  check(lockJson1.ok === true && lockJson1.status === "written", "§1a lock JSON ok+written");
+  check(lockJson1.package_count === 3, `§1a expected 3 locked packages, got ${lockJson1.package_count}`);
+  const lockedNames = lockJson1.packages.map((p) => p.name);
+  check(
+    JSON.stringify(lockedNames) === JSON.stringify(["taut-ai", "taut-money", "taut-otel"]),
+    `§1a packages must be sorted deterministically, got ${JSON.stringify(lockedNames)}`,
+  );
+  for (const p of lockJson1.packages) {
+    check(/^[0-9a-f]{64}$/.test(p.sha256), `§1a ${p.name} sha256 must be 64 lower hex: ${p.sha256}`);
+    check(p.file_count >= 4, `§1a ${p.name} file_count >= 4, got ${p.file_count}`);
+  }
+
+  // Idempotent re-run produces byte-identical `taut.lock`
+  const lock2 = runTautc(bin, ["lock", "--json", realRoot]);
+  check(lock2.status === 0, `§1a second tautc lock failed: ${lock2.stderr}`);
+  const lockTxt2 = readFileSync(lockFile, "utf8");
+  check(lockTxt1 === lockTxt2, "§1a taut.lock must be byte-identical across repeated runs");
+
+  // `tautc lock --check --json` passes
+  const lockChk = runTautc(bin, ["lock", "--check", "--json", realRoot]);
+  check(
+    lockChk.status === 0 && lockChk.stdout.includes('"status":"ok"'),
+    `§1a tautc lock --check failed: ${lockChk.stdout} ${lockChk.stderr}`,
+  );
+
+  // `tautc check --locked` and `tautc build --js --locked` PASS on all 3 real packages!
+  const chkLocked = runTautc(bin, ["check", "--locked", realRoot]);
+  check(chkLocked.status === 0, `§1a check --locked failed: ${chkLocked.stderr}`);
+  const bldLocked = runTautc(bin, [
+    "build",
+    "--js",
+    "--locked",
+    "--no-cache",
+    "--out",
+    join(realRoot, "dist-ok"),
+    realRoot,
+  ]);
+  check(bldLocked.status === 0, `§1a build --js --locked failed: ${bldLocked.stderr}`);
+
+  // `tautc verify --locked` on L3-verified real packages (`taut-money` + `taut-otel`) PASSES!
+  const l3RealRoot = mkTmp("taut_rfc2_lock_l3_");
+  writeFiles(l3RealRoot, {
+    "taut.toml": `[package]
+name = "l3_locked_app"
+version = "0.1.0"
+
+[dependencies]
+taut-money = { path = "${relative(l3RealRoot, PKG_MONEY).split("\\").join("/")}", version = "0.1.0" }
+taut-otel = { path = "${relative(l3RealRoot, PKG_OTEL).split("\\").join("/")}", version = "0.1.0" }
+`,
+    "src/App/Verified.tt": `module App.Verified
+level L3
+realm shared
+
+import Money.Kernel
+import Otel.Policy
+
+pub export fn verified_check() -> Int
+  uses {}
+  ensures match outcome {
+    Ok(v) => v == 64,
+    Fail(_) => false,
+  }
+= {
+  let _ = Money.Kernel.split_even_base(total: Money.Kernel.WasmMinor.from_int(100), parts: Money.Kernel.WasmParts.from_int(4))
+  Otel.Policy.default_relay_config().max_batch_items
+}
+`,
+  });
+  check(runTautc(bin, ["lock", l3RealRoot]).status === 0, "§1a lock L3 realRoot failed");
+  const verLocked = runTautc(bin, ["verify", "--locked", "--no-cache", l3RealRoot]);
+  check(
+    verLocked.status === 0,
+    `§1a verify --locked failed: ${verLocked.stdout}\n${verLocked.stderr}`,
+  );
+  console.log(
+    `  [§1a] Real multi-package lock (taut-ai, taut-money, taut-otel): byte-identical, --locked check/build/verify OK`,
+  );
+
+  // =========================================================================
+  // §1b. Transitive Deps, Excluded Dirs, Tamper Detection & `--update-lock`
+  // =========================================================================
+  const tmpWs = mkTmp("taut_rfc2_lock_tamper_");
+  const pkgB = join(tmpWs, "pkg_b");
+  const pkgA = join(tmpWs, "pkg_a");
+  const pkgC = join(tmpWs, "pkg_c");
+  const appDir = join(tmpWs, "app");
+
+  writeFiles(pkgB, {
+    "taut.toml": `[package]\nname = "pkg_b"\nversion = "0.2.0"\n`,
+    "src/PkgB/Core.tt": `module PkgB.Core\nlevel L3\nrealm shared\npub fn base_val() -> Int\n  uses {}\n  ensures match outcome { Ok(v) => v == 40, Fail(_) => false }\n= 40\n`,
+    "runtime/rt_b.mjs": `export const rtB = 40;\n`,
+    "runtime/rt_b.d.ts": `export declare const rtB: number;\n`,
+    ".blood/cache/ignore.tt": `garbage`,
+    "node_modules/some-pkg/index.mjs": `export const ignored = 1;`,
+    "dist/bundle.mjs": `export const distIgnored = 1;`,
+  });
+  writeFiles(pkgA, {
+    "taut.toml": `[package]\nname = "pkg_a"\nversion = "0.3.0"\n\n[dependencies]\npkg_b = { path = "../pkg_b" }\n`,
+    "src/PkgA/Lib.tt": `module PkgA.Lib\nlevel L3\nrealm shared\nimport PkgB.Core\npub fn add_two() -> Int\n  uses {}\n  ensures match outcome { Ok(v) => v == 42, Fail(_) => false }\n= PkgB.Core.base_val() + 2\n`,
+  });
+  writeFiles(pkgC, {
+    "taut.toml": `[package]\nname = "pkg_c"\nversion = "0.1.0"\n`,
+    "src/PkgC/Extra.tt": `module PkgC.Extra\nlevel L3\nrealm shared\npub fn extra() -> Int = 1\n`,
+  });
+  writeFiles(appDir, {
+    "taut.toml": `[package]\nname = "tamper_app"\nversion = "0.1.0"\n\n[dependencies]\npkg_a = { path = "../pkg_a" }\n`,
+    "src/App/Use.tt": `module App.Use\nlevel L3\nrealm shared\nimport PkgA.Lib\npub export fn answer() -> Int\n  uses {}\n  ensures match outcome { Ok(v) => v == 42, Fail(_) => false }\n= PkgA.Lib.add_two()\n`,
+  });
+
+  // Lock transitive deps (`pkg_a` + transitive `pkg_b`)
+  const tLock = runTautc(bin, ["lock", "--json", appDir]);
+  check(tLock.status === 0, `§1b lock transitive failed: ${tLock.stderr}`);
+  const tLockJson = JSON.parse(tLock.stdout.trim()) as {
+    package_count: number;
+    packages: Array<{ name: string; file_count: number; sha256: string }>;
+  };
+  check(tLockJson.package_count === 2, `§1b expected 2 transitive packages, got ${tLockJson.package_count}`);
+  const bEntry = tLockJson.packages.find((p) => p.name === "pkg_b");
+  check(bEntry?.file_count === 4, `§1b pkg_b file_count must be 4 (taut.toml + Core.tt + rt_b.mjs + rt_b.d.ts), got ${bEntry?.file_count}`);
+
+  // Modifying excluded dirs (`.blood/`, `node_modules/`, `dist/`) MUST NOT invalidate lock
+  writeFileSync(join(pkgB, ".blood/cache/ignore.tt"), "changed-ignored", "utf8");
+  writeFileSync(join(pkgB, "node_modules/some-pkg/index.mjs"), "export const ignored = 999;", "utf8");
+  writeFileSync(join(pkgB, "dist/bundle.mjs"), "export const distIgnored = 999;", "utf8");
+  check(
+    runTautc(bin, ["check", "--locked", appDir]).status === 0,
+    "§1b excluded dir edits must NOT invalidate taut.lock",
+  );
+
+  // Tampering a dep `runtime/*.mjs` MUST fail closed EVEN WITHOUT `--locked`!
+  writeFileSync(join(pkgB, "runtime/rt_b.mjs"), "export const rtB = 999; // TAMPERED\n", "utf8");
+  const tamperRtNoFlag = runTautc(bin, ["check", appDir]);
+  check(
+    tamperRtNoFlag.status === 1 && tamperRtNoFlag.stderr.includes("LockfileMismatch"),
+    `§1b runtime/*.mjs tamper without --locked must fail with LockfileMismatch: ${tamperRtNoFlag.stderr}`,
+  );
+  const tamperRtBuild = runTautc(bin, ["build", "--js", "--out", join(appDir, "dist-t"), appDir]);
+  check(
+    tamperRtBuild.status === 1 && tamperRtBuild.stderr.includes("LockfileMismatch"),
+    `§1b build on tampered runtime/*.mjs must fail with LockfileMismatch: ${tamperRtBuild.stderr}`,
+  );
+  const tamperRtVerify = runTautc(bin, ["verify", appDir]);
+  check(
+    tamperRtVerify.status === 1 && tamperRtVerify.stderr.includes("LockfileMismatch"),
+    `§1b verify on tampered runtime/*.mjs must fail with LockfileMismatch: ${tamperRtVerify.stderr}`,
+  );
+
+  // `--update-lock` recovers cleanly and re-pins the lockfile
+  const updRt = runTautc(bin, ["check", "--update-lock", appDir]);
+  check(updRt.status === 0, `§1b check --update-lock failed: ${updRt.stderr}`);
+  check(
+    runTautc(bin, ["check", "--locked", appDir]).status === 0,
+    "§1b check --locked after --update-lock must pass",
+  );
+
+  // Tampering a dep `.tt` file MUST fail closed with LockfileMismatch
+  writeFileSync(
+    join(pkgA, "src/PkgA/Lib.tt"),
+    `module PkgA.Lib\nlevel L3\nrealm shared\nimport PkgB.Core\n-- tampered comment\npub fn add_two() -> Int\n  uses {}\n  ensures match outcome { Ok(v) => v == 42, Fail(_) => false }\n= PkgB.Core.base_val() + 2\n`,
+    "utf8",
+  );
+  const tamperTt = runTautc(bin, ["check", "--json", appDir]);
+  check(
+    tamperTt.status === 1 && tamperTt.stdout.includes("LockfileMismatch"),
+    `§1b .tt tamper must fail with LockfileMismatch: ${tamperTt.stdout}`,
+  );
+  // Re-lock after `.tt` tamper so next check isolates `LockfileStale` on added dep!
+  check(runTautc(bin, ["lock", appDir]).status === 0, "§1b re-lock after .tt tamper failed");
+
+  // Adding a new dependency in taut.toml without updating taut.lock -> LockfileStale
+  writeFileSync(
+    join(appDir, "taut.toml"),
+    `[package]\nname = "tamper_app"\nversion = "0.1.0"\n\n[dependencies]\npkg_a = { path = "../pkg_a" }\npkg_c = { path = "../pkg_c" }\n`,
+    "utf8",
+  );
+  const staleAdd = runTautc(bin, ["check", "--json", appDir]);
+  check(
+    staleAdd.status === 1 && staleAdd.stdout.includes("LockfileStale"),
+    `§1b adding dep without updating lock must fail with LockfileStale: ${staleAdd.stdout}`,
+  );
+
+  // Update lock via `tautc verify --update-lock` -> passes!
+  const verUpd = runTautc(bin, ["verify", "--update-lock", "--no-cache", appDir]);
+  check(verUpd.status === 0, `§1b verify --update-lock failed: ${verUpd.stdout}\n${verUpd.stderr}`);
+  check(
+    runTautc(bin, ["lock", "--check", appDir]).status === 0,
+    "§1b lock --check after verify --update-lock must pass",
+  );
+
+  // Legacy contract lockfile test: project WITHOUT `[dependencies]` still writes `taut.contracts.lock`!
+  const legacyDir = mkTmp("taut_rfc2_legacy_lock_");
+  writeFiles(legacyDir, {
+    "taut.toml": `[package]\nname = "legacy_no_deps"\nversion = "0.1.0"\n`,
+    "src/Pure/Math.tt": `module Pure.Math\nlevel L3\nrealm shared\npub fn double(x: Int) -> Int\n  requires -1000 <= x && x <= 1000\n  ensures match outcome { Ok(r) => r == x + x, Fail(_) => false }\n= x + x\n`,
+  });
+  const legLock = runTautc(bin, ["lock", legacyDir]);
+  check(
+    legLock.status === 0 && existsSync(join(legacyDir, "taut.contracts.lock")) && !existsSync(join(legacyDir, "taut.lock")),
+    `§1b legacy project without deps must still write taut.contracts.lock: ${legLock.stderr}`,
+  );
+  console.log(
+    `  [§1b] Transitive lock, excluded dirs, .tt & runtime/*.mjs tamper detection, LockfileStale & --update-lock: OK`,
+  );
+
+  // =========================================================================
+  // §2. `tautc check --emit-sql-manifest <path>` & `--emit-sql-manifest=-`
+  // =========================================================================
+  const sqlProj = mkTmp("taut_rfc2_sql_manifest_");
+  writeFiles(sqlProj, {
+    "taut.toml": `[package]\nname = "sql_manifest_demo"\nversion = "0.1.0"\nedition = "2026"\n`,
+    // Local typed stub for `SqlAsync` so real typechecking passes cleanly alongside real `Std.Sql`!
+    "src/Demo/SqlAsync.tt": `module Demo.SqlAsync
+level L1
+realm server
+
+import Std.Sql
+
+pub fn query(q: Std.Sql.Sql(Std.Sql.SqlRead), row: Schema(a, rd, re)) -> Array(a) = []
+pub fn exec(q: Std.Sql.Sql(Std.Sql.SqlWrite)) -> Int = 0
+pub fn stream(q: Std.Sql.Sql(Std.Sql.SqlRead), row: Schema(a, rd, re)) -> Array(a) = []
+`,
+    "src/Demo/Repo.tt": `module Demo.Repo
+level L1
+realm server
+
+import Std.Sql
+import Demo.SqlAsync
+
+pub struct User {
+  id: Int,
+  email: Text,
+}
+
+pub struct AuditRow {
+  id: Int,
+  kind: Text,
+}
+
+pub fn find_users(org_id: Int, only_active: Bool, filter_role: Bool, role: Text) -> Array(User)
+  fails Std.Sql.SqlError
+  uses { Std.Sql.Db }
+= {
+  let base = Std.Sql.read(sql: "SELECT id, email FROM users WHERE org_id = ?", params: [Std.Sql.SqlParam.Int(org_id)])
+  let f_active = Std.Sql.when(cond: only_active, piece: Std.Sql.read(sql: "AND active = ?", params: [Std.Sql.SqlParam.Bool(true)]))
+  let f_role = Std.Sql.when(cond: filter_role, piece: Std.Sql.read(sql: "AND role = ?", params: [Std.Sql.SqlParam.Text(role)]))
+  let full = Std.Sql.concat(parts: [base, f_active, f_role])
+  Std.Sql.all(q: full, row: User.schema)?
+}
+
+pub fn nested_when_users(org_id: Int, has_filter: Bool, with_tier: Bool, tier: Text) -> Array(User)
+  fails Std.Sql.SqlError
+  uses { Std.Sql.Db }
+= {
+  let base = Std.Sql.read(sql: "SELECT id, email FROM users WHERE org_id = ?", params: [Std.Sql.SqlParam.Int(org_id)])
+  let inner = Std.Sql.when(cond: with_tier, piece: Std.Sql.read(sql: "AND tier = ?", params: [Std.Sql.SqlParam.Text(tier)]))
+  let outer = Std.Sql.when(
+    cond: has_filter,
+    piece: Std.Sql.concat(parts: [Std.Sql.read(sql: "AND active = ?", params: [Std.Sql.SqlParam.Bool(true)]), inner]),
+  )
+  Std.Sql.all(q: Std.Sql.concat(parts: [base, outer]), row: User.schema)?
+}
+
+pub fn delete_user(user_id: Int) -> Int
+  fails Std.Sql.SqlError
+  uses { Std.Sql.Db, Write }
+= {
+  let q = Std.Sql.write(sql: "DELETE FROM users WHERE id = ?", params: [Std.Sql.SqlParam.Int(user_id)])
+  Std.Sql.execute(q: q)?
+}
+
+pub fn async_stream_audit(org_id: Int) -> Array(AuditRow) = {
+  let q = Std.Sql.read(sql: "SELECT id, kind FROM audit WHERE org_id = ?", params: [Std.Sql.SqlParam.Int(org_id)])
+  Demo.SqlAsync.stream(q: q, row: AuditRow.schema)
+}
+
+pub fn async_exec_cleanup(cutoff: Int) -> Int = {
+  let q = Std.Sql.write(sql: "DELETE FROM audit WHERE ts < ?", params: [Std.Sql.SqlParam.Int(cutoff)])
+  Demo.SqlAsync.exec(q: q)
+}
+
+pub fn standalone_frag(org_id: Int) -> Std.Sql.Sql(Std.Sql.SqlRead) =
+  Std.Sql.read(sql: "SELECT count(*) FROM users WHERE org_id = ?", params: [Std.Sql.SqlParam.Int(org_id)])
+
+pub fn capped_variants(a: Bool, b: Bool, c: Bool, d: Bool, e: Bool, f: Bool, g: Bool) -> Array(User)
+  fails Std.Sql.SqlError
+  uses { Std.Sql.Db }
+= {
+  let q = Std.Sql.concat(parts: [
+    Std.Sql.read(sql: "SELECT id, email FROM users WHERE 1 = 1", params: []),
+    Std.Sql.when(cond: a, piece: Std.Sql.read(sql: "AND a = ?", params: [Std.Sql.SqlParam.Int(1)])),
+    Std.Sql.when(cond: b, piece: Std.Sql.read(sql: "AND b = ?", params: [Std.Sql.SqlParam.Int(2)])),
+    Std.Sql.when(cond: c, piece: Std.Sql.read(sql: "AND c = ?", params: [Std.Sql.SqlParam.Int(3)])),
+    Std.Sql.when(cond: d, piece: Std.Sql.read(sql: "AND d = ?", params: [Std.Sql.SqlParam.Int(4)])),
+    Std.Sql.when(cond: e, piece: Std.Sql.read(sql: "AND e = ?", params: [Std.Sql.SqlParam.Int(5)])),
+    Std.Sql.when(cond: f, piece: Std.Sql.read(sql: "AND f = ?", params: [Std.Sql.SqlParam.Int(6)])),
+    Std.Sql.when(cond: g, piece: Std.Sql.read(sql: "AND g = ?", params: [Std.Sql.SqlParam.Int(7)])),
+  ])
+  Std.Sql.all(q: q, row: User.schema)?
+}
+`,
+  });
+
+  const manifestPath1 = join(sqlProj, "out/sql_manifest_1.json");
+  const manifestPath2 = join(sqlProj, "out/sql_manifest_2.json");
+
+  const sm1 = runTautc(bin, ["check", "--emit-sql-manifest", manifestPath1, sqlProj]);
+  check(
+    sm1.status === 0 && existsSync(manifestPath1),
+    `§2 check --emit-sql-manifest failed: ${sm1.stdout}\n${sm1.stderr}`,
+  );
+  const sm2 = runTautc(bin, ["check", `--emit-sql-manifest=${manifestPath2}`, sqlProj]);
+  check(
+    sm2.status === 0 && existsSync(manifestPath2),
+    `§2 check --emit-sql-manifest=path failed: ${sm2.stdout}\n${sm2.stderr}`,
+  );
+  const smStdout = runTautc(bin, ["check", "--emit-sql-manifest=-", sqlProj]);
+  check(
+    smStdout.status === 0,
+    `§2 check --emit-sql-manifest=- failed: ${smStdout.stderr}`,
+  );
+
+  const raw1 = readFileSync(manifestPath1, "utf8");
+  const raw2 = readFileSync(manifestPath2, "utf8");
+  check(raw1 === raw2, "§2 SQL manifest JSON must be byte-identical across repeated runs");
+  check(raw1 === smStdout.stdout, "§2 --emit-sql-manifest=- stdout must match file output byte-for-byte");
+
+  const parsed = JSON.parse(raw1) as SqlManifestJson;
+  check(parsed.schema_version === 1, `§2 schema_version must be 1, got ${parsed.schema_version}`);
+  check(parsed.project === "sql_manifest_demo", `§2 project mismatch: ${parsed.project}`);
+  check(parsed.queries.length === 7, `§2 expected 7 queries, got ${parsed.queries.length}`);
+
+  const byFn = new Map(parsed.queries.map((q) => [q.fn, q]));
+
+  // 1. find_users: 2 Sql.when -> 4 variants ("00", "01", "10", "11")
+  const qFind = byFn.get("find_users");
+  check(qFind && qFind.mode === "query" && qFind.row_schema === "User.schema", "§2 find_users mode & row_schema");
+  check(qFind && qFind.has_when === true && !qFind.truncated, "§2 find_users has_when=true, not truncated");
+  check(qFind && qFind.variants.length === 4, `§2 find_users expected 4 variants, got ${qFind?.variants.length}`);
+  check(
+    qFind &&
+      qFind.variants[0].branch_bits === "00" &&
+      qFind.variants[0].param_count === 1 &&
+      qFind.variants[0].sql === "SELECT id, email FROM users WHERE org_id = ?",
+    `§2 find_users variant 00 mismatch: ${JSON.stringify(qFind?.variants[0])}`,
+  );
+  check(
+    qFind &&
+      qFind.variants[3].branch_bits === "11" &&
+      qFind.variants[3].param_count === 3 &&
+      qFind.variants[3].sql === "SELECT id, email FROM users WHERE org_id = ? AND active = ? AND role = ?",
+    `§2 find_users variant 11 mismatch: ${JSON.stringify(qFind?.variants[3])}`,
+  );
+
+  // 2. nested_when_users: 3 reachable variants ("0", "10", "11")
+  const qNest = byFn.get("nested_when_users");
+  check(qNest && qNest.variants.length === 3, `§2 nested_when_users expected 3 variants, got ${qNest?.variants.length}`);
+  check(
+    qNest &&
+      JSON.stringify(qNest.variants.map((v) => v.branch_bits)) === JSON.stringify(["0", "10", "11"]),
+    `§2 nested_when_users branch_bits mismatch: ${JSON.stringify(qNest?.variants)}`,
+  );
+
+  // 3. delete_user: mode=exec, row_schema=null
+  const qDel = byFn.get("delete_user");
+  check(
+    qDel && qDel.mode === "exec" && qDel.row_schema === null && qDel.param_count === 1 && qDel.has_when === false,
+    `§2 delete_user mismatch: ${JSON.stringify(qDel)}`,
+  );
+
+  // 4. async_stream_audit: mode=stream, row_schema=AuditRow.schema
+  const qStream = byFn.get("async_stream_audit");
+  check(
+    qStream && qStream.mode === "stream" && qStream.row_schema === "AuditRow.schema" && qStream.param_count === 1,
+    `§2 async_stream_audit mismatch: ${JSON.stringify(qStream)}`,
+  );
+
+  // 5. async_exec_cleanup: mode=exec, row_schema=null
+  const qAExec = byFn.get("async_exec_cleanup");
+  check(
+    qAExec && qAExec.mode === "exec" && qAExec.row_schema === null && qAExec.param_count === 1,
+    `§2 async_exec_cleanup mismatch: ${JSON.stringify(qAExec)}`,
+  );
+
+  // 6. standalone_frag: mode=frag
+  const qFrag = byFn.get("standalone_frag");
+  check(
+    qFrag && qFrag.mode === "frag" && qFrag.row_schema === null && qFrag.param_count === 1,
+    `§2 standalone_frag mismatch: ${JSON.stringify(qFrag)}`,
+  );
+
+  // 7. capped_variants: 2^7 = 128 capped at 64 with truncated: true
+  const qCap = byFn.get("capped_variants");
+  check(
+    qCap && qCap.truncated === true && qCap.variants.length === 64,
+    `§2 capped_variants expected truncated=true and 64 variants, got ${qCap?.variants.length} trunc=${qCap?.truncated}`,
+  );
+
+  // Typecheck failure MUST NOT emit manifest file
+  const badSqlProj = mkTmp("taut_rfc2_sql_bad_");
+  writeFiles(badSqlProj, {
+    "taut.toml": `[package]\nname = "bad_sql"\nversion = "0.1.0"\n`,
+    "src/Bad/Mod.tt": `module Bad.Mod\nlevel L1\npub fn broken() -> Int = "not_an_int"\n`,
+  });
+  const badManifestOut = join(badSqlProj, "should_not_exist.json");
+  const smBad = runTautc(bin, ["check", "--emit-sql-manifest", badManifestOut, badSqlProj]);
+  check(
+    smBad.status !== 0 && !existsSync(badManifestOut),
+    "§2 failed typecheck must exit non-zero and NOT write SQL manifest",
+  );
+  console.log(
+    `  [§2] --emit-sql-manifest: 7 queries (Std.Sql + SqlAsync, concat, nested when, 64-cap truncated, stdout & file byte-identical): OK`,
+  );
+
+  // =========================================================================
+  // §3. Binary Hygiene: 0 B `libsqlite3` in `tautc` (macOS otool -L)
+  // =========================================================================
+  if (process.platform === "darwin") {
+    const otool = spawnSync("otool", ["-L", bin], { encoding: "utf8" });
+    check(otool.status === 0, "§3 otool -L must succeed");
+    check(
+      !otool.stdout.toLowerCase().includes("sqlite"),
+      `§3 tautc must contain 0 B libsqlite3, got:\n${otool.stdout}`,
+    );
+    const libs = otool.stdout
+      .split("\n")
+      .slice(1)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    check(
+      libs.length === 1 && libs[0].startsWith("/usr/lib/libSystem.B.dylib"),
+      `§3 tautc must be strictly libc-only, got: ${JSON.stringify(libs)}`,
+    );
+    console.log(`  [§3] Binary hygiene (otool -L): strictly libc-only, 0 B libsqlite3: OK`);
+  }
+
+  console.log(`\nSUMMARY (${ENGINE}): passed=${passed}, failed=${failed}`);
+  if (failed > 0) process.exit(1);
+}
+
+try {
+  main();
+} finally {
+  for (const d of temps) {
+    try {
+      rmSync(d, { recursive: true, force: true });
+    } catch {
+      // ignore cleanup errors
+    }
+  }
+}
