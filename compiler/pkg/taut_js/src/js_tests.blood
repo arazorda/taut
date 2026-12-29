@@ -2074,3 +2074,226 @@ pub remote fn stream_room(scope: Scope(r), id: Int) -> Stream(r, Api.RoomEvent)
     assert srv_pub.contains("okStatus: 201")
     assert srv_pub.contains("isStream: true")
 }
+
+test "gate3 track 2: 4 dogfooded bug fixes, field bitmasks, O(1) cutoffs, and key selectors" {
+    // 1. Bugs (a), (b), (c), static read/write bitmasks, O(1) `===` cutoff, and O(1) key selector (direct + Option match)
+    let opt_src = r#"module G3Opt
+level L1
+realm client
+
+pub type OptInt =
+  | None
+  | Some(Int)
+
+pub struct Row {
+  id: Int,
+  label: Text,
+}
+
+pub type Phase =
+  | Idle
+  | Active(Text)
+
+pub struct State {
+  counter: Int,
+  title: Text,
+  show_detail: Bool,
+  phase: Phase,
+  rows: Array(Row),
+  selected_id: Int,
+  opt_selected: OptInt,
+}
+
+pub type UiMsg =
+  | Inc
+  | SetTitle(Text)
+  | SelectDirect(Int)
+  | SelectOpt(OptInt)
+
+pub fn init() -> (State, Array(Never)) = (
+  State {
+    counter: 0,
+    title: "Hello",
+    show_detail: true,
+    phase: Phase.Active("init"),
+    rows: [Row { id: 1, label: "A" }, Row { id: 2, label: "B" }],
+    selected_id: 1,
+    opt_selected: OptInt.Some(1),
+  },
+  [],
+)
+
+pub fn on_ui(s: State, m: UiMsg) -> (State, Array(Never)) = match m {
+  Inc => (State { ..s, counter: s.counter + 1 }, []),
+  SetTitle(t) => (State { ..s, title: t }, []),
+  SelectDirect(id) => (State { ..s, selected_id: id }, []),
+  SelectOpt(oid) => (State { ..s, opt_selected: oid }, []),
+}
+
+pub fn on_def(_d: Text) -> Never = unreachable
+
+pub view main_view(s: State) -> View(UiMsg) content { Flow, Phrasing, Interactive } = {
+  let count_str = "Count=" ++ Debug.show(s.counter)
+  div(class: "root") {
+    p(id: "adj") {
+      "Prefix: "
+      text(count_str)
+      " / "
+      text(s.title)
+      "!"
+    }
+    match s.phase {
+      Phase.Idle => p() { "idle" },
+      Phase.Active(val) => {
+        div(id: "phase-box") {
+          if s.show_detail {
+            span(id: "detail") { text(val) }
+          } else {
+            span() { "hidden" }
+          }
+        }
+      },
+    }
+    ul(id: "direct-list") {
+      for row in s.rows key row.id {
+        li(class: if row.id == s.selected_id { "sel" } else { "row" }) {
+          text(row.label)
+        }
+      }
+    }
+    ul(id: "opt-list") {
+      for row in s.rows key row.id {
+        let is_sel = match s.opt_selected {
+          OptInt.Some(sid) => sid == row.id,
+          OptInt.None => false,
+        }
+        li(class: if is_sel { "sel" } else { "row" }) {
+          text(row.label)
+        }
+      }
+    }
+  }
+}
+
+pub machine OptMach {
+  state: State,
+  ui_msg: UiMsg,
+  server_msg: Never,
+  cmd: Never,
+  init: init,
+  on_ui: on_ui,
+}
+
+pub export app OptApp {
+  machine: OptMach,
+  view: main_view,
+  on_defect: on_def,
+}
+"#
+    let opt_built = build_js_files(["src/G3Opt.tt"], [opt_src], false)
+    assert opt_built.ok && opt_built.diagnostics.len() == 0u64
+    let opt_int = bytes_to_str_lossy(opt_built.files[0].internal_js)
+    let opt_pub = bytes_to_str_lossy(opt_built.files[0].js)
+    // Bug (a): hoisted mutable cell `_dl` and non-colliding DOM text vars `_dt`
+    assert opt_int.contains("let _dl")
+    assert opt_int.contains("_dt") && opt_int.contains("_dom_patchText(_dt")
+    // Bug (b): HTML comment separator between adjacent static & dynamic text nodes
+    assert opt_int.contains("Prefix: <!----> <!----> / <!----> <!---->!")
+    assert opt_int.contains(".nextSibling.nextSibling;")
+    // Bug (c): match arm binds pattern into hoisted `_dl` cell read by nested `if`
+    assert opt_int.contains("_dom_patchCond(")
+    // Static bitmasks + O(1) === cutoff
+    assert opt_int.contains("if(_va0===_prev)return;")
+    assert opt_int.contains("if(_dm&")
+    assert opt_int.contains("_uwm:")
+    assert opt_pub.contains("getDirtyMask:")
+    assert opt_pub.contains("_v.patch(s,_m)")
+    // O(1) key selector hoisting
+    assert opt_int.contains("patchKeyedSelect as _dom_patchKeyedSelect")
+    assert opt_int.contains("_dom_patchKeyedSelect(")
+
+    // 2. Bug (d): `pub export app` with `flags` + async `perform` uses `runAsync` (never bare `_ctx = _F({caps: _F({})})`)
+    let async_app_src = r#"module G3AsyncApp
+level L1
+realm client
+
+pub struct Flags { start_id: Int }
+pub struct State { id: Int, loaded: Text }
+pub type UiMsg = | Reload
+pub type ServerMsg = | Loaded(Text)
+pub type Cmd = | Fetch(Int)
+
+pub fn init(f: Flags) -> (State, Array(Cmd)) = (
+  State { id: f.start_id, loaded: "pending" },
+  [Cmd.Fetch(f.start_id)],
+)
+
+pub fn on_ui(s: State, m: UiMsg) -> (State, Array(Cmd)) = match m {
+  Reload => (s, [Cmd.Fetch(s.id)]),
+}
+
+pub fn on_server(s: State, m: ServerMsg) -> (State, Array(Cmd)) = match m {
+  Loaded(txt) => (State { ..s, loaded: txt }, []),
+}
+
+pub fn perform_cmd(c: Cmd) -> ServerMsg
+  uses { Async }
+= match c {
+  Cmd.Fetch(n) => ServerMsg.Loaded("ok:" ++ Debug.show(n)),
+}
+
+pub fn on_def(e: Text) -> ServerMsg = ServerMsg.Loaded("err:" ++ e)
+
+pub view v(s: State) -> View(UiMsg) content { Flow, Phrasing } = {
+  p() { text(s.loaded) }
+}
+
+pub machine M {
+  state: State,
+  flags: Flags,
+  ui_msg: UiMsg,
+  server_msg: ServerMsg,
+  cmd: Cmd,
+  init: init,
+  on_ui: on_ui,
+  on_server: on_server,
+}
+
+pub export app A {
+  machine: M,
+  view: v,
+  perform: perform_cmd,
+  on_defect: on_def,
+}
+"#
+    let a_built = build_js_files(["src/G3AsyncApp.tt"], [async_app_src], false)
+    assert a_built.ok && a_built.diagnostics.len() == 0u64
+    let a_pub = bytes_to_str_lossy(a_built.files[0].js)
+    assert a_pub.contains("import { _tautBox, _tautUnbox, runAsync } from \"./_taut_async.mjs\";")
+    assert a_pub.contains("runAsync(_x=>_spec.perform(_x,c))")
+    assert !a_pub.contains("_ctx=_F({caps:_F({})})")
+
+    // 3. Soundness negative check: leaking `s.selected_id` directly as row text MUST NOT emit `patchKeyedSelect`
+    let leak_src = r#"module G3NoSelect
+level L1
+realm client
+
+pub struct Row { id: Int, label: Text }
+pub struct State { rows: Array(Row), selected_id: Int }
+pub type UiMsg = | Pick(Int)
+
+pub view leak_view(s: State) -> View(UiMsg) content { Flow, Phrasing } = {
+  ul() {
+    for row in s.rows key row.id {
+      li(class: if row.id == s.selected_id { "sel" } else { "" }) {
+        text(row.label ++ Debug.show(s.selected_id))
+      }
+    }
+  }
+}
+"#
+    let leak_built = build_js_files(["src/G3NoSelect.tt"], [leak_src], false)
+    assert leak_built.ok
+    let leak_int = bytes_to_str_lossy(leak_built.files[0].internal_js)
+    assert !leak_int.contains("patchKeyedSelect")
+}

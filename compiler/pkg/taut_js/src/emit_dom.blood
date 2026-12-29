@@ -30,6 +30,7 @@ pub const DOM_USE_FOREIGN_EL: u32 = 16384u32
 pub const DOM_USE_FOREIGN_SURF: u32 = 32768u32
 pub const DOM_USE_MOUNT_DIRECT: u32 = 65536u32
 pub const DOM_USE_DEFINE_WIDGET: u32 = 131072u32
+pub const DOM_USE_PATCH_KEYED_SELECT: u32 = 262144u32
 
 pub struct DomEmitState {
     pub tpl_decls: std.bytes.Bytes,
@@ -37,6 +38,18 @@ pub struct DomEmitState {
     pub node_counter: u32,
     pub used_mask: u32,
     pub is_never_msg: bool,
+    layout_active: bool,
+    layout_param: str,
+    layout_fields: Vec<str>,
+    layout_fields_js: Vec<str>,
+    layout_fields_float: Vec<bool>,
+    layout_fields_ty: Vec<taut_typecheck.TypeId>,
+    layout_all_mask: u32,
+    layout_used_mask: u32,
+    dm_var: str,
+    used_dm: bool,
+    used_sdm: bool,
+    local_masks: std.Map<str, u64>,
 }
 
 pub fn DomEmitState.new() -> DomEmitState {
@@ -46,6 +59,18 @@ pub fn DomEmitState.new() -> DomEmitState {
         node_counter: 0u32,
         used_mask: 0u32,
         is_never_msg: false,
+        layout_active: false,
+        layout_param: "",
+        layout_fields: Vec.new(),
+        layout_fields_js: Vec.new(),
+        layout_fields_float: Vec.new(),
+        layout_fields_ty: Vec.new(),
+        layout_all_mask: 0u32,
+        layout_used_mask: 0u32,
+        dm_var: "",
+        used_dm: false,
+        used_sdm: false,
+        local_masks: std.Map.new(),
     }
 }
 
@@ -113,6 +138,11 @@ pub fn emit_dom_runtime_imports(mut out: std.bytes.Bytes, path: view str, used_m
         out.push_str("patchKeyed as _dom_patchKeyed")
         first = false
     }
+    if (used_mask & DOM_USE_PATCH_KEYED_SELECT) != 0u32 {
+        if !first { out.push_str(", ") }
+        out.push_str("patchKeyedSelect as _dom_patchKeyedSelect")
+        first = false
+    }
     if (used_mask & DOM_USE_PATCH_COND) != 0u32 {
         if !first { out.push_str(", ") }
         out.push_str("patchCond as _dom_patchCond")
@@ -171,6 +201,7 @@ struct DomEventBinding {
 }
 
 struct DomBlockBuf {
+    let_vars: Vec<str>,
     decls: std.bytes.Bytes,
     create: std.bytes.Bytes,
     patch: std.bytes.Bytes,
@@ -181,6 +212,7 @@ struct DomBlockBuf {
 
 fn DomBlockBuf.new() -> DomBlockBuf {
     DomBlockBuf {
+        let_vars: Vec.new(),
         decls: std.bytes.Bytes.new(),
         create: std.bytes.Bytes.new(),
         patch: std.bytes.Bytes.new(),
@@ -188,6 +220,18 @@ fn DomBlockBuf.new() -> DomBlockBuf {
         root_vars: Vec.new(),
         events: Vec.new(),
     }
+}
+
+fn dom_push_let_vars(mut out: std.bytes.Bytes, vars: [str]) {
+    if vars.len() == 0u64 { return }
+    out.push_str("let ")
+    let i: u64 = 0u64
+    while i < vars.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        out.push_str(vars[i])
+        i = i + 1u64
+    }
+    out.push_str(";\n")
 }
 
 fn dom_fresh_var(mut st: DomEmitState, prefix: view str) -> str {
@@ -426,22 +470,1089 @@ fn dom_extract_children_ids(ast: taut_syntax.Ast, blk_id: u32) -> (Vec<u32>, Vec
     (let_stmts, child_ids)
 }
 
-fn dom_emit_let_stmts_into(mut ctx: JsEmitCtx, let_stmts: [u32], mut out: std.bytes.Bytes) {
-    if let_stmts.len() == 0u64 { return }
-    let saved_out = clone_bytes(ctx.out)
-    let saved_iv: bool = ctx.in_view_emit
-    let saved_ind: u32 = ctx.indent
-    ctx.out = std.bytes.Bytes.new()
-    ctx.in_view_emit = false
-    ctx.indent = 3u32
+// ============================================================================
+// Gate 3 Track 2: Static Field Read Bitmasks & O(1) Key-Selector Detection
+// ============================================================================
+
+@inline(never)
+fn dom_init_view_layout(mut st: DomEmitState, env: taut_typecheck.TypeEnv, vinfo: view taut_typecheck.ViewInfo) {
+    st.layout_active = false
+    st.layout_param = ""
+    st.layout_fields.clear()
+    st.layout_fields_js.clear()
+    st.layout_fields_float.clear()
+    st.layout_fields_ty.clear()
+    st.layout_all_mask = 0u32
+    st.layout_used_mask = 0u32
+    st.dm_var = ""
+    st.used_dm = false
+    st.used_sdm = false
+    st.local_masks.clear()
+    if vinfo.param_names.len() != 1u64 { return }
+    let rty = unwrap_rep_ty(env, vinfo.param_types[0])
+    if rty.raw == taut_typecheck.NO_TYPE { return }
+    match env.pool.kind(rty) {
+        taut_typecheck.TypeKind.Struct { def, .. } => {
+            match env.struct_by_def.get_view(def.raw) {
+                .Some(si) => {
+                    let s = env.structs[si.to_u64()]
+                    let n: u64 = s.field_names.len()
+                    if n == 0u64 || n > 30u64 { return }
+                    let i: u64 = 0u64
+                    while i < n {
+                        let fnm: view str = s.field_names[i]
+                        let fty = s.field_types[i]
+                        let urt = unwrap_rep_ty(env, fty)
+                        let is_fl: bool = urt.raw == taut_typecheck.TY_FLOAT64.raw || (env.pool.kind(urt) is taut_typecheck.TypeKind.FiniteFloat)
+                        st.layout_fields.push(fnm.to_owned())
+                        st.layout_fields_js.push(mangle_js_field(fnm))
+                        st.layout_fields_float.push(is_fl)
+                        st.layout_fields_ty.push(fty)
+                        i = i + 1u64
+                    }
+                    st.layout_active = true
+                    st.layout_param = vinfo.param_names[0].clone()
+                    st.layout_all_mask = (1u32 << n.to_u32()) - 1u32
+                    st.dm_var = "_dm"
+                },
+                .None => {},
+            }
+        },
+        taut_typecheck.TypeKind.Record { fields } => {
+            if fields.len == 0u32 || fields.len > 30u32 { return }
+            let i: u32 = 0u32
+            while i < fields.len {
+                let f = env.pool.field_at(fields, i)
+                let fnm: view str = env.interner.resolve(f.name)
+                let urt = unwrap_rep_ty(env, f.ty)
+                let is_fl: bool = urt.raw == taut_typecheck.TY_FLOAT64.raw || (env.pool.kind(urt) is taut_typecheck.TypeKind.FiniteFloat)
+                st.layout_fields.push(fnm.to_owned())
+                st.layout_fields_js.push(mangle_js_field(fnm))
+                st.layout_fields_float.push(is_fl)
+                st.layout_fields_ty.push(f.ty)
+                i = i + 1u32
+            }
+            st.layout_active = true
+            st.layout_param = vinfo.param_names[0].clone()
+            st.layout_all_mask = (1u32 << fields.len) - 1u32
+            st.dm_var = "_dm"
+        },
+        _ => {},
+    }
+}
+
+fn dom_layout_field_idx(st: DomEmitState, fname: view str) -> i32 {
     let i: u64 = 0u64
-    while i < let_stmts.len() {
-        emit_stmt_js(mut ctx, let_stmts[i])
+    while i < st.layout_fields.len() {
+        if st.layout_fields[i] == fname { return i.to_i32() }
         i = i + 1u64
     }
-    out.push_bytes(ctx.out.view_of())
+    -1i32
+}
+
+fn dom_pack_mask(m: u32, unk: bool) -> u64 {
+    (m.to_u64() << 1u64) | (if unk { 1u64 } else { 0u64 })
+}
+
+fn dom_bind_pat_masks(ast: taut_syntax.Ast, pat_id: u32, m: u32, unk: bool, mut lmap: std.Map<str, u64>) {
+    if pat_id == taut_syntax.NO_ID || pat_id.to_u64() >= ast.pats.len() { return }
+    match ast.pats[pat_id.to_u64()].kind {
+        taut_syntax.PatKind.Var { name } => {
+            let nm: view str = ast.idents[name.to_u64()].name
+            if nm != "_" { lmap.insert(nm.to_owned(), dom_pack_mask(m, unk)) }
+        },
+        taut_syntax.PatKind.Tuple { elems } => {
+            let i: u32 = 0u32
+            while i < elems.len {
+                dom_bind_pat_masks(ast, ast.id_pool[(elems.start + i).to_u64()], m, unk, mut lmap)
+                i = i + 1u32
+            }
+        },
+        taut_syntax.PatKind.Record { fields, .. } => {
+            let i: u32 = 0u32
+            while i < fields.len {
+                dom_bind_pat_masks(ast, ast.field_pats[(fields.start + i).to_u64()].pat, m, unk, mut lmap)
+                i = i + 1u32
+            }
+        },
+        taut_syntax.PatKind.Ctor { args, fields, .. } => {
+            let i: u32 = 0u32
+            while i < args.len {
+                dom_bind_pat_masks(ast, ast.id_pool[(args.start + i).to_u64()], m, unk, mut lmap)
+                i = i + 1u32
+            }
+            let j: u32 = 0u32
+            while j < fields.len {
+                dom_bind_pat_masks(ast, ast.field_pats[(fields.start + j).to_u64()].pat, m, unk, mut lmap)
+                j = j + 1u32
+            }
+        },
+        taut_syntax.PatKind.Or { alts } => {
+            let i: u32 = 0u32
+            while i < alts.len {
+                dom_bind_pat_masks(ast, ast.id_pool[(alts.start + i).to_u64()], m, unk, mut lmap)
+                i = i + 1u32
+            }
+        },
+        _ => {},
+    }
+}
+
+/// Statically computes `(read_mask, is_unknown)` for an expression under the active view state layout.
+@inline(never)
+fn dom_analyze_expr_reads(
+    ast: taut_syntax.Ast,
+    mut st: DomEmitState,
+    lmap: std.Map<str, u64>,
+    expr_id: u32,
+    depth: u32,
+) -> (u32, bool) {
+    if !st.layout_active || expr_id == taut_syntax.NO_ID || expr_id.to_u64() >= ast.exprs.len() {
+        return (0u32, true)
+    }
+    if depth > 24u32 {
+        st.layout_used_mask = st.layout_all_mask
+        return (st.layout_all_mask, true)
+    }
+    match ast.exprs[expr_id.to_u64()].kind {
+        taut_syntax.ExprKind.IntLit { .. }
+        | taut_syntax.ExprKind.DecLit { .. }
+        | taut_syntax.ExprKind.FloatLit { .. }
+        | taut_syntax.ExprKind.StrLit { .. }
+        | taut_syntax.ExprKind.MultilineStrLit { .. }
+        | taut_syntax.ExprKind.BoolLit { .. }
+        | taut_syntax.ExprKind.UnitLit
+        | taut_syntax.ExprKind.PathExpr { .. } => (0u32, false),
+        taut_syntax.ExprKind.Unreachable | taut_syntax.ExprKind.Fail { .. } | taut_syntax.ExprKind.Await { .. } | taut_syntax.ExprKind.TryProp { .. } => {
+            (0u32, true)
+        },
+        taut_syntax.ExprKind.Var { name } => {
+            let nm: view str = ast.idents[name.to_u64()].name
+            match lmap.get_view(nm) {
+                .Some(pk) => {
+                    let lm: u32 = (pk >> 1u64).to_u32()
+                    let lu: bool = (pk & 1u64) != 0u64
+                    st.layout_used_mask = st.layout_used_mask | lm
+                    (lm, lu)
+                },
+                .None => {
+                    if nm == st.layout_param {
+                        st.layout_used_mask = st.layout_all_mask
+                        (st.layout_all_mask, true)
+                    } else {
+                        (0u32, false)
+                    }
+                },
+            }
+        },
+        taut_syntax.ExprKind.Paren { inner } => dom_analyze_expr_reads(ast, mut st, lmap, inner, depth + 1u32),
+        taut_syntax.ExprKind.Field { target, field } => {
+            let tu: u32 = unwrap_paren_expr(ast, target)
+            if tu != taut_syntax.NO_ID && tu.to_u64() < ast.exprs.len() {
+                match ast.exprs[tu.to_u64()].kind {
+                    taut_syntax.ExprKind.Var { name } => {
+                        let vnm: view str = ast.idents[name.to_u64()].name
+                        if vnm == st.layout_param && (lmap.get_view(vnm) is .None) {
+                            let fnm: view str = ast.idents[field.to_u64()].name
+                            let fidx: i32 = dom_layout_field_idx(st, fnm)
+                            if fidx >= 0i32 {
+                                let bit: u32 = 1u32 << fidx.to_u32()
+                                st.layout_used_mask = st.layout_used_mask | bit
+                                return (bit, false)
+                            }
+                            st.layout_used_mask = st.layout_all_mask
+                            return (st.layout_all_mask, true)
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            dom_analyze_expr_reads(ast, mut st, lmap, target, depth + 1u32)
+        },
+        taut_syntax.ExprKind.TupleIndex { target, .. } => dom_analyze_expr_reads(ast, mut st, lmap, target, depth + 1u32),
+        taut_syntax.ExprKind.Unary { operand, .. } => dom_analyze_expr_reads(ast, mut st, lmap, operand, depth + 1u32),
+        taut_syntax.ExprKind.Binary { left, right, .. } => {
+            let (m1, u1) = dom_analyze_expr_reads(ast, mut st, lmap, left, depth + 1u32)
+            let (m2, u2) = dom_analyze_expr_reads(ast, mut st, lmap, right, depth + 1u32)
+            (m1 | m2, u1 || u2)
+        },
+        taut_syntax.ExprKind.Pipe { left, right } => {
+            let (m1, u1) = dom_analyze_expr_reads(ast, mut st, lmap, left, depth + 1u32)
+            let (m2, u2) = dom_analyze_expr_reads(ast, mut st, lmap, right, depth + 1u32)
+            (m1 | m2, u1 || u2)
+        },
+        taut_syntax.ExprKind.Index { target, index } => {
+            let (m1, u1) = dom_analyze_expr_reads(ast, mut st, lmap, target, depth + 1u32)
+            let (m2, u2) = dom_analyze_expr_reads(ast, mut st, lmap, index, depth + 1u32)
+            (m1 | m2, u1 || u2)
+        },
+        taut_syntax.ExprKind.Tuple { elems } | taut_syntax.ExprKind.Array { elems } => {
+            let am: u32 = 0u32
+            let au: bool = false
+            let i: u32 = 0u32
+            while i < elems.len {
+                let (em, eu) = dom_analyze_expr_reads(ast, mut st, lmap, ast.id_pool[(elems.start + i).to_u64()], depth + 1u32)
+                am = am | em
+                au = au || eu
+                i = i + 1u32
+            }
+            (am, au)
+        },
+        taut_syntax.ExprKind.RecordLit { spread, fields } | taut_syntax.ExprKind.StructLit { spread, fields, .. } => {
+            let am: u32 = 0u32
+            let au: bool = false
+            if spread != taut_syntax.NO_ID {
+                let (sm, su) = dom_analyze_expr_reads(ast, mut st, lmap, spread, depth + 1u32)
+                am = am | sm
+                au = au || su
+            }
+            let i: u32 = 0u32
+            while i < fields.len {
+                let (fm, fu) = dom_analyze_expr_reads(ast, mut st, lmap, ast.field_inits[(fields.start + i).to_u64()].value, depth + 1u32)
+                am = am | fm
+                au = au || fu
+                i = i + 1u32
+            }
+            (am, au)
+        },
+        taut_syntax.ExprKind.Call { callee, args, trailing_block } => {
+            let (am, au) = dom_analyze_expr_reads(ast, mut st, lmap, callee, depth + 1u32)
+            let i: u32 = 0u32
+            while i < args.len {
+                let (argm, argu) = dom_analyze_expr_reads(ast, mut st, lmap, ast.call_args[(args.start + i).to_u64()].value, depth + 1u32)
+                am = am | argm
+                au = au || argu
+                i = i + 1u32
+            }
+            if trailing_block != taut_syntax.NO_ID {
+                let (bm, bu) = dom_analyze_expr_reads(ast, mut st, lmap, trailing_block, depth + 1u32)
+                am = am | bm
+                au = au || bu
+            }
+            (am, au)
+        },
+        taut_syntax.ExprKind.Block { stmts, tail, .. } => {
+            let bm: u32 = 0u32
+            let bu: bool = false
+            let sub_l: std.Map<str, u64> = lmap.clone()
+            let i: u32 = 0u32
+            while i < stmts.len {
+                match ast.stmts[(stmts.start + i).to_u64()].kind {
+                    taut_syntax.StmtKind.Let { pat, value, .. } => {
+                        let (vm, vu) = dom_analyze_expr_reads(ast, mut st, sub_l, value, depth + 1u32)
+                        bm = bm | vm
+                        bu = bu || vu
+                        dom_bind_pat_masks(ast, pat, vm, vu, mut sub_l)
+                    },
+                    taut_syntax.StmtKind.Expr { expr } => {
+                        let (em, eu) = dom_analyze_expr_reads(ast, mut st, sub_l, expr, depth + 1u32)
+                        bm = bm | em
+                        bu = bu || eu
+                    },
+                }
+                i = i + 1u32
+            }
+            if tail != taut_syntax.NO_ID {
+                let (tm, tu) = dom_analyze_expr_reads(ast, mut st, sub_l, tail, depth + 1u32)
+                bm = bm | tm
+                bu = bu || tu
+            }
+            (bm, bu)
+        },
+        taut_syntax.ExprKind.If { cond, then_blk, else_expr } => {
+            let (m1, u1) = dom_analyze_expr_reads(ast, mut st, lmap, cond, depth + 1u32)
+            let (m2, u2) = dom_analyze_expr_reads(ast, mut st, lmap, then_blk, depth + 1u32)
+            if else_expr != taut_syntax.NO_ID {
+                let (m3, u3) = dom_analyze_expr_reads(ast, mut st, lmap, else_expr, depth + 1u32)
+                (m1 | m2 | m3, u1 || u2 || u3)
+            } else {
+                (m1 | m2, u1 || u2)
+            }
+        },
+        taut_syntax.ExprKind.Match { scrutinee, arms } => {
+            let (sm, su) = dom_analyze_expr_reads(ast, mut st, lmap, scrutinee, depth + 1u32)
+            let am: u32 = sm
+            let au: bool = su
+            let i: u32 = 0u32
+            while i < arms.len {
+                let arm = ast.match_arms[(arms.start + i).to_u64()]
+                let sub_l: std.Map<str, u64> = lmap.clone()
+                dom_bind_pat_masks(ast, arm.pat, sm, su, mut sub_l)
+                let (bm, bu) = dom_analyze_expr_reads(ast, mut st, sub_l, arm.body, depth + 1u32)
+                am = am | bm
+                au = au || bu
+                i = i + 1u32
+            }
+            (am, au)
+        },
+        taut_syntax.ExprKind.For { pat, iter, key, body } => {
+            let (im, iu) = dom_analyze_expr_reads(ast, mut st, lmap, iter, depth + 1u32)
+            let sub_l: std.Map<str, u64> = lmap.clone()
+            dom_bind_pat_masks(ast, pat, im, iu, mut sub_l)
+            let am: u32 = im
+            let au: bool = iu
+            if key != taut_syntax.NO_ID {
+                let (km, ku) = dom_analyze_expr_reads(ast, mut st, sub_l, key, depth + 1u32)
+                am = am | km
+                au = au || ku
+            }
+            let (bm, bu) = dom_analyze_expr_reads(ast, mut st, sub_l, body, depth + 1u32)
+            (am | bm, au || bu)
+        },
+        taut_syntax.ExprKind.Lambda { params, body, .. } => {
+            let sub_l: std.Map<str, u64> = lmap.clone()
+            let i: u32 = 0u32
+            while i < params.len {
+                let pnm: view str = ast.idents[ast.lambda_params[(params.start + i).to_u64()].name.to_u64()].name
+                sub_l.insert(pnm.to_owned(), 0u64)
+                i = i + 1u32
+            }
+            dom_analyze_expr_reads(ast, mut st, sub_l, body, depth + 1u32)
+        },
+        taut_syntax.ExprKind.TryCatch { body, arms } => {
+            let (am, au) = dom_analyze_expr_reads(ast, mut st, lmap, body, depth + 1u32)
+            let i: u32 = 0u32
+            while i < arms.len {
+                let arm = ast.match_arms[(arms.start + i).to_u64()]
+                let sub_l: std.Map<str, u64> = lmap.clone()
+                dom_bind_pat_masks(ast, arm.pat, 0u32, true, mut sub_l)
+                let (bm, bu) = dom_analyze_expr_reads(ast, mut st, sub_l, arm.body, depth + 1u32)
+                am = am | bm
+                au = au || bu
+                i = i + 1u32
+            }
+            (am, au)
+        },
+        taut_syntax.ExprKind.Assume { body, .. } => dom_analyze_expr_reads(ast, mut st, lmap, body, depth + 1u32),
+    }
+}
+
+@inline(never)
+fn dom_begin_guard(mut out: std.bytes.Bytes, mut st: DomEmitState, mask: u32, unk: bool) -> bool {
+    if !st.layout_active || st.dm_var.is_empty() || unk { return false }
+    st.used_dm = true
+    if st.dm_var == "_sdm" { st.used_sdm = true }
+    if mask != 0u32 {
+        jw3(mut out, "if(", st.dm_var, "&")
+        jwu(mut out, mask.to_u64())
+        out.push_str("){")
+    } else {
+        jw3(mut out, "if(", st.dm_var, "<0){")
+    }
+    true
+}
+
+@inline(never)
+fn dom_emit_guard_prefix(mut out: std.bytes.Bytes, mut st: DomEmitState, mask: u32, unk: bool) {
+    if !st.layout_active || st.dm_var.is_empty() || unk { return }
+    st.used_dm = true
+    if st.dm_var == "_sdm" { st.used_sdm = true }
+    if mask != 0u32 {
+        jw3(mut out, "if(", st.dm_var, "&")
+        jwu(mut out, mask.to_u64())
+        out.push_byte(41u8)
+    } else {
+        jw3(mut out, "if(", st.dm_var, "<0)")
+    }
+}
+
+fn dom_end_guard(mut out: std.bytes.Bytes, guarded: bool) {
+    if guarded { out.push_str("}\n") }
+}
+
+// ---- Compiler-Hoisted O(1) Key-Selector Detector ----
+
+struct DomKeySelector {
+    found: bool,
+    rows_field_idx: u32,
+    rows_field_js: str,
+    sel_field_idx: u32,
+    sel_field_js: str,
+    sel_is_option: bool,
+    sel_some_tag: u32,
+    other_mask: u32,
+}
+
+struct DomSelScanState {
+    cand_sel_idx: i32,
+    cand_sel_is_opt: bool,
+    other_mask: u32,
+    other_fields_seen: u32,
+    invalid: bool,
+}
+
+fn dom_sel_state_field(ast: taut_syntax.Ast, st: DomEmitState, bound: std.Set<str>, eid: u32) -> i32 {
+    let eu: u32 = unwrap_paren_expr(ast, eid)
+    if eu == taut_syntax.NO_ID || eu.to_u64() >= ast.exprs.len() { return -1i32 }
+    match ast.exprs[eu.to_u64()].kind {
+        taut_syntax.ExprKind.Field { target, field } => {
+            let tu: u32 = unwrap_paren_expr(ast, target)
+            if tu == taut_syntax.NO_ID || tu.to_u64() >= ast.exprs.len() { return -1i32 }
+            match ast.exprs[tu.to_u64()].kind {
+                taut_syntax.ExprKind.Var { name } => {
+                    let vnm: view str = ast.idents[name.to_u64()].name
+                    if vnm == st.layout_param && !bound.contains(vnm) {
+                        return dom_layout_field_idx(st, ast.idents[field.to_u64()].name)
+                    }
+                },
+                _ => {},
+            }
+        },
+        _ => {},
+    }
+    -1i32
+}
+
+fn dom_sel_is_key_expr(ast: taut_syntax.Ast, eid: u32, row_var: view str, key_field: view str) -> bool {
+    let eu: u32 = unwrap_paren_expr(ast, eid)
+    if eu == taut_syntax.NO_ID || eu.to_u64() >= ast.exprs.len() { return false }
+    if key_field.is_empty() {
+        match ast.exprs[eu.to_u64()].kind {
+            taut_syntax.ExprKind.Var { name } => ast.idents[name.to_u64()].name == row_var,
+            _ => false,
+        }
+    } else {
+        match ast.exprs[eu.to_u64()].kind {
+            taut_syntax.ExprKind.Field { target, field } => {
+                if ast.idents[field.to_u64()].name != key_field { return false }
+                let tu: u32 = unwrap_paren_expr(ast, target)
+                if tu == taut_syntax.NO_ID || tu.to_u64() >= ast.exprs.len() { return false }
+                match ast.exprs[tu.to_u64()].kind {
+                    taut_syntax.ExprKind.Var { name } => ast.idents[name.to_u64()].name == row_var,
+                    _ => false,
+                }
+            },
+            _ => false,
+        }
+    }
+}
+
+fn dom_sel_is_some_of_key(ast: taut_syntax.Ast, eid: u32, row_var: view str, key_field: view str) -> bool {
+    let eu: u32 = unwrap_paren_expr(ast, eid)
+    if eu == taut_syntax.NO_ID || eu.to_u64() >= ast.exprs.len() { return false }
+    match ast.exprs[eu.to_u64()].kind {
+        taut_syntax.ExprKind.Call { callee, args, trailing_block } => {
+            if args.len != 1u32 || trailing_block != taut_syntax.NO_ID { return false }
+            match dom_lookup_callee_parts(ast, callee) {
+                Option.Some((_, nm)) => {
+                    if nm == "Some" {
+                        return dom_sel_is_key_expr(ast, ast.call_args[args.start.to_u64()].value, row_var, key_field)
+                    }
+                },
+                Option.None => {},
+            }
+        },
+        _ => {},
+    }
+    false
+}
+
+fn dom_sel_unwrap_block_tail(ast: taut_syntax.Ast, eid: u32) -> u32 {
+    let eu: u32 = unwrap_paren_expr(ast, eid)
+    if eu == taut_syntax.NO_ID || eu.to_u64() >= ast.exprs.len() { return eu }
+    match ast.exprs[eu.to_u64()].kind {
+        taut_syntax.ExprKind.Block { stmts, tail, .. } => {
+            if stmts.len == 0u32 && tail != taut_syntax.NO_ID { unwrap_paren_expr(ast, tail) } else { eu }
+        },
+        _ => eu,
+    }
+}
+
+fn dom_sel_is_var_eq_key(ast: taut_syntax.Ast, eid: u32, var_nm: view str, row_var: view str, key_field: view str, want_eq: bool) -> bool {
+    let eu: u32 = dom_sel_unwrap_block_tail(ast, eid)
+    if eu == taut_syntax.NO_ID || eu.to_u64() >= ast.exprs.len() { return false }
+    match ast.exprs[eu.to_u64()].kind {
+        taut_syntax.ExprKind.Binary { op, left, right } => {
+            let op_ok: bool = if want_eq { op is taut_syntax.BinOp.Eq } else { op is taut_syntax.BinOp.Neq }
+            if !op_ok { return false }
+            let lu: u32 = unwrap_paren_expr(ast, left)
+            let ru: u32 = unwrap_paren_expr(ast, right)
+            let l_is_v: bool = lu != taut_syntax.NO_ID && match ast.exprs[lu.to_u64()].kind {
+                taut_syntax.ExprKind.Var { name } => ast.idents[name.to_u64()].name == var_nm,
+                _ => false,
+            }
+            let r_is_v: bool = ru != taut_syntax.NO_ID && match ast.exprs[ru.to_u64()].kind {
+                taut_syntax.ExprKind.Var { name } => ast.idents[name.to_u64()].name == var_nm,
+                _ => false,
+            }
+            (l_is_v && dom_sel_is_key_expr(ast, right, row_var, key_field))
+                || (r_is_v && dom_sel_is_key_expr(ast, left, row_var, key_field))
+        },
+        _ => false,
+    }
+}
+
+fn dom_sel_same_static_lit(ast: taut_syntax.Ast, e1: u32, e2: u32) -> bool {
+    let u1: u32 = dom_sel_unwrap_block_tail(ast, e1)
+    let u2: u32 = dom_sel_unwrap_block_tail(ast, e2)
+    if u1 == taut_syntax.NO_ID || u2 == taut_syntax.NO_ID || u1.to_u64() >= ast.exprs.len() || u2.to_u64() >= ast.exprs.len() {
+        return false
+    }
+    match ast.exprs[u1.to_u64()].kind {
+        taut_syntax.ExprKind.StrLit { val: s1 } => match ast.exprs[u2.to_u64()].kind {
+            taut_syntax.ExprKind.StrLit { val: s2 } => s1 == s2,
+            _ => false,
+        },
+        taut_syntax.ExprKind.BoolLit { val: b1 } => match ast.exprs[u2.to_u64()].kind {
+            taut_syntax.ExprKind.BoolLit { val: b2 } => b1 == b2,
+            _ => false,
+        },
+        taut_syntax.ExprKind.IntLit { raw: r1 } => match ast.exprs[u2.to_u64()].kind {
+            taut_syntax.ExprKind.IntLit { raw: r2 } => r1 == r2,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn dom_sel_record_cand(mut scan: DomSelScanState, fidx: i32, is_opt: bool) {
+    if scan.cand_sel_idx < 0i32 {
+        scan.cand_sel_idx = fidx
+        scan.cand_sel_is_opt = is_opt
+    } else if scan.cand_sel_idx != fidx || scan.cand_sel_is_opt != is_opt {
+        scan.invalid = true
+    }
+}
+
+fn dom_sel_bind_pat_names(ast: taut_syntax.Ast, pat_id: u32, mut bound: std.Set<str>) {
+    if pat_id == taut_syntax.NO_ID || pat_id.to_u64() >= ast.pats.len() { return }
+    match ast.pats[pat_id.to_u64()].kind {
+        taut_syntax.PatKind.Var { name } => {
+            let nm: view str = ast.idents[name.to_u64()].name
+            if nm != "_" { let _ = bound.insert(nm.to_owned()) }
+        },
+        taut_syntax.PatKind.Tuple { elems } => {
+            let i: u32 = 0u32
+            while i < elems.len {
+                dom_sel_bind_pat_names(ast, ast.id_pool[(elems.start + i).to_u64()], mut bound)
+                i = i + 1u32
+            }
+        },
+        taut_syntax.PatKind.Record { fields, .. } => {
+            let i: u32 = 0u32
+            while i < fields.len {
+                dom_sel_bind_pat_names(ast, ast.field_pats[(fields.start + i).to_u64()].pat, mut bound)
+                i = i + 1u32
+            }
+        },
+        taut_syntax.PatKind.Ctor { args, fields, .. } => {
+            let i: u32 = 0u32
+            while i < args.len {
+                dom_sel_bind_pat_names(ast, ast.id_pool[(args.start + i).to_u64()], mut bound)
+                i = i + 1u32
+            }
+            let j: u32 = 0u32
+            while j < fields.len {
+                dom_sel_bind_pat_names(ast, ast.field_pats[(fields.start + j).to_u64()].pat, mut bound)
+                j = j + 1u32
+            }
+        },
+        taut_syntax.PatKind.Or { alts } => {
+            let i: u32 = 0u32
+            while i < alts.len {
+                dom_sel_bind_pat_names(ast, ast.id_pool[(alts.start + i).to_u64()], mut bound)
+                i = i + 1u32
+            }
+        },
+        _ => {},
+    }
+}
+
+fn dom_sel_expr_mentions_var(ast: taut_syntax.Ast, eid: u32, vnm: view str, depth: u32) -> bool {
+    if eid == taut_syntax.NO_ID || eid.to_u64() >= ast.exprs.len() || depth > 16u32 { return true }
+    match ast.exprs[eid.to_u64()].kind {
+        taut_syntax.ExprKind.IntLit { .. } | taut_syntax.ExprKind.DecLit { .. } | taut_syntax.ExprKind.FloatLit { .. }
+        | taut_syntax.ExprKind.StrLit { .. } | taut_syntax.ExprKind.MultilineStrLit { .. }
+        | taut_syntax.ExprKind.BoolLit { .. } | taut_syntax.ExprKind.UnitLit | taut_syntax.ExprKind.PathExpr { .. } => false,
+        taut_syntax.ExprKind.Var { name } => ast.idents[name.to_u64()].name == vnm,
+        taut_syntax.ExprKind.Paren { inner } => dom_sel_expr_mentions_var(ast, inner, vnm, depth + 1u32),
+        taut_syntax.ExprKind.Field { target, .. } | taut_syntax.ExprKind.TupleIndex { target, .. } => dom_sel_expr_mentions_var(ast, target, vnm, depth + 1u32),
+        taut_syntax.ExprKind.Unary { operand, .. } => dom_sel_expr_mentions_var(ast, operand, vnm, depth + 1u32),
+        taut_syntax.ExprKind.Binary { left, right, .. } | taut_syntax.ExprKind.Pipe { left, right } => {
+            dom_sel_expr_mentions_var(ast, left, vnm, depth + 1u32) || dom_sel_expr_mentions_var(ast, right, vnm, depth + 1u32)
+        },
+        taut_syntax.ExprKind.Call { callee, args, trailing_block } => {
+            if dom_sel_expr_mentions_var(ast, callee, vnm, depth + 1u32) { return true }
+            let i: u32 = 0u32
+            while i < args.len {
+                if dom_sel_expr_mentions_var(ast, ast.call_args[(args.start + i).to_u64()].value, vnm, depth + 1u32) { return true }
+                i = i + 1u32
+            }
+            if trailing_block != taut_syntax.NO_ID && dom_sel_expr_mentions_var(ast, trailing_block, vnm, depth + 1u32) { return true }
+            false
+        },
+        taut_syntax.ExprKind.Block { stmts, tail, .. } => {
+            let i: u32 = 0u32
+            while i < stmts.len {
+                match ast.stmts[(stmts.start + i).to_u64()].kind {
+                    taut_syntax.StmtKind.Let { value, .. } => { if dom_sel_expr_mentions_var(ast, value, vnm, depth + 1u32) { return true } },
+                    taut_syntax.StmtKind.Expr { expr } => { if dom_sel_expr_mentions_var(ast, expr, vnm, depth + 1u32) { return true } },
+                }
+                i = i + 1u32
+            }
+            tail != taut_syntax.NO_ID && dom_sel_expr_mentions_var(ast, tail, vnm, depth + 1u32)
+        },
+        taut_syntax.ExprKind.If { cond, then_blk, else_expr } => {
+            dom_sel_expr_mentions_var(ast, cond, vnm, depth + 1u32)
+                || dom_sel_expr_mentions_var(ast, then_blk, vnm, depth + 1u32)
+                || (else_expr != taut_syntax.NO_ID && dom_sel_expr_mentions_var(ast, else_expr, vnm, depth + 1u32))
+        },
+        _ => true,
+    }
+}
+
+@inline(never)
+fn dom_scan_selector_expr(
+    ast: taut_syntax.Ast,
+    st: DomEmitState,
+    row_var: view str,
+    key_field: view str,
+    bound: std.Set<str>,
+    eid: u32,
+    mut scan: DomSelScanState,
+    depth: u32,
+) {
+    if scan.invalid || eid == taut_syntax.NO_ID || eid.to_u64() >= ast.exprs.len() { return }
+    if depth > 24u32 { scan.invalid = true; return }
+    match ast.exprs[eid.to_u64()].kind {
+        taut_syntax.ExprKind.IntLit { .. }
+        | taut_syntax.ExprKind.DecLit { .. }
+        | taut_syntax.ExprKind.FloatLit { .. }
+        | taut_syntax.ExprKind.StrLit { .. }
+        | taut_syntax.ExprKind.MultilineStrLit { .. }
+        | taut_syntax.ExprKind.BoolLit { .. }
+        | taut_syntax.ExprKind.UnitLit
+        | taut_syntax.ExprKind.PathExpr { .. } => {},
+        taut_syntax.ExprKind.Paren { inner } => dom_scan_selector_expr(ast, st, row_var, key_field, bound, inner, mut scan, depth + 1u32),
+        taut_syntax.ExprKind.Var { name } => {
+            let nm: view str = ast.idents[name.to_u64()].name
+            if nm == st.layout_param && !bound.contains(nm) {
+                scan.invalid = true
+            }
+        },
+        taut_syntax.ExprKind.Field { target, .. } => {
+            let sf: i32 = dom_sel_state_field(ast, st, bound, eid)
+            if sf >= 0i32 {
+                let bit: u32 = 1u32 << sf.to_u32()
+                scan.other_mask = scan.other_mask | bit
+                scan.other_fields_seen = scan.other_fields_seen | bit
+                return
+            }
+            dom_scan_selector_expr(ast, st, row_var, key_field, bound, target, mut scan, depth + 1u32)
+        },
+        taut_syntax.ExprKind.Binary { op, left, right } => {
+            if (op is taut_syntax.BinOp.Eq) || (op is taut_syntax.BinOp.Neq) {
+                let lf: i32 = dom_sel_state_field(ast, st, bound, left)
+                let rf: i32 = dom_sel_state_field(ast, st, bound, right)
+                if lf >= 0i32 && dom_sel_is_key_expr(ast, right, row_var, key_field) {
+                    dom_sel_record_cand(mut scan, lf, false)
+                    return
+                }
+                if rf >= 0i32 && dom_sel_is_key_expr(ast, left, row_var, key_field) {
+                    dom_sel_record_cand(mut scan, rf, false)
+                    return
+                }
+                if lf >= 0i32 && dom_sel_is_some_of_key(ast, right, row_var, key_field) {
+                    dom_sel_record_cand(mut scan, lf, true)
+                    return
+                }
+                if rf >= 0i32 && dom_sel_is_some_of_key(ast, left, row_var, key_field) {
+                    dom_sel_record_cand(mut scan, rf, true)
+                    return
+                }
+            }
+            dom_scan_selector_expr(ast, st, row_var, key_field, bound, left, mut scan, depth + 1u32)
+            dom_scan_selector_expr(ast, st, row_var, key_field, bound, right, mut scan, depth + 1u32)
+        },
+        taut_syntax.ExprKind.Match { scrutinee, arms } => {
+            let sf: i32 = dom_sel_state_field(ast, st, bound, scrutinee)
+            if sf >= 0i32 && arms.len == 2u32 {
+                let some_var: str = ""
+                let some_body: u32 = taut_syntax.NO_ID
+                let none_body: u32 = taut_syntax.NO_ID
+                let ai: u32 = 0u32
+                while ai < 2u32 {
+                    let arm = ast.match_arms[(arms.start + ai).to_u64()]
+                    match ast.pats[arm.pat.to_u64()].kind {
+                        taut_syntax.PatKind.Ctor { path, args, .. } => {
+                            let (_, vn) = path_parts(ast, path)
+                            if vn == "Some" && args.len == 1u32 {
+                                let p0: u32 = ast.id_pool[args.start.to_u64()]
+                                match ast.pats[p0.to_u64()].kind {
+                                    taut_syntax.PatKind.Var { name } => {
+                                        some_var = ast.idents[name.to_u64()].name.clone()
+                                        some_body = arm.body
+                                    },
+                                    _ => {},
+                                }
+                            } else if vn == "None" {
+                                none_body = arm.body
+                            }
+                        },
+                        taut_syntax.PatKind.Var { name } => {
+                            if ast.idents[name.to_u64()].name == "None" { none_body = arm.body }
+                        },
+                        taut_syntax.PatKind.Wildcard => {
+                            none_body = arm.body
+                        },
+                        _ => {},
+                    }
+                    ai = ai + 1u32
+                }
+                if !some_var.is_empty() && some_body != taut_syntax.NO_ID && none_body != taut_syntax.NO_ID {
+                    let sb_u: u32 = dom_sel_unwrap_block_tail(ast, some_body)
+                    let nb_u: u32 = dom_sel_unwrap_block_tail(ast, none_body)
+                    let nb_bool_opt: Option<bool> = dom_capture_static_bool(ast, nb_u)
+                    let matched_bool: bool = match nb_bool_opt {
+                        Option.Some(false) => dom_sel_is_var_eq_key(ast, sb_u, some_var, row_var, key_field, true),
+                        Option.Some(true) => dom_sel_is_var_eq_key(ast, sb_u, some_var, row_var, key_field, false),
+                        Option.None => false,
+                    }
+                    if matched_bool {
+                        dom_sel_record_cand(mut scan, sf, true)
+                        return
+                    }
+                    // Also handle `Some(sid) => if sid == row.id { e_true } else { e_false }, None => e_false`
+                    match ast.exprs[sb_u.to_u64()].kind {
+                        taut_syntax.ExprKind.If { cond, then_blk, else_expr } => {
+                            if else_expr != taut_syntax.NO_ID
+                                && dom_sel_is_var_eq_key(ast, cond, some_var, row_var, key_field, true)
+                                && dom_sel_same_static_lit(ast, else_expr, nb_u)
+                                && !dom_sel_expr_mentions_var(ast, then_blk, some_var, 0u32)
+                            {
+                                dom_sel_record_cand(mut scan, sf, true)
+                                dom_scan_selector_expr(ast, st, row_var, key_field, bound, then_blk, mut scan, depth + 1u32)
+                                return
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+            }
+            dom_scan_selector_expr(ast, st, row_var, key_field, bound, scrutinee, mut scan, depth + 1u32)
+            let mi: u32 = 0u32
+            while mi < arms.len {
+                let arm = ast.match_arms[(arms.start + mi).to_u64()]
+                let sub_b: std.Set<str> = bound.clone()
+                dom_sel_bind_pat_names(ast, arm.pat, mut sub_b)
+                dom_scan_selector_expr(ast, st, row_var, key_field, sub_b, arm.body, mut scan, depth + 1u32)
+                mi = mi + 1u32
+            }
+        },
+        taut_syntax.ExprKind.Unary { operand, .. } => dom_scan_selector_expr(ast, st, row_var, key_field, bound, operand, mut scan, depth + 1u32),
+        taut_syntax.ExprKind.TupleIndex { target, .. } => dom_scan_selector_expr(ast, st, row_var, key_field, bound, target, mut scan, depth + 1u32),
+        taut_syntax.ExprKind.Pipe { left, right } => {
+            dom_scan_selector_expr(ast, st, row_var, key_field, bound, left, mut scan, depth + 1u32)
+            dom_scan_selector_expr(ast, st, row_var, key_field, bound, right, mut scan, depth + 1u32)
+        },
+        taut_syntax.ExprKind.Index { target, index } => {
+            dom_scan_selector_expr(ast, st, row_var, key_field, bound, target, mut scan, depth + 1u32)
+            dom_scan_selector_expr(ast, st, row_var, key_field, bound, index, mut scan, depth + 1u32)
+        },
+        taut_syntax.ExprKind.Tuple { elems } | taut_syntax.ExprKind.Array { elems } => {
+            let i: u32 = 0u32
+            while i < elems.len {
+                dom_scan_selector_expr(ast, st, row_var, key_field, bound, ast.id_pool[(elems.start + i).to_u64()], mut scan, depth + 1u32)
+                i = i + 1u32
+            }
+        },
+        taut_syntax.ExprKind.RecordLit { spread, fields } | taut_syntax.ExprKind.StructLit { spread, fields, .. } => {
+            if spread != taut_syntax.NO_ID {
+                dom_scan_selector_expr(ast, st, row_var, key_field, bound, spread, mut scan, depth + 1u32)
+            }
+            let i: u32 = 0u32
+            while i < fields.len {
+                dom_scan_selector_expr(ast, st, row_var, key_field, bound, ast.field_inits[(fields.start + i).to_u64()].value, mut scan, depth + 1u32)
+                i = i + 1u32
+            }
+        },
+        taut_syntax.ExprKind.Call { callee, args, trailing_block } => {
+            dom_scan_selector_expr(ast, st, row_var, key_field, bound, callee, mut scan, depth + 1u32)
+            let i: u32 = 0u32
+            while i < args.len {
+                dom_scan_selector_expr(ast, st, row_var, key_field, bound, ast.call_args[(args.start + i).to_u64()].value, mut scan, depth + 1u32)
+                i = i + 1u32
+            }
+            if trailing_block != taut_syntax.NO_ID {
+                dom_scan_selector_expr(ast, st, row_var, key_field, bound, trailing_block, mut scan, depth + 1u32)
+            }
+        },
+        taut_syntax.ExprKind.Block { stmts, tail, .. } => {
+            let sub_b: std.Set<str> = bound.clone()
+            let i: u32 = 0u32
+            while i < stmts.len {
+                match ast.stmts[(stmts.start + i).to_u64()].kind {
+                    taut_syntax.StmtKind.Let { pat, value, .. } => {
+                        dom_scan_selector_expr(ast, st, row_var, key_field, sub_b, value, mut scan, depth + 1u32)
+                        dom_sel_bind_pat_names(ast, pat, mut sub_b)
+                    },
+                    taut_syntax.StmtKind.Expr { expr } => {
+                        dom_scan_selector_expr(ast, st, row_var, key_field, sub_b, expr, mut scan, depth + 1u32)
+                    },
+                }
+                i = i + 1u32
+            }
+            if tail != taut_syntax.NO_ID {
+                dom_scan_selector_expr(ast, st, row_var, key_field, sub_b, tail, mut scan, depth + 1u32)
+            }
+        },
+        taut_syntax.ExprKind.If { cond, then_blk, else_expr } => {
+            dom_scan_selector_expr(ast, st, row_var, key_field, bound, cond, mut scan, depth + 1u32)
+            dom_scan_selector_expr(ast, st, row_var, key_field, bound, then_blk, mut scan, depth + 1u32)
+            if else_expr != taut_syntax.NO_ID {
+                dom_scan_selector_expr(ast, st, row_var, key_field, bound, else_expr, mut scan, depth + 1u32)
+            }
+        },
+        taut_syntax.ExprKind.For { pat, iter, key, body } => {
+            dom_scan_selector_expr(ast, st, row_var, key_field, bound, iter, mut scan, depth + 1u32)
+            let sub_b: std.Set<str> = bound.clone()
+            dom_sel_bind_pat_names(ast, pat, mut sub_b)
+            if key != taut_syntax.NO_ID {
+                dom_scan_selector_expr(ast, st, row_var, key_field, sub_b, key, mut scan, depth + 1u32)
+            }
+            dom_scan_selector_expr(ast, st, row_var, key_field, sub_b, body, mut scan, depth + 1u32)
+        },
+        taut_syntax.ExprKind.Lambda { params, body, .. } => {
+            let sub_b: std.Set<str> = bound.clone()
+            let i: u32 = 0u32
+            while i < params.len {
+                let pnm: view str = ast.idents[ast.lambda_params[(params.start + i).to_u64()].name.to_u64()].name
+                let _ = sub_b.insert(pnm.to_owned())
+                i = i + 1u32
+            }
+            dom_scan_selector_expr(ast, st, row_var, key_field, sub_b, body, mut scan, depth + 1u32)
+        },
+        _ => { scan.invalid = true },
+    }
+}
+
+@inline(never)
+fn dom_detect_key_selector(
+    ctx: JsEmitCtx,
+    st: DomEmitState,
+    pat: u32,
+    iter: u32,
+    key: u32,
+    body: u32,
+) -> DomKeySelector {
+    let none_res = DomKeySelector {
+        found: false,
+        rows_field_idx: 0u32,
+        rows_field_js: "",
+        sel_field_idx: 0u32,
+        sel_field_js: "",
+        sel_is_option: false,
+        sel_some_tag: 1u32,
+        other_mask: 0u32,
+    }
+    if !st.layout_active || key == taut_syntax.NO_ID { return none_res }
+    // Ensure `pat` is a simple variable binding `row`
+    let row_var: str = match ctx.ast.pats[pat.to_u64()].kind {
+        taut_syntax.PatKind.Var { name } => ctx.ast.idents[name.to_u64()].name.clone(),
+        _ => return none_res,
+    }
+    if row_var == "_" || row_var == st.layout_param { return none_res }
+    // Ensure `iter` is `s.<rowsField>`
+    let empty_b: std.Set<str> = std.Set.new()
+    let rows_idx: i32 = dom_sel_state_field(ctx.ast, st, empty_b, iter)
+    if rows_idx < 0i32 { return none_res }
+    // Ensure `key` is `row.<keyField>` or `row`
+    let ku: u32 = unwrap_paren_expr(ctx.ast, key)
+    if ku == taut_syntax.NO_ID || ku.to_u64() >= ctx.ast.exprs.len() { return none_res }
+    let key_field: str = match ctx.ast.exprs[ku.to_u64()].kind {
+        taut_syntax.ExprKind.Var { name } => {
+            if ctx.ast.idents[name.to_u64()].name != row_var { return none_res }
+            ""
+        },
+        taut_syntax.ExprKind.Field { target, field } => {
+            let tu: u32 = unwrap_paren_expr(ctx.ast, target)
+            if tu == taut_syntax.NO_ID || tu.to_u64() >= ctx.ast.exprs.len() { return none_res }
+            match ctx.ast.exprs[tu.to_u64()].kind {
+                taut_syntax.ExprKind.Var { name } => {
+                    if ctx.ast.idents[name.to_u64()].name != row_var { return none_res }
+                },
+                _ => return none_res,
+            }
+            ctx.ast.idents[field.to_u64()].name.clone()
+        },
+        _ => return none_res,
+    }
+    let init_bound: std.Set<str> = std.Set.new()
+    let _ = init_bound.insert(row_var.clone())
+    let scan = DomSelScanState {
+        cand_sel_idx: -1i32,
+        cand_sel_is_opt: false,
+        other_mask: 0u32,
+        other_fields_seen: 0u32,
+        invalid: false,
+    }
+    dom_scan_selector_expr(ctx.ast, st, row_var, key_field, init_bound, body, mut scan, 0u32)
+    if scan.invalid || scan.cand_sel_idx < 0i32 || scan.cand_sel_idx == rows_idx {
+        return none_res
+    }
+    let sel_bit: u32 = 1u32 << scan.cand_sel_idx.to_u32()
+    if (scan.other_fields_seen & sel_bit) != 0u32 {
+        return none_res
+    }
+    let some_tag: u32 = 1u32
+    if scan.cand_sel_is_opt {
+        let sty = unwrap_rep_ty(ctx.type_env, st.layout_fields_ty[scan.cand_sel_idx.to_u64()])
+        match ctx.type_env.pool.kind(sty) {
+            taut_typecheck.TypeKind.Adt { def, .. } => {
+                match fg_find_adt_idx(ctx.type_env, def) {
+                    .Some(ai) => {
+                        let adt = ctx.type_env.adts[ai]
+                        let vi: u64 = 0u64
+                        while vi < adt.variants.len() {
+                            if adt.variants[vi].name == "Some" {
+                                some_tag = vi.to_u32()
+                                break
+                            }
+                            vi = vi + 1u64
+                        }
+                    },
+                    .None => {},
+                }
+            },
+            _ => {},
+        }
+    }
+    DomKeySelector {
+        found: true,
+        rows_field_idx: rows_idx.to_u32(),
+        rows_field_js: st.layout_fields_js[rows_idx.to_u64()].clone(),
+        sel_field_idx: scan.cand_sel_idx.to_u32(),
+        sel_field_js: st.layout_fields_js[scan.cand_sel_idx.to_u64()].clone(),
+        sel_is_option: scan.cand_sel_is_opt,
+        sel_some_tag: some_tag,
+        other_mask: scan.other_mask,
+    }
+}
+
+/// Hoists `let` bindings into block-level mutable `_dlN` cells so temps (`_tN`) stay strictly
+/// inside scoped `{ ... }` in `patch()` (fixing Bug (a) TDZ!) and nested `if`/`match`/`for`
+/// sub-blocks always read live updated values (fixing Bug (c) stale closures!).
+@inline(never)
+fn dom_emit_let_stmts_into(
+    mut ctx: JsEmitCtx,
+    mut st: DomEmitState,
+    let_stmts: [u32],
+    mut decls_out: std.bytes.Bytes,
+    mut patch_out: std.bytes.Bytes,
+) {
+    if let_stmts.len() == 0u64 { return }
+    let saved_out = clone_bytes(ctx.out)
+    let saved_p = clone_bytes(ctx.pending_stmts)
+    let saved_iv: bool = ctx.in_view_emit
+    let saved_ind: u32 = ctx.indent
+    ctx.in_view_emit = false
+    ctx.indent = 0u32
+    let i: u64 = 0u64
+    while i < let_stmts.len() {
+        let sid: u32 = let_stmts[i]
+        let rmask: u32 = 0u32
+        let runk: bool = true
+        match ctx.ast.stmts[sid.to_u64()].kind {
+            taut_syntax.StmtKind.Let { value, .. } => {
+                let (m, u) = dom_analyze_expr_reads(ctx.ast, mut st, st.local_masks, value, 0u32)
+                rmask = m
+                runk = u
+            },
+            _ => {},
+        }
+        let prev_loc_len: u64 = ctx.locals.len()
+        ctx.out = std.bytes.Bytes.new()
+        ctx.pending_stmts = std.bytes.Bytes.new()
+        emit_stmt_js(mut ctx, sid)
+        flush_pending_stmts(mut ctx)
+        let stmt_js_b = std.bytes.Bytes.with_capacity(ctx.out.len())
+        stmt_js_b.push_bytes(ctx.out.view_of())
+        let assigns_b = std.bytes.Bytes.new()
+        let li: u64 = prev_loc_len
+        while li < ctx.locals.len() {
+            let orig_js: str = ctx.locals[li].js_name.clone()
+            let t_nm: str = ctx.locals[li].name.clone()
+            let cell: str = dom_fresh_var(mut st, "_dl")
+            jw3(mut decls_out, "let ", cell, ";\n")
+            jw4(mut assigns_b, cell, "=", orig_js, ";\n")
+            ctx.locals[li].js_name = cell
+            st.local_masks.insert(t_nm, dom_pack_mask(rmask, runk))
+            li = li + 1u64
+        }
+        let g: bool = dom_begin_guard(mut patch_out, mut st, rmask, runk)
+        if !g { patch_out.push_str("{") }
+        patch_out.push_bytes(stmt_js_b.view_of())
+        patch_out.push_bytes(assigns_b.view_of())
+        patch_out.push_str("}\n")
+        i = i + 1u64
+    }
     ctx.out = move saved_out
+    ctx.pending_stmts = move saved_p
     ctx.in_view_emit = saved_iv
+    ctx.indent = saved_ind
+}
+
+/// Hoists pattern bindings (`match` arm or `for` row) into closure-level mutable `_dlN` cells
+/// so nested `if`/`match` sub-blocks always read live values across re-renders (Bug (c)).
+@inline(never)
+fn dom_emit_pat_bindings_hoisted(
+    mut ctx: JsEmitCtx,
+    mut st: DomEmitState,
+    pat_id: u32,
+    scrut_js: view str,
+    scrut_ty: taut_typecheck.TypeId,
+    mut decls_out: std.bytes.Bytes,
+    mut patch_out: std.bytes.Bytes,
+    pat_mask: u32,
+    pat_unk: bool,
+) {
+    if pat_id != taut_syntax.NO_ID && pat_id.to_u64() < ctx.ast.pats.len() {
+        match ctx.ast.pats[pat_id.to_u64()].kind {
+            taut_syntax.PatKind.Var { name } => {
+                let nm: view str = ctx.ast.idents[name.to_u64()].name
+                if nm != "_" {
+                    let cell: str = dom_fresh_var(mut st, "_dl")
+                    jw3(mut decls_out, "let ", cell, ";\n")
+                    jw4(mut patch_out, cell, "=", scrut_js, ";\n")
+                    ctx.bind_local(nm, cell, scrut_ty, false)
+                    st.local_masks.insert(nm.to_owned(), dom_pack_mask(pat_mask, pat_unk))
+                }
+                return
+            },
+            _ => {},
+        }
+    }
+    let saved_out = clone_bytes(ctx.out)
+    let saved_p = clone_bytes(ctx.pending_stmts)
+    let saved_ind: u32 = ctx.indent
+    let prev_loc_len: u64 = ctx.locals.len()
+    ctx.out = std.bytes.Bytes.new()
+    ctx.pending_stmts = std.bytes.Bytes.new()
+    ctx.indent = 0u32
+    emit_pat_bindings(mut ctx, pat_id, scrut_js, scrut_ty)
+    flush_pending_stmts(mut ctx)
+    let bind_b = std.bytes.Bytes.with_capacity(ctx.out.len())
+    bind_b.push_bytes(ctx.out.view_of())
+    let assigns_b = std.bytes.Bytes.new()
+    let li: u64 = prev_loc_len
+    while li < ctx.locals.len() {
+        let orig_js: str = ctx.locals[li].js_name.clone()
+        let t_nm: str = ctx.locals[li].name.clone()
+        let cell: str = dom_fresh_var(mut st, "_dl")
+        jw3(mut decls_out, "let ", cell, ";\n")
+        jw4(mut assigns_b, cell, "=", orig_js, ";\n")
+        ctx.locals[li].js_name = cell
+        st.local_masks.insert(t_nm, dom_pack_mask(pat_mask, pat_unk))
+        li = li + 1u64
+    }
+    if bind_b.len() > 0u64 || assigns_b.len() > 0u64 {
+        patch_out.push_str("{")
+        patch_out.push_bytes(bind_b.view_of())
+        patch_out.push_bytes(assigns_b.view_of())
+        patch_out.push_str("}\n")
+    }
+    ctx.out = move saved_out
+    ctx.pending_stmts = move saved_p
     ctx.indent = saved_ind
 }
 
@@ -618,9 +1729,15 @@ fn dom_emit_html_attrs(
                         payload_kind: 0u8,
                     })
                 } else {
-                    let hvar: str = dom_fresh_var(mut st, "_h")
-                    jw3(mut blk.decls, "  let ", hvar, ";\n")
-                    jw5(mut blk.patch, "      ", hvar, " = ", hexpr, ";\n")
+                    let hvar: str = dom_fresh_var(mut st, "_dh")
+                    let (hm, hu) = dom_analyze_expr_reads(ctx.ast, mut st, st.local_masks, ca.value, 0u32)
+                    if st.layout_active && !st.dm_var.is_empty() && !hu && hm == 0u32 {
+                        jw5(mut blk.decls, "const ", hvar, "=", hexpr, ";\n")
+                    } else {
+                        blk.let_vars.push(hvar.clone())
+                        dom_emit_guard_prefix(mut blk.patch, mut st, hm, hu)
+                        jw4(mut blk.patch, hvar, "=", hexpr, ";\n")
+                    }
                     blk.events.push(DomEventBinding {
                         ev_name: ev_dom,
                         el_var: el_var.to_owned(),
@@ -635,8 +1752,10 @@ fn dom_emit_html_attrs(
         }
         if lnm == "style_vars" {
             st.used_mask = st.used_mask | DOM_USE_PATCH_STYLE_VARS
+            let (am, au) = dom_analyze_expr_reads(ctx.ast, mut st, st.local_masks, ca.value, 0u32)
             let vjs: str = dom_capture_expr_clean(mut ctx, ca.value)
-            jw5(mut blk.patch, "      _dom_patchStyleVars(", el_var, ", ", vjs, ");\n")
+            dom_emit_guard_prefix(mut blk.patch, mut st, am, au)
+            jw5(mut blk.patch, "_dom_patchStyleVars(", el_var, ",", vjs, ");\n")
             i = i + 1u32
             continue
         }
@@ -649,15 +1768,17 @@ fn dom_emit_html_attrs(
                         html.push_byte(34u8)
                     } else {
                         st.used_mask = st.used_mask | DOM_USE_PATCH_ATTR
-                        jw3(mut blk.create, "      _dom_patchAttr(", el_var, ", \"class\", ")
+                        jw3(mut blk.create, "_dom_patchAttr(", el_var, ",\"class\",")
                         push_ui_json_str(mut blk.create, sv)
                         blk.create.push_str(");\n")
                     }
                 },
                 Option.None => {
                     st.used_mask = st.used_mask | DOM_USE_PATCH_CLASS
+                    let (am, au) = dom_analyze_expr_reads(ctx.ast, mut st, st.local_masks, ca.value, 0u32)
                     let vjs: str = dom_capture_expr_clean(mut ctx, ca.value)
-                    jw5(mut blk.patch, "      _dom_patchClass(", el_var, ", ", vjs, ");\n")
+                    dom_emit_guard_prefix(mut blk.patch, mut st, am, au)
+                    jw5(mut blk.patch, "_dom_patchClass(", el_var, ",", vjs, ");\n")
                 },
             }
             i = i + 1u32
@@ -670,13 +1791,15 @@ fn dom_emit_html_attrs(
                         jw3(mut html, " type=\"", bk, "\"")
                     } else {
                         st.used_mask = st.used_mask | DOM_USE_PATCH_ATTR
-                        jw5(mut blk.create, "      _dom_patchAttr(", el_var, ", \"type\", \"", bk, "\");\n")
+                        jw5(mut blk.create, "_dom_patchAttr(", el_var, ",\"type\",\"", bk, "\");\n")
                     }
                 },
                 Option.None => {
                     st.used_mask = st.used_mask | DOM_USE_PATCH_ATTR
+                    let (am, au) = dom_analyze_expr_reads(ctx.ast, mut st, st.local_masks, ca.value, 0u32)
                     let vjs: str = dom_capture_expr_clean(mut ctx, ca.value)
-                    jw5(mut blk.patch, "      _dom_patchAttr(", el_var, ", \"type\", String(", vjs, ").toLowerCase());\n")
+                    dom_emit_guard_prefix(mut blk.patch, mut st, am, au)
+                    jw5(mut blk.patch, "_dom_patchAttr(", el_var, ",\"type\",String(", vjs, ").toLowerCase());\n")
                 },
             }
             i = i + 1u32
@@ -684,6 +1807,7 @@ fn dom_emit_html_attrs(
         }
         if elem_name == "img" && lnm == "alt" {
             st.used_mask = st.used_mask | DOM_USE_PATCH_ATTR
+            let (am, au) = dom_analyze_expr_reads(ctx.ast, mut st, st.local_masks, ca.value, 0u32)
             let saved_out = clone_bytes(ctx.out)
             let saved_iv: bool = ctx.in_view_emit
             ctx.out = std.bytes.Bytes.new()
@@ -692,7 +1816,8 @@ fn dom_emit_html_attrs(
             let alt_js: str = bytes_to_str_lossy(ctx.out)
             ctx.out = move saved_out
             ctx.in_view_emit = saved_iv
-            jw5(mut blk.patch, "      (() => { const _a = ", alt_js, "; _dom_patchAttr(", el_var, ", \"alt\", _a && _a.tag === \"Description\" ? _a.value : \"\"); })();\n")
+            dom_emit_guard_prefix(mut blk.patch, mut st, am, au)
+            jw5(mut blk.patch, "(()=>{const _a=", alt_js, ";_dom_patchAttr(", el_var, ",\"alt\",_a&&_a.tag===\"Description\"?_a.value:\"\");})();\n")
             i = i + 1u32
             continue
         }
@@ -719,14 +1844,16 @@ fn dom_emit_html_attrs(
                             jw2(mut html, " ", dom_nm)
                         } else {
                             st.used_mask = st.used_mask | DOM_USE_PATCH_BOOL
-                            jw5(mut blk.create, "      _dom_patchBoolAttr(", el_var, ", \"", dom_nm, "\", true);\n")
+                            jw5(mut blk.create, "_dom_patchBoolAttr(", el_var, ",\"", dom_nm, "\",true);\n")
                         }
                     }
                 },
                 Option.None => {
                     st.used_mask = st.used_mask | DOM_USE_PATCH_BOOL
+                    let (am, au) = dom_analyze_expr_reads(ctx.ast, mut st, st.local_masks, ca.value, 0u32)
                     let vjs: str = dom_capture_expr_clean(mut ctx, ca.value)
-                    jw5(mut blk.patch, "      _dom_patchBoolAttr(", el_var, ", \"", dom_nm, "\", ")
+                    dom_emit_guard_prefix(mut blk.patch, mut st, am, au)
+                    jw5(mut blk.patch, "_dom_patchBoolAttr(", el_var, ",\"", dom_nm, "\",")
                     jw2(mut blk.patch, vjs, ");\n")
                 },
             }
@@ -741,15 +1868,17 @@ fn dom_emit_html_attrs(
                     html.push_byte(34u8)
                 } else {
                     st.used_mask = st.used_mask | DOM_USE_PATCH_ATTR
-                    jw5(mut blk.create, "      _dom_patchAttr(", el_var, ", \"", dom_nm, "\", ")
+                    jw5(mut blk.create, "_dom_patchAttr(", el_var, ",\"", dom_nm, "\",")
                     push_ui_json_str(mut blk.create, sv)
                     blk.create.push_str(");\n")
                 }
             },
             Option.None => {
                 st.used_mask = st.used_mask | DOM_USE_PATCH_ATTR
+                let (am, au) = dom_analyze_expr_reads(ctx.ast, mut st, st.local_masks, ca.value, 0u32)
                 let vjs: str = dom_capture_expr_clean(mut ctx, ca.value)
-                jw5(mut blk.patch, "      _dom_patchAttr(", el_var, ", \"", dom_nm, "\", ")
+                dom_emit_guard_prefix(mut blk.patch, mut st, am, au)
+                jw5(mut blk.patch, "_dom_patchAttr(", el_var, ",\"", dom_nm, "\",")
                 jw2(mut blk.patch, vjs, ");\n")
             },
         }
@@ -759,18 +1888,27 @@ fn dom_emit_html_attrs(
     // Two-discipline Form Input patching (RFC-0001 §7.3)
     if has_default_value {
         st.used_mask = st.used_mask | DOM_USE_INPUT_DRAFT
+        let (dm1, du1) = dom_analyze_expr_reads(ctx.ast, mut st, st.local_masks, default_val_expr, 0u32)
+        let (dm2, du2) = if reset_rev_expr != taut_syntax.NO_ID {
+            dom_analyze_expr_reads(ctx.ast, mut st, st.local_masks, reset_rev_expr, 0u32)
+        } else {
+            (0u32, false)
+        }
         let dv_js: str = dom_capture_expr_clean(mut ctx, default_val_expr)
         let rv_js: str = if reset_rev_expr != taut_syntax.NO_ID {
             dom_capture_expr_clean(mut ctx, reset_rev_expr)
         } else {
             "0"
         }
-        jw5(mut blk.patch, "      _dom_patchInputDraft(", el_var, ", ", dv_js, ", ")
+        dom_emit_guard_prefix(mut blk.patch, mut st, dm1 | dm2, du1 || du2)
+        jw5(mut blk.patch, "_dom_patchInputDraft(", el_var, ",", dv_js, ",")
         jw2(mut blk.patch, rv_js, ");\n")
     } else if has_model_value {
         st.used_mask = st.used_mask | DOM_USE_INPUT_MODEL
+        let (mm, mu) = dom_analyze_expr_reads(ctx.ast, mut st, st.local_masks, model_val_expr, 0u32)
         let mv_js: str = dom_capture_expr_clean(mut ctx, model_val_expr)
-        jw5(mut blk.patch, "      _dom_patchInputModel(", el_var, ", ", mv_js, ");\n")
+        dom_emit_guard_prefix(mut blk.patch, mut st, mm, mu)
+        jw5(mut blk.patch, "_dom_patchInputModel(", el_var, ",", mv_js, ");\n")
     }
 }
 
@@ -788,13 +1926,18 @@ fn dom_emit_svg_subtree(
 ) -> str {
     st.used_mask = st.used_mask | DOM_USE_EL_NS
     let sv: str = dom_fresh_var(mut st, "_svg")
-    jw3(mut blk.decls, "  let ", sv, ";\n")
-    jw5(mut blk.create, "      ", sv, " = _dom_elNS(\"http://www.w3.org/2000/svg\", \"", tag, "\");\n")
+    blk.let_vars.push(sv.clone())
+    jw4(mut blk.create, sv, "=_dom_elNS(\"http://www.w3.org/2000/svg\", \"", tag, "\");\n")
     let dummy_html = std.bytes.Bytes.new()
     dom_emit_html_attrs(mut ctx, mut st, mut blk, tag, sv, args, mut dummy_html, true)
     if trailing_block != taut_syntax.NO_ID {
         let (l_stmts, kids) = dom_extract_children_ids(ctx.ast, trailing_block)
-        dom_emit_let_stmts_into(mut ctx, l_stmts.view_of(), mut blk.patch)
+        let has_ls: bool = l_stmts.len() > 0u64
+        let saved_lm = if has_ls { st.local_masks.clone() } else { std.Map.new() }
+        if has_ls {
+            ctx.push_scope()
+            dom_emit_let_stmts_into(mut ctx, mut st, l_stmts.view_of(), mut blk.decls, mut blk.patch)
+        }
         let ki: u64 = 0u64
         while ki < kids.len() {
             let cid: u32 = kids[ki]
@@ -808,11 +1951,13 @@ fn dom_emit_svg_subtree(
                     Option.Some(texpr) => {
                         st.used_mask = st.used_mask | DOM_USE_PATCH_TEXT
                         let tv: str = dom_fresh_var(mut st, "_st")
-                        jw3(mut blk.decls, "  let ", tv, ";\n")
-                        jw3(mut blk.create, "      ", tv, " = document.createTextNode(\"\");\n")
-                        jw5(mut blk.create, "      ", sv, ".appendChild(", tv, ");\n")
+                        blk.let_vars.push(tv.clone())
+                        jw2(mut blk.create, tv, "=document.createTextNode(\"\");\n")
+                        jw4(mut blk.create, sv, ".appendChild(", tv, ");\n")
+                        let (tm, tu) = dom_analyze_expr_reads(ctx.ast, mut st, st.local_masks, texpr, 0u32)
                         let tjs: str = dom_capture_expr_clean(mut ctx, texpr)
-                        jw5(mut blk.patch, "      _dom_patchText(", tv, ", ", tjs, ");\n")
+                        dom_emit_guard_prefix(mut blk.patch, mut st, tm, tu)
+                        jw5(mut blk.patch, "_dom_patchText(", tv, ",", tjs, ");\n")
                     },
                     Option.None => match dom_is_svg_elem_call(ctx, cid) {
                         Option.Some((ctag, cargs, ctb)) => {
@@ -820,15 +1965,19 @@ fn dom_emit_svg_subtree(
                         },
                         Option.None => {
                             let av: str = dom_fresh_var(mut st, "_sa")
-                            jw3(mut blk.decls, "  let ", av, ";\n")
-                            jw3(mut blk.create, "      ", av, " = document.createComment(\"\");\n")
-                            jw5(mut blk.create, "      ", sv, ".appendChild(", av, ");\n")
+                            blk.let_vars.push(av.clone())
+                            jw2(mut blk.create, av, "=document.createComment(\"\");\n")
+                            jw4(mut blk.create, sv, ".appendChild(", av, ");\n")
                             dom_emit_dynamic_slot_at(mut ctx, mut st, mut blk, cid, sv, av)
                         },
                     },
                 },
             }
             ki = ki + 1u64
+        }
+        if has_ls {
+            ctx.pop_scope()
+            st.local_masks = saved_lm
         }
     }
     if !parent_var.is_empty() {
@@ -850,53 +1999,65 @@ fn dom_emit_subblock_factory_js(
     body_expr: u32,
     extra_params: view str,
 ) -> str {
+    let saved_dm: str = st.dm_var.clone()
+    let saved_usdm: bool = st.used_sdm
+    let use_sub_dm: bool = st.layout_active && !saved_dm.is_empty()
+    if use_sub_dm { st.dm_var = "_sdm"; st.used_sdm = false }
     let sub_blk: DomBlockBuf = DomBlockBuf.new()
     dom_emit_top_children(mut ctx, mut st, mut sub_blk, body_expr)
+    let emit_sdm: bool = use_sub_dm && st.used_sdm
+    st.dm_var = saved_dm
+    st.used_sdm = saved_usdm
     let out = std.bytes.Bytes.new()
-    out.push_str("(() => {\n")
+    out.push_str("(()=>{")
+    dom_push_let_vars(mut out, sub_blk.let_vars.view_of())
     out.push_bytes(sub_blk.decls.view_of())
-    out.push_str("  let _d, _u = [];\n")
-    out.push_str("  return {\n")
-    out.push_str("    create(_p, _anc, _disp) {\n")
-    out.push_str("      _d = _disp;\n")
+    if emit_sdm {
+        if sub_blk.events.len() > 0u64 { out.push_str("let _d,_u=[],_bi=0;") }
+        else { out.push_str("let _d,_bi=0;") }
+    } else if sub_blk.events.len() > 0u64 {
+        out.push_str("let _d,_u=[];")
+    } else {
+        out.push_str("let _d;")
+    }
+    out.push_str("return{create(_p,_anc,_disp){_d=_disp;")
     out.push_bytes(sub_blk.create.view_of())
     let ri: u64 = 0u64
     while ri < sub_blk.root_vars.len() {
         let rv: view str = sub_blk.root_vars[ri]
-        jw5(mut out, "      if (_p) { if (_anc) _p.insertBefore(", rv, ", _anc); else _p.appendChild(", rv, "); }\n")
+        jw3(mut out, "_p?.insertBefore(", rv, ",_anc||null);")
         ri = ri + 1u64
     }
     dom_emit_delegated_events_setup(mut st, sub_blk.events.view_of(), sub_blk.root_vars.view_of(), "_p", mut out)
     if sub_blk.root_vars.len() == 1u64 {
-        jw3(mut out, "      return ", sub_blk.root_vars[0], ";\n")
+        jw3(mut out, "return ", sub_blk.root_vars[0], ";")
     } else {
-        out.push_str("      return [")
+        out.push_str("return[")
         let rj: u64 = 0u64
         while rj < sub_blk.root_vars.len() {
-            if rj > 0u64 { out.push_str(", ") }
+            if rj > 0u64 { out.push_byte(44u8) }
             out.push_str(sub_blk.root_vars[rj])
             rj = rj + 1u64
         }
-        out.push_str("];\n")
+        out.push_str("];")
     }
-    out.push_str("    },\n")
-    jw3(mut out, "    patch(", extra_params, ") {\n")
+    jw3(mut out, "},patch(", extra_params, "){")
+    if emit_sdm {
+        out.push_str("const _sdm=_bi?_dm:-1;_bi=1;")
+    }
     out.push_bytes(sub_blk.patch.view_of())
-    out.push_str("    },\n")
-    out.push_str("    destroy() {\n")
-    out.push_str("      for (let _i = 0; _i < _u.length; _i++) _u[_i]();\n")
-    out.push_str("      _u.length = 0;\n")
+    out.push_str("},destroy(){")
+    if sub_blk.events.len() > 0u64 {
+        out.push_str("for(const _f of _u)_f();_u.length=0;")
+    }
     out.push_bytes(sub_blk.destroy.view_of())
     let rk: u64 = 0u64
     while rk < sub_blk.root_vars.len() {
         let rv: view str = sub_blk.root_vars[rk]
-        jw5(mut out, "      if (", rv, " && ", rv, ".parentNode) ")
-        jw4(mut out, rv, ".parentNode.removeChild(", rv, ");\n")
+        jw2(mut out, rv, "?.remove();")
         rk = rk + 1u64
     }
-    out.push_str("    }\n")
-    out.push_str("  };\n")
-    out.push_str("})()")
+    out.push_str("}};})()")
     try { std.bytes.Bytes.into_str(move out)? } catch { _ => "null" }
 }
 
@@ -909,6 +2070,10 @@ fn dom_emit_delegated_events_setup(
 ) {
     if events.len() == 0u64 || st.is_never_msg { return }
     st.used_mask = st.used_mask | DOM_USE_DELEGATE
+    let use_ev_helper: bool = events.len() > 1u64
+    if use_ev_helper {
+        out.push_str("const _ev=(h,a)=>{const m=typeof h==\"function\"?h(a):h;m!==void 0&&_d(m)};\n")
+    }
     let seen_ev: std.Set<str> = std.Set.new()
     let target_root: view str = if root_vars.len() == 1u64 { root_vars[0] } else { fallback_root }
     let i: u64 = 0u64
@@ -916,54 +2081,51 @@ fn dom_emit_delegated_events_setup(
         let ev_nm: view str = events[i].ev_name
         if !seen_ev.contains(ev_nm) {
             let _ = seen_ev.insert(ev_nm.to_owned())
-            jw5(mut out, "      if (_d && ", target_root, ") _u.push(_dom_delegate(", target_root, ", \"")
-            jw2(mut out, ev_nm, "\", (_e) => {\n")
-            out.push_str("        let _t = _e && _e.target;\n")
-            out.push_str("        while (_t) {\n")
+            jw5(mut out, "if(_d&&", target_root, ")_u.push(_dom_delegate(", target_root, ",\"")
+            jw2(mut out, ev_nm, "\",_e=>{for(let _t=_e?.target;_t;_t=_t.parentNode){")
             let j: u64 = 0u64
             while j < events.len() {
                 if events[j].ev_name == ev_nm {
                     let evb: view DomEventBinding = events[j]
-                    jw3(mut out, "          if (_t === ", evb.el_var, ") {\n")
+                    jw3(mut out, "if(_t===", evb.el_var, "){")
                     if evb.prevent_default {
-                        out.push_str("            if (_e && typeof _e.preventDefault === \"function\") _e.preventDefault();\n")
+                        out.push_str("_e?.preventDefault?.();")
                     }
-                    if evb.payload_kind == 1u8 {
-                        out.push_str("            const _val = _t.value ?? \"\";\n")
-                        jw5(mut out, "            const _m = typeof ", evb.handler_var, " === \"function\" ? ", evb.handler_var, "(_val) : ")
-                        jw2(mut out, evb.handler_var, ";\n")
-                        out.push_str("            if (_m !== undefined) _d(_m);\n")
-                    } else if evb.payload_kind == 2u8 {
-                        out.push_str("            const _val = !!_t.checked;\n")
-                        jw5(mut out, "            const _m = typeof ", evb.handler_var, " === \"function\" ? ", evb.handler_var, "(_val) : ")
-                        jw2(mut out, evb.handler_var, ";\n")
-                        out.push_str("            if (_m !== undefined) _d(_m);\n")
-                    } else if evb.payload_kind == 3u8 {
-                        out.push_str("            const _val = (_e && _e.key) ?? \"\";\n")
-                        jw5(mut out, "            const _m = typeof ", evb.handler_var, " === \"function\" ? ", evb.handler_var, "(_val) : ")
-                        jw2(mut out, evb.handler_var, ";\n")
-                        out.push_str("            if (_m !== undefined) _d(_m);\n")
-                    } else if evb.payload_kind == 4u8 {
-                        jw5(mut out, "            const _m = typeof ", evb.handler_var, " === \"function\" ? ", evb.handler_var, "(_e) : ")
-                        jw2(mut out, evb.handler_var, ";\n")
-                        out.push_str("            if (_m !== undefined) _d(_m);\n")
-                    } else if evb.handler_var.starts_with("#") {
+                    if evb.handler_var.starts_with("#") {
                         let lit: view str = evb.handler_var[1u64..evb.handler_var.len()]
-                        jw3(mut out, "            _d(", lit, ");\n")
+                        jw3(mut out, "_d(", lit, ");return}")
+                    } else if use_ev_helper {
+                        if evb.payload_kind == 1u8 {
+                            jw3(mut out, "return _ev(", evb.handler_var, ",_t.value??\"\")}")
+                        } else if evb.payload_kind == 2u8 {
+                            jw3(mut out, "return _ev(", evb.handler_var, ",!!_t.checked)}")
+                        } else if evb.payload_kind == 3u8 {
+                            jw3(mut out, "return _ev(", evb.handler_var, ",_e?.key??\"\")}")
+                        } else if evb.payload_kind == 4u8 {
+                            jw3(mut out, "return _ev(", evb.handler_var, ",_e)}")
+                        } else {
+                            jw3(mut out, "return _ev(", evb.handler_var, ")}")
+                        }
+                    } else if evb.payload_kind == 1u8 {
+                        jw5(mut out, "const _m=typeof ", evb.handler_var, "==\"function\"?", evb.handler_var, "(_t.value??\"\"):")
+                        jw2(mut out, evb.handler_var, ";_m!==void 0&&_d(_m);return}")
+                    } else if evb.payload_kind == 2u8 {
+                        jw5(mut out, "const _m=typeof ", evb.handler_var, "==\"function\"?", evb.handler_var, "(!!_t.checked):")
+                        jw2(mut out, evb.handler_var, ";_m!==void 0&&_d(_m);return}")
+                    } else if evb.payload_kind == 3u8 {
+                        jw5(mut out, "const _m=typeof ", evb.handler_var, "==\"function\"?", evb.handler_var, "(_e?.key??\"\"):")
+                        jw2(mut out, evb.handler_var, ";_m!==void 0&&_d(_m);return}")
+                    } else if evb.payload_kind == 4u8 {
+                        jw5(mut out, "const _m=typeof ", evb.handler_var, "==\"function\"?", evb.handler_var, "(_e):")
+                        jw2(mut out, evb.handler_var, ";_m!==void 0&&_d(_m);return}")
                     } else {
-                        jw5(mut out, "            const _m = typeof ", evb.handler_var, " === \"function\" ? ", evb.handler_var, "() : ")
-                        jw2(mut out, evb.handler_var, ";\n")
-                        out.push_str("            if (_m !== undefined) _d(_m);\n")
+                        jw5(mut out, "const _m=typeof ", evb.handler_var, "==\"function\"?", evb.handler_var, "():")
+                        jw2(mut out, evb.handler_var, ";_m!==void 0&&_d(_m);return}")
                     }
-                    out.push_str("            return;\n")
-                    out.push_str("          }\n")
                 }
                 j = j + 1u64
             }
-            jw3(mut out, "          if (_t === ", target_root, ") break;\n")
-            out.push_str("          _t = _t.parentNode;\n")
-            out.push_str("        }\n")
-            out.push_str("      }));\n")
+            jw3(mut out, "if(_t===", target_root, ")break}}));\n")
         }
         i = i + 1u64
     }
@@ -985,35 +2147,41 @@ fn dom_emit_dynamic_slot_at(
     match ctx.ast.exprs[eu.to_u64()].kind {
         taut_syntax.ExprKind.If { cond, then_blk, else_expr } => {
             st.used_mask = st.used_mask | DOM_USE_PATCH_COND
+            let (if_m, if_u) = dom_analyze_expr_reads(ctx.ast, mut st, st.local_masks, eu, 0u32)
             let slot_var: str = dom_fresh_var(mut st, "_cs")
-            let cb_var: str = dom_fresh_var(mut st, "_cb")
-            jw3(mut blk.decls, "  const ", slot_var, " = {};\n")
+            jw3(mut blk.decls, "const ", slot_var, "={};\n")
             let cond_js: str = dom_capture_expr_clean(mut ctx, cond)
             let then_fac: str = dom_emit_subblock_factory_js(mut ctx, mut st, then_blk, "")
             let else_fac: str = if else_expr != taut_syntax.NO_ID {
                 dom_emit_subblock_factory_js(mut ctx, mut st, else_expr, "")
             } else {
-                "({ create() { return null; }, patch() {}, destroy() {} })"
+                "({create(){return null},patch(){},destroy(){}})"
             }
-            jw5(mut blk.patch, "      const ", cb_var, " = _dom_patchCond(", parent_var, ", ")
-            jw5(mut blk.patch, anchor_var, ", ", slot_var, ", (", cond_js)
-            jw5(mut blk.patch, ") ? 0 : 1, [(_p, _anc) => { const _b = (", then_fac, "); _b.create(_p, _anc, _d); return _b; }, (_p, _anc) => { const _b = (", else_fac, "); _b.create(_p, _anc, _d); return _b; }]);\n")
-            jw3(mut blk.patch, "      ", cb_var, "?.patch?.();\n")
-            jw3(mut blk.destroy, "      ", slot_var, ".b?.destroy?.();\n")
+            dom_emit_guard_prefix(mut blk.patch, mut st, if_m, if_u)
+            jw5(mut blk.patch, "_dom_patchCond(", parent_var, ",", anchor_var, ",")
+            jw5(mut blk.patch, slot_var, ",(", cond_js, ")?0:1,[(_p,_anc)=>{const _b=", then_fac)
+            jw3(mut blk.patch, ";_b.create(_p,_anc,_d);return _b},(_p,_anc)=>{const _b=", else_fac, ";_b.create(_p,_anc,_d);return _b}])?.patch?.();\n")
+            jw2(mut blk.destroy, slot_var, ".b?.destroy?.();\n")
             return
         },
         taut_syntax.ExprKind.Match { scrutinee, arms } => {
             st.used_mask = st.used_mask | DOM_USE_PATCH_COND
+            let (m_mask, m_unk) = dom_analyze_expr_reads(ctx.ast, mut st, st.local_masks, eu, 0u32)
+            let (scr_m, scr_u) = dom_analyze_expr_reads(ctx.ast, mut st, st.local_masks, scrutinee, 0u32)
             let slot_var: str = dom_fresh_var(mut st, "_ms")
             let scr_var: str = dom_fresh_var(mut st, "_mv")
             let bidx_var: str = dom_fresh_var(mut st, "_mi")
-            jw3(mut blk.decls, "  const ", slot_var, " = {};\n")
+            jw3(mut blk.decls, "const ", slot_var, "={};\n")
             let scr_ty: taut_typecheck.TypeId = ctx.expr_ty(scrutinee)
             let scr_js: str = dom_capture_expr_clean(mut ctx, scrutinee)
-            jw5(mut blk.patch, "      const ", scr_var, " = ", scr_js, ";\n")
+            let g: bool = dom_begin_guard(mut blk.patch, mut st, m_mask, m_unk)
+            jw5(mut blk.patch, "const ", scr_var, "=", scr_js, ";\n")
             let arm_conds: Vec<str> = Vec.with_capacity(arms.len.to_u64())
             let arm_facs: Vec<str> = Vec.with_capacity(arms.len.to_u64())
             let is_seq_enum: bool = arms.len > 0u32
+            let saved_dm_m: str = st.dm_var.clone()
+            let saved_usdm_m: bool = st.used_sdm
+            let use_sub_dm_m: bool = st.layout_active && !saved_dm_m.is_empty()
             let ai: u32 = 0u32
             while ai < arms.len {
                 let arm = ctx.ast.match_arms[(arms.start + ai).to_u64()]
@@ -1024,92 +2192,105 @@ fn dom_emit_dynamic_slot_at(
                 ctx.out = move saved_out
                 if cond_s != "(${scr_var} === ${ai})" { is_seq_enum = false }
                 arm_conds.push(cond_s)
-                // Compile arm subblock with pattern bindings executed inside patch(_scr)!
+                // Compile arm subblock with pattern bindings hoisted to closure-level mutable cells (Bug (c))!
                 ctx.push_scope()
-                let saved_out2 = clone_bytes(ctx.out)
-                let saved_ind2: u32 = ctx.indent
-                ctx.out = std.bytes.Bytes.new()
-                ctx.indent = 3u32
-                emit_pat_bindings(mut ctx, arm.pat, "_scr", scr_ty)
-                let bind_js: str = bytes_to_str_lossy(ctx.out)
-                ctx.out = move saved_out2
-                ctx.indent = saved_ind2
+                let saved_lm_a = st.local_masks.clone()
+                if use_sub_dm_m { st.dm_var = "_sdm"; st.used_sdm = false }
+                let pat_decls = std.bytes.Bytes.new()
+                let pat_patch = std.bytes.Bytes.new()
+                dom_emit_pat_bindings_hoisted(mut ctx, mut st, arm.pat, "_scr", scr_ty, mut pat_decls, mut pat_patch, scr_m, scr_u)
 
                 let sub_blk: DomBlockBuf = DomBlockBuf.new()
                 dom_emit_top_children(mut ctx, mut st, mut sub_blk, arm.body)
+                let emit_sdm_a: bool = use_sub_dm_m && st.used_sdm
+                st.dm_var = saved_dm_m.clone()
+                st.used_sdm = saved_usdm_m
+                st.local_masks = saved_lm_a
                 ctx.pop_scope()
 
                 let fb = std.bytes.Bytes.new()
-                fb.push_str("(_p, _anc) => {\n")
+                fb.push_str("(_p,_anc)=>{")
+                fb.push_bytes(pat_decls.view_of())
+                dom_push_let_vars(mut fb, sub_blk.let_vars.view_of())
                 fb.push_bytes(sub_blk.decls.view_of())
-                if sub_blk.events.len() > 0u64 { fb.push_str("  let _u = [];\n") }
+                if emit_sdm_a { fb.push_str("let _bi=0;") }
+                if sub_blk.events.len() > 0u64 { fb.push_str("let _u=[];") }
                 fb.push_bytes(sub_blk.create.view_of())
                 let ri: u64 = 0u64
                 while ri < sub_blk.root_vars.len() {
                     let rv: view str = sub_blk.root_vars[ri]
-                    jw3(mut fb, "  _p?.insertBefore(", rv, ", _anc || null);\n")
+                    jw3(mut fb, "_p?.insertBefore(", rv, ",_anc||null);")
                     ri = ri + 1u64
                 }
                 dom_emit_delegated_events_setup(mut st, sub_blk.events.view_of(), sub_blk.root_vars.view_of(), "_p", mut fb)
-                fb.push_str("  return {\n")
-                fb.push_str("    patch(_scr) {\n")
-                fb.push_str(bind_js)
+                fb.push_str("return{patch(_scr){")
+                if emit_sdm_a { fb.push_str("const _sdm=_bi?_dm:-1;_bi=1;") }
+                fb.push_bytes(pat_patch.view_of())
                 fb.push_bytes(sub_blk.patch.view_of())
-                fb.push_str("    },\n")
-                fb.push_str("    destroy() {\n")
+                fb.push_str("},destroy(){")
                 if sub_blk.events.len() > 0u64 {
-                    fb.push_str("      for (const _f of _u) _f(); _u.length = 0;\n")
+                    fb.push_str("for(const _f of _u)_f();_u.length=0;")
                 }
                 fb.push_bytes(sub_blk.destroy.view_of())
                 let rk: u64 = 0u64
                 while rk < sub_blk.root_vars.len() {
                     let rv: view str = sub_blk.root_vars[rk]
-                    jw3(mut fb, "      ", rv, "?.remove();\n")
+                    jw2(mut fb, rv, "?.remove();")
                     rk = rk + 1u64
                 }
-                fb.push_str("    }\n")
-                fb.push_str("  };\n")
-                fb.push_str("}")
+                fb.push_str("}};}")
                 let fstr: str = try { std.bytes.Bytes.into_str(move fb)? } catch { _ => "null" }
                 arm_facs.push(fstr)
                 ai = ai + 1u32
             }
             if !is_seq_enum {
-                jw3(mut blk.patch, "      let ", bidx_var, " = -1;\n")
+                jw3(mut blk.patch, "let ", bidx_var, "=-1;")
                 let ci: u64 = 0u64
                 while ci < arm_conds.len() {
                     if ci == 0u64 {
-                        jw5(mut blk.patch, "      if (", arm_conds[ci], ") { ", bidx_var, " = ")
+                        jw5(mut blk.patch, "if(", arm_conds[ci], ")", bidx_var, "=")
                         jwu(mut blk.patch, ci)
-                        jw(mut blk.patch, "; }\n")
+                        blk.patch.push_byte(59u8)
                     } else {
-                        jw5(mut blk.patch, "      else if (", arm_conds[ci], ") { ", bidx_var, " = ")
+                        jw5(mut blk.patch, "else if(", arm_conds[ci], ")", bidx_var, "=")
                         jwu(mut blk.patch, ci)
-                        jw(mut blk.patch, "; }\n")
+                        blk.patch.push_byte(59u8)
                     }
                     ci = ci + 1u64
                 }
             }
-            let cb_var: str = dom_fresh_var(mut st, "_mb")
             let idx_arg: view str = if is_seq_enum { scr_var } else { bidx_var }
-            jw5(mut blk.patch, "      const ", cb_var, " = _dom_patchCond(", parent_var, ", ")
-            jw5(mut blk.patch, anchor_var, ", ", slot_var, ", ", idx_arg)
-            jw(mut blk.patch, ", [")
+            jw5(mut blk.patch, "_dom_patchCond(", parent_var, ",", anchor_var, ",")
+            jw4(mut blk.patch, slot_var, ",", idx_arg, ",[")
             let fi: u64 = 0u64
             while fi < arm_facs.len() {
-                if fi > 0u64 { blk.patch.push_str(", ") }
+                if fi > 0u64 { blk.patch.push_byte(44u8) }
                 blk.patch.push_str(arm_facs[fi])
                 fi = fi + 1u64
             }
-            blk.patch.push_str("]);\n")
-            jw5(mut blk.patch, "      ", cb_var, "?.patch?.(", scr_var, ");\n")
-            jw3(mut blk.destroy, "      ", slot_var, ".b?.destroy?.();\n")
+            jw3(mut blk.patch, "])?.patch?.(", scr_var, ");\n")
+            dom_end_guard(mut blk.patch, g)
+            jw2(mut blk.destroy, slot_var, ".b?.destroy?.();\n")
             return
         },
         taut_syntax.ExprKind.For { pat, iter, key, body } => {
             st.used_mask = st.used_mask | DOM_USE_PATCH_KEYED
+            let (for_m, for_u) = dom_analyze_expr_reads(ctx.ast, mut st, st.local_masks, eu, 0u32)
+            let ksel: DomKeySelector = dom_detect_key_selector(ctx, st, pat, iter, key, body)
+            if ksel.found {
+                st.used_mask = st.used_mask | DOM_USE_PATCH_KEYED_SELECT
+                st.used_dm = true
+                st.layout_used_mask = st.layout_used_mask | (1u32 << ksel.rows_field_idx) | (1u32 << ksel.sel_field_idx) | ksel.other_mask
+            }
             let map_var: str = dom_fresh_var(mut st, "_km")
-            jw3(mut blk.decls, "  const ", map_var, " = new Map();\n")
+            jw3(mut blk.decls, "const ", map_var, "=new Map();\n")
+            let kr_var: str = if ksel.found { dom_fresh_var(mut st, "_kr") } else { "" }
+            let ks_var: str = if ksel.found { dom_fresh_var(mut st, "_ks") } else { "" }
+            let ko_var: str = if ksel.found { dom_fresh_var(mut st, "_ko") } else { "" }
+            if ksel.found {
+                jw5(mut blk.decls, "let ", kr_var, ",", ks_var, ",")
+                jw2(mut blk.decls, ko_var, "=0;\n")
+            }
             let iter_ty: taut_typecheck.TypeId = unwrap_rep_ty(ctx.type_env, ctx.expr_ty(iter))
             let elem_ty: taut_typecheck.TypeId = match ctx.type_env.pool.kind(iter_ty) {
                 taut_typecheck.TypeKind.Array { elem } => elem,
@@ -1122,7 +2303,7 @@ fn dom_emit_dynamic_slot_at(
             let saved_o1 = clone_bytes(ctx.out)
             let saved_i1: u32 = ctx.indent
             ctx.out = std.bytes.Bytes.new()
-            ctx.indent = 4u32
+            ctx.indent = 0u32
             emit_pat_bindings(mut ctx, pat, "_it", elem_ty)
             let kbind_js: str = bytes_to_str_lossy(ctx.out)
             ctx.out = move saved_o1
@@ -1130,58 +2311,94 @@ fn dom_emit_dynamic_slot_at(
             let key_js: str = if key != taut_syntax.NO_ID { dom_capture_expr_clean(mut ctx, key) } else { "_idx" }
             ctx.pop_scope()
 
-            // Row block factory
+            // Row block factory (hoisted mutable pattern cells + unconditional row-internal patching)
             ctx.push_scope()
-            let saved_o2 = clone_bytes(ctx.out)
-            let saved_i2: u32 = ctx.indent
-            ctx.out = std.bytes.Bytes.new()
-            ctx.indent = 4u32
-            emit_pat_bindings(mut ctx, pat, "_it", elem_ty)
-            let rbind_js: str = bytes_to_str_lossy(ctx.out)
-            ctx.out = move saved_o2
-            ctx.indent = saved_i2
+            let saved_dm_f: str = st.dm_var.clone()
+            let saved_lm_f = st.local_masks.clone()
+            st.dm_var = ""
+            let rpat_decls = std.bytes.Bytes.new()
+            let rpat_patch = std.bytes.Bytes.new()
+            dom_emit_pat_bindings_hoisted(mut ctx, mut st, pat, "_it", elem_ty, mut rpat_decls, mut rpat_patch, 0u32, true)
             let row_blk: DomBlockBuf = DomBlockBuf.new()
             dom_emit_top_children(mut ctx, mut st, mut row_blk, body)
+            st.dm_var = saved_dm_f
+            st.local_masks = saved_lm_f
             ctx.pop_scope()
 
             let rb = std.bytes.Bytes.new()
-            rb.push_str("(_it) => {\n")
+            rb.push_str("_it=>{")
+            rb.push_bytes(rpat_decls.view_of())
+            dom_push_let_vars(mut rb, row_blk.let_vars.view_of())
             rb.push_bytes(row_blk.decls.view_of())
-            if row_blk.events.len() > 0u64 { rb.push_str("  let _u = [];\n") }
+            if row_blk.events.len() > 0u64 { rb.push_str("let _u=[];") }
             rb.push_bytes(row_blk.create.view_of())
             let r_el: view str = if row_blk.root_vars.len() == 1u64 { row_blk.root_vars[0] } else { "null" }
             dom_emit_delegated_events_setup(mut st, row_blk.events.view_of(), row_blk.root_vars.view_of(), parent_var, mut rb)
-            jw3(mut rb, "  const _row = { el: ", r_el, ", nodes: [")
+            jw3(mut rb, "const _row={el:", r_el, ",nodes:[")
             let rni: u64 = 0u64
             while rni < row_blk.root_vars.len() {
-                if rni > 0u64 { rb.push_str(", ") }
+                if rni > 0u64 { rb.push_byte(44u8) }
                 rb.push_str(row_blk.root_vars[rni])
                 rni = rni + 1u64
             }
-            rb.push_str("], patch(_it) {\n")
-            rb.push_str(rbind_js)
+            rb.push_str("],patch(_it){")
+            rb.push_bytes(rpat_patch.view_of())
             rb.push_bytes(row_blk.patch.view_of())
-            rb.push_str("  }, destroy() {\n")
+            rb.push_str("},destroy(){")
             if row_blk.events.len() > 0u64 {
-                rb.push_str("    for (const _f of _u) _f(); _u.length = 0;\n")
+                rb.push_str("for(const _f of _u)_f();_u.length=0;")
             }
             rb.push_bytes(row_blk.destroy.view_of())
             let rnk: u64 = 0u64
             while rnk < row_blk.root_vars.len() {
                 let rv: view str = row_blk.root_vars[rnk]
-                jw3(mut rb, "    ", rv, "?.remove();\n")
+                jw2(mut rb, rv, "?.remove();")
                 rnk = rnk + 1u64
             }
-            rb.push_str("  } };\n")
-            rb.push_str("  _row.patch(_it);\n")
-            rb.push_str("  return _row;\n")
-            rb.push_str("}")
+            rb.push_str("}};_row.patch(_it);return _row;}")
             let row_fac: str = try { std.bytes.Bytes.into_str(move rb)? } catch { _ => "null" }
 
-            jw5(mut blk.patch, "      _dom_patchKeyed(", parent_var, ", ", anchor_var, ", ")
-            jw5(mut blk.patch, map_var, ", ", iter_js, ", (_it, _idx) => { ", kbind_js)
-            jw5(mut blk.patch, " return ", key_js, "; }, ", row_fac, ", (_rb, _it) => _rb.patch(_it));\n")
-            jw5(mut blk.destroy, "      ", map_var, ".forEach(_rb => _rb?.destroy?.()); ", map_var, ".clear();\n")
+            let g: bool = dom_begin_guard(mut blk.patch, mut st, for_m, for_u)
+            if ksel.found {
+                let p_js: str = mangle_js_ident(st.layout_param)
+                let sel_acc = std.bytes.Bytes.new()
+                sel_acc.push_str(p_js)
+                push_prop_access(mut sel_acc, st.layout_fields[ksel.sel_field_idx.to_u64()])
+                let sel_expr: str = try { std.bytes.Bytes.into_str(move sel_acc)? } catch { _ => "null" }
+                if !g { blk.patch.push_byte(123u8) }
+                jw5(mut blk.patch, "const _nr=", iter_js, ",_ns=", sel_expr, ";")
+                jw5(mut blk.patch, "if(", ko_var, "&&_nr===", kr_var, "")
+                if ksel.other_mask != 0u32 {
+                    jw3(mut blk.patch, "&&(", if st.dm_var.is_empty() { "_dm" } else { st.dm_var }, "&")
+                    jwu(mut blk.patch, ksel.other_mask.to_u64())
+                    blk.patch.push_str(")===0")
+                }
+                jw3(mut blk.patch, "){if(_ns!==", ks_var, "){")
+                if ksel.sel_is_option {
+                    jw5(mut blk.patch, "const _pk=", ks_var, "!=null&&", ks_var, "._tag===")
+                    jwu(mut blk.patch, ksel.sel_some_tag.to_u64())
+                    jw3(mut blk.patch, "?", ks_var, "._0:null,_nk=_ns!=null&&_ns._tag===")
+                    jwu(mut blk.patch, ksel.sel_some_tag.to_u64())
+                    jw3(mut blk.patch, "?_ns._0:null;_dom_patchKeyedSelect(", map_var, ",_pk,_nk,(_rb,_it)=>_rb.patch(_it));")
+                } else {
+                    jw5(mut blk.patch, "_dom_patchKeyedSelect(", map_var, ",", ks_var, ",_ns,(_rb,_it)=>_rb.patch(_it));")
+                }
+                blk.patch.push_str("}}else{")
+                jw5(mut blk.patch, "_dom_patchKeyed(", parent_var, ",", anchor_var, ",")
+                jw3(mut blk.patch, map_var, ",_nr,(_it,_idx)=>{", kbind_js)
+                jw5(mut blk.patch, "return ", key_js, ";},", row_fac, ",(_rb,_it)=>_rb.patch(_it));")
+                jw2(mut blk.patch, ko_var, "=1;}")
+                jw4(mut blk.patch, kr_var, "=_nr;", ks_var, "=_ns;")
+                blk.patch.push_str("}\n")
+                jw5(mut blk.destroy, ko_var, "=0;", kr_var, "=", ks_var)
+                blk.destroy.push_str("=void 0;\n")
+            } else {
+                jw5(mut blk.patch, "_dom_patchKeyed(", parent_var, ",", anchor_var, ",")
+                jw5(mut blk.patch, map_var, ",", iter_js, ",(_it,_idx)=>{", kbind_js)
+                jw5(mut blk.patch, "return ", key_js, ";},", row_fac, ",(_rb,_it)=>_rb.patch(_it));\n")
+                dom_end_guard(mut blk.patch, g)
+            }
+            jw4(mut blk.destroy, map_var, ".forEach(_rb=>_rb?.destroy?.());", map_var, ".clear();\n")
             return
         },
         taut_syntax.ExprKind.Call { callee, args, trailing_block } => {
@@ -1201,6 +2418,7 @@ fn dom_emit_dynamic_slot_at(
                     match lookup_foreign_elem_info(ctx, pre, nm) {
                         Option.Some(fei_idx) => {
                             st.used_mask = st.used_mask | DOM_USE_FOREIGN_EL
+                            let (fe_m, fe_u) = dom_analyze_expr_reads(ctx.ast, mut st, st.local_masks, eu, 0u32)
                             let fei = ctx.type_env.foreign_elems[fei_idx.to_u64()]
                             let fe_var: str = dom_fresh_var(mut st, "_fe")
                             jw3(mut blk.decls, "  let ", fe_var, ";\n")
@@ -1211,6 +2429,7 @@ fn dom_emit_dynamic_slot_at(
                             jw5(mut blk.create, "      if (", fe_var, " && ", fe_var, ".el) ")
                             jw5(mut blk.create, parent_var, ".insertBefore(", fe_var, ".el, ", anchor_var)
                             jw(mut blk.create, ");\n")
+                            let feg: bool = dom_begin_guard(mut blk.patch, mut st, fe_m, fe_u)
                             if trailing_block != taut_syntax.NO_ID {
                                 let child_var: str = dom_fresh_var(mut st, "_fec")
                                 let cfac: str = dom_emit_subblock_factory_js(mut ctx, mut st, trailing_block, "")
@@ -1224,6 +2443,7 @@ fn dom_emit_dynamic_slot_at(
                             jw5(mut blk.patch, "      if (", fe_var, " && typeof ", fe_var, ".update === \"function\") ")
                             jw5(mut blk.patch, fe_var, ".update(", p_js, ", ", a_js)
                             jw3(mut blk.patch, ", ", e_js, ");\n")
+                            dom_end_guard(mut blk.patch, feg)
                             jw5(mut blk.destroy, "      if (", fe_var, " && typeof ", fe_var, ".destroy === \"function\") ")
                             jw2(mut blk.destroy, fe_var, ".destroy();\n")
                             return
@@ -1234,6 +2454,7 @@ fn dom_emit_dynamic_slot_at(
                     match lookup_foreign_surface_info(ctx, pre, nm) {
                         Option.Some(fsi_idx) => {
                             st.used_mask = st.used_mask | DOM_USE_FOREIGN_SURF
+                            let (fs_m, fs_u) = dom_analyze_expr_reads(ctx.ast, mut st, st.local_masks, eu, 0u32)
                             let fsi = ctx.type_env.foreign_surfaces[fsi_idx.to_u64()]
                             let cv_var: str = dom_fresh_var(mut st, "_cv")
                             let fs_var: str = dom_fresh_var(mut st, "_fs")
@@ -1271,6 +2492,7 @@ fn dom_emit_dynamic_slot_at(
                             blk.create.push_str(");\n")
                             jw5(mut blk.create, "      ", parent_var, ".insertBefore(", cv_var, ", ")
                             jw2(mut blk.create, anchor_var, ");\n")
+                            let fsg: bool = dom_begin_guard(mut blk.patch, mut st, fs_m, fs_u)
                             if !attr_w.is_empty() {
                                 st.used_mask = st.used_mask | DOM_USE_PATCH_ATTR
                                 jw5(mut blk.patch, "      _dom_patchAttr(", cv_var, ", \"width\", ", attr_w, ");\n")
@@ -1299,6 +2521,7 @@ fn dom_emit_dynamic_slot_at(
                             jw5(mut blk.patch, "]) || { mount() { return null; } }; ", fs_var, " = _dom_mountForeignSurface(", cv_var, ", _spec, ")
                             jw5(mut blk.patch, snap_js, ", ", disp_arg, "); } else if (typeof ", fs_var)
                             jw5(mut blk.patch, ".update === \"function\") { ", fs_var, ".update(", snap_js, "); }\n")
+                            dom_end_guard(mut blk.patch, fsg)
                             jw5(mut blk.destroy, "      if (", fs_var, " && typeof ", fs_var, ".destroy === \"function\") ")
                             jw2(mut blk.destroy, fs_var, ".destroy();\n")
                             jw5(mut blk.destroy, "      if (", cv_var, " && ", cv_var, ".parentNode) ")
@@ -1310,6 +2533,7 @@ fn dom_emit_dynamic_slot_at(
                     // Nested `view` call
                     match lookup_view_info(ctx, pre, nm) {
                         Option.Some(vi) => {
+                            let (nv_m, nv_u) = dom_analyze_expr_reads(ctx.ast, mut st, st.local_masks, eu, 0u32)
                             let vinfo = ctx.type_env.views[vi.to_u64()]
                             let vmn = mod_name_of_idx(ctx.type_env, vinfo.mod_idx)
                             let dsym = qualify_mod_sym(ctx, vinfo.mod_idx, dom_view_sym(vmn, vinfo.name))
@@ -1320,6 +2544,7 @@ fn dom_emit_dynamic_slot_at(
                             jw5(mut blk.create, "      const _vr_", cv, " = ", cv, ".create(null, _d);\n")
                             jw5(mut blk.create, "      if (_vr_", cv, ") ", parent_var, ".insertBefore(_vr_")
                             jw4(mut blk.create, cv, ", ", anchor_var, ");\n")
+                            let nvg: bool = dom_begin_guard(mut blk.patch, mut st, nv_m, nv_u)
                             jw3(mut blk.patch, "      ", cv, ".patch(")
                             let ai: u64 = 0u64
                             while ai < ordered.len() {
@@ -1328,6 +2553,7 @@ fn dom_emit_dynamic_slot_at(
                                 ai = ai + 1u64
                             }
                             blk.patch.push_str(");\n")
+                            dom_end_guard(mut blk.patch, nvg)
                             jw5(mut blk.destroy, "      if (", cv, ") ", cv, ".destroy();\n")
                             return
                         },
@@ -1489,62 +2715,96 @@ fn dom_build_html_elem_in_tpl(
     }
     if trailing_block != taut_syntax.NO_ID {
         let (l_stmts, kids) = dom_extract_children_ids(ctx.ast, trailing_block)
-        dom_emit_let_stmts_into(mut ctx, l_stmts.view_of(), mut blk.patch)
+        let has_ls: bool = l_stmts.len() > 0u64
+        let saved_lm = if has_ls { st.local_masks.clone() } else { std.Map.new() }
+        if has_ls {
+            ctx.push_scope()
+            dom_emit_let_stmts_into(mut ctx, mut st, l_stmts.view_of(), mut blk.decls, mut blk.patch)
+        }
+        let is_rcdata: bool = elem_name == "textarea" || elem_name == "title"
         let prev_child_var: str = ""
+        let prev_was_text: bool = false
+        let prev_was_static_text: bool = false
         let ki: u64 = 0u64
         while ki < kids.len() {
             let cid: u32 = kids[ki]
             match dom_capture_static_str(ctx.ast, cid) {
                 Option.Some(sv) => {
-                    dom_push_html_escaped(mut html, sv)
-                    // Track sibling node only if a subsequent sibling is dynamic
-                    if dom_has_dynamic_after(ctx, kids.view_of(), ki) {
-                        let cur: str = dom_fresh_var(mut st, "_s")
-                        if prev_child_var.is_empty() {
-                            jw5(mut blk.create, "      const ", cur, " = ", el_var, ".firstChild;\n")
-                        } else {
-                            jw5(mut blk.create, "      const ", cur, " = ", prev_child_var, ".nextSibling;\n")
+                    if !sv.is_empty() {
+                        let has_dyn: bool = dom_has_dynamic_after(ctx, kids.view_of(), ki)
+                        let need_sep: bool = prev_was_text && !is_rcdata && (!prev_was_static_text || has_dyn)
+                        if need_sep { html.push_str("<!---->") }
+                        dom_push_html_escaped(mut html, sv)
+                        if has_dyn {
+                            let cur: str = dom_fresh_var(mut st, "_ds")
+                            if prev_child_var.is_empty() {
+                                jw5(mut blk.create, "const ", cur, "=", el_var, ".firstChild;\n")
+                            } else if need_sep {
+                                jw5(mut blk.create, "const ", cur, "=", prev_child_var, ".nextSibling.nextSibling;\n")
+                            } else {
+                                jw5(mut blk.create, "const ", cur, "=", prev_child_var, ".nextSibling;\n")
+                            }
+                            prev_child_var = cur
                         }
-                        prev_child_var = cur
+                        prev_was_text = true
+                        prev_was_static_text = true
                     }
                 },
                 Option.None => match dom_is_text_call(ctx, cid) {
                     Option.Some(texpr) => {
                         match dom_capture_static_str(ctx.ast, texpr) {
                             Option.Some(sv) => {
-                                dom_push_html_escaped(mut html, sv)
-                                if dom_has_dynamic_after(ctx, kids.view_of(), ki) {
-                                    let cur: str = dom_fresh_var(mut st, "_s")
-                                    if prev_child_var.is_empty() {
-                                        jw5(mut blk.create, "      const ", cur, " = ", el_var, ".firstChild;\n")
-                                    } else {
-                                        jw5(mut blk.create, "      const ", cur, " = ", prev_child_var, ".nextSibling;\n")
+                                if !sv.is_empty() {
+                                    let has_dyn: bool = dom_has_dynamic_after(ctx, kids.view_of(), ki)
+                                    let need_sep: bool = prev_was_text && !is_rcdata && (!prev_was_static_text || has_dyn)
+                                    if need_sep { html.push_str("<!---->") }
+                                    dom_push_html_escaped(mut html, sv)
+                                    if has_dyn {
+                                        let cur: str = dom_fresh_var(mut st, "_ds")
+                                        if prev_child_var.is_empty() {
+                                            jw5(mut blk.create, "const ", cur, "=", el_var, ".firstChild;\n")
+                                        } else if need_sep {
+                                            jw5(mut blk.create, "const ", cur, "=", prev_child_var, ".nextSibling.nextSibling;\n")
+                                        } else {
+                                            jw5(mut blk.create, "const ", cur, "=", prev_child_var, ".nextSibling;\n")
+                                        }
+                                        prev_child_var = cur
                                     }
-                                    prev_child_var = cur
+                                    prev_was_text = true
+                                    prev_was_static_text = true
                                 }
                             },
                             Option.None => {
                                 st.used_mask = st.used_mask | DOM_USE_PATCH_TEXT
+                                let need_sep: bool = prev_was_text && !is_rcdata
+                                if need_sep { html.push_str("<!---->") }
                                 html.push_str(" ")
-                                let tv: str = dom_fresh_var(mut st, "_t")
-                                jw3(mut blk.decls, "  let ", tv, ";\n")
+                                let tv: str = dom_fresh_var(mut st, "_dt")
+                                blk.let_vars.push(tv.clone())
                                 if prev_child_var.is_empty() {
-                                    jw5(mut blk.create, "      ", tv, " = ", el_var, ".firstChild;\n")
+                                    jw4(mut blk.create, tv, "=", el_var, ".firstChild;\n")
+                                } else if need_sep {
+                                    jw4(mut blk.create, tv, "=", prev_child_var, ".nextSibling.nextSibling;\n")
                                 } else {
-                                    jw5(mut blk.create, "      ", tv, " = ", prev_child_var, ".nextSibling;\n")
+                                    jw4(mut blk.create, tv, "=", prev_child_var, ".nextSibling;\n")
                                 }
                                 prev_child_var = tv.clone()
+                                prev_was_text = true
+                                prev_was_static_text = false
+                                let (tm, tu) = dom_analyze_expr_reads(ctx.ast, mut st, st.local_masks, texpr, 0u32)
                                 let tjs: str = dom_capture_expr_clean(mut ctx, texpr)
-                                jw5(mut blk.patch, "      _dom_patchText(", tv, ", ", tjs, ");\n")
+                                dom_emit_guard_prefix(mut blk.patch, mut st, tm, tu)
+                                jw5(mut blk.patch, "_dom_patchText(", tv, ",", tjs, ");\n")
                             },
                         }
                     },
                     Option.None => match dom_is_pure_static_html_elem(ctx, cid) {
                         Option.Some((ctag, cargs, ctb)) => {
-                            let cv: str = dom_fresh_var(mut st, "_e")
+                            let cv: str = dom_fresh_var(mut st, "_de")
                             let sub_b: DomBlockBuf = DomBlockBuf.new()
                             dom_build_html_elem_in_tpl(mut ctx, mut st, mut sub_b, ctag, cargs, ctb, cv, mut html)
-                            let sub_is_pure: bool = sub_b.decls.len() == 0u64
+                            let sub_is_pure: bool = sub_b.let_vars.len() == 0u64
+                                && sub_b.decls.len() == 0u64
                                 && sub_b.create.len() == 0u64
                                 && sub_b.patch.len() == 0u64
                                 && sub_b.destroy.len() == 0u64
@@ -1553,21 +2813,26 @@ fn dom_build_html_elem_in_tpl(
                             if need_cursor {
                                 if sub_is_pure {
                                     if prev_child_var.is_empty() {
-                                        jw5(mut blk.create, "      const ", cv, " = ", el_var, ".firstChild;\n")
+                                        jw5(mut blk.create, "const ", cv, "=", el_var, ".firstChild;\n")
                                     } else {
-                                        jw5(mut blk.create, "      const ", cv, " = ", prev_child_var, ".nextSibling;\n")
+                                        jw5(mut blk.create, "const ", cv, "=", prev_child_var, ".nextSibling;\n")
                                     }
                                 } else {
-                                    jw3(mut blk.decls, "  let ", cv, ";\n")
+                                    blk.let_vars.push(cv.clone())
                                     if prev_child_var.is_empty() {
-                                        jw5(mut blk.create, "      ", cv, " = ", el_var, ".firstChild;\n")
+                                        jw4(mut blk.create, cv, "=", el_var, ".firstChild;\n")
                                     } else {
-                                        jw5(mut blk.create, "      ", cv, " = ", prev_child_var, ".nextSibling;\n")
+                                        jw4(mut blk.create, cv, "=", prev_child_var, ".nextSibling;\n")
                                     }
                                 }
                                 prev_child_var = cv.clone()
                             }
                             if !sub_is_pure {
+                                let slvi: u64 = 0u64
+                                while slvi < sub_b.let_vars.len() {
+                                    blk.let_vars.push(sub_b.let_vars[slvi].clone())
+                                    slvi = slvi + 1u64
+                                }
                                 blk.decls.push_bytes(sub_b.decls.view_of())
                                 blk.create.push_bytes(sub_b.create.view_of())
                                 blk.patch.push_bytes(sub_b.patch.view_of())
@@ -1578,24 +2843,32 @@ fn dom_build_html_elem_in_tpl(
                                     sei = sei + 1u64
                                 }
                             }
+                            prev_was_text = false
+                            prev_was_static_text = false
                         },
                         Option.None => {
                             // Dynamic slot (`if`, `match`, `for`, SVG, `foreign element`, `foreign surface`, nested view)
                             html.push_str("<!---->")
-                            let av: str = dom_fresh_var(mut st, "_a")
-                            jw3(mut blk.decls, "  let ", av, ";\n")
+                            let av: str = dom_fresh_var(mut st, "_da")
+                            blk.let_vars.push(av.clone())
                             if prev_child_var.is_empty() {
-                                jw5(mut blk.create, "      ", av, " = ", el_var, ".firstChild;\n")
+                                jw4(mut blk.create, av, "=", el_var, ".firstChild;\n")
                             } else {
-                                jw5(mut blk.create, "      ", av, " = ", prev_child_var, ".nextSibling;\n")
+                                jw4(mut blk.create, av, "=", prev_child_var, ".nextSibling;\n")
                             }
                             prev_child_var = av.clone()
+                            prev_was_text = false
+                            prev_was_static_text = false
                             dom_emit_dynamic_slot_at(mut ctx, mut st, mut blk, cid, el_var, av)
                         },
                     },
                 },
             }
             ki = ki + 1u64
+        }
+        if has_ls {
+            ctx.pop_scope()
+            st.local_masks = saved_lm
         }
     }
     jw3(mut html, "</", elem_name, ">")
@@ -1610,15 +2883,20 @@ fn dom_emit_top_children(
     body_expr: u32,
 ) {
     let (l_stmts, kids) = dom_extract_children_ids(ctx.ast, body_expr)
-    dom_emit_let_stmts_into(mut ctx, l_stmts.view_of(), mut blk.patch)
+    let has_ls: bool = l_stmts.len() > 0u64
+    let saved_lm = if has_ls { st.local_masks.clone() } else { std.Map.new() }
+    if has_ls {
+        ctx.push_scope()
+        dom_emit_let_stmts_into(mut ctx, mut st, l_stmts.view_of(), mut blk.decls, mut blk.patch)
+    }
     let ki: u64 = 0u64
     while ki < kids.len() {
         let cid: u32 = kids[ki]
         match dom_capture_static_str(ctx.ast, cid) {
             Option.Some(sv) => {
-                let tv: str = dom_fresh_var(mut st, "_t")
-                jw3(mut blk.decls, "  let ", tv, ";\n")
-                jw3(mut blk.create, "      ", tv, " = document.createTextNode(")
+                let tv: str = dom_fresh_var(mut st, "_dt")
+                blk.let_vars.push(tv.clone())
+                jw2(mut blk.create, tv, "=document.createTextNode(")
                 push_ui_json_str(mut blk.create, sv)
                 blk.create.push_str(");\n")
                 blk.root_vars.push(tv)
@@ -1627,20 +2905,22 @@ fn dom_emit_top_children(
                 Option.Some(texpr) => {
                     match dom_capture_static_str(ctx.ast, texpr) {
                         Option.Some(sv) => {
-                            let tv: str = dom_fresh_var(mut st, "_t")
-                            jw3(mut blk.decls, "  let ", tv, ";\n")
-                            jw3(mut blk.create, "      ", tv, " = document.createTextNode(")
+                            let tv: str = dom_fresh_var(mut st, "_dt")
+                            blk.let_vars.push(tv.clone())
+                            jw2(mut blk.create, tv, "=document.createTextNode(")
                             push_ui_json_str(mut blk.create, sv)
                             blk.create.push_str(");\n")
                             blk.root_vars.push(tv)
                         },
                         Option.None => {
                             st.used_mask = st.used_mask | DOM_USE_PATCH_TEXT
-                            let tv: str = dom_fresh_var(mut st, "_t")
-                            jw3(mut blk.decls, "  let ", tv, ";\n")
-                            jw3(mut blk.create, "      ", tv, " = document.createTextNode(\"\");\n")
+                            let tv: str = dom_fresh_var(mut st, "_dt")
+                            blk.let_vars.push(tv.clone())
+                            jw2(mut blk.create, tv, "=document.createTextNode(\"\");\n")
+                            let (tm, tu) = dom_analyze_expr_reads(ctx.ast, mut st, st.local_masks, texpr, 0u32)
                             let tjs: str = dom_capture_expr_clean(mut ctx, texpr)
-                            jw5(mut blk.patch, "      _dom_patchText(", tv, ", ", tjs, ");\n")
+                            dom_emit_guard_prefix(mut blk.patch, mut st, tm, tu)
+                            jw5(mut blk.patch, "_dom_patchText(", tv, ",", tjs, ");\n")
                             blk.root_vars.push(tv)
                         },
                     }
@@ -1648,14 +2928,19 @@ fn dom_emit_top_children(
                 Option.None => match dom_is_pure_static_html_elem(ctx, cid) {
                     Option.Some((tag, args, tb)) => {
                         let root_v: str = dom_fresh_var(mut st, "_el")
-                        jw3(mut blk.decls, "  let ", root_v, ";\n")
+                        blk.let_vars.push(root_v.clone())
                         let html = std.bytes.Bytes.new()
                         let child_blk: DomBlockBuf = DomBlockBuf.new()
                         dom_build_html_elem_in_tpl(mut ctx, mut st, mut child_blk, tag, args, tb, root_v, mut html)
                         let html_s: str = try { std.bytes.Bytes.into_str(move html)? } catch { _ => "<div></div>" }
                         let tpl_sym: str = dom_hoist_tpl(mut st, html_s)
+                        let clvi: u64 = 0u64
+                        while clvi < child_blk.let_vars.len() {
+                            blk.let_vars.push(child_blk.let_vars[clvi].clone())
+                            clvi = clvi + 1u64
+                        }
                         blk.decls.push_bytes(child_blk.decls.view_of())
-                        jw5(mut blk.create, "      ", root_v, " = ", tpl_sym, "().firstChild;\n")
+                        jw4(mut blk.create, root_v, "=", tpl_sym, "().firstChild;\n")
                         blk.create.push_bytes(child_blk.create.view_of())
                         blk.patch.push_bytes(child_blk.patch.view_of())
                         blk.destroy.push_bytes(child_blk.destroy.view_of())
@@ -1673,7 +2958,7 @@ fn dom_emit_top_children(
                         },
                         Option.None => {
                             // Top-level dynamic expression (`if`, `match`, `for`, `foreign element`, `foreign surface`, nested view)
-                            let av: str = dom_fresh_var(mut st, "_a")
+                            let av: str = dom_fresh_var(mut st, "_da")
                             jw5(mut blk.decls, "  let ", av, ", _hp_", av, ";\n")
                             jw3(mut blk.create, "      ", av, " = document.createComment(\"\");\n")
                             jw3(mut blk.create, "      _hp_", av, " = _root;\n")
@@ -1685,6 +2970,10 @@ fn dom_emit_top_children(
             },
         }
         ki = ki + 1u64
+    }
+    if has_ls {
+        ctx.pop_scope()
+        st.local_masks = saved_lm
     }
 }
 
@@ -1705,6 +2994,7 @@ pub fn emit_dom_view_decl_js(
 
     let prev_never: bool = dom_st.is_never_msg
     dom_st.is_never_msg = vinfo.msg_ty.raw == taut_typecheck.TY_NEVER.raw
+    dom_init_view_layout(mut dom_st, ctx.type_env, vinfo)
 
     ctx.push_scope()
     let params_b = std.bytes.Bytes.new()
@@ -1712,14 +3002,18 @@ pub fn emit_dom_view_decl_js(
     let cell_assigns_b = std.bytes.Bytes.new()
     let pi: u64 = 0u64
     while pi < vinfo.param_names.len() {
-        if pi > 0u64 { params_b.push_str(", ") }
+        if pi > 0u64 { params_b.push_str(",") }
         let mnm: str = mangle_js_ident(vinfo.param_names[pi])
         let arg_nm: str = "_va${pi}"
         params_b.push_str(arg_nm)
-        jw3(mut cell_decls_b, "  let ", mnm, ";\n")
-        jw5(mut cell_assigns_b, "      ", mnm, " = ", arg_nm, ";\n")
+        jw3(mut cell_decls_b, "let ", mnm, ";\n")
+        jw4(mut cell_assigns_b, mnm, "=", arg_nm, ";\n")
         ctx.bind_local(vinfo.param_names[pi], mnm, vinfo.param_types[pi], false)
         pi = pi + 1u64
+    }
+    let has_single_param: bool = vinfo.param_names.len() == 1u64
+    if dom_st.layout_active {
+        params_b.push_str(",_wm")
     }
     let params_s: str = try { std.bytes.Bytes.into_str(move params_b)? } catch { _ => "" }
 
@@ -1727,57 +3021,101 @@ pub fn emit_dom_view_decl_js(
     dom_emit_top_children(mut ctx, mut dom_st, mut blk, vd.body)
     ctx.pop_scope()
 
+    let emit_dm: bool = dom_st.layout_active && dom_st.used_dm
     let fn_b = std.bytes.Bytes.new()
     jw3(mut fn_b, "export function ", raw_sym, "() {\n")
     fn_b.push_bytes(cell_decls_b.view_of())
+    dom_push_let_vars(mut fn_b, blk.let_vars.view_of())
     fn_b.push_bytes(blk.decls.view_of())
-    fn_b.push_str("  let _d, _root, _u = [];\n")
-    fn_b.push_str("  return {\n")
-    fn_b.push_str("    create(root, dispatch) {\n")
-    fn_b.push_str("      _root = root;\n")
-    fn_b.push_str("      _d = dispatch;\n")
+    if emit_dm {
+        if blk.events.len() > 0u64 { fn_b.push_str("let _d,_root,_u=[],_prev,_dm;\n") }
+        else { fn_b.push_str("let _d,_root,_prev,_dm;\n") }
+    } else if has_single_param {
+        if blk.events.len() > 0u64 { fn_b.push_str("let _d,_root,_u=[],_prev;\n") }
+        else { fn_b.push_str("let _d,_root,_prev;\n") }
+    } else {
+        if blk.events.len() > 0u64 { fn_b.push_str("let _d,_root,_u=[];\n") }
+        else { fn_b.push_str("let _d,_root;\n") }
+    }
+    fn_b.push_str("return{\ncreate(root,dispatch){\n_root=root;_d=dispatch;\n")
     fn_b.push_bytes(blk.create.view_of())
     let ri: u64 = 0u64
     while ri < blk.root_vars.len() {
         let rv: view str = blk.root_vars[ri]
-        jw3(mut fn_b, "      if (root) root.appendChild(", rv, ");\n")
+        jw3(mut fn_b, "root?.appendChild(", rv, ");\n")
         ri = ri + 1u64
     }
     dom_emit_delegated_events_setup(mut dom_st, blk.events.view_of(), blk.root_vars.view_of(), "_root", mut fn_b)
     if blk.root_vars.len() == 1u64 {
-        jw3(mut fn_b, "      return ", blk.root_vars[0], ";\n")
+        jw3(mut fn_b, "return ", blk.root_vars[0], ";\n")
     } else {
-        fn_b.push_str("      return [")
+        fn_b.push_str("return[")
         let rj: u64 = 0u64
         while rj < blk.root_vars.len() {
-            if rj > 0u64 { fn_b.push_str(", ") }
+            if rj > 0u64 { fn_b.push_byte(44u8) }
             fn_b.push_str(blk.root_vars[rj])
             rj = rj + 1u64
         }
         fn_b.push_str("];\n")
     }
-    fn_b.push_str("    },\n")
-    jw3(mut fn_b, "    patch(", params_s, ") {\n")
+    jw3(mut fn_b, "},\npatch(", params_s, "){\n")
+    if has_single_param {
+        fn_b.push_str("if(_va0===_prev)return;\n")
+    }
     fn_b.push_bytes(cell_assigns_b.view_of())
+    if emit_dm {
+        let p_js: str = mangle_js_ident(dom_st.layout_param)
+        fn_b.push_str("_dm=_prev===void 0?-1:_wm>=0?_wm:(")
+        let any_cmp: bool = false
+        let fi: u64 = 0u64
+        while fi < dom_st.layout_fields.len() {
+            let bit: u32 = 1u32 << fi.to_u32()
+            if (dom_st.layout_used_mask & bit) != 0u32 {
+                if any_cmp { fn_b.push_byte(124u8) }
+                any_cmp = true
+                let acc_new = std.bytes.Bytes.new()
+                acc_new.push_str(p_js)
+                push_prop_access(mut acc_new, dom_st.layout_fields[fi])
+                let acc_old = std.bytes.Bytes.new()
+                acc_old.push_str("_prev")
+                push_prop_access(mut acc_old, dom_st.layout_fields[fi])
+                let an_s: str = try { std.bytes.Bytes.into_str(move acc_new)? } catch { _ => "_va0" }
+                let ao_s: str = try { std.bytes.Bytes.into_str(move acc_old)? } catch { _ => "_prev" }
+                if dom_st.layout_fields_float[fi] {
+                    jw5(mut fn_b, "(!Object.is(", an_s, ",", ao_s, ")<<")
+                } else {
+                    jw5(mut fn_b, "(", an_s, "!==", ao_s, ")<<")
+                }
+                jwu(mut fn_b, fi)
+                if dom_st.layout_fields_float[fi] { fn_b.push_byte(41u8) }
+            }
+            fi = fi + 1u64
+        }
+        if !any_cmp { fn_b.push_str("0") }
+        fn_b.push_str(");\n")
+    }
     fn_b.push_bytes(blk.patch.view_of())
-    fn_b.push_str("    },\n")
-    fn_b.push_str("    destroy() {\n")
+    if has_single_param {
+        fn_b.push_str("_prev=_va0;\n")
+    }
+    fn_b.push_str("},\ndestroy(){\n")
     if blk.events.len() > 0u64 {
-        fn_b.push_str("      for (const _f of _u) _f(); _u.length = 0;\n")
+        fn_b.push_str("for(const _f of _u)_f();_u.length=0;\n")
     }
     fn_b.push_bytes(blk.destroy.view_of())
     let rk: u64 = 0u64
     while rk < blk.root_vars.len() {
         let rv: view str = blk.root_vars[rk]
-        jw3(mut fn_b, "      ", rv, "?.remove();\n")
+        jw2(mut fn_b, rv, "?.remove();\n")
         rk = rk + 1u64
     }
-    fn_b.push_str("    }\n")
-    fn_b.push_str("  };\n")
-    fn_b.push_str("}\n\n")
+    fn_b.push_str("}\n};\n}\n\n")
 
     ctx.out.push_bytes(fn_b.view_of())
     dom_st.is_never_msg = prev_never
+    dom_st.layout_active = false
+    dom_st.dm_var = ""
+    dom_st.local_masks.clear()
 
     if vinfo.is_pub {
         let pub_blk_sym: str = "${mangle_js_ident(vinfo.name)}Block"

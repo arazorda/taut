@@ -40,6 +40,416 @@ fn is_machine_init_pair(
     }
 }
 
+/// Extracts ordered field names (up to 30 fields -> positive 31-bit SMI mask) for a struct/record state type.
+@inline(never)
+fn mach_state_field_names(env: taut_typecheck.TypeEnv, state_ty: taut_typecheck.TypeId) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let rty = unwrap_rep_ty(env, state_ty)
+    if rty.raw == taut_typecheck.NO_TYPE { return out }
+    match env.pool.kind(rty) {
+        taut_typecheck.TypeKind.Struct { def, .. } => {
+            match env.struct_by_def.get_view(def.raw) {
+                .Some(si) => {
+                    let s = env.structs[si.to_u64()]
+                    if s.field_names.len() == 0u64 || s.field_names.len() > 30u64 { return out }
+                    let i: u64 = 0u64
+                    while i < s.field_names.len() {
+                        out.push(s.field_names[i].clone())
+                        i = i + 1u64
+                    }
+                },
+                .None => {},
+            }
+        },
+        taut_typecheck.TypeKind.Record { fields } => {
+            if fields.len == 0u32 || fields.len > 30u32 { return out }
+            let i: u32 = 0u32
+            while i < fields.len {
+                let f = env.pool.field_at(fields, i)
+                out.push(env.interner.resolve(f.name).to_owned())
+                i = i + 1u32
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+fn mach_field_bit(field_names: [str], nm: view str) -> i32 {
+    let i: u64 = 0u64
+    while i < field_names.len() {
+        if field_names[i] == nm {
+            return (1u32 << i.to_u32()).to_i32()
+        }
+        i = i + 1u64
+    }
+    -1i32
+}
+
+fn mach_or_mask(a: i32, b: i32) -> i32 {
+    if a < 0i32 || b < 0i32 { -1i32 } else { a | b }
+}
+
+/// Conservatively computes which fields of `state_param` an expression returning `(State, Array(Cmd))` or `State` may write.
+/// Returns `-1` when opaque helpers, full non-spread struct constructors, or unknown paths are crossed.
+@inline(never)
+fn mach_expr_write_mask(
+    ast: taut_syntax.Ast,
+    field_names: [str],
+    state_param: view str,
+    local_masks: std.Map<str, i32>,
+    expr_id: u32,
+    depth: u32,
+) -> i32 {
+    if expr_id == taut_syntax.NO_ID || expr_id.to_u64() >= ast.exprs.len() || depth > 16u32 {
+        return -1i32
+    }
+    let eu: u32 = unwrap_paren_expr(ast, expr_id)
+    if eu == taut_syntax.NO_ID || eu.to_u64() >= ast.exprs.len() { return -1i32 }
+    match ast.exprs[eu.to_u64()].kind {
+        taut_syntax.ExprKind.Tuple { elems } => {
+            if elems.len == 2u32 {
+                let first_id: u32 = ast.id_pool[elems.start.to_u64()]
+                return mach_expr_write_mask(ast, field_names, state_param, local_masks, first_id, depth + 1u32)
+            }
+            -1i32
+        },
+        taut_syntax.ExprKind.Var { name } => {
+            let nm: view str = ast.idents[name.to_u64()].name
+            match local_masks.get_view(nm) {
+                .Some(lm) => lm,
+                .None => if nm == state_param { 0i32 } else { -1i32 },
+            }
+        },
+        taut_syntax.ExprKind.StructLit { spread, fields, .. } => {
+            if spread == taut_syntax.NO_ID { return -1i32 }
+            let sp_m: i32 = mach_expr_write_mask(ast, field_names, state_param, local_masks, spread, depth + 1u32)
+            if sp_m < 0i32 { return -1i32 }
+            let acc: i32 = sp_m
+            let i: u32 = 0u32
+            while i < fields.len {
+                let fi = ast.field_inits[(fields.start + i).to_u64()]
+                let fnm: view str = ast.idents[fi.name.to_u64()].name
+                let bit: i32 = mach_field_bit(field_names, fnm)
+                if bit < 0i32 { return -1i32 }
+                acc = acc | bit
+                i = i + 1u32
+            }
+            acc
+        },
+        taut_syntax.ExprKind.RecordLit { spread, fields } => {
+            if spread == taut_syntax.NO_ID { return -1i32 }
+            let sp_m: i32 = mach_expr_write_mask(ast, field_names, state_param, local_masks, spread, depth + 1u32)
+            if sp_m < 0i32 { return -1i32 }
+            let acc: i32 = sp_m
+            let i: u32 = 0u32
+            while i < fields.len {
+                let fi = ast.field_inits[(fields.start + i).to_u64()]
+                let fnm: view str = ast.idents[fi.name.to_u64()].name
+                let bit: i32 = mach_field_bit(field_names, fnm)
+                if bit < 0i32 { return -1i32 }
+                acc = acc | bit
+                i = i + 1u32
+            }
+            acc
+        },
+        taut_syntax.ExprKind.If { then_blk, else_expr, .. } => {
+            let m1: i32 = mach_expr_write_mask(ast, field_names, state_param, local_masks, then_blk, depth + 1u32)
+            if m1 < 0i32 { return -1i32 }
+            let m2: i32 = mach_expr_write_mask(ast, field_names, state_param, local_masks, else_expr, depth + 1u32)
+            mach_or_mask(m1, m2)
+        },
+        taut_syntax.ExprKind.Match { arms, .. } => {
+            let acc: i32 = 0i32
+            let i: u32 = 0u32
+            while i < arms.len {
+                let arm = ast.match_arms[(arms.start + i).to_u64()]
+                let am: i32 = mach_expr_write_mask(ast, field_names, state_param, local_masks, arm.body, depth + 1u32)
+                acc = mach_or_mask(acc, am)
+                if acc < 0i32 { return -1i32 }
+                i = i + 1u32
+            }
+            acc
+        },
+        taut_syntax.ExprKind.Block { stmts, tail, .. } => {
+            if tail == taut_syntax.NO_ID { return -1i32 }
+            let lm: std.Map<str, i32> = local_masks.clone()
+            let i: u32 = 0u32
+            while i < stmts.len {
+                match ast.stmts[(stmts.start + i).to_u64()].kind {
+                    taut_syntax.StmtKind.Let { pat, value, .. } => {
+                        match ast.pats[pat.to_u64()].kind {
+                            taut_syntax.PatKind.Var { name } => {
+                                let nm: view str = ast.idents[name.to_u64()].name
+                                let vm: i32 = mach_expr_write_mask(ast, field_names, state_param, lm, value, depth + 1u32)
+                                lm.insert(nm.to_owned(), vm)
+                            },
+                            _ => {},
+                        }
+                    },
+                    _ => {},
+                }
+                i = i + 1u32
+            }
+            mach_expr_write_mask(ast, field_names, state_param, lm, tail, depth + 1u32)
+        },
+        _ => -1i32,
+    }
+}
+
+fn mach_mark_pat_variants(
+    ast: taut_syntax.Ast,
+    adt: view taut_typecheck.AdtInfo,
+    pat_id: u32,
+    arm_mask: i32,
+    mut var_masks: Vec<i32>,
+    mut var_seen: Vec<bool>,
+) {
+    if pat_id == taut_syntax.NO_ID || pat_id.to_u64() >= ast.pats.len() { return }
+    match ast.pats[pat_id.to_u64()].kind {
+        taut_syntax.PatKind.Wildcard => {
+            let i: u64 = 0u64
+            while i < var_masks.len() {
+                var_masks[i] = if var_seen[i] { mach_or_mask(var_masks[i], arm_mask) } else { arm_mask }
+                var_seen[i] = true
+                i = i + 1u64
+            }
+        },
+        taut_syntax.PatKind.Var { name } => {
+            let nm: view str = ast.idents[name.to_u64()].name
+            let hit: bool = false
+            let i: u64 = 0u64
+            while i < adt.variants.len() {
+                if adt.variants[i].name == nm {
+                    var_masks[i] = if var_seen[i] { mach_or_mask(var_masks[i], arm_mask) } else { arm_mask }
+                    var_seen[i] = true
+                    hit = true
+                    break
+                }
+                i = i + 1u64
+            }
+            if !hit {
+                let j: u64 = 0u64
+                while j < var_masks.len() {
+                    var_masks[j] = if var_seen[j] { mach_or_mask(var_masks[j], arm_mask) } else { arm_mask }
+                    var_seen[j] = true
+                    j = j + 1u64
+                }
+            }
+        },
+        taut_syntax.PatKind.Ctor { path, .. } => {
+            let (_, vname) = path_parts(ast, path)
+            let i: u64 = 0u64
+            while i < adt.variants.len() {
+                if adt.variants[i].name == vname {
+                    var_masks[i] = if var_seen[i] { mach_or_mask(var_masks[i], arm_mask) } else { arm_mask }
+                    var_seen[i] = true
+                    break
+                }
+                i = i + 1u64
+            }
+        },
+        taut_syntax.PatKind.Or { alts } => {
+            let i: u32 = 0u32
+            while i < alts.len {
+                let aid: u32 = ast.id_pool[(alts.start + i).to_u64()]
+                mach_mark_pat_variants(ast, adt, aid, arm_mask, mut var_masks, mut var_seen)
+                i = i + 1u32
+            }
+        },
+        _ => {
+            let j: u64 = 0u64
+            while j < var_masks.len() {
+                var_masks[j] = -1i32
+                var_seen[j] = true
+                j = j + 1u64
+            }
+        },
+    }
+}
+
+/// Computes a conservative JS write-bitmask function `_m => <i32>` for `on_ui` / `on_server`.
+/// Returns `"null"` if state is not a struct/record (1..=30 fields), handler is opaque/imported,
+/// or every variant falls back to `-1`.
+@inline(never)
+fn mach_emit_wmask_fn(
+    ctx: JsEmitCtx,
+    fn_expr: u32,
+    msg_ty: taut_typecheck.TypeId,
+    field_names: [str],
+) -> str {
+    if field_names.len() == 0u64 || fn_expr == taut_syntax.NO_ID || fn_expr.to_u64() >= ctx.ast.exprs.len() {
+        return "null"
+    }
+    let eu: u32 = unwrap_paren_expr(ctx.ast, fn_expr)
+    let fn_name: str = match ctx.ast.exprs[eu.to_u64()].kind {
+        taut_syntax.ExprKind.Var { name } => ctx.ast.idents[name.to_u64()].name.clone(),
+        _ => return "null",
+    }
+    let found_decl: bool = false
+    let fd_params: taut_syntax.SliceRange = taut_syntax.SliceRange { start: 0u32, len: 0u32 }
+    let fd_body: u32 = taut_syntax.NO_ID
+    let di: u64 = 0u64
+    while di < ctx.ast.decls.len() {
+        match ctx.ast.decls[di] {
+            taut_syntax.TopDecl.Fn(fd) => {
+                if ctx.ast.idents[fd.name.to_u64()].name == fn_name {
+                    found_decl = true
+                    fd_params = fd.params
+                    fd_body = fd.body
+                    break
+                }
+            },
+            _ => {},
+        }
+        di = di + 1u64
+    }
+    if !found_decl || fd_params.len != 2u32 || fd_body == taut_syntax.NO_ID {
+        return "null"
+    }
+    let st_p: view str = ctx.ast.idents[ctx.ast.fn_params[fd_params.start.to_u64()].name.to_u64()].name
+    let msg_p: view str = ctx.ast.idents[ctx.ast.fn_params[(fd_params.start + 1u32).to_u64()].name.to_u64()].name
+
+    let mty = unwrap_rep_ty(ctx.type_env, msg_ty)
+    let adt_idx_opt: Option<u64> = match ctx.type_env.pool.kind(mty) {
+        taut_typecheck.TypeKind.Adt { def, .. } => fg_find_adt_idx(ctx.type_env, def),
+        _ => Option.None,
+    }
+    let ai: u64 = match adt_idx_opt {
+        Option.Some(idx) => idx,
+        Option.None => return "null",
+    }
+    let adt = ctx.type_env.adts[ai]
+    if adt.variants.len() == 0u64 { return "null" }
+
+    let var_masks: Vec<i32> = Vec.with_capacity(adt.variants.len())
+    let var_seen: Vec<bool> = Vec.with_capacity(adt.variants.len())
+    let vi: u64 = 0u64
+    while vi < adt.variants.len() {
+        var_masks.push(-1i32)
+        var_seen.push(false)
+        vi = vi + 1u64
+    }
+
+    let empty_lm: std.Map<str, i32> = std.Map.new()
+    let body_u: u32 = unwrap_paren_expr(ctx.ast, fd_body)
+    let eff_body: u32 = match ctx.ast.exprs[body_u.to_u64()].kind {
+        taut_syntax.ExprKind.Block { stmts, tail, .. } => {
+            if stmts.len == 0u32 && tail != taut_syntax.NO_ID { unwrap_paren_expr(ctx.ast, tail) } else { body_u }
+        },
+        _ => body_u,
+    }
+    let matched_top: bool = false
+    match ctx.ast.exprs[eff_body.to_u64()].kind {
+        taut_syntax.ExprKind.Match { scrutinee, arms } => {
+            let su: u32 = unwrap_paren_expr(ctx.ast, scrutinee)
+            let scr_is_msg: bool = match ctx.ast.exprs[su.to_u64()].kind {
+                taut_syntax.ExprKind.Var { name } => ctx.ast.idents[name.to_u64()].name == msg_p,
+                _ => false,
+            }
+            let scr_is_pair_sm: bool = match ctx.ast.exprs[su.to_u64()].kind {
+                taut_syntax.ExprKind.Tuple { elems } => {
+                    if elems.len == 2u32 {
+                        let e1: u32 = unwrap_paren_expr(ctx.ast, ctx.ast.id_pool[(elems.start + 1u32).to_u64()])
+                        match ctx.ast.exprs[e1.to_u64()].kind {
+                            taut_syntax.ExprKind.Var { name } => ctx.ast.idents[name.to_u64()].name == msg_p,
+                            _ => false,
+                        }
+                    } else { false }
+                },
+                _ => false,
+            }
+            if scr_is_msg || scr_is_pair_sm {
+                matched_top = true
+                let ai_m: u32 = 0u32
+                while ai_m < arms.len {
+                    let arm = ctx.ast.match_arms[(arms.start + ai_m).to_u64()]
+                    let arm_m: i32 = mach_expr_write_mask(ctx.ast, field_names, st_p, empty_lm, arm.body, 0u32)
+                    if scr_is_msg {
+                        mach_mark_pat_variants(ctx.ast, adt, arm.pat, arm_m, mut var_masks, mut var_seen)
+                    } else {
+                        match ctx.ast.pats[arm.pat.to_u64()].kind {
+                            taut_syntax.PatKind.Tuple { elems } => {
+                                if elems.len == 2u32 {
+                                    let p1: u32 = ctx.ast.id_pool[(elems.start + 1u32).to_u64()]
+                                    mach_mark_pat_variants(ctx.ast, adt, p1, arm_m, mut var_masks, mut var_seen)
+                                }
+                            },
+                            _ => {
+                                mach_mark_pat_variants(ctx.ast, adt, arm.pat, arm_m, mut var_masks, mut var_seen)
+                            },
+                        }
+                    }
+                    ai_m = ai_m + 1u32
+                }
+            }
+        },
+        _ => {},
+    }
+    if !matched_top {
+        let whole_m: i32 = mach_expr_write_mask(ctx.ast, field_names, st_p, empty_lm, eff_body, 0u32)
+        if whole_m < 0i32 { return "null" }
+        let b = std.bytes.Bytes.new()
+        jw(mut b, "()=>")
+        jwi(mut b, whole_m.to_i64())
+        return try { std.bytes.Bytes.into_str(move b)? } catch { _ => "null" }
+    }
+
+    let any_known: bool = false
+    let ci: u64 = 0u64
+    while ci < var_masks.len() {
+        if !var_seen[ci] { var_masks[ci] = -1i32 }
+        if var_masks[ci] >= 0i32 { any_known = true }
+        ci = ci + 1u64
+    }
+    if !any_known { return "null" }
+
+    let all_nullary: bool = true
+    let ki: u64 = 0u64
+    while ki < adt.variants.len() {
+        if adt.variants[ki].is_tuple || adt.variants[ki].is_record {
+            all_nullary = false
+            break
+        }
+        ki = ki + 1u64
+    }
+    let out = std.bytes.Bytes.new()
+    if all_nullary {
+        out.push_str("_m=>[")
+        let i: u64 = 0u64
+        while i < var_masks.len() {
+            if i > 0u64 { out.push_byte(44u8) }
+            jwi(mut out, var_masks[i].to_i64())
+            i = i + 1u64
+        }
+        out.push_str("][_m]??-1")
+    } else {
+        let mn = mod_name_of_idx(ctx.type_env, adt.mod_idx)
+        let mp = mangle_mod_prefix(mn)
+        out.push_str("_m=>")
+        let i: u64 = 0u64
+        while i < adt.variants.len() {
+            let v = adt.variants[i]
+            if var_masks[i] >= 0i32 {
+                if !v.is_tuple && !v.is_record {
+                    let vsym = if adt.mod_idx == ctx.mod_idx { "_V$$${mp}$$${adt.name}$$${v.name}" } else { "_M$$${mp}._V$$${mp}$$${adt.name}$$${v.name}" }
+                    jw3(mut out, "_m===", vsym, "?")
+                    jwi(mut out, var_masks[i].to_i64())
+                    out.push_byte(58u8)
+                } else {
+                    let cls = if adt.mod_idx == ctx.mod_idx { "_A$$${mp}$$${adt.name}$$${v.name}" } else { "_M$$${mp}._A$$${mp}$$${adt.name}$$${v.name}" }
+                    jw3(mut out, "_m instanceof ", cls, "?")
+                    jwi(mut out, var_masks[i].to_i64())
+                    out.push_byte(58u8)
+                }
+            }
+            i = i + 1u64
+        }
+        out.push_str("-1")
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch { _ => "null" }
+}
+
 /// Emits `export function _mach$<mprefix>$<Name>(_flags) { ... }` into the internal module context.
 /// Returns `(helper_sym, init_is_pair)`.
 pub fn emit_machine_internal_init(
@@ -107,6 +517,14 @@ pub fn emit_machine_internal_init(
     ctx.in_contract = saved_ic
     ctx.contract_mode = saved_cm
 
+    let st_fields: Vec<str> = mach_state_field_names(ctx.type_env, minfo.state_ty)
+    let ui_wm_js: str = mach_emit_wmask_fn(ctx, minfo.update_expr, minfo.msg_ty, st_fields.view_of())
+    let srv_wm_js: str = if minfo.is_split && minfo.on_server_expr != taut_syntax.NO_ID {
+        mach_emit_wmask_fn(ctx, minfo.on_server_expr, minfo.server_msg_ty, st_fields.view_of())
+    } else {
+        "null"
+    }
+
     let uses_flags_arg: bool = minfo.has_flags && minfo.flags_ty.raw != taut_typecheck.TY_UNIT.raw
     if uses_flags_arg {
         ctx.emit_str("export function ${sym}(_flags) {\n")
@@ -125,13 +543,19 @@ pub fn emit_machine_internal_init(
         } else {
             ctx.emit_str("  const _ri = typeof _iv === \"function\" ? _iv() : _iv;\n")
         }
-        if init_is_pair {
-            ctx.emit_str("  return [_ri[0], _uf, _sf, _ri[1]];\n")
+        let arr_js: view str = if init_is_pair { "[_ri[0], _uf, _sf, _ri[1]]" } else { "[_ri, _uf, _sf, []]" }
+        if ui_wm_js != "null" || srv_wm_js != "null" {
+            jw5(mut ctx.out, "  return Object.assign(", arr_js, ", { _uwm: ", ui_wm_js, ", _swm: ")
+            jw2(mut ctx.out, srv_wm_js, " });\n")
         } else {
-            ctx.emit_str("  return [_ri, _uf, _sf, []];\n")
+            jw3(mut ctx.out, "  return ", arr_js, ";\n")
         }
     } else {
-        ctx.emit_str("  return [typeof _iv === \"function\" ? _iv() : _iv, _uf];\n")
+        if ui_wm_js != "null" {
+            jw3(mut ctx.out, "  return Object.assign([typeof _iv === \"function\" ? _iv() : _iv, _uf], { _uwm: ", ui_wm_js, " });\n")
+        } else {
+            ctx.emit_str("  return [typeof _iv === \"function\" ? _iv() : _iv, _uf];\n")
+        }
     }
     ctx.emit_str("}\n")
     (sym, init_is_pair)
@@ -706,10 +1130,26 @@ pub fn emit_app_internal_init(
     ctx.emit_str("export function ${sym}(_flags) {\n")
     if !cap_p.is_empty() { ctx.emit_str(cap_p) }
     ctx.emit_str("  const _mp = ${mach_call};\n")
+    let app_st_fields: Vec<str> = mach_state_field_names(ctx.type_env, minfo.state_ty)
+    let has_ui_wm: bool = if app_st_fields.len() == 0u64 {
+        false
+    } else if minfo.mod_idx == ctx.mod_idx {
+        mach_emit_wmask_fn(ctx, minfo.update_expr, minfo.msg_ty, app_st_fields.view_of()) != "null"
+    } else {
+        true
+    }
+    let has_srv_wm: bool = if app_st_fields.len() == 0u64 || !minfo.is_split || minfo.on_server_expr == taut_syntax.NO_ID {
+        false
+    } else if minfo.mod_idx == ctx.mod_idx {
+        mach_emit_wmask_fn(ctx, minfo.on_server_expr, minfo.server_msg_ty, app_st_fields.view_of()) != "null"
+    } else {
+        true
+    }
     if is_pure_client_app {
         ctx.emit_str("  return {\n")
         ctx.emit_str("    initState: _mp[0],\n")
         ctx.emit_str("    onUi: _mp[1],\n")
+        if has_ui_wm { ctx.emit_str("    uiWmask: _mp._uwm,\n") }
         ctx.emit_str("    view: ${view_js},\n")
         ctx.emit_str("    domView: ${dom_view_js},\n")
         ctx.emit_str("  };\n")
@@ -721,16 +1161,22 @@ pub fn emit_app_internal_init(
     ctx.emit_str("    initCmds: _mp.length > 3 ? _mp[3] : [],\n")
     ctx.emit_str("    onUi: _mp[1],\n")
     ctx.emit_str("    onServer: _mp.length > 2 ? _mp[2] : null,\n")
+    if has_ui_wm { ctx.emit_str("    uiWmask: _mp._uwm,\n") }
+    if has_srv_wm { ctx.emit_str("    srvWmask: _mp._swm,\n") }
     ctx.emit_str("    view: ${view_js},\n")
     ctx.emit_str("    domView: ${dom_view_js},\n")
-    ctx.emit_str("    needs: ${needs_js},\n")
-    ctx.emit_str("    load: ${load_js},\n")
-    ctx.emit_str("    loadHasCtx: ${if load_ctx { "true" } else { "false" }},\n")
-    ctx.emit_str("    perform: ${perform_js},\n")
-    ctx.emit_str("    performHasCtx: ${if perf_ctx { "true" } else { "false" }},\n")
-    ctx.emit_str("    subscriptions: ${subs_js},\n")
-    ctx.emit_str("    onDefect: ${on_defect_js},\n")
-    ctx.emit_str("    route: ${route_js},\n")
+    if ainfo.needs_expr != taut_syntax.NO_ID { ctx.emit_str("    needs: ${needs_js},\n") }
+    if ainfo.load_expr != taut_syntax.NO_ID {
+        ctx.emit_str("    load: ${load_js},\n")
+        if load_ctx { ctx.emit_str("    loadHasCtx: true,\n") }
+    }
+    if ainfo.perform_expr != taut_syntax.NO_ID {
+        ctx.emit_str("    perform: ${perform_js},\n")
+        if perf_ctx { ctx.emit_str("    performHasCtx: true,\n") }
+    }
+    if ainfo.subscriptions_expr != taut_syntax.NO_ID { ctx.emit_str("    subscriptions: ${subs_js},\n") }
+    if ainfo.on_defect_expr != taut_syntax.NO_ID { ctx.emit_str("    onDefect: ${on_defect_js},\n") }
+    if ainfo.route_expr != taut_syntax.NO_ID { ctx.emit_str("    route: ${route_js},\n") }
     ctx.emit_str("  };\n")
     ctx.emit_str("}\n")
     (sym, init_is_pair)
@@ -787,6 +1233,15 @@ pub fn emit_app_facade(
         fg_emit_egress_call(mut fg, ctx.type_env, arr_cmd_ty, "_rawCmds")
     }
 
+    let perf_ctx: bool = if ainfo.perform_expr != taut_syntax.NO_ID {
+        app_fn_uses_need_ctx(ctx.type_env, ainfo.perform_fn_idx, ctx.expr_ty(ainfo.perform_expr))
+    } else {
+        false
+    }
+    if perf_ctx {
+        ctx.uses_async_runtime = true
+    }
+
     let b = std.bytes.Bytes.new()
     pub_dom_mask = pub_dom_mask | DOM_USE_MOUNT_DIRECT
     jw3(mut b, "function _create", ainfo.name, "Internal(rawFlags) {\n")
@@ -806,19 +1261,28 @@ pub fn emit_app_facade(
         jw3(mut b, "  const _spec = ", app_sym, "();\n")
     }
     if is_pure_client {
-        jw5(mut b, "  let _wm=new WeakMap,F=Object.freeze,sb=[],q=[],_state=_spec.initState,sv=", state_snap_expr, ",cs=sv,dp=0,dd=0,ok=()=>F(new _Ok(F({state:cs,commands:F([])}))),st=m=>{let n=_spec.onUi(_state,m)[0];if(n!==_state){_state=n;cs=", state_snap_expr, ";for(let e of sb.slice())if(e.a)try{e.f()}catch{}}},en=m=>{if(dd)return ok();if(dp)return q.push(m),ok();dp=1;try{st(m);while(q.length&&!dd)st(q.shift())}finally{dp=0;q.length=0}return ok()},sub=f=>{if(typeof f!=\"function\")throw TypeError(\"subscribe listener must be a function\");if(dd)return()=>{};let e={f,a:1};sb.push(e);return()=>{if(e.a){e.a=0;let i=sb.indexOf(e);i!=-1&&sb.splice(i,1)}}},des=()=>{dd=1;sb.forEach(e=>e.a=0);sb.length=q.length=0},dsp=rawMsg=>{if(dd)return ok();let m;try{")
+        jw5(mut b, "  let _wm=new WeakMap,F=Object.freeze,sb=[],q=[],_state=_spec.initState,_dm=-1,sv=", state_snap_expr, ",cs=sv,dp=0,dd=0,ok=()=>F(new _Ok(F({state:cs,commands:F([])}))),st=m=>{let n=_spec.onUi(_state,m)[0];if(n!==_state){let w=_spec.uiWmask?_spec.uiWmask(m):-1;_dm=_dm<0||w<0?-1:(_dm|w);_state=n;cs=", state_snap_expr, ";for(let e of sb.slice())if(e.a)try{e.f()}catch{}}},en=m=>{if(dd)return ok();if(dp)return q.push(m),ok();dp=1;try{st(m);while(q.length&&!dd)st(q.shift())}finally{dp=0;q.length=0}return ok()},sub=f=>{if(typeof f!=\"function\")throw TypeError(\"subscribe listener must be a function\");if(dd)return()=>{};let e={f,a:1};sb.push(e);return()=>{if(e.a){e.a=0;let i=sb.indexOf(e);i!=-1&&sb.splice(i,1)}}},des=()=>{dd=1;sb.forEach(e=>e.a=0);sb.length=q.length=0},dsp=rawMsg=>{if(dd)return ok();let m;try{")
         if needs_budget { b.push_str("const _b=new _Budget();") }
         jw5(mut b, "const _d=", msg_in_call, ";if(", msg_fail_gd, ")return _toBndErr(_d.root(\"msg\"));m=_d}catch{return _toBndErr(_bfType(\"valid input\",false))}return en(m)};\n")
-        b.push_str("  return {pub:F({getSnapshot:()=>cs,getServerSnapshot:()=>sv,dispatch:dsp,subscribe:sub,start:()=>{},destroy:des,render:()=>_spec.view(_state)}),domCtrl:{getState:()=>_state,getSnapshot:()=>({state:_state}),dispatch:en,subscribe:sub,start:()=>{},destroy:des},spec:_spec};\n")
+        b.push_str("  return {pub:F({getSnapshot:()=>cs,getServerSnapshot:()=>sv,dispatch:dsp,subscribe:sub,start:()=>{},destroy:des,render:()=>_spec.view(_state)}),domCtrl:{getState:()=>_state,getSnapshot:()=>({state:_state}),getDirtyMask:()=>_dm,clearDirtyMask:()=>{_dm=0},dispatch:en,subscribe:sub,start:()=>{},destroy:des},spec:_spec};\n")
         b.push_str("}\n")
     } else {
-        b.push_str("  const _wm=new WeakMap(),_F=Object.freeze,_initC=_spec.initCmds||[],_subs=[],_mq=[],_cq=[],_ctx=_F({caps:_F({})});\n")
-        jw3(mut b, "  let _state=_spec.initState,_rev=0,_sv=", state_snap_expr, ",_cs=_sv,_dp=0,_st=0,_dd=0;\n")
+        b.push_str("  const _wm=new WeakMap(),_F=Object.freeze,_initC=_spec.initCmds||[],_subs=[],_mq=[],_cq=[];\n")
+        if !perf_ctx {
+            b.push_str("  const _ctx=_F({caps:_F({}),step(m,fn){return typeof m==\"function\"?m():typeof fn==\"function\"?fn():fn}});\n")
+        }
+        jw3(mut b, "  let _state=_spec.initState,_dm=-1,_rev=0,_sv=", state_snap_expr, ",_cs=_sv,_dp=0,_st=0,_dd=0;\n")
         b.push_str("  const _ok=c=>_F(new _Ok(_F({state:_cs,commands:_F(c)})));\n")
         b.push_str("  const _nt=()=>{for(const e of _subs.slice())if(e.a)try{e.f()}catch{}};\n")
         b.push_str("  const _hd=e=>{if(!_dd&&typeof _spec.onDefect==\"function\")try{_ds(_spec.onDefect(String(e&&e.message?e.message:e)))}catch{}};\n")
-        b.push_str("  const _rc=c=>{if(_dd||typeof _spec.perform!=\"function\")return;try{const r=_spec.performHasCtx?_spec.perform(_ctx,c):_spec.perform(c);if(r&&typeof r.then==\"function\")r.then(m=>{_dd||_ds(m)},_hd);else if(r!==void 0)_ds(r)}catch(e){_hd(e)}};\n")
-        jw5(mut b, "  const _step=(k,m)=>{const h=k?_spec.onServer:_spec.onUi;if(typeof h!=\"function\")return;const r=h(_state,m),ns=r[0],_rawCmds=r[1],ch=ns!==_state;if(ch){_state=ns;_rev++;_cs=", state_snap_expr, "}const ec=", cmd_eg_expr, ";for(let i=0;i<_rawCmds.length;i++)_cq.push([_rawCmds[i],ec[i]]);if(ch)_nt()};\n")
+        if perf_ctx && !ctx.sim_runtime_import {
+            b.push_str("  const _rc=c=>{if(_dd||typeof _spec.perform!=\"function\")return;try{const r=_spec.performHasCtx?runAsync(_x=>_spec.perform(_x,c)):_spec.perform(c);if(r&&typeof r.then==\"function\")r.then(m=>{const _u=_tautUnbox(m);_dd||_u===void 0||_ds(_u)},_hd);else if(r!==void 0){const _u=_tautUnbox(r);_u===void 0||_ds(_u)}}catch(e){_hd(e)}};\n")
+        } else if perf_ctx {
+            b.push_str("  const _rc=c=>{if(_dd||typeof _spec.perform!=\"function\")return;try{const r=_spec.performHasCtx?(async()=>{let _pr;await runSimulation(async _x=>{_pr=await _spec.perform(_x,c)});return _pr})():_spec.perform(c);if(r&&typeof r.then==\"function\")r.then(m=>{const _u=_tautUnbox(m);_dd||_u===void 0||_ds(_u)},_hd);else if(r!==void 0){const _u=_tautUnbox(r);_u===void 0||_ds(_u)}}catch(e){_hd(e)}};\n")
+        } else {
+            b.push_str("  const _rc=c=>{if(_dd||typeof _spec.perform!=\"function\")return;try{const r=_spec.performHasCtx?_spec.perform(_ctx,c):_spec.perform(c);if(r&&typeof r.then==\"function\")r.then(m=>{_dd||m===void 0||_ds(m)},_hd);else if(r!==void 0)_ds(r)}catch(e){_hd(e)}};\n")
+        }
+        jw5(mut b, "  const _step=(k,m)=>{const h=k?_spec.onServer:_spec.onUi;if(typeof h!=\"function\")return;const r=h(_state,m),ns=r[0],_rawCmds=r[1],ch=ns!==_state;if(ch){const _wf=k?_spec.srvWmask:_spec.uiWmask,w=_wf?_wf(m):-1;_dm=_dm<0||w<0?-1:(_dm|w);_state=ns;_rev++;_cs=", state_snap_expr, "}const ec=", cmd_eg_expr, ";for(let i=0;i<_rawCmds.length;i++)_cq.push([_rawCmds[i],ec[i]]);if(ch)_nt()};\n")
         b.push_str("  const _enqueue=(k,m)=>{if(_dd)return _ok([]);if(_dp){_mq.push([k,m]);return _ok([])}_dp=1;let bt=[];try{_cq.length=0;_step(k,m);while(_mq.length&&!_dd){const x=_mq.shift();_step(x[0],x[1])}bt=_cq.slice();_cq.length=0}finally{_dp=0;_mq.length=0;_cq.length=0}const eo=[];for(let i=0;i<bt.length;i++){eo.push(bt[i][1]);if(_st)_rc(bt[i][0])}return _ok(eo)};\n")
         b.push_str("  const _ds=m=>{if(!_dd&&typeof _spec.onServer==\"function\")_enqueue(1,m)};\n")
         b.push_str("  const getSnapshot=()=>_cs,getServerSnapshot=()=>_sv,render=()=>_spec.view(_state);\n")
@@ -829,12 +1293,12 @@ pub fn emit_app_facade(
         b.push_str("  const start=()=>{if(_st||_dd)return;_st=1;for(let i=0;i<_initC.length;i++)_rc(_initC[i])};\n")
         b.push_str("  const destroy=()=>{_dd=1;for(let i=0;i<_subs.length;i++)_subs[i].a=0;_subs.length=0;_mq.length=0;_cq.length=0};\n")
         b.push_str("  const _pub=_F({getSnapshot,getServerSnapshot,dispatch,subscribe,start,destroy,render});\n")
-        b.push_str("  const _domCtrl={getState:()=>_state,getSnapshot:()=>({state:_state}),dispatch:m=>_enqueue(0,m),subscribe,start,destroy};\n")
+        b.push_str("  const _domCtrl={getState:()=>_state,getSnapshot:()=>({state:_state}),getDirtyMask:()=>_dm,clearDirtyMask:()=>{_dm=0},dispatch:m=>_enqueue(0,m),subscribe,start,destroy};\n")
         b.push_str("  return {pub:_pub,domCtrl:_domCtrl,spec:_spec};\n")
         b.push_str("}\n")
     }
     jw5(mut b, "export function create", ainfo.name, "Controller(f){return _create", ainfo.name, "Internal(f).pub;}\n")
-    jw5(mut b, "export function mount", ainfo.name, "(e,f){const b=_create", ainfo.name, "Internal(f),c=b.pub;if(e&&typeof e.appendChild==\"function\"&&typeof b.spec.domView==\"function\"){const d=_dom_mountDirect(e,b.domCtrl,()=>b.spec.domView());return Object.freeze({controller:c,unmount(){(d?.unmount||d?.destroy)?.();c.destroy()}})}c.start();const u=c.subscribe(()=>{e&&typeof e==\"object\"&&(e.__tautVNode=c.render())});e&&typeof e==\"object\"&&(e.__tautVNode=c.render());return Object.freeze({controller:c,unmount(){u();c.destroy()}});}\n")
+    jw5(mut b, "export function mount", ainfo.name, "(e,f){const b=_create", ainfo.name, "Internal(f),c=b.pub;if(e&&typeof e.appendChild==\"function\"&&typeof b.spec.domView==\"function\"){const d=_dom_mountDirect(e,b.domCtrl,()=>{const _v=b.spec.domView();return{create:(r,dp)=>_v.create(r,dp),patch:(s)=>{const _m=b.domCtrl.getDirtyMask();b.domCtrl.clearDirtyMask();_v.patch(s,_m)},destroy:()=>_v.destroy()}});return Object.freeze({controller:c,unmount(){(d?.unmount||d?.destroy)?.();c.destroy()}})}c.start();const u=c.subscribe(()=>{e&&typeof e==\"object\"&&(e.__tautVNode=c.render())});e&&typeof e==\"object\"&&(e.__tautVNode=c.render());return Object.freeze({controller:c,unmount(){u();c.destroy()}});}\n")
     jw5(mut b, "export const ", ainfo.name, " = Object.freeze({ createController: create", ainfo.name, "Controller, mount: mount")
     jw2(mut b, ainfo.name, " });\n")
     if emit_top_aliases {
