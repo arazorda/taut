@@ -8,7 +8,7 @@
 - **Verification & Audit:** `L0`–`L3` levels, Z3 SMT (`verify --ci`) with `.tmi` FP7 proof cache, spec mutation (`mutate-spec`), deterministic DPOR + shrinking (`test --sim --dpor --shrink --faults`), UI witnesses/interactions/filmstrips & separated semantic+wire diffs (`audit --ci --diff`), LSP 3.17 (`lsp`), OpenAPI 3.1 export (`openapi`), JSX migration (`import-jsx`).
 - **Compiled View & HTTP Exports:** `<view>Ssr`, `<view>Block` (with in-place SSR `.hydrate()` via `hydrateDirect`), `__tautSsrMeta`, `__tautHttpRoutes` (`isStream: true` for SSE), `__tautAuthVerifiers` (plus hand-written JS `__tautSseRoutes` host convention in `serveModules`). Closed HTML5/SVG view registry: 64 HTML elements, 10 SVG elements, 19 typed events.
 
-## 2. Standard Library & Intrinsics (134 Intrinsics · 782 Public Decls)
+## 2. Standard Library & Intrinsics (134 Intrinsics · 784 Public Decls)
 - **`Core.*` (9):** ArrayBuilder, Bytes, Float64, Int32, Map, Option, Outcome, Set, Time
 - **`Std.Ui.*` (11):** Form, Gesture, OpKey, Pending, Resource, Router, Sim, Ssr, Storage, Surface, VirtualList
 - **`Std.*` (30):** Batch, Cache, Channel, CircuitBreaker, Clock, Config, Crypto, Durable, Host.Client, Host.ClientHttp, Host.Server, Host.ServerHttp, Http, HttpClient, HttpServer, KeyedFeed, Log, Metrics, Outbox, Pool, PubSub, Random, RateLimiter, Schedule, Server, Sql, SqlAsync, Stream, Sync, Trace

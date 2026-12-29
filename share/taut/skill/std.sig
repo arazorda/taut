@@ -174,6 +174,7 @@ Core.Text.trim_end :: fn(Text) -> Text
 Core.Text.trim_start :: fn(Text) -> Text
 Core.Text.utf16_len :: fn(Text) -> Int
 Core.Text.utf8_byte_len :: fn(Text) -> Int
+Core.Time.CivilDate :: pub struct CivilDate { year: Int, month: Int, day: Int, }
 Core.Time.CivilDateTime :: pub struct CivilDateTime { year: Int, month: Int, day: Int, hour: Int, minute: Int, second: Int, millisecond: Int, }
 Core.Time.Duration :: pub struct Duration { millis: Int, }
 Core.Time.Instant :: pub struct Instant { epoch_ms: Int, }
@@ -202,6 +203,7 @@ Core.Time.minutes :: pub fn minutes(n: Int) -> Duration
 Core.Time.mono_from_ms :: pub fn mono_from_ms(monotonic_ms: Int) -> MonoTime
 Core.Time.mono_to_ms :: pub fn mono_to_ms(m: MonoTime) -> Int
 Core.Time.ms :: pub fn ms(n: Int) -> Duration
+Core.Time.parse_iso_date :: pub fn parse_iso_date(raw: Text) -> CivilDate fails TimeParseError
 Core.Time.parse_iso_utc :: pub fn parse_iso_utc(raw: Text) -> Instant fails TimeParseError
 Core.Time.seconds :: pub fn seconds(n: Int) -> Duration
 Core.Time.sub :: pub fn sub(t: Instant, d: Duration) -> Instant

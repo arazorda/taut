@@ -538,6 +538,7 @@ pub fn emit_http_client_stub(
     mut pub_ctx: JsEmitCtx,
     mut uses_sse_int: bool,
     mut uses_sse_pub: bool,
+    mut readers: Vec<FacadeGen>,
 ) {
     ctx.uses_rpc_runtime = true
     pub_ctx.uses_rpc_runtime = true
@@ -601,8 +602,32 @@ pub fn emit_http_client_stub(
     let meta_js: str = try { std.bytes.Bytes.into_str(move meta_b)? } catch { _ => "" }
 
     let resp_ty: taut_typecheck.TypeId = if finfo.remote_is_stream { finfo.remote_stream_elem_ty } else { finfo.ret_type }
-    let hns: str = "${mprefix}$$httpstub$$${finfo.name}"
-    let fg: FacadeGen = FacadeGen.new(env, ctx.mod_name, mprefix, hns, ctx.mod_idx, ctx.runtime_check_specs)
+    let fg_pub = try { readers.pop()? } catch { _ => return }
+    let fg = try { readers.pop()? } catch { _ => return }
+    let ii: u64 = fg.ingress_fns.len()
+    let ei: u64 = fg.egress_fns.len()
+    if !fg.generated_ingress.contains("__http_number") {
+        fg.generated_ingress.insert("__http_number")
+        ctx.emit_str("const _httpFloats=new WeakMap();\nfunction _httpFloat(v){return _httpFloats.get(v)??v}\n")
+    }
+    if !finfo.remote_is_stream && !fg.generated_ingress.contains("__http_transport") {
+        fg.generated_ingress.insert("__http_transport")
+        ctx.emit_str(http_client_helpers())
+        ctx.emit_str(r#"async function _httpResult(res,who,ok,b,decode,errors){
+  if(res.status===ok){
+    if(!decode)return;
+    const value=decode(await _httpRead(res,who),b);
+    if(value!==null&&typeof value==="object"&&value._bf===true)throw new _rpc_TautDefect("InvalidResponse",who);
+    return value;
+  }
+  let body;
+  try{body=await _httpRead(res,who)}catch{}
+  const failure=errors?.(body?.error??body,b);
+  if(failure)return failure;
+  throw new _rpc_TautDefect("RemoteError","HTTP "+res.status+" from "+who);
+}
+"#)
+    }
     internal_exports.push(raw_sym.clone())
     let needs_budget: bool = fg_needs_budget(env, resp_ty, 0u32) || finfo.fails_defs.len() > 0u64
     let budget_js: view str = if needs_budget { "_b" } else { "null" }
@@ -637,16 +662,14 @@ pub fn emit_http_client_stub(
         }
         jw(mut sb, ", _opts = {}) {\n")
         emit_http_url_builder_js(mut sb, env, finfo, path_set.clone(), query_indices.view_of(), "_opts.baseUrl ?? globalThis.__tautHttpBaseUrl ?? \"\"")
-        jw(mut sb, "  const _fetchFn = _opts.fetch ?? globalThis.__tautHttpFetch ?? globalThis.fetch;\n  const _hdrs = Object.assign({}, globalThis.__tautHttpHeaders ?? {}, _opts.headers ?? {});\n")
-        jw3(mut sb, "  const _init = { method: ", fg_json_str(method_str), ", headers: _hdrs, signal: _opts.signal ?? _ctx?.signal };\n")
+        jw3(mut sb, "  const _res = await _httpFetch(_url,", fg_json_str(method_str), ",_opts,_ctx")
         if body_indices.len() > 0u64 {
-            jw(mut sb, "  _hdrs[\"content-type\"] = \"application/json\";\n")
             if body_mode == "single" {
                 let bpidx: u64 = body_indices[0u64]
                 let eg_b: str = fg_emit_egress_call(mut fg, env, finfo.param_types[bpidx], mangle_js_ident(finfo.param_names[bpidx]))
-                jw3(mut sb, "  _init.body = JSON.stringify(", eg_b, ");\n")
+                jw3(mut sb, ", () => (", eg_b, ")")
             } else {
-                jw(mut sb, "  _init.body = JSON.stringify({")
+                jw(mut sb, ", () => ({")
                 let bi: u64 = 0u64
                 while bi < body_indices.len() {
                     if bi > 0u64 { jw(mut sb, ", ") }
@@ -656,43 +679,61 @@ pub fn emit_http_client_stub(
                     jw3(mut sb, fg_json_str(pnm), ": ", eg_b)
                     bi = bi + 1u64
                 }
-                jw(mut sb, "});\n")
+                jw(mut sb, "})")
             }
         }
-        jw(mut sb, "  const _res = await _fetchFn(_url, _init);\n")
-        if needs_budget { jw(mut sb, "  const _b = new _Budget();\n") }
-        jw(mut sb, "  if (_res.status === ")
-        jwu(mut sb, (finfo.remote_ok_status).to_u64())
-        jw(mut sb, ") {\n")
+        jw(mut sb, ");\n")
+        jw3(mut sb, "  return _httpResult(_res,", fg_json_str(qname), ",")
+        jwu(mut sb, finfo.remote_ok_status.to_u64())
+        jw(mut sb, if needs_budget { ",new _Budget()," } else { ",null," })
         if finfo.remote_ok_status == 204u32 {
-            jw(mut sb, "    return undefined;\n")
+            jw(mut sb, "null")
         } else {
-            let in_ret: str = fg_emit_ingress_call(mut fg, env, finfo.ret_type, "_wire", "0", budget_js, "false")
-            let ret_gd: str = fg_ingress_fail_guard(env, fg.pool, finfo.ret_type, "_dr")
-            jw(mut sb, "    const _wire = await _res.json();\n")
-            jw3(mut sb, "    const _dr = ", in_ret, ";\n")
-            jw5(mut sb, "    if (", ret_gd, ") throw new _rpc_TautDefect(\"InvalidResponse\", ", fg_json_str(qname), ");\n")
-            jw(mut sb, "    return _dr;\n")
+            let in_ret = fg_emit_ingress_call(mut fg, env, finfo.ret_type, "_wire", "0", budget_js, "false")
+            jw3(mut sb, "(_wire,_b)=>(", in_ret, ")")
         }
-        jw(mut sb, "  }\n  let _errBody = null;\n  try { _errBody = await _res.json(); } catch {}\n  const _errObj = _errBody?.error ?? _errBody;\n")
         if finfo.fails_defs.len() > 0u64 {
-            jw(mut sb, emit_error_ingress_js(mut fg, env, finfo.fails_defs.view_of(), "_errObj", budget_js))
+            // Key by the ordered set of nominal definitions. Short names can
+            // overlap; the generated comparisons retain exact alias precedence.
+            let key = std.bytes.Bytes.new()
+            jw(mut key, "http-errors")
+            let di: u64 = 0u64
+            while di < finfo.fails_defs.len() {
+                jw(mut key, "/")
+                jwu(mut key, finfo.fails_defs[di].raw.to_u64())
+                di = di + 1u64
+            }
+            let ek = try { key.to_str()? } catch { _ => "" }
+            let id = fg.ty_key_id(ek)
+            let decoder = "_httpErrors$$${id}"
+            if !fg.generated_ingress.contains(ek.clone()) {
+                fg.generated_ingress.insert(ek)
+                let code = emit_error_ingress_js(mut fg, env, finfo.fails_defs.view_of(), "_errObj", "_b")
+                fg.ingress_fns.push("function ${decoder}(_errObj,_b){\n${code}}\n")
+            }
+            jw2(mut sb, ",", decoder)
         }
-        jw3(mut sb, "  throw new _rpc_TautDefect(\"RemoteError\", \"HTTP \" + _res.status + \" from \" + ", fg_json_str(qname), ");\n")
-        jw(mut sb, "}\n\n")
+        jw(mut sb, ");\n}\n\n")
     }
 
     if fg.uses_ui_runtime { ctx.uses_ui_runtime = true }
     fg_emit_map_rt_once(mut ctx, fg)
-    let ii: u64 = 0u64
     while ii < fg.ingress_fns.len() { ctx.emit_str(fg.ingress_fns[ii]); ii = ii + 1u64 }
-    let ei: u64 = 0u64
     while ei < fg.egress_fns.len() { ctx.emit_str(fg.egress_fns[ei]); ei = ei + 1u64 }
     dom_pb(mut ctx.out, sb)
 
     // Public facade export in `<Mod>.mjs`
     if finfo.is_pub || finfo.is_export {
-        let fg_pub: FacadeGen = FacadeGen.new(env, pub_ctx.mod_name, mprefix, "${mprefix}$$httpstubpub$$${finfo.name}", pub_ctx.mod_idx, pub_ctx.runtime_check_specs)
+        let pii: u64 = fg_pub.ingress_fns.len()
+        let pei: u64 = fg_pub.egress_fns.len()
+        if !fg_pub.generated_ingress.contains("__http_number") {
+            fg_pub.generated_ingress.insert("__http_number")
+            pub_ctx.emit_str("const _httpFloats=new WeakMap();\nfunction _httpFloat(v){return _httpFloats.get(v)??v}\n")
+        }
+        if !finfo.remote_is_stream && !fg_pub.generated_ingress.contains("__http_transport") {
+            fg_pub.generated_ingress.insert("__http_transport")
+            pub_ctx.emit_str(http_client_helpers())
+        }
         let pb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
         jw(mut pb, meta_js)
         let pub_needs_budget: bool = fg_needs_budget(env, resp_ty, 0u32)
@@ -736,15 +777,13 @@ pub fn emit_http_client_stub(
             if finfo.param_names.len() > 0u64 { jw(mut pb, ", ") }
             jw(mut pb, "opts = {}) {\n")
             emit_http_url_builder_js(mut pb, env, finfo, path_set, query_indices.view_of(), "opts.baseUrl ?? globalThis.__tautHttpBaseUrl ?? \"\"")
-            jw(mut pb, "  const _fetchFn = opts.fetch ?? globalThis.__tautHttpFetch ?? globalThis.fetch;\n  const _hdrs = Object.assign({}, globalThis.__tautHttpHeaders ?? {}, opts.headers ?? {});\n")
-            jw3(mut pb, "  const _init = { method: ", fg_json_str(method_str), ", headers: _hdrs, signal: opts.signal };\n")
+            jw3(mut pb, "  const _res = await _httpFetch(_url,", fg_json_str(method_str), ",opts,null")
             if body_indices.len() > 0u64 {
-                jw(mut pb, "  _hdrs[\"content-type\"] = \"application/json\";\n")
                 if body_mode == "single" {
                     let bpidx: u64 = body_indices[0u64]
-                    jw3(mut pb, "  _init.body = JSON.stringify(", mangle_js_ident(finfo.param_names[bpidx]), ");\n")
+                    jw3(mut pb, ", () => (", mangle_js_ident(finfo.param_names[bpidx]), ")")
                 } else {
-                    jw(mut pb, "  _init.body = JSON.stringify({")
+                    jw(mut pb, ", () => ({")
                     let bi: u64 = 0u64
                     while bi < body_indices.len() {
                         if bi > 0u64 { jw(mut pb, ", ") }
@@ -752,10 +791,10 @@ pub fn emit_http_client_stub(
                         jw3(mut pb, fg_json_str(pnm), ": ", mangle_js_ident(pnm))
                         bi = bi + 1u64
                     }
-                    jw(mut pb, "});\n")
+                    jw(mut pb, "})")
                 }
             }
-            jw(mut pb, "  const _res = await _fetchFn(_url, _init);\n  if (_res.status === ")
+            jw(mut pb, ");\n  if (_res.status === ")
             jwu(mut pb, (finfo.remote_ok_status).to_u64())
             jw(mut pb, ") {\n")
             if finfo.remote_ok_status == 204u32 {
@@ -765,23 +804,112 @@ pub fn emit_http_client_stub(
                 let pin_ret: str = fg_emit_ingress_call(mut fg_pub, env, finfo.ret_type, "_wire", "0", pub_budget_js, "false")
                 let pret_gd: str = fg_ingress_fail_guard(env, fg_pub.pool, finfo.ret_type, "_dr")
                 let peg_ret: str = fg_emit_egress_call(mut fg_pub, env, finfo.ret_type, "_dr")
-                jw(mut pb, "    const _wire = await _res.json();\n")
+                jw3(mut pb, "    const _wire = await _httpRead(_res,", fg_json_str(qname), ");\n")
                 jw3(mut pb, "    const _dr = ", pin_ret, ";\n")
                 jw5(mut pb, "    if (", pret_gd, ") throw new _rpc_TautDefect(\"InvalidResponse\", ", fg_json_str(qname), ");\n")
                 jw3(mut pb, "    return ", peg_ret, ";\n")
             }
-            jw(mut pb, "  }\n  let _errBody = null;\n  try { _errBody = await _res.json(); } catch {}\n")
+            jw3(mut pb, "  }\n  let _errBody = null;\n  try { _errBody = await _httpRead(_res,", fg_json_str(qname), ",false); } catch {}\n")
             jw3(mut pb, "  const _err = new Error(\"HTTP \" + _res.status + \" from \" + ", fg_json_str(qname), ");\n")
             jw(mut pb, "  _err.status = _res.status;\n  _err.error = _errBody?.error ?? _errBody;\n  throw _err;\n}\n")
         }
         if fg_pub.uses_ui_runtime { pub_ctx.uses_ui_runtime = true }
         fg_emit_map_rt_once(mut pub_ctx, fg_pub)
-        let pii: u64 = 0u64
         while pii < fg_pub.ingress_fns.len() { pub_ctx.emit_str(fg_pub.ingress_fns[pii]); pii = pii + 1u64 }
-        let pei: u64 = 0u64
         while pei < fg_pub.egress_fns.len() { pub_ctx.emit_str(fg_pub.egress_fns[pei]); pei = pei + 1u64 }
         dom_pb(mut pub_ctx.out, pb)
         pub_exports.push(meta_sym)
         pub_exports.push(pub_sym)
     }
+    readers.push(fg)
+    readers.push(fg_pub)
+}
+
+// Both public and internal clients use the same transport and lexical JSON
+// reader. A json()-only host hook supplies materialized values, which still go
+// through the normal hostile-object checks. Real Response bodies never use it.
+@inline(never)
+fn http_client_helpers() -> str {
+    r#"function _httpFetch(url,method,opts,ctx,body) {
+  const send=opts.fetch??globalThis.__tautHttpFetch??globalThis.fetch;
+  const headers=Object.assign({},globalThis.__tautHttpHeaders??{},opts.headers??{});
+  const init={method,headers,signal:ctx===null?opts.signal:opts.signal??ctx?.signal};
+  if(body){headers["content-type"]="application/json";init.body=JSON.stringify(body());}
+  return send(url,init);
+}
+async function _httpRead(res,who,typed=true) {
+  const body=res.body;
+  const bad=()=>{throw new _rpc_TautDefect("InvalidResponse",who)};
+  if(body===null)bad();
+  if(!body?.getReader)return res.json();
+  const reader=body.getReader(),decoder=new TextDecoder("utf-8",{fatal:true});
+  let text="",bytes=0;
+  try{
+    for(;;){
+      const {value,done}=await reader.read();
+      if(done)break;
+      if((bytes+=value.byteLength)>33554432)bad();
+      try{text+=decoder.decode(value,{stream:true})}catch{bad()}
+    }
+    try{text+=decoder.decode()}catch{bad()}
+  }catch(e){reader.cancel().catch(()=>{});throw e}finally{reader.releaseLock()}
+  let i=0,nodes=0;
+  const token=/true|false|null|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[Ee][+-]?\d+)?/y;
+  function peek(){while(i<text.length&&" \n\r\t".includes(text[i]))i++;return text[i]}
+  function string(){
+    const start=i;
+    if(text[i++]!=='"')bad();
+    while(i<text.length){
+      const c=text[i++];
+      if(c==='\\')i++;
+      if(c==='"'){
+        let s;
+        try{s=JSON.parse(text.slice(start,i))}catch{bad()}
+        if(s.length>16777216||!s.isWellFormed())bad();
+        return s;
+      }
+    }
+    bad();
+  }
+  function read(depth){
+    if(++nodes>250000)bad();
+    const c=peek();
+    if(c==='"')return string();
+    if(c==='{'||c==='['){
+      if(depth>=32)bad();
+      i++;
+      const array=c==='[',end=array?']':'}',out=array?[]:{};
+      if(peek()!==end)for(;;){
+        if(array)out.push(read(depth+1));
+        else{
+          const k=string();
+          if(k==="__proto__"||k==="constructor"||k==="prototype"||Object.hasOwn(out,k)||peek()!==':')bad();
+          i++;
+          out[k]=read(depth+1);
+        }
+        if(peek()!==',')break;
+        i++;peek();
+      }
+      if(text[i++]!==end)bad();
+      return out;
+    }
+    token.lastIndex=i;
+    const match=token.exec(text);
+    if(!match)bad();
+    i=token.lastIndex;
+    const raw=match[0];
+    if(raw==="null")return null;
+    if(raw==="true"||raw==="false")return raw==="true";
+    if(typed&&/[.Ee]/.test(raw)){
+      const box=new Number(raw);
+      _httpFloats.set(box,+raw);
+      return box;
+    }
+    return +raw;
+  }
+  const result=read(0);
+  if(peek()!==undefined)bad();
+  return result;
+}
+"#
 }

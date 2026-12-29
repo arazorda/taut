@@ -310,11 +310,15 @@ pub fn illegal_pure_live_clock() -> P6cCore.Time.Instant =
         "to_utc_parts",
         "from_utc_parts",
         "digit_text",
+        "date_pair",
+        "time_millis",
+        "parse_iso_date",
+        "parse_iso_utc",
       ];
       for (const fnName of requiredProved) {
         check(provedFns.has(fnName), `§2a Core.Time.${fnName} must be Proved under tautc verify --ci`);
       }
-      // Every single VC across all 33 functions (including format/parse helpers) must have ZERO refutations/failures!
+      // Every single VC across the entire module (including format/parse helpers) must have ZERO refutations/failures!
       for (const f of fns) {
         check(f.status !== "Refuted" && f.status !== "Vacuous", `§2a Core.Time.${f.fnName} must never be Refuted/Vacuous (got ${f.status})`);
         const failedVcs = f.vcs.filter((v) => !v.passed);

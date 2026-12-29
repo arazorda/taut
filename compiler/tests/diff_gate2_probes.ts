@@ -1108,7 +1108,10 @@ void sum(1, 2);
       existsSync(join(mmOut, "Client.d.mts")) ? join(mmOut, "Client.d.mts") : join(mmOut, "Client.d.ts"),
       "utf8",
     );
-    assert(!clientDts.includes("unknown"), `Client.d.mts leaked 'unknown' for imported type:\n${clientDts}`);
+    // Schema hooks intentionally take unknown input. Check the consumer
+    // signature itself, including both concrete imported type aliases.
+    assert(clientDts.includes("export function total(x: _imp_Models_BillInput): Outcome<_imp_Models_Dollars, BoundaryError>"),
+      `Client.d.mts lost the imported argument or result type:\n${clientDts}`);
   });
 
   // ---------------------------------------------------------------------------

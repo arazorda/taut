@@ -43,6 +43,7 @@ pub struct FacadeGen {
     pub uses_ui_runtime: bool,
     pub uses_map_boundary: bool,
     pub json_mode: bool,
+    pub http: bool,
 }
 
 @inline(never)
@@ -71,6 +72,7 @@ pub fn FacadeGen.new(
         uses_ui_runtime: false,
         uses_map_boundary: false,
         json_mode: false,
+        http: false,
     }
 }
 
@@ -1128,8 +1130,8 @@ fn fg_emit_ingress_call(
         taut_typecheck.TypeKind.Int32 => "_inInt32(${raw_js}, -2147483648, 2147483647, \"Int32\", ${secret_js})",
         taut_typecheck.TypeKind.WrapInt32 => "_inInt32(${raw_js}, -2147483648, 2147483647, \"WrapInt32\", ${secret_js})",
         taut_typecheck.TypeKind.BigInt => "_inBigInt(${raw_js}, null, null, \"BigInt\", ${budget_js}, ${secret_js})",
-        taut_typecheck.TypeKind.Float64 => if fg.json_mode { "_inFloat(${raw_js}, true, ${secret_js})" } else { "_inFloat(${raw_js}, false, ${secret_js})" },
-        taut_typecheck.TypeKind.FiniteFloat => "_inFloat(${raw_js}, true, ${secret_js})",
+        taut_typecheck.TypeKind.Float64 => if fg.http { "_inFloat(_httpFloat(${raw_js}), false, ${secret_js})" } else if fg.json_mode { "_inFloat(${raw_js}, true, ${secret_js})" } else { "_inFloat(${raw_js}, false, ${secret_js})" },
+        taut_typecheck.TypeKind.FiniteFloat => if fg.http { "_inFloat(_httpFloat(${raw_js}), true, ${secret_js})" } else { "_inFloat(${raw_js}, true, ${secret_js})" },
         taut_typecheck.TypeKind.Bool => "_inBool(${raw_js}, ${secret_js})",
         taut_typecheck.TypeKind.Text => "_inText(${raw_js}, ${budget_js}, ${secret_js})",
         taut_typecheck.TypeKind.StaticText => "_inText(${raw_js}, ${budget_js}, ${secret_js})",
@@ -1438,6 +1440,20 @@ fn ensure_struct_ingress(
         if s.field_names[cfi] == "prototype" { has_proto_field = true }
         cfi = cfi + 1u64
     }
+    // Keep the scalar record fast path when no collection/table has
+    // been emitted yet. A standalone GET need not pay for every plan kind.
+    if fg.http && !has_ctor_field && !has_proto_field && (s.field_names.len() > 2u64 || fg.generated_ingress.contains("__http_plan")) {
+        let fields = std.bytes.Bytes.new()
+        let fi: u64 = 0u64
+        while fi < s.field_names.len() {
+            if fi > 0u64 { jw(mut fields, ",") }
+            let ty_f = fg_subst_ty_rec(mut fg.pool, s.field_types[fi], s.type_params.view_of(), arg_tys.view_of(), 0u32)
+            jw(mut fields, http_field(mut fg, env, ty_f, s.field_names[fi]))
+            fi = fi + 1u64
+        }
+        let items = try { fields.to_str()? } catch { _ => "" }
+        return http_plan(mut fg, fn_nm, s.name, 0u64, items, ctor_sym, if has_inv { chk_sym } else { "null" })
+    }
     let b = std.bytes.Bytes.new()
     jw3(mut b, "function ", fn_nm, "(raw, d, b, secret) {\n")
     jw(mut b, "  if (d >= ")
@@ -1675,6 +1691,23 @@ fn ensure_adt_ingress(
     while vi < a.variants.len() {
         if a.variants[vi].is_tuple || a.variants[vi].is_record { all_nullary = false; break }
         vi = vi + 1u64
+    }
+    if fg.http && all_nullary {
+        let fields = std.bytes.Bytes.new()
+        vi = 0u64
+        while vi < a.variants.len() {
+            if vi > 0u64 { jw(mut fields, ",") }
+            jw(mut fields, fg_json_str(a.variants[vi].name))
+            vi = vi + 1u64
+        }
+        let labels = try { fields.to_str()? } catch { _ => "" }
+        return http_plan(mut fg, fn_nm, a.name, 2u64, labels, "null", "null")
+    }
+    if fg.http && mn == "Core.Option" && a.name == "Option" && arg_tys.len() == 1u64 {
+        let field = http_field(mut fg, env, arg_tys[0], "value")
+        let none = if a.mod_idx == fg.mod_idx { "_V$$${mp}$$Option$$None" } else { "_M$$${mp}._V$$${mp}$$Option$$None" }
+        let some = if a.mod_idx == fg.mod_idx { "_A$$${mp}$$Option$$Some" } else { "_M$$${mp}._A$$${mp}$$Option$$Some" }
+        return http_plan(mut fg, fn_nm, a.name, 3u64, field, some, none)
     }
     let b = std.bytes.Bytes.new()
     jw3(mut b, "function ", fn_nm, "(raw, d, b, secret) {\n")
@@ -1934,6 +1967,10 @@ fn ensure_array_ingress(
     let fn_nm = "_in$$${fg.helper_ns}$$Arr$$${id}"
     if fg.generated_ingress.contains(key) { return fn_nm }
     fg.generated_ingress.insert(key)
+    if fg.http {
+        let field = http_field(mut fg, env, elem_ty, "Array")
+        return http_plan(mut fg, fn_nm, "Array", 1u64, field, "null", "null")
+    }
     let is_sec = fg.pool.kind(elem_ty) is taut_typecheck.TypeKind.Secret { .. }
     let sub_sec = if is_sec { "true" } else { "secret" }
     let inner_ty = match fg.pool.kind(elem_ty) {
@@ -4920,8 +4957,7 @@ fn emit_error_ingress_js(
     budget_js: view str,
 ) -> str {
     let b = std.bytes.Bytes.new()
-    jw5(mut b, "    if (", err_var, " && typeof ", err_var, " === \"object\" && typeof ")
-    jw2(mut b, err_var, ".kind === \"string\") {\n")
+    jw5(mut b, "    if (", err_var, " && typeof ", err_var, " === \"object\") {\n")
     jw3(mut b, "      const _ek = ", err_var, ".kind;\n")
     let di: u64 = 0u64
     while di < err_defs.len() {
@@ -4947,6 +4983,7 @@ fn emit_error_ingress_js(
                         let fi: u64 = 0u64
                         while fi < v.field_names.len() {
                             let fk = fg_json_str(v.field_names[fi])
+                            jw3(mut b, "        if (!Object.hasOwn(_ed,", fk, ")) throw new _rpc_TautDefect(\"InvalidResponse\", _ek);\n")
                             let in_c = fg_emit_ingress_call(mut fg, env, v.field_types[fi], "_ed[${fk}]", "1", budget_js, "false")
                             let gd = fg_ingress_fail_guard(env, fg.pool, v.field_types[fi], "_ef${fi}")
                             jw(mut b, "        const _ef")
@@ -4971,6 +5008,7 @@ fn emit_error_ingress_js(
                         jw(mut b, ") throw new _rpc_TautDefect(\"InvalidResponse\", _ek);\n")
                         let ti: u64 = 0u64
                         while ti < v.tuple_types.len() {
+                            jw3(mut b, "        if (!Object.hasOwn(_ed,", "${ti}", ")) throw new _rpc_TautDefect(\"InvalidResponse\", _ek);\n")
                             let in_c = fg_emit_ingress_call(mut fg, env, v.tuple_types[ti], "_ed[${ti}]", "1", budget_js, "false")
                             let gd = fg_ingress_fail_guard(env, fg.pool, v.tuple_types[ti], "_et${ti}")
                             jw(mut b, "        const _et")
@@ -5479,4 +5517,76 @@ pub fn emit_view_facade(
     }
     dom_pb(mut pub_ctx.out, vb)
     pub_exports.push(pub_sym)
+}
+
+// HTTP uses the same type cache and leaf decoders as the JS facade. Emit an
+// ordered, module-local plan per concrete type. Child references stay inside
+// callbacks so mutually recursive types do not observe uninitialized bindings.
+@inline(never)
+fn http_field(mut fg: FacadeGen, env: taut_typecheck.TypeEnv, ty: taut_typecheck.TypeId, label: view str) -> str {
+    let inner = match fg.pool.kind(ty) {
+        taut_typecheck.TypeKind.Secret { inner } => inner,
+        _ => ty,
+    }
+    let flags: u64 = if inner.raw == ty.raw { 0u64 } else { 1u64 }
+    if !fg_is_container_ty(env, fg.pool, inner) { flags = flags + 2u64 }
+    let body = fg_emit_ingress_call(mut fg, env, inner, "v", "d", "b", "s")
+    "[${fg_json_str(label)},${flags},(v,d,b,s)=>${body}]"
+}
+
+@inline(never)
+fn http_plan(mut fg: FacadeGen, name: view str, label: view str, kind: u64, fields: view str, ctor: view str, check: view str) -> str {
+    if !fg.generated_ingress.contains("__http_plan") {
+        fg.generated_ingress.insert("__http_plan")
+        let prelude = r#"function _httpPlan(kind,name,fields,C,check,proto){
+  return (raw,d,b,secret)=>{
+    const nodes=(n,s)=>b!==null&&++b.nodes>250000?_bfCap("Taut.Boundary.NodeLimitExceeded","Maximum node count (250000) exceeded",n,s):null;
+    if(d>=32)return _bfCap("Taut.Boundary.DepthLimitExceeded","Maximum nesting depth (32) exceeded",name,secret);
+    const cap=nodes(name,secret);
+    if(cap)return cap;
+    if(kind===2){
+      if(typeof raw!=="string")return _bfType(name,secret);
+      const index=fields.indexOf(raw);
+      return index<0?_bfEnum(name,secret,fields):index;
+    }
+    const arr=kind===1;
+    let len=fields.length;
+    if(arr){
+      if(!Array.isArray(raw))return _bfType(name,secret);
+      len=raw.length;
+      if(!Number.isSafeInteger(len)||len<0||len>1000000)return _bfCap("Taut.Boundary.ArrayLimitExceeded","Array length exceeds 1000000 limit or is invalid",name,secret);
+    }else{
+      if(raw===null||typeof raw!=="object")return _bfType(name,secret);
+      const p=Object.getPrototypeOf(raw);
+      if(p!==Object.prototype&&p!==null&&!proto(raw,p))return _bfType(name,secret);
+      if(Object.hasOwn(raw,"__proto__")||Object.hasOwn(raw,"constructor")||Object.hasOwn(raw,"prototype"))return _bfProto(name,secret);
+      if(kind===3){
+        if(!Object.hasOwn(raw,"tag"))return _bfMiss("tag",name,secret);
+        const tag=raw.tag;
+        if(tag==="None")return check;
+        if(tag!=="Some")return _bfEnum(name,secret,["None","Some"]);
+      }
+    }
+    const out=[];
+    for(let i=0;i<len;i++){
+      const [key,flags,decode]=fields[arr?0:i],s=!!(flags&1)||secret;
+      if(!arr&&!Object.hasOwn(raw,key))return _bfMiss(key,kind===3?"Some":name,s);
+      if(flags&2){const limit=nodes(key,s);if(limit)return limit}
+      if(arr&&!Object.hasOwn(raw,i))return _bfSparse(i,name,s);
+      const value=decode(raw[arr?i:key],d+1,b,s);
+      if(value!==null&&typeof value==="object"&&value._bf===true)return arr?value.idx(i):value.field(key);
+      out.push(value);
+    }
+    if(arr)return out;
+    const result=new C(...out);
+    if(check&&kind===0){try{return check(result)}catch{return _bfInv(name,secret)}}
+    return result;
+  };
+}
+"#
+        fg.ingress_fns.push(prelude)
+    }
+    let proto = ensure_fg_plain_proto_fn(mut fg)
+    fg.ingress_fns.push("const ${name} = _httpPlan(${kind},${fg_json_str(label)},[${fields}],${ctor},${check},${proto});\n")
+    name.to_owned()
 }

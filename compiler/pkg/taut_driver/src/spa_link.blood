@@ -77,14 +77,18 @@ fn link_name(mut next: u64, global: bool, reserved: view std.Set<str>) -> str {
     let alpha: [u8] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
     while true {
         let buf = std.bytes.Bytes.new()
-        if global { buf.push_byte(36u8) }
         let n = next
         next = next + 1u64
+        // Local names contain letters only. Global names end in a digit
+        // or '$', leaving 572 short slots before growing to three bytes.
+        let last: u8 = if n % 11u64 == 10u64 { 36u8 } else { 48u8 + (n % 11u64).to_u8() }
+        if global { n = n / 11u64 }
         while true {
             buf.push_byte(alpha[n % 52u64])
             if n < 52u64 { break }
             n = n / 52u64 - 1u64
         }
+        if global { buf.push_byte(last) }
         let s = try { buf.to_str()? } catch { _ => "" }
         if !reserved.contains(s.clone()) && s != "do" && s != "if" && s != "in" && s != "of" && s != "as"
             && s != "for" && s != "var" && s != "let" && s != "new" && s != "try" { return s }
@@ -186,14 +190,23 @@ fn link_scan(mut g: LinkGraph, mi: u64, ts: view Vec<LinkToken>, imports: bool) 
 // spelling take the same fresh name. Only rename parameters and declarations
 // in this function; don't infer bindings from free uses or object keys.
 @inline(never)
-fn link_locals(ts: view Vec<LinkToken>, a: u64, e: u64) -> std.Map<str, str> {
+fn link_locals(g: view LinkGraph, mi: u64, ts: view Vec<LinkToken>, a: u64, e: u64) -> std.Map<str, str> {
     let rename: std.Map<str, str> = std.Map.new()
     let f = if ts[a].word == "async" { a+1u64 } else { a }
-    if f+2u64 >= e || ts[f].word != "function" || ts[f+2u64].word != "(" { return rename }
-    let stop = ts[f+2u64].mate
-    // Non-simple parameter lists have a separate environment for defaults.
-    let k = f+3u64
+    if f+2u64 >= e { return rename }
+    let ctor = ts[f].word == "class" && f+4u64 < e && ts[f+3u64].word == "constructor"
+    if !ctor && ts[f].word != "function" { return rename }
+    let args = if ctor { f+4u64 } else { f+2u64 }
+    if ts[args].word != "(" { return rename }
+    let stop = ts[args].mate
+    // In addition to simple parameters allow the HTTP default _opts={}.
+    // No free reference in a default can then capture a body declaration.
+    let k = args+1u64
     while k < stop {
+        if ts[k].word == "=" && k+2u64 < stop && ts[k+1u64].word == "{" && ts[k+2u64].word == "}" {
+            k = k+3u64
+            continue
+        }
         if ts[k].word == "=" || ts[k].word == "{" || ts[k].word == "[" { return rename }
         k = k+1u64
     }
@@ -204,20 +217,25 @@ fn link_locals(ts: view Vec<LinkToken>, a: u64, e: u64) -> std.Map<str, str> {
         i = i+1u64
     }
     let next: u64 = 0u64
-    i = f+3u64
-    let decl: bool = false
+    i = args+1u64
+    let decl: u64 = 0u64
     while i < e {
         let p: view str = ts[i-1u64].word
         let w: view str = ts[i].word
-        if ts[i].depth == 1u64 {
-            if p == "let" || p == "var" || p == "const" { decl = true }
-            if w == ";" || w == "}" || w == "return" { decl = false }
-            let param = i < stop && (p == "(" || p == ",")
-            let binding = decl && (p == "let" || p == "var" || p == "const" || p == ",")
-            if (param || binding) && w.len() > 1u64 && ts_is_ident_start(w.byte(0u64)) {
-                let name = link_name(mut next, false, reserved)
-                if name.len() < w.len() { rename.insert(w.to_owned(), name) }
-            }
+        let d = ts[i].depth
+        if decl > d || (decl == d && (w == ";" || w == "}" || w == "return")) { decl = 0u64 }
+        let first = p == "let" || p == "var" || p == "const"
+        if first { decl = d }
+        let param = i < stop && (p == "(" || p == ",")
+        let binding = first || (decl == d && d > 0u64 && p == ",")
+        // Generated nested temporaries always have the private '_' prefix.
+        // Avoid any local that may also name an import or a module binding.
+        let local = (param || (binding && (d == 1u64 || w.starts_with("_"))))
+            && w.len() > 1u64 && ts_is_ident_start(w.byte(0u64))
+        if local && !g.mods[mi].bindings.contains_str(w) && !g.mods[mi].namespaces.contains_str(w)
+            && !rename.contains_str(w) {
+            let name = link_name(mut next, false, reserved)
+            if name.len() < w.len() { rename.insert(w.to_owned(), name) }
         }
         i = i+1u64
     }
@@ -228,12 +246,20 @@ fn link_locals(ts: view Vec<LinkToken>, a: u64, e: u64) -> std.Map<str, str> {
 fn link_write(g: view LinkGraph, mi: u64, ts: view Vec<LinkToken>, mut part: LinkPart) -> bool {
     let a = part.lo
     let e = part.hi
-    let locals = link_locals(ts, a, e)
+    let locals = link_locals(g, mi, ts, a, e)
     let i = a
     while i < e {
         let w: view str = ts[i].word
         let p: view str = if i > a { ts[i-1u64].word } else { "" }
         let n: view str = if i+1u64 < e { ts[i+1u64].word } else { "" }
+        // A BigInt literal already has the exact contract representation.
+        if w == "BigInt" && p != "." && n == "(" && i+3u64 < e && ts[i+1u64].mate == i+3u64
+            && ts[i+2u64].word.ends_with("n") && ts[i+2u64].word.byte(0u64) >= 48u8 && ts[i+2u64].word.byte(0u64) <= 57u8 {
+            part.code.push_str(ts[i].space)
+            part.code.push_str(ts[i+2u64].word)
+            i = i+4u64
+            continue
+        }
         // if ((test)) / while ((test)) -> if (test) / while (test).
         // Match both delimiters, never change comma or operator grouping.
         if w == "(" && p == "(" && i >= a+2u64 && ts[i].mate+1u64 == ts[i-1u64].mate
@@ -311,7 +337,7 @@ fn spa_link(paths: view Vec<str>, sources: view Vec<std.bytes.Bytes>) -> std.byt
         let tokens = link_tokens(src, mut g.reserved)
         if !paths[i].starts_with("_internal/") && paths[i] != "app.mjs" && paths[i] != "_runtime.mjs"
             && paths[i] != "_taut_async.mjs" && paths[i] != "_taut_dom.mjs" && paths[i] != "_taut_ui.mjs"
-            && paths[i] != "_taut_rpc.mjs" { return std.bytes.Bytes.new() }
+            && paths[i] != "_taut_http.mjs" && paths[i] != "_taut_rpc.mjs" { return std.bytes.Bytes.new() }
         if tokens.len() == 0u64 { return std.bytes.Bytes.new() }
         g.paths.insert(paths[i].clone(), i)
         g.mods.push(LinkModule { path:paths[i].clone(), tokens, parts:Vec.new(), bindings:std.Map.new(), namespaces:std.Map.new(), deps:Vec.new() })
