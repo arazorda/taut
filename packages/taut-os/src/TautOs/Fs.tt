@@ -1,0 +1,882 @@
+-- Taut Tier-2 First-Party Package — TautOs.Fs
+-- Capability-scoped `RootDir`-jailed filesystem (`realm server`).
+-- Every relative path is validated BOTH lexically (via Z3-proved `TautOs.Path`)
+-- AND physically via component-by-component `realpath` / `lstat` containment
+-- checks at runtime (`LiveFs`, `uses { Host }`) so `../../etc/passwd` AND
+-- symlink escapes out of `RootDir` fail with typed `FsError.PathEscape`.
+-- Includes a pure, deterministic in-memory `SimFs` layer (`uses {}`, zero `Host`).
+module TautOs.Fs
+level L1
+realm server
+
+import Core.Array
+import Core.Bytes
+import Core.Option
+import Core.Outcome
+import Core.Text
+import TautOs.Path
+import TautOs.PathText
+
+pub error FsError =
+  | PathEscape(Text)
+  | NotFound(Text)
+  | PermissionDenied(Text)
+  | NotADirectory(Text)
+  | IsADirectory(Text)
+  | InvalidRoot(Text)
+  | IoError(Text)
+
+struct RootDirInner {
+  id: Int,
+  label: Text,
+}
+
+-- Opaque capability-scoped root directory handle.
+-- Cannot be forged outside `TautOs.Fs`; obtained strictly via `open_root`.
+pub opaque type RootDir = RootDirInner
+
+fn unwrap_root(
+  _ root: RootDir,
+) -> RootDirInner
+= root
+
+struct RawOpenRootResult {
+  err_code: Int,
+  root_id: Int,
+  label: Text,
+  message: Text,
+}
+
+struct RawFsStatus {
+  err_code: Int,
+  message: Text,
+}
+
+struct RawFsTextResult {
+  err_code: Int,
+  text: Text,
+  message: Text,
+}
+
+struct RawFsBytesResult {
+  err_code: Int,
+  bytes: Core.Bytes.Bytes,
+  message: Text,
+}
+
+struct RawFsExistsResult {
+  err_code: Int,
+  exists: Bool,
+  message: Text,
+}
+
+struct RawFsListResult {
+  err_code: Int,
+  entries: Array(Text),
+  message: Text,
+}
+
+foreign npm "../taut_os.mjs" as OsRt
+
+foreign fn OsRt.live_fs_open_root(
+  root_path: Text,
+) -> RawOpenRootResult
+  uses { Host }
+  access read
+  idempotent true
+
+foreign fn OsRt.live_fs_close_root(
+  root_id: Int,
+) -> Unit
+  uses { Host }
+  access read
+  idempotent true
+
+foreign fn OsRt.live_fs_read_text(
+  root_id: Int,
+  rel_path: Text,
+) -> RawFsTextResult
+  uses { Host }
+  access read
+  idempotent true
+
+foreign fn OsRt.live_fs_write_text(
+  root_id: Int,
+  rel_path: Text,
+  content: Text,
+) -> RawFsStatus
+  uses { Host, Write }
+  access write
+  idempotent true
+
+foreign fn OsRt.live_fs_read_bytes(
+  root_id: Int,
+  rel_path: Text,
+) -> RawFsBytesResult
+  uses { Host }
+  access read
+  idempotent true
+
+foreign fn OsRt.live_fs_write_bytes(
+  root_id: Int,
+  rel_path: Text,
+  data: Core.Bytes.Bytes,
+) -> RawFsStatus
+  uses { Host, Write }
+  access write
+  idempotent true
+
+foreign fn OsRt.live_fs_exists(
+  root_id: Int,
+  rel_path: Text,
+) -> RawFsExistsResult
+  uses { Host }
+  access read
+  idempotent true
+
+foreign fn OsRt.live_fs_list_dir(
+  root_id: Int,
+  rel_path: Text,
+) -> RawFsListResult
+  uses { Host }
+  access read
+  idempotent true
+
+foreign fn OsRt.live_fs_mkdir_p(
+  root_id: Int,
+  rel_path: Text,
+) -> RawFsStatus
+  uses { Host, Write }
+  access write
+  idempotent true
+
+foreign fn OsRt.live_fs_remove(
+  root_id: Int,
+  rel_path: Text,
+) -> RawFsStatus
+  uses { Host, Write }
+  access write
+  idempotent true
+
+pub cap Fs in realm server {
+  pub fn open_root(
+    root_path: Text,
+  ) -> Outcome(RootDir, FsError)
+  pub fn close_root(
+    root: RootDir,
+  ) -> Unit
+  pub fn read_text(
+    root: RootDir,
+    rel_path: Text,
+  ) -> Outcome(Text, FsError)
+  pub fn write_text(
+    root: RootDir,
+    rel_path: Text,
+    content: Text,
+  ) -> Outcome(Unit, FsError) uses { Write }
+  pub fn read_bytes(
+    root: RootDir,
+    rel_path: Text,
+  ) -> Outcome(Core.Bytes.Bytes, FsError)
+  pub fn write_bytes(
+    root: RootDir,
+    rel_path: Text,
+    data: Core.Bytes.Bytes,
+  ) -> Outcome(Unit, FsError) uses { Write }
+  pub fn exists(
+    root: RootDir,
+    rel_path: Text,
+  ) -> Outcome(Bool, FsError)
+  pub fn list_dir(
+    root: RootDir,
+    rel_path: Text,
+  ) -> Outcome(Array(Text), FsError)
+  pub fn mkdir_p(
+    root: RootDir,
+    rel_path: Text,
+  ) -> Outcome(Unit, FsError) uses { Write }
+  pub fn remove(
+    root: RootDir,
+    rel_path: Text,
+  ) -> Outcome(Unit, FsError) uses { Write }
+}
+
+-- Exposes the internal numeric root handle id for sibling `TautOs.Process` `cwd` binding.
+pub fn root_id_raw(
+  _ root: RootDir,
+) -> Int
+= unwrap_root(root).id
+
+-- Returns the human-readable label of a `RootDir` handle.
+pub fn root_label(
+  _ root: RootDir,
+) -> Text
+= unwrap_root(root).label
+
+fn map_fs_error(
+  code: Int,
+  message: Text,
+) -> FsError
+= if code == 1 {
+  FsError.PathEscape(message)
+} else if code == 2 {
+  FsError.NotFound(message)
+} else if code == 3 {
+  FsError.PermissionDenied(message)
+} else if code == 4 {
+  FsError.NotADirectory(message)
+} else if code == 5 {
+  FsError.IsADirectory(message)
+} else if code == 6 {
+  FsError.InvalidRoot(message)
+} else {
+  FsError.IoError(message)
+}
+
+fn format_path_error(
+  _ err: TautOs.Path.PathError,
+  raw: Text,
+) -> Text
+= match err {
+  TautOs.Path.PathError.EmptyPath => "PathEscape: empty relative path",
+  TautOs.Path.PathError.NullByteForbidden => "PathEscape: NUL byte forbidden in '" ++ raw ++ "'",
+  TautOs.Path.PathError.BackslashForbidden => "PathEscape: backslash forbidden in '" ++ raw ++ "'",
+  TautOs.Path.PathError.AbsolutePath => "PathEscape: absolute path forbidden '" ++ raw ++ "'",
+  TautOs.Path.PathError.DriveLetterForbidden => "PathEscape: drive letter forbidden in '" ++ raw ++ "'",
+  TautOs.Path.PathError.TraversalForbidden => "PathEscape: traversal '..' forbidden in '" ++ raw ++ "'",
+}
+
+fn check_lexical_path(
+  rel_path: Text,
+) -> Outcome(Text, FsError)
+= match TautOs.PathText.normalize_rel(rel_path) {
+  Ok(norm) => Ok(norm),
+  Fail(err) => Fail(FsError.PathEscape(format_path_error(err, raw: rel_path))),
+}
+
+-- ---------------------------------------------------------------------------
+-- Live Production Filesystem Layer (`uses { Host }`, `RootDir` + `realpath`)
+-- ---------------------------------------------------------------------------
+fn live_open_root(
+  root_path: Text,
+) -> Outcome(RootDir, FsError)
+  uses { Host }
+= {
+  let r = OsRt.live_fs_open_root(root_path: root_path)
+  if r.err_code == 0 {
+    let handle: RootDir = RootDirInner { id: r.root_id, label: r.label }
+    Ok(handle)
+  } else {
+    Fail(map_fs_error(code: r.err_code, message: r.message))
+  }
+}
+
+fn live_read_text(
+  root: RootDir,
+  rel_path: Text,
+) -> Outcome(Text, FsError)
+  uses { Host }
+= match check_lexical_path(rel_path: rel_path) {
+  Fail(e) => Fail(e),
+  Ok(norm) => {
+    let r = OsRt.live_fs_read_text(root_id: unwrap_root(root).id, rel_path: norm)
+    if r.err_code == 0 {
+      Ok(r.text)
+    } else {
+      Fail(map_fs_error(code: r.err_code, message: r.message))
+    }
+  },
+}
+
+fn live_write_text(
+  root: RootDir,
+  rel_path: Text,
+  content: Text,
+) -> Outcome(Unit, FsError)
+  uses { Host, Write }
+= match check_lexical_path(rel_path: rel_path) {
+  Fail(e) => Fail(e),
+  Ok(norm) => {
+    let r = OsRt.live_fs_write_text(root_id: unwrap_root(root).id, rel_path: norm, content: content)
+    if r.err_code == 0 {
+      Ok(())
+    } else {
+      Fail(map_fs_error(code: r.err_code, message: r.message))
+    }
+  },
+}
+
+fn live_read_bytes(
+  root: RootDir,
+  rel_path: Text,
+) -> Outcome(Core.Bytes.Bytes, FsError)
+  uses { Host }
+= match check_lexical_path(rel_path: rel_path) {
+  Fail(e) => Fail(e),
+  Ok(norm) => {
+    let r = OsRt.live_fs_read_bytes(root_id: unwrap_root(root).id, rel_path: norm)
+    if r.err_code == 0 {
+      Ok(r.bytes)
+    } else {
+      Fail(map_fs_error(code: r.err_code, message: r.message))
+    }
+  },
+}
+
+fn live_write_bytes(
+  root: RootDir,
+  rel_path: Text,
+  data: Core.Bytes.Bytes,
+) -> Outcome(Unit, FsError)
+  uses { Host, Write }
+= match check_lexical_path(rel_path: rel_path) {
+  Fail(e) => Fail(e),
+  Ok(norm) => {
+    let r = OsRt.live_fs_write_bytes(root_id: unwrap_root(root).id, rel_path: norm, data: data)
+    if r.err_code == 0 {
+      Ok(())
+    } else {
+      Fail(map_fs_error(code: r.err_code, message: r.message))
+    }
+  },
+}
+
+fn live_exists(
+  root: RootDir,
+  rel_path: Text,
+) -> Outcome(Bool, FsError)
+  uses { Host }
+= match check_lexical_path(rel_path: rel_path) {
+  Fail(e) => Fail(e),
+  Ok(norm) => {
+    let r = OsRt.live_fs_exists(root_id: unwrap_root(root).id, rel_path: norm)
+    if r.err_code == 0 {
+      Ok(r.exists)
+    } else {
+      Fail(map_fs_error(code: r.err_code, message: r.message))
+    }
+  },
+}
+
+fn live_list_dir(
+  root: RootDir,
+  rel_path: Text,
+) -> Outcome(Array(Text), FsError)
+  uses { Host }
+= match check_lexical_path(rel_path: rel_path) {
+  Fail(e) => Fail(e),
+  Ok(norm) => {
+    let r = OsRt.live_fs_list_dir(root_id: unwrap_root(root).id, rel_path: norm)
+    if r.err_code == 0 {
+      Ok(r.entries)
+    } else {
+      Fail(map_fs_error(code: r.err_code, message: r.message))
+    }
+  },
+}
+
+fn live_mkdir_p(
+  root: RootDir,
+  rel_path: Text,
+) -> Outcome(Unit, FsError)
+  uses { Host, Write }
+= match check_lexical_path(rel_path: rel_path) {
+  Fail(e) => Fail(e),
+  Ok(norm) => {
+    let r = OsRt.live_fs_mkdir_p(root_id: unwrap_root(root).id, rel_path: norm)
+    if r.err_code == 0 {
+      Ok(())
+    } else {
+      Fail(map_fs_error(code: r.err_code, message: r.message))
+    }
+  },
+}
+
+fn live_remove(
+  root: RootDir,
+  rel_path: Text,
+) -> Outcome(Unit, FsError)
+  uses { Host, Write }
+= match check_lexical_path(rel_path: rel_path) {
+  Fail(e) => Fail(e),
+  Ok(norm) => {
+    let r = OsRt.live_fs_remove(root_id: unwrap_root(root).id, rel_path: norm)
+    if r.err_code == 0 {
+      Ok(())
+    } else {
+      Fail(map_fs_error(code: r.err_code, message: r.message))
+    }
+  },
+}
+
+pub layer LiveFs provides { Fs } uses { Host } = provide { Fs: { open_root: live_open_root, close_root: fn(root: RootDir) => OsRt.live_fs_close_root(root_id: unwrap_root(root).id), read_text: live_read_text, write_text: live_write_text, read_bytes: live_read_bytes, write_bytes: live_write_bytes, exists: live_exists, list_dir: live_list_dir, mkdir_p: live_mkdir_p, remove: live_remove } }
+
+-- ---------------------------------------------------------------------------
+-- Pure In-Memory Deterministic `SimFs` Layer (`uses {}`, Zero `Host`)
+-- ---------------------------------------------------------------------------
+type SimNode =
+  | Dir
+  | FileText(Text)
+  | FileBytes(Core.Bytes.Bytes)
+
+struct SimEntry {
+  root_id: Int,
+  path: Text,
+  node: SimNode,
+}
+
+struct SimRootRec {
+  id: Int,
+  label: Text,
+  closed: Bool,
+}
+
+struct SimFsState {
+  next_id: Int,
+  roots: Array(SimRootRec),
+  entries: Array(SimEntry),
+}
+
+fn sim_find_root(
+  state: SimFsState,
+  root_id: Int,
+) -> Bool
+= Array.any(state.roots, fn(r) => r.id == root_id && !r.closed)
+
+fn sim_find_entry(
+  state: SimFsState,
+  root_id: Int,
+  path: Text,
+) -> Core.Option.Option(SimNode)
+= match Array.find(state.entries, fn(e) => e.root_id == root_id && e.path == path) {
+  Core.Option.Option.Some(e) => Core.Option.Option.Some(e.node),
+  Core.Option.Option.None => Core.Option.Option.None,
+}
+
+fn sim_upsert_entry(
+  entries: Array(SimEntry),
+  root_id: Int,
+  path: Text,
+  node: SimNode,
+) -> Array(SimEntry)
+= {
+  let kept = Array.filter(entries, fn(e) => !(e.root_id == root_id && e.path == path))
+  Array.push(kept, value: SimEntry { root_id: root_id, path: path, node: node })
+}
+
+fn sim_parent_dir(
+  norm: Text,
+) -> Text
+= if norm == "." {
+  "."
+} else {
+  let segs = Text.split(norm, "/")
+  let n = Array.len(segs)
+  if n <= 1 {
+    "."
+  } else {
+    Text.join(Array.take(segs, n - 1), "/")
+  }
+}
+
+fn sim_ensure_ancestors(
+  entries: Array(SimEntry),
+  root_id: Int,
+  norm: Text,
+) -> Outcome(Array(SimEntry), FsError)
+= if norm == "." {
+  Ok(entries)
+} else {
+  let segs = Text.split(norm, "/")
+  let empty_prefix: Text = ""
+  let init_acc: Outcome((Array(SimEntry), Text), FsError) = Ok((entries, empty_prefix))
+  let res = Array.fold(
+    segs,
+    init: init_acc,
+    step: fn(acc, seg) => match acc {
+      Fail(e) => Fail(e),
+      Ok((cur_entries, prefix)) => {
+        let next_path: Text = if Text.is_empty(prefix) {
+          seg
+        } else {
+          prefix ++ "/" ++ seg
+        }
+        match Array.find(cur_entries, fn(e) => e.root_id == root_id && e.path == next_path) {
+          Core.Option.Option.Some(existing) => match existing.node {
+            SimNode.Dir => Ok((cur_entries, next_path)),
+            SimNode.FileText(_) | SimNode.FileBytes(_) => Fail(FsError.NotADirectory("NotADirectory: '" ++ next_path ++ "'")),
+          },
+          Core.Option.Option.None => Ok((Array.push(cur_entries, value: SimEntry { root_id: root_id, path: next_path, node: SimNode.Dir }), next_path)),
+        }
+      },
+    },
+  )
+  match res {
+    Ok((final_entries, _)) => Ok(final_entries),
+    Fail(e) => Fail(e),
+  }
+}
+
+fn sim_is_direct_child(
+  dir_norm: Text,
+  entry_path: Text,
+) -> Core.Option.Option(Text)
+= if entry_path == "." {
+  Core.Option.Option.None
+} else if dir_norm == "." {
+  if !Text.contains(entry_path, "/") {
+    Core.Option.Option.Some(entry_path)
+  } else {
+    Core.Option.Option.None
+  }
+} else {
+  let prefix = dir_norm ++ "/"
+  if Text.starts_with(entry_path, prefix) {
+    let segs = Text.split(entry_path, "/")
+    let dir_segs = Text.split(dir_norm, "/")
+    if Array.len(segs) == Array.len(dir_segs) + 1 {
+      Array.last(segs)
+    } else {
+      Core.Option.Option.None
+    }
+  } else {
+    Core.Option.Option.None
+  }
+}
+
+fn sim_is_same_or_descendant(
+  target: Text,
+  candidate: Text,
+) -> Bool
+= candidate == target || Text.starts_with(candidate, target ++ "/")
+
+fn sim_open_root_op(
+  store: Ref(SimFsState),
+  root_path: Text,
+) -> Outcome(RootDir, FsError)
+= if Text.is_empty(root_path) || Text.contains(root_path, "\0") {
+  Fail(FsError.InvalidRoot("InvalidRoot: empty or NUL root path"))
+} else {
+  let st = Ref.get(store)
+  let id = st.next_id
+  let next_roots = Array.push(st.roots, value: SimRootRec { id: id, label: root_path, closed: false })
+  let next_entries = Array.push(st.entries, value: SimEntry { root_id: id, path: ".", node: SimNode.Dir })
+  Ref.set(store, SimFsState { next_id: id + 1, roots: next_roots, entries: next_entries })
+  let handle: RootDir = RootDirInner { id: id, label: root_path }
+  Ok(handle)
+}
+
+fn sim_close_root_op(
+  store: Ref(SimFsState),
+  root: RootDir,
+) -> Unit
+= {
+  let rid = unwrap_root(root).id
+  let st = Ref.get(store)
+  let next_roots = Array.map(
+    st.roots,
+    fn(r) => if r.id == rid {
+      SimRootRec { id: r.id, label: r.label, closed: true }
+    } else {
+      r
+    },
+  )
+  Ref.set(store, SimFsState { next_id: st.next_id, roots: next_roots, entries: st.entries })
+}
+
+fn sim_read_text_op(
+  store: Ref(SimFsState),
+  root: RootDir,
+  rel_path: Text,
+) -> Outcome(Text, FsError)
+= {
+  let rid = unwrap_root(root).id
+  let st = Ref.get(store)
+  if !sim_find_root(state: st, root_id: rid) {
+    Fail(FsError.InvalidRoot("InvalidRoot: closed or unknown SimFs RootDir"))
+  } else {
+    match check_lexical_path(rel_path: rel_path) {
+      Fail(e) => Fail(e),
+      Ok(norm) => match sim_find_entry(state: st, root_id: rid, path: norm) {
+        Core.Option.Option.None => Fail(FsError.NotFound("NotFound: '" ++ norm ++ "'")),
+        Core.Option.Option.Some(node) => match node {
+          SimNode.FileText(t) => Ok(t),
+          SimNode.FileBytes(_) => Fail(FsError.IoError("IoError: binary file cannot be read as UTF-8 text")),
+          SimNode.Dir => Fail(FsError.IsADirectory("IsADirectory: '" ++ norm ++ "'")),
+        },
+      },
+    }
+  }
+}
+
+fn sim_write_node_op(
+  store: Ref(SimFsState),
+  root: RootDir,
+  rel_path: Text,
+  node: SimNode,
+) -> Outcome(Unit, FsError)
+= {
+  let rid = unwrap_root(root).id
+  let st = Ref.get(store)
+  if !sim_find_root(state: st, root_id: rid) {
+    Fail(FsError.InvalidRoot("InvalidRoot: closed or unknown SimFs RootDir"))
+  } else {
+    match check_lexical_path(rel_path: rel_path) {
+      Fail(e) => Fail(e),
+      Ok(norm) => if norm == "." {
+        Fail(FsError.IsADirectory("IsADirectory: cannot write to RootDir itself"))
+      } else {
+        let parent = sim_parent_dir(norm: norm)
+        match sim_find_entry(state: st, root_id: rid, path: parent) {
+          Core.Option.Option.None => Fail(FsError.NotFound("NotFound: parent directory '" ++ parent ++ "'")),
+          Core.Option.Option.Some(pnode) => match pnode {
+            SimNode.FileText(_) | SimNode.FileBytes(_) => Fail(FsError.NotADirectory("NotADirectory: '" ++ parent ++ "'")),
+            SimNode.Dir => match sim_find_entry(state: st, root_id: rid, path: norm) {
+              Core.Option.Option.Some(SimNode.Dir) => Fail(FsError.IsADirectory("IsADirectory: '" ++ norm ++ "'")),
+              Core.Option.Option.Some(SimNode.FileText(_)) | Core.Option.Option.Some(SimNode.FileBytes(_)) | Core.Option.Option.None => {
+                let next_entries = sim_upsert_entry(entries: st.entries, root_id: rid, path: norm, node: node)
+                Ref.set(store, SimFsState { next_id: st.next_id, roots: st.roots, entries: next_entries })
+                Ok(())
+              },
+            },
+          },
+        }
+      },
+    }
+  }
+}
+
+fn sim_read_bytes_op(
+  store: Ref(SimFsState),
+  root: RootDir,
+  rel_path: Text,
+) -> Outcome(Core.Bytes.Bytes, FsError)
+= {
+  let rid = unwrap_root(root).id
+  let st = Ref.get(store)
+  if !sim_find_root(state: st, root_id: rid) {
+    Fail(FsError.InvalidRoot("InvalidRoot: closed or unknown SimFs RootDir"))
+  } else {
+    match check_lexical_path(rel_path: rel_path) {
+      Fail(e) => Fail(e),
+      Ok(norm) => match sim_find_entry(state: st, root_id: rid, path: norm) {
+        Core.Option.Option.None => Fail(FsError.NotFound("NotFound: '" ++ norm ++ "'")),
+        Core.Option.Option.Some(node) => match node {
+          SimNode.FileBytes(b) => Ok(b),
+          SimNode.FileText(_) => Fail(FsError.IoError("IoError: text file read via read_bytes in SimFs")),
+          SimNode.Dir => Fail(FsError.IsADirectory("IsADirectory: '" ++ norm ++ "'")),
+        },
+      },
+    }
+  }
+}
+
+fn sim_exists_op(
+  store: Ref(SimFsState),
+  root: RootDir,
+  rel_path: Text,
+) -> Outcome(Bool, FsError)
+= {
+  let rid = unwrap_root(root).id
+  let st = Ref.get(store)
+  if !sim_find_root(state: st, root_id: rid) {
+    Fail(FsError.InvalidRoot("InvalidRoot: closed or unknown SimFs RootDir"))
+  } else {
+    match check_lexical_path(rel_path: rel_path) {
+      Fail(e) => Fail(e),
+      Ok(norm) => Ok(Core.Option.is_some(sim_find_entry(state: st, root_id: rid, path: norm))),
+    }
+  }
+}
+
+fn sim_list_dir_op(
+  store: Ref(SimFsState),
+  root: RootDir,
+  rel_path: Text,
+) -> Outcome(Array(Text), FsError)
+= {
+  let rid = unwrap_root(root).id
+  let st = Ref.get(store)
+  if !sim_find_root(state: st, root_id: rid) {
+    Fail(FsError.InvalidRoot("InvalidRoot: closed or unknown SimFs RootDir"))
+  } else {
+    match check_lexical_path(rel_path: rel_path) {
+      Fail(e) => Fail(e),
+      Ok(norm) => match sim_find_entry(state: st, root_id: rid, path: norm) {
+        Core.Option.Option.None => Fail(FsError.NotFound("NotFound: '" ++ norm ++ "'")),
+        Core.Option.Option.Some(node) => match node {
+          SimNode.Dir => {
+            let children = Array.filter_map(
+              st.entries,
+              fn(e) => if e.root_id == rid {
+                sim_is_direct_child(dir_norm: norm, entry_path: e.path)
+              } else {
+                Core.Option.Option.None
+              },
+            )
+            Ok(Array.sort_by(children, fn(name) => name))
+          },
+          SimNode.FileText(_) | SimNode.FileBytes(_) => Fail(FsError.NotADirectory("NotADirectory: '" ++ norm ++ "'")),
+        },
+      },
+    }
+  }
+}
+
+fn sim_mkdir_p_op(
+  store: Ref(SimFsState),
+  root: RootDir,
+  rel_path: Text,
+) -> Outcome(Unit, FsError)
+= {
+  let rid = unwrap_root(root).id
+  let st = Ref.get(store)
+  if !sim_find_root(state: st, root_id: rid) {
+    Fail(FsError.InvalidRoot("InvalidRoot: closed or unknown SimFs RootDir"))
+  } else {
+    match check_lexical_path(rel_path: rel_path) {
+      Fail(e) => Fail(e),
+      Ok(norm) => match sim_ensure_ancestors(entries: st.entries, root_id: rid, norm: norm) {
+        Fail(e) => Fail(e),
+        Ok(next_entries) => {
+          Ref.set(store, SimFsState { next_id: st.next_id, roots: st.roots, entries: next_entries })
+          Ok(())
+        },
+      },
+    }
+  }
+}
+
+fn sim_remove_op(
+  store: Ref(SimFsState),
+  root: RootDir,
+  rel_path: Text,
+) -> Outcome(Unit, FsError)
+= {
+  let rid = unwrap_root(root).id
+  let st = Ref.get(store)
+  if !sim_find_root(state: st, root_id: rid) {
+    Fail(FsError.InvalidRoot("InvalidRoot: closed or unknown SimFs RootDir"))
+  } else {
+    match check_lexical_path(rel_path: rel_path) {
+      Fail(e) => Fail(e),
+      Ok(norm) => if norm == "." {
+        Fail(FsError.PathEscape("PathEscape: cannot remove RootDir root itself"))
+      } else {
+        match sim_find_entry(state: st, root_id: rid, path: norm) {
+          Core.Option.Option.None => Fail(FsError.NotFound("NotFound: '" ++ norm ++ "'")),
+          Core.Option.Option.Some(node) => {
+            let _ = node
+            let next_entries = Array.filter(st.entries, fn(e) => !(e.root_id == rid && sim_is_same_or_descendant(target: norm, candidate: e.path)))
+            Ref.set(store, SimFsState { next_id: st.next_id, roots: st.roots, entries: next_entries })
+            Ok(())
+          },
+        }
+      },
+    }
+  }
+}
+
+pub layer SimFs provides { Fs } = {
+  let empty_roots: Array(SimRootRec) = []
+  let empty_entries: Array(SimEntry) = []
+  let store = Ref.new(SimFsState { next_id: 1, roots: empty_roots, entries: empty_entries })
+  provide { Fs: { open_root: fn(root_path: Text) => sim_open_root_op(store: store, root_path: root_path), close_root: fn(root: RootDir) => sim_close_root_op(store: store, root: root), read_text: fn(root: RootDir, rel_path: Text) => sim_read_text_op(store: store, root: root, rel_path: rel_path), write_text: fn(root: RootDir, rel_path: Text, content: Text) => sim_write_node_op(store: store, root: root, rel_path: rel_path, node: SimNode.FileText(content)), read_bytes: fn(root: RootDir, rel_path: Text) => sim_read_bytes_op(store: store, root: root, rel_path: rel_path), write_bytes: fn(root: RootDir, rel_path: Text, data: Core.Bytes.Bytes) => sim_write_node_op(store: store, root: root, rel_path: rel_path, node: SimNode.FileBytes(data)), exists: fn(root: RootDir, rel_path: Text) => sim_exists_op(store: store, root: root, rel_path: rel_path), list_dir: fn(root: RootDir, rel_path: Text) => sim_list_dir_op(store: store, root: root, rel_path: rel_path), mkdir_p: fn(root: RootDir, rel_path: Text) => sim_mkdir_p_op(store: store, root: root, rel_path: rel_path), remove: fn(root: RootDir, rel_path: Text) => sim_remove_op(store: store, root: root, rel_path: rel_path) } }
+}
+
+-- ---------------------------------------------------------------------------
+-- Ergonomic Capability Helpers (Defense-in-Depth Lexical Guard + `Fs` Op)
+-- ---------------------------------------------------------------------------
+pub fn open_root(
+  root_path: Text,
+) -> Outcome(RootDir, FsError)
+  uses { Fs }
+= Fs.open_root(root_path: root_path)
+
+pub fn close_root(
+  root: RootDir,
+) -> Unit
+  uses { Fs }
+= Fs.close_root(root: root)
+
+pub fn read_text(
+  root: RootDir,
+  rel_path: Text,
+) -> Outcome(Text, FsError)
+  uses { Fs }
+= match check_lexical_path(rel_path: rel_path) {
+  Fail(e) => Fail(e),
+  Ok(norm) => Fs.read_text(root: root, rel_path: norm),
+}
+
+pub fn write_text(
+  root: RootDir,
+  rel_path: Text,
+  content: Text,
+) -> Outcome(Unit, FsError)
+  uses { Fs, Write }
+= match check_lexical_path(rel_path: rel_path) {
+  Fail(e) => Fail(e),
+  Ok(norm) => Fs.write_text(root: root, rel_path: norm, content: content),
+}
+
+pub fn read_bytes(
+  root: RootDir,
+  rel_path: Text,
+) -> Outcome(Core.Bytes.Bytes, FsError)
+  uses { Fs }
+= match check_lexical_path(rel_path: rel_path) {
+  Fail(e) => Fail(e),
+  Ok(norm) => Fs.read_bytes(root: root, rel_path: norm),
+}
+
+pub fn write_bytes(
+  root: RootDir,
+  rel_path: Text,
+  data: Core.Bytes.Bytes,
+) -> Outcome(Unit, FsError)
+  uses { Fs, Write }
+= match check_lexical_path(rel_path: rel_path) {
+  Fail(e) => Fail(e),
+  Ok(norm) => Fs.write_bytes(root: root, rel_path: norm, data: data),
+}
+
+pub fn exists(
+  root: RootDir,
+  rel_path: Text,
+) -> Outcome(Bool, FsError)
+  uses { Fs }
+= match check_lexical_path(rel_path: rel_path) {
+  Fail(e) => Fail(e),
+  Ok(norm) => Fs.exists(root: root, rel_path: norm),
+}
+
+pub fn list_dir(
+  root: RootDir,
+  rel_path: Text,
+) -> Outcome(Array(Text), FsError)
+  uses { Fs }
+= match check_lexical_path(rel_path: rel_path) {
+  Fail(e) => Fail(e),
+  Ok(norm) => Fs.list_dir(root: root, rel_path: norm),
+}
+
+pub fn mkdir_p(
+  root: RootDir,
+  rel_path: Text,
+) -> Outcome(Unit, FsError)
+  uses { Fs, Write }
+= match check_lexical_path(rel_path: rel_path) {
+  Fail(e) => Fail(e),
+  Ok(norm) => Fs.mkdir_p(root: root, rel_path: norm),
+}
+
+pub fn remove(
+  root: RootDir,
+  rel_path: Text,
+) -> Outcome(Unit, FsError)
+  uses { Fs, Write }
+= match check_lexical_path(rel_path: rel_path) {
+  Fail(e) => Fail(e),
+  Ok(norm) => Fs.remove(root: root, rel_path: norm),
+}

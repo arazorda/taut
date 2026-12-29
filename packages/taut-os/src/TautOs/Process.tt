@@ -1,0 +1,335 @@
+-- Taut Tier-2 First-Party Package — TautOs.Process
+-- Capability-scoped child process runner (`realm server`).
+-- Requires compile-time `StaticText` executables and validated `Array(ShellArg)`
+-- arguments (ZERO shell interpolation / `shell: false` in `LiveProcess`),
+-- bounded stdout/stderr capture with byte cap, timeout + `Scope(r)` abort
+-- termination (`SIGTERM` -> grace -> `SIGKILL`), plus pure deterministic
+-- `SimProcess` (`uses {}`, zero `Host`).
+module TautOs.Process
+level L1
+realm server
+
+import Core.Array
+import Core.Option
+import Core.Outcome
+import Core.Text
+import TautOs.Fs
+import TautOs.Path
+
+struct ShellArgInner {
+  value: Text,
+}
+
+-- Opaque validated process argument.
+-- Constructed via `Process.arg(Shell.arg("..."))`, `Process.arg_from_safe_path(...)`,
+-- or `Process.arg_text(...)` (NUL-checked direct argv value for `shell: false` exec).
+pub opaque type ShellArg = ShellArgInner
+
+fn unwrap_shell_arg(
+  _ a: ShellArg,
+) -> ShellArgInner
+= a
+
+pub struct ProcessOptions {
+  timeout_ms: Int,
+  grace_ms: Int,
+  max_output_bytes: Int,
+  cwd: Core.Option.Option(TautOs.Fs.RootDir),
+}
+
+pub struct ProcessOutput {
+  exit_code: Int,
+  stdout: Text,
+  stderr: Text,
+  stdout_truncated: Bool,
+  stderr_truncated: Bool,
+  signal: Text,
+}
+
+pub struct ProcessInvocation {
+  exe: Text,
+  args: Array(Text),
+  timeout_ms: Int,
+  max_output_bytes: Int,
+}
+
+pub error ProcessError =
+  | SpawnFailed(Text)
+  | TimedOut { timeout_ms: Int, stdout: Text, stderr: Text }
+  | Aborted { stdout: Text, stderr: Text }
+  | InvalidOption(Text)
+
+struct RawProcessResult {
+  err_code: Int,
+  exit_code: Int,
+  stdout: Text,
+  stderr: Text,
+  stdout_truncated: Bool,
+  stderr_truncated: Bool,
+  signal: Text,
+  message: Text,
+}
+
+foreign npm "../taut_os.mjs" as OsRt
+
+foreign fn OsRt.live_process_run(
+  exe: StaticText,
+  args: Array(Text),
+  timeout_ms: Int,
+  grace_ms: Int,
+  max_output_bytes: Int,
+  cwd_root_id: Int,
+) -> RawProcessResult
+  uses { Host, Async }
+  via Promise
+  cancel AbortSignal
+  access read
+  idempotent true
+
+foreign fn OsRt.live_process_run_with_scope(
+  scope: Scope,
+  exe: StaticText,
+  args: Array(Text),
+  timeout_ms: Int,
+  grace_ms: Int,
+  max_output_bytes: Int,
+  cwd_root_id: Int,
+) -> RawProcessResult
+  uses { Host, Async }
+  via Promise
+  cancel AbortSignal
+  access read
+  idempotent true
+
+pub cap Process in realm server {
+  pub fn run(
+    exe: StaticText,
+    args: Array(ShellArg),
+    opts: ProcessOptions,
+  ) -> Outcome(ProcessOutput, ProcessError) uses { Async }
+  pub fn run_in_scope(
+    scope: Scope,
+    exe: StaticText,
+    args: Array(ShellArg),
+    opts: ProcessOptions,
+  ) -> Outcome(ProcessOutput, ProcessError) uses { Async }
+  pub fn stub_response(
+    exe: Text,
+    args: Array(Text),
+    result: Outcome(ProcessOutput, ProcessError),
+  ) -> Unit
+  pub fn recorded_invocations() -> Array(ProcessInvocation)
+}
+
+-- Constructs a `ShellArg` from a compile-time validated `Shell.arg("...")` / `StaticText`.
+pub fn arg(
+  _ value: StaticText,
+) -> ShellArg
+= {
+  let s: Text = value
+  ShellArgInner { value: s }
+}
+
+-- Constructs a `ShellArg` from a Z3-validated `TautOs.Path.SafeRelPath`.
+pub fn arg_from_safe_path(
+  _ path: TautOs.Path.SafeRelPath,
+) -> ShellArg
+= ShellArgInner { value: Text.from_scalars(path.scalars) }
+
+-- Constructs a direct argv `ShellArg` after rejecting NUL bytes (never passed to a shell).
+pub fn arg_text(
+  _ value: Text,
+) -> Outcome(ShellArg, ProcessError)
+= if Text.contains(value, "\0") {
+  Fail(ProcessError.InvalidOption("NUL byte forbidden in process argument"))
+} else {
+  let wrapped: ShellArg = ShellArgInner { value: value }
+  Ok(wrapped)
+}
+
+-- Projects a `ShellArg` to its raw argument string.
+pub fn arg_to_text(
+  _ a: ShellArg,
+) -> Text
+= unwrap_shell_arg(a).value
+
+pub fn default_options() -> ProcessOptions
+= ProcessOptions { timeout_ms: 30000, grace_ms: 250, max_output_bytes: 65536, cwd: Core.Option.Option.None }
+
+fn cwd_id_from_opts(
+  _ opts: ProcessOptions,
+) -> Int
+= match opts.cwd {
+  Core.Option.Option.None => 0,
+  Core.Option.Option.Some(root) => TautOs.Fs.root_id_raw(root),
+}
+
+fn decode_raw_process_result(
+  raw: RawProcessResult,
+  timeout_ms: Int,
+) -> Outcome(ProcessOutput, ProcessError)
+= if raw.err_code == 0 {
+  Ok(ProcessOutput { exit_code: raw.exit_code, stdout: raw.stdout, stderr: raw.stderr, stdout_truncated: raw.stdout_truncated, stderr_truncated: raw.stderr_truncated, signal: raw.signal })
+} else if raw.err_code == 2 {
+  Fail(ProcessError.TimedOut { timeout_ms: timeout_ms, stdout: raw.stdout, stderr: raw.stderr })
+} else if raw.err_code == 3 {
+  Fail(ProcessError.Aborted { stdout: raw.stdout, stderr: raw.stderr })
+} else if raw.err_code == 4 {
+  Fail(ProcessError.InvalidOption(raw.message))
+} else {
+  Fail(ProcessError.SpawnFailed(raw.message))
+}
+
+-- ---------------------------------------------------------------------------
+-- Live Production Subprocess Layer (`uses { Host }`, `shell: false`)
+-- ---------------------------------------------------------------------------
+fn live_run_op(
+  exe: StaticText,
+  args: Array(ShellArg),
+  opts: ProcessOptions,
+) -> Outcome(ProcessOutput, ProcessError)
+  uses { Host, Async }
+= {
+  let arg_texts = Array.map(args, fn(a) => unwrap_shell_arg(a).value)
+  let raw = OsRt.live_process_run(exe: exe, args: arg_texts, timeout_ms: opts.timeout_ms, grace_ms: opts.grace_ms, max_output_bytes: opts.max_output_bytes, cwd_root_id: cwd_id_from_opts(opts)).await
+  decode_raw_process_result(raw: raw, timeout_ms: opts.timeout_ms)
+}
+
+fn live_run_in_scope_op(
+  scope: Scope,
+  exe: StaticText,
+  args: Array(ShellArg),
+  opts: ProcessOptions,
+) -> Outcome(ProcessOutput, ProcessError)
+  uses { Host, Async }
+= {
+  let arg_texts = Array.map(args, fn(a) => unwrap_shell_arg(a).value)
+  let raw = OsRt.live_process_run_with_scope(scope: scope, exe: exe, args: arg_texts, timeout_ms: opts.timeout_ms, grace_ms: opts.grace_ms, max_output_bytes: opts.max_output_bytes, cwd_root_id: cwd_id_from_opts(opts)).await
+  decode_raw_process_result(raw: raw, timeout_ms: opts.timeout_ms)
+}
+
+pub layer LiveProcess provides { Process } uses { Host } = {
+  let empty_inv: Array(ProcessInvocation) = []
+  provide { Process: { run: live_run_op, run_in_scope: live_run_in_scope_op, stub_response: fn(_exe: Text, _args: Array(Text), _result: Outcome(ProcessOutput, ProcessError)) => (), recorded_invocations: fn() => empty_inv } }
+}
+
+-- ---------------------------------------------------------------------------
+-- Pure Deterministic `SimProcess` Layer (`uses {}`, Zero `Host`)
+-- ---------------------------------------------------------------------------
+struct SimProcessRule {
+  exe: Text,
+  args: Array(Text),
+  result: Outcome(ProcessOutput, ProcessError),
+}
+
+struct SimProcessState {
+  rules: Array(SimProcessRule),
+  invocations: Array(ProcessInvocation),
+}
+
+fn text_arrays_equal(
+  a: Array(Text),
+  b: Array(Text),
+) -> Bool
+= if Array.len(a) != Array.len(b) {
+  false
+} else {
+  let pairs = Array.zip(a, b)
+  Array.all(pairs, fn(p) => p.0 == p.1)
+}
+
+fn sim_find_rule(
+  rules: Array(SimProcessRule),
+  exe_text: Text,
+  arg_texts: Array(Text),
+) -> Core.Option.Option(Outcome(ProcessOutput, ProcessError))
+= match Array.find(rules, fn(r) => r.exe == exe_text && text_arrays_equal(a: r.args, b: arg_texts)) {
+  Core.Option.Option.Some(r) => Core.Option.Option.Some(r.result),
+  Core.Option.Option.None => match Array.find(rules, fn(r) => r.exe == exe_text && Array.len(r.args) == 0) {
+    Core.Option.Option.Some(r) => Core.Option.Option.Some(r.result),
+    Core.Option.Option.None => Core.Option.Option.None,
+  },
+}
+
+fn sim_execute_common(
+  store: Ref(SimProcessState),
+  exe: StaticText,
+  args: Array(ShellArg),
+  opts: ProcessOptions,
+) -> Outcome(ProcessOutput, ProcessError)
+= if opts.timeout_ms < 0 || opts.grace_ms < 0 || opts.max_output_bytes < 0 {
+  Fail(ProcessError.InvalidOption("SimProcess: negative timeout_ms, grace_ms, or max_output_bytes"))
+} else {
+  let exe_text: Text = exe
+  let arg_texts = Array.map(args, fn(a) => unwrap_shell_arg(a).value)
+  let st = Ref.get(store)
+  let inv = ProcessInvocation { exe: exe_text, args: arg_texts, timeout_ms: opts.timeout_ms, max_output_bytes: opts.max_output_bytes }
+  Ref.set(store, SimProcessState { rules: st.rules, invocations: Array.push(st.invocations, value: inv) })
+  match sim_find_rule(rules: st.rules, exe_text: exe_text, arg_texts: arg_texts) {
+    Core.Option.Option.Some(res) => res,
+    Core.Option.Option.None => Fail(ProcessError.SpawnFailed("SimProcess: no stubbed response for '" ++ exe_text ++ "'")),
+  }
+}
+
+fn sim_run_op(
+  store: Ref(SimProcessState),
+  exe: StaticText,
+  args: Array(ShellArg),
+  opts: ProcessOptions,
+) -> Outcome(ProcessOutput, ProcessError)
+  uses { Async }
+= {
+  let _ = Scope.sleep(0).await
+  sim_execute_common(store: store, exe: exe, args: args, opts: opts)
+}
+
+fn sim_stub_op(
+  store: Ref(SimProcessState),
+  exe: Text,
+  args: Array(Text),
+  result: Outcome(ProcessOutput, ProcessError),
+) -> Unit
+= {
+  let st = Ref.get(store)
+  let next_rules = Array.push(st.rules, value: SimProcessRule { exe: exe, args: args, result: result })
+  Ref.set(store, SimProcessState { rules: next_rules, invocations: st.invocations })
+}
+
+pub layer SimProcess provides { Process } = {
+  let empty_rules: Array(SimProcessRule) = []
+  let empty_invs: Array(ProcessInvocation) = []
+  let store = Ref.new(SimProcessState { rules: empty_rules, invocations: empty_invs })
+  provide { Process: { run: fn(exe: StaticText, args: Array(ShellArg), opts: ProcessOptions) => sim_run_op(store: store, exe: exe, args: args, opts: opts).await, run_in_scope: fn(_scope: Scope, exe: StaticText, args: Array(ShellArg), opts: ProcessOptions) => sim_run_op(store: store, exe: exe, args: args, opts: opts).await, stub_response: fn(exe: Text, args: Array(Text), result: Outcome(ProcessOutput, ProcessError)) => sim_stub_op(store: store, exe: exe, args: args, result: result), recorded_invocations: fn() => Ref.get(store).invocations } }
+}
+
+-- ---------------------------------------------------------------------------
+-- Ergonomic Capability Helpers
+-- ---------------------------------------------------------------------------
+pub fn run(
+  exe: StaticText,
+  args: Array(ShellArg),
+  opts: ProcessOptions,
+) -> Outcome(ProcessOutput, ProcessError)
+  uses { Process, Async }
+= Process.run(exe: exe, args: args, opts: opts).await
+
+pub fn run_in_scope(
+  scope: Scope(r),
+  exe: StaticText,
+  args: Array(ShellArg),
+  opts: ProcessOptions,
+) -> Outcome(ProcessOutput, ProcessError)
+  uses { Process, Async }
+= Process.run_in_scope(scope: scope, exe: exe, args: args, opts: opts).await
+
+pub fn stub_response(
+  exe: Text,
+  args: Array(Text),
+  result: Outcome(ProcessOutput, ProcessError),
+) -> Unit
+  uses { Process }
+= Process.stub_response(exe: exe, args: args, result: result)
+
+pub fn recorded_invocations() -> Array(ProcessInvocation)
+  uses { Process }
+= Process.recorded_invocations()

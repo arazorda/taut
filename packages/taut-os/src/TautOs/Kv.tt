@@ -1,0 +1,525 @@
+-- Taut Tier-2 First-Party Package — TautOs.Kv
+-- Abstract `cap Kv` (`get`, `set` with optional TTL, `delete`, `cas`
+-- compare-and-swap) with:
+--   1. `MemoryKv` / `SimKv`: pure in-memory virtual-clock TTL-aware store
+--      (`uses { Std.Clock.Clock }`, ZERO `Host`, per-layer isolated `Ref`).
+--   2. `FileKv`: `RootDir`-jailed file-backed KV over `TautOs.Fs` (works with
+--      both `LiveFs` on real disk and `SimFs` in deterministic simulation!).
+module TautOs.Kv
+level L1
+realm server
+
+import Core.Array
+import Core.Int
+import Core.Option
+import Core.Outcome
+import Core.Text
+import Std.Clock
+import TautOs.Fs
+
+pub struct KvEntry {
+  value: Text,
+  version: Int,
+  expires_at_ms: Core.Option.Option(Int),
+}
+
+pub type CasResult =
+  | Swapped { new_version: Int }
+  | Conflict { current_version: Int }
+
+pub error KvError =
+  | InvalidKey(Text)
+  | InvalidTtl(Int)
+  | StorageError(Text)
+
+pub cap Kv in realm server {
+  pub fn get(
+    key: Text,
+  ) -> Outcome(Core.Option.Option(KvEntry), KvError)
+  pub fn set(
+    key: Text,
+    value: Text,
+    ttl_ms: Core.Option.Option(Int),
+  ) -> Outcome(Int, KvError) uses { Write }
+  pub fn delete(
+    key: Text,
+  ) -> Outcome(Bool, KvError) uses { Write }
+  pub fn cas(
+    key: Text,
+    expected_version: Int,
+    new_value: Text,
+    ttl_ms: Core.Option.Option(Int),
+  ) -> Outcome(CasResult, KvError) uses { Write }
+}
+
+-- Capability providing the jailed `RootDir` handle to `FileKv`.
+pub cap FileKvRoot in realm server {
+  pub fn root() -> TautOs.Fs.RootDir
+}
+
+fn validate_key(
+  _ key: Text,
+) -> Outcome(Unit, KvError)
+= if Text.is_empty(key) {
+  Fail(KvError.InvalidKey("KV key must be non-empty"))
+} else if Text.utf8_byte_len(key) > 512 {
+  Fail(KvError.InvalidKey("KV key exceeds 512 UTF-8 bytes"))
+} else if Text.contains(key, "\0") {
+  Fail(KvError.InvalidKey("KV key forbids NUL bytes"))
+} else {
+  Ok(())
+}
+
+fn compute_expiry(
+  now_ms: Int,
+  ttl_ms: Core.Option.Option(Int),
+) -> Outcome(Core.Option.Option(Int), KvError)
+= match ttl_ms {
+  Core.Option.Option.None => Ok(Core.Option.Option.None),
+  Core.Option.Option.Some(ttl) => if ttl <= 0 {
+    Fail(KvError.InvalidTtl(ttl))
+  } else {
+    Ok(Core.Option.Option.Some(now_ms + ttl))
+  },
+}
+
+fn is_expired(
+  entry: KvEntry,
+  now_ms: Int,
+) -> Bool
+= match entry.expires_at_ms {
+  Core.Option.Option.None => false,
+  Core.Option.Option.Some(exp) => now_ms >= exp,
+}
+
+fn clock_now_ms() -> Int
+  uses { Std.Clock.Clock }
+= Std.Clock.Clock.monotonic().monotonic_ms
+
+-- ---------------------------------------------------------------------------
+-- 1. Pure Virtual-Clock TTL-Aware `MemoryKv` / `SimKv` (`uses { Clock }`)
+-- ---------------------------------------------------------------------------
+struct MemKvRecord {
+  key: Text,
+  entry: KvEntry,
+}
+
+fn mem_find(
+  recs: Array(MemKvRecord),
+  key: Text,
+) -> Core.Option.Option(KvEntry)
+= match Array.find(recs, fn(r) => r.key == key) {
+  Core.Option.Option.Some(r) => Core.Option.Option.Some(r.entry),
+  Core.Option.Option.None => Core.Option.Option.None,
+}
+
+fn mem_remove_key(
+  recs: Array(MemKvRecord),
+  key: Text,
+) -> Array(MemKvRecord)
+= Array.filter(recs, fn(r) => r.key != key)
+
+fn mem_upsert(
+  recs: Array(MemKvRecord),
+  key: Text,
+  entry: KvEntry,
+) -> Array(MemKvRecord)
+= Array.push(mem_remove_key(recs: recs, key: key), value: MemKvRecord { key: key, entry: entry })
+
+fn mem_get_op(
+  store: Ref(Array(MemKvRecord)),
+  key: Text,
+) -> Outcome(Core.Option.Option(KvEntry), KvError)
+  uses { Std.Clock.Clock }
+= match validate_key(key) {
+  Fail(e) => Fail(e),
+  Ok(_) => {
+    let now_ms = clock_now_ms()
+    let recs = Ref.get(store)
+    match mem_find(recs: recs, key: key) {
+      Core.Option.Option.None => Ok(Core.Option.Option.None),
+      Core.Option.Option.Some(entry) => if is_expired(entry: entry, now_ms: now_ms) {
+        Ref.set(store, mem_remove_key(recs: recs, key: key))
+        Ok(Core.Option.Option.None)
+      } else {
+        Ok(Core.Option.Option.Some(entry))
+      },
+    }
+  },
+}
+
+fn mem_set_op(
+  store: Ref(Array(MemKvRecord)),
+  key: Text,
+  value: Text,
+  ttl_ms: Core.Option.Option(Int),
+) -> Outcome(Int, KvError)
+  uses { Std.Clock.Clock, Write }
+= match validate_key(key) {
+  Fail(e) => Fail(e),
+  Ok(_) => {
+    let now_ms = clock_now_ms()
+    match compute_expiry(now_ms: now_ms, ttl_ms: ttl_ms) {
+      Fail(e) => Fail(e),
+      Ok(exp) => {
+        let recs = Ref.get(store)
+        let prev_ver = match mem_find(recs: recs, key: key) {
+          Core.Option.Option.None => 0,
+          Core.Option.Option.Some(e) => if is_expired(entry: e, now_ms: now_ms) {
+            0
+          } else {
+            e.version
+          },
+        }
+        let next_ver = prev_ver + 1
+        let next_entry = KvEntry { value: value, version: next_ver, expires_at_ms: exp }
+        Ref.set(store, mem_upsert(recs: recs, key: key, entry: next_entry))
+        Ok(next_ver)
+      },
+    }
+  },
+}
+
+fn mem_delete_op(
+  store: Ref(Array(MemKvRecord)),
+  key: Text,
+) -> Outcome(Bool, KvError)
+  uses { Std.Clock.Clock, Write }
+= match validate_key(key) {
+  Fail(e) => Fail(e),
+  Ok(_) => {
+    let now_ms = clock_now_ms()
+    let recs = Ref.get(store)
+    match mem_find(recs: recs, key: key) {
+      Core.Option.Option.None => Ok(false),
+      Core.Option.Option.Some(e) => {
+        Ref.set(store, mem_remove_key(recs: recs, key: key))
+        Ok(!is_expired(entry: e, now_ms: now_ms))
+      },
+    }
+  },
+}
+
+fn mem_cas_op(
+  store: Ref(Array(MemKvRecord)),
+  key: Text,
+  expected_version: Int,
+  new_value: Text,
+  ttl_ms: Core.Option.Option(Int),
+) -> Outcome(CasResult, KvError)
+  uses { Std.Clock.Clock, Write }
+= match validate_key(key) {
+  Fail(e) => Fail(e),
+  Ok(_) => if expected_version < 0 {
+    Fail(KvError.InvalidKey("expected_version must be >= 0"))
+  } else {
+    let now_ms = clock_now_ms()
+    match compute_expiry(now_ms: now_ms, ttl_ms: ttl_ms) {
+      Fail(e) => Fail(e),
+      Ok(exp) => {
+        let recs = Ref.get(store)
+        let cur_ver = match mem_find(recs: recs, key: key) {
+          Core.Option.Option.None => 0,
+          Core.Option.Option.Some(e) => if is_expired(entry: e, now_ms: now_ms) {
+            0
+          } else {
+            e.version
+          },
+        }
+        if cur_ver != expected_version {
+          if cur_ver == 0 {
+            Ref.set(store, mem_remove_key(recs: recs, key: key))
+          }
+          Ok(CasResult.Conflict { current_version: cur_ver })
+        } else {
+          let next_ver = cur_ver + 1
+          let next_entry = KvEntry { value: new_value, version: next_ver, expires_at_ms: exp }
+          Ref.set(store, mem_upsert(recs: recs, key: key, entry: next_entry))
+          Ok(CasResult.Swapped { new_version: next_ver })
+        }
+      },
+    }
+  },
+}
+
+pub layer MemoryKv provides { Kv } uses { Std.Clock.Clock } = {
+  let empty_recs: Array(MemKvRecord) = []
+  let store = Ref.new(empty_recs)
+  provide { Kv: { get: fn(key: Text) => mem_get_op(store: store, key: key), set: fn(key: Text, value: Text, ttl_ms: Core.Option.Option(Int)) => mem_set_op(store: store, key: key, value: value, ttl_ms: ttl_ms), delete: fn(key: Text) => mem_delete_op(store: store, key: key), cas: fn(key: Text, expected_version: Int, new_value: Text, ttl_ms: Core.Option.Option(Int)) => mem_cas_op(store: store, key: key, expected_version: expected_version, new_value: new_value, ttl_ms: ttl_ms) } }
+}
+
+pub layer SimKv provides { Kv } uses { Std.Clock.Clock } = {
+  let empty_recs: Array(MemKvRecord) = []
+  let store = Ref.new(empty_recs)
+  provide { Kv: { get: fn(key: Text) => mem_get_op(store: store, key: key), set: fn(key: Text, value: Text, ttl_ms: Core.Option.Option(Int)) => mem_set_op(store: store, key: key, value: value, ttl_ms: ttl_ms), delete: fn(key: Text) => mem_delete_op(store: store, key: key), cas: fn(key: Text, expected_version: Int, new_value: Text, ttl_ms: Core.Option.Option(Int)) => mem_cas_op(store: store, key: key, expected_version: expected_version, new_value: new_value, ttl_ms: ttl_ms) } }
+}
+
+-- ---------------------------------------------------------------------------
+-- 2. `RootDir`-Jailed `FileKv` Over `TautOs.Fs` (Safe Encoded Filenames)
+-- ---------------------------------------------------------------------------
+fn hex_digit(
+  _ n: Int,
+) -> Text
+= if n == 0 {
+  "0"
+} else if n == 1 {
+  "1"
+} else if n == 2 {
+  "2"
+} else if n == 3 {
+  "3"
+} else if n == 4 {
+  "4"
+} else if n == 5 {
+  "5"
+} else if n == 6 {
+  "6"
+} else if n == 7 {
+  "7"
+} else if n == 8 {
+  "8"
+} else if n == 9 {
+  "9"
+} else if n == 10 {
+  "a"
+} else if n == 11 {
+  "b"
+} else if n == 12 {
+  "c"
+} else if n == 13 {
+  "d"
+} else if n == 14 {
+  "e"
+} else {
+  "f"
+}
+
+fn encode_scalar_hex(
+  _ cp: Int,
+) -> Text
+= {
+  let b0 = Int.div_euclid(lhs: cp, rhs: 1048576) % 16
+  let b1 = Int.div_euclid(lhs: cp, rhs: 65536) % 16
+  let b2 = Int.div_euclid(lhs: cp, rhs: 4096) % 16
+  let b3 = Int.div_euclid(lhs: cp, rhs: 256) % 16
+  let b4 = Int.div_euclid(lhs: cp, rhs: 16) % 16
+  let b5 = cp % 16
+  hex_digit(b0) ++ hex_digit(b1) ++ hex_digit(b2) ++ hex_digit(b3) ++ hex_digit(b4) ++ hex_digit(b5)
+}
+
+-- Encodes any arbitrary KV key (even `"../../etc/passwd"`) into a strictly safe
+-- hex-encoded filename jailed inside `RootDir` (`kv_<hex>.tautkv`).
+fn key_to_rel_path(
+  _ key: Text,
+) -> Text
+= {
+  let empty_hex: Text = ""
+  let hex = Array.fold(Text.scalars(key), init: empty_hex, step: fn(acc, cp) => acc ++ encode_scalar_hex(cp))
+  "kv_" ++ hex ++ ".tautkv"
+}
+
+fn serialize_entry(
+  _ entry: KvEntry,
+) -> Text
+= {
+  let exp_str = match entry.expires_at_ms {
+    Core.Option.Option.None => "none",
+    Core.Option.Option.Some(ms) => Int.to_text(ms),
+  }
+  Int.to_text(entry.version) ++ "\n" ++ exp_str ++ "\n" ++ entry.value
+}
+
+fn deserialize_entry(
+  _ raw: Text,
+) -> Outcome(KvEntry, KvError)
+= match Text.split_once(raw, "\n") {
+  Core.Option.Option.None => Fail(KvError.StorageError("corrupt FileKv record: missing version line")),
+  Core.Option.Option.Some((ver_str, rest1)) => match Int.parse(ver_str) {
+    Core.Option.Option.None => Fail(KvError.StorageError("corrupt FileKv record: invalid version")),
+    Core.Option.Option.Some(ver) => match Text.split_once(rest1, "\n") {
+      Core.Option.Option.None => Fail(KvError.StorageError("corrupt FileKv record: missing expiry line")),
+      Core.Option.Option.Some((exp_str, val_text)) => if exp_str == "none" {
+        Ok(KvEntry { value: val_text, version: ver, expires_at_ms: Core.Option.Option.None })
+      } else {
+        match Int.parse(exp_str) {
+          Core.Option.Option.None => Fail(KvError.StorageError("corrupt FileKv record: invalid expiry")),
+          Core.Option.Option.Some(exp_ms) => Ok(KvEntry { value: val_text, version: ver, expires_at_ms: Core.Option.Option.Some(exp_ms) }),
+        }
+      },
+    },
+  },
+}
+
+fn fs_err_to_kv(
+  _ err: TautOs.Fs.FsError,
+) -> KvError
+= match err {
+  TautOs.Fs.FsError.PathEscape(m) => KvError.StorageError("PathEscape: " ++ m),
+  TautOs.Fs.FsError.NotFound(m) => KvError.StorageError("NotFound: " ++ m),
+  TautOs.Fs.FsError.PermissionDenied(m) => KvError.StorageError("PermissionDenied: " ++ m),
+  TautOs.Fs.FsError.NotADirectory(m) => KvError.StorageError("NotADirectory: " ++ m),
+  TautOs.Fs.FsError.IsADirectory(m) => KvError.StorageError("IsADirectory: " ++ m),
+  TautOs.Fs.FsError.InvalidRoot(m) => KvError.StorageError("InvalidRoot: " ++ m),
+  TautOs.Fs.FsError.IoError(m) => KvError.StorageError("IoError: " ++ m),
+}
+
+-- Direct `RootDir`-jailed `FileKv` operations (composable with `LiveFs` or `SimFs`).
+pub fn file_get(
+  root: TautOs.Fs.RootDir,
+  key: Text,
+) -> Outcome(Core.Option.Option(KvEntry), KvError)
+  uses { TautOs.Fs.Fs, Std.Clock.Clock }
+= match validate_key(key) {
+  Fail(e) => Fail(e),
+  Ok(_) => {
+    let rel = key_to_rel_path(key)
+    match TautOs.Fs.read_text(root: root, rel_path: rel) {
+      Fail(err) => match err {
+        TautOs.Fs.FsError.NotFound(_) => Ok(Core.Option.Option.None),
+        TautOs.Fs.FsError.PathEscape(_) | TautOs.Fs.FsError.PermissionDenied(_) | TautOs.Fs.FsError.NotADirectory(_) | TautOs.Fs.FsError.IsADirectory(_) | TautOs.Fs.FsError.InvalidRoot(_) | TautOs.Fs.FsError.IoError(_) => Fail(fs_err_to_kv(err)),
+      },
+      Ok(raw) => match deserialize_entry(raw) {
+        Fail(e) => Fail(e),
+        Ok(entry) => {
+          let now_ms = clock_now_ms()
+          if is_expired(entry: entry, now_ms: now_ms) {
+            Ok(Core.Option.Option.None)
+          } else {
+            Ok(Core.Option.Option.Some(entry))
+          }
+        },
+      },
+    }
+  },
+}
+
+pub fn file_set(
+  root: TautOs.Fs.RootDir,
+  key: Text,
+  value: Text,
+  ttl_ms: Core.Option.Option(Int),
+) -> Outcome(Int, KvError)
+  uses { TautOs.Fs.Fs, Std.Clock.Clock, Write }
+= match validate_key(key) {
+  Fail(e) => Fail(e),
+  Ok(_) => {
+    let now_ms = clock_now_ms()
+    match compute_expiry(now_ms: now_ms, ttl_ms: ttl_ms) {
+      Fail(e) => Fail(e),
+      Ok(exp) => match file_get(root: root, key: key) {
+        Fail(e) => Fail(e),
+        Ok(cur_opt) => {
+          let prev_ver = match cur_opt {
+            Core.Option.Option.None => 0,
+            Core.Option.Option.Some(e) => e.version,
+          }
+          let next_ver = prev_ver + 1
+          let next_entry = KvEntry { value: value, version: next_ver, expires_at_ms: exp }
+          let rel = key_to_rel_path(key)
+          match TautOs.Fs.write_text(root: root, rel_path: rel, content: serialize_entry(next_entry)) {
+            Fail(err) => Fail(fs_err_to_kv(err)),
+            Ok(_) => Ok(next_ver),
+          }
+        },
+      },
+    }
+  },
+}
+
+pub fn file_delete(
+  root: TautOs.Fs.RootDir,
+  key: Text,
+) -> Outcome(Bool, KvError)
+  uses { TautOs.Fs.Fs, Std.Clock.Clock, Write }
+= match validate_key(key) {
+  Fail(e) => Fail(e),
+  Ok(_) => match file_get(root: root, key: key) {
+    Fail(e) => Fail(e),
+    Ok(cur_opt) => {
+      let rel = key_to_rel_path(key)
+      let was_live = Core.Option.is_some(cur_opt)
+      match TautOs.Fs.remove(root: root, rel_path: rel) {
+        Ok(_) => Ok(was_live),
+        Fail(err) => match err {
+          TautOs.Fs.FsError.NotFound(_) => Ok(false),
+          TautOs.Fs.FsError.PathEscape(_) | TautOs.Fs.FsError.PermissionDenied(_) | TautOs.Fs.FsError.NotADirectory(_) | TautOs.Fs.FsError.IsADirectory(_) | TautOs.Fs.FsError.InvalidRoot(_) | TautOs.Fs.FsError.IoError(_) => Fail(fs_err_to_kv(err)),
+        },
+      }
+    },
+  },
+}
+
+pub fn file_cas(
+  root: TautOs.Fs.RootDir,
+  key: Text,
+  expected_version: Int,
+  new_value: Text,
+  ttl_ms: Core.Option.Option(Int),
+) -> Outcome(CasResult, KvError)
+  uses { TautOs.Fs.Fs, Std.Clock.Clock, Write }
+= match validate_key(key) {
+  Fail(e) => Fail(e),
+  Ok(_) => if expected_version < 0 {
+    Fail(KvError.InvalidKey("expected_version must be >= 0"))
+  } else {
+    let now_ms = clock_now_ms()
+    match compute_expiry(now_ms: now_ms, ttl_ms: ttl_ms) {
+      Fail(e) => Fail(e),
+      Ok(exp) => match file_get(root: root, key: key) {
+        Fail(e) => Fail(e),
+        Ok(cur_opt) => {
+          let cur_ver = match cur_opt {
+            Core.Option.Option.None => 0,
+            Core.Option.Option.Some(e) => e.version,
+          }
+          if cur_ver != expected_version {
+            Ok(CasResult.Conflict { current_version: cur_ver })
+          } else {
+            let next_ver = cur_ver + 1
+            let next_entry = KvEntry { value: new_value, version: next_ver, expires_at_ms: exp }
+            let rel = key_to_rel_path(key)
+            match TautOs.Fs.write_text(root: root, rel_path: rel, content: serialize_entry(next_entry)) {
+              Fail(err) => Fail(fs_err_to_kv(err)),
+              Ok(_) => Ok(CasResult.Swapped { new_version: next_ver }),
+            }
+          }
+        },
+      },
+    }
+  },
+}
+
+-- Layer providing `cap Kv` backed by a `RootDir`-jailed directory (`FileKvRoot` + `Fs` + `Clock`).
+pub layer FileKv provides { Kv } uses { FileKvRoot, TautOs.Fs.Fs, Std.Clock.Clock } = provide { Kv: { get: fn(key: Text) => file_get(root: FileKvRoot.root(), key: key), set: fn(key: Text, value: Text, ttl_ms: Core.Option.Option(Int)) => file_set(root: FileKvRoot.root(), key: key, value: value, ttl_ms: ttl_ms), delete: fn(key: Text) => file_delete(root: FileKvRoot.root(), key: key), cas: fn(key: Text, expected_version: Int, new_value: Text, ttl_ms: Core.Option.Option(Int)) => file_cas(root: FileKvRoot.root(), key: key, expected_version: expected_version, new_value: new_value, ttl_ms: ttl_ms) } }
+
+-- ---------------------------------------------------------------------------
+-- Ergonomic Capability Helpers
+-- ---------------------------------------------------------------------------
+pub fn get(
+  key: Text,
+) -> Outcome(Core.Option.Option(KvEntry), KvError)
+  uses { Kv }
+= Kv.get(key: key)
+
+pub fn set(
+  key: Text,
+  value: Text,
+  ttl_ms: Core.Option.Option(Int),
+) -> Outcome(Int, KvError)
+  uses { Kv, Write }
+= Kv.set(key: key, value: value, ttl_ms: ttl_ms)
+
+pub fn delete(
+  key: Text,
+) -> Outcome(Bool, KvError)
+  uses { Kv, Write }
+= Kv.delete(key: key)
+
+pub fn cas(
+  key: Text,
+  expected_version: Int,
+  new_value: Text,
+  ttl_ms: Core.Option.Option(Int),
+) -> Outcome(CasResult, KvError)
+  uses { Kv, Write }
+= Kv.cas(key: key, expected_version: expected_version, new_value: new_value, ttl_ms: ttl_ms)

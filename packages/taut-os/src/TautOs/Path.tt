@@ -1,0 +1,478 @@
+-- Taut Tier-2 First-Party Package — TautOs.Path
+-- Pure L3, realm shared (`uses {}`) lexical path normalization & validation.
+-- Operates directly on Unicode scalar arrays (`Array(Int)`) and path segment
+-- arrays (`Array(Text)`) so Z3 proves every safety invariant at bare `Proved`
+-- (0 `ProvedModulo`, 0 `Unknown`). See `TautOs.PathText` for `Text` wrappers.
+--
+-- Rejects:
+--   - Empty paths
+--   - NUL bytes (`\0`, scalar 0)
+--   - Backslashes (`\`, scalar 92)
+--   - Absolute paths (leading `/`, scalar 47)
+--   - Windows drive prefixes (`[A-Za-z]:`)
+--   - Parent directory traversal (`..` segment anywhere in path)
+module TautOs.Path
+level L3
+realm shared
+
+import Core.Array
+import Core.Text
+
+pub error PathError =
+  | EmptyPath
+  | NullByteForbidden
+  | BackslashForbidden
+  | AbsolutePath
+  | DriveLetterForbidden
+  | TraversalForbidden
+
+pub struct SafeRelPath {
+  scalars: Array(Int),
+}
+  invariant Array.len(self.scalars) > 0
+
+@complete
+fn is_ascii_letter(
+  _ cp: Int,
+) -> Bool
+  ensures match outcome {
+    Ok(b) => b == ((cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122)),
+    Fail(_) => false,
+  }
+= (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122)
+
+-- Scans scalars for NUL (0 -> code 1) or backslash (92 -> code 2).
+fn scan_forbidden_scalar(
+  cps: Array(Int),
+) -> Int
+  ensures match outcome {
+    Ok(code) => code == 0 || code == 1 || code == 2,
+    Fail(_) => false,
+  }
+= Array.fold(
+  cps,
+  init: 0,
+  invariant (_, acc) => acc == 0 || acc == 1 || acc == 2,
+  step: fn(acc, cp) => if acc != 0 {
+    acc
+  } else if cp == 0 {
+    1
+  } else if cp == 92 {
+    2
+  } else {
+    0
+  },
+)
+
+-- True iff the scalar sequence starts with a Windows drive prefix (`[A-Za-z]:`).
+@complete
+pub fn has_drive_prefix(
+  cps: Array(Int),
+) -> Bool
+  ensures match outcome {
+    Ok(b) => b == (Array.len(cps) >= 2 && is_ascii_letter(Array.get(cps, 0)) && Array.get(cps, 1) == 58),
+    Fail(_) => false,
+  }
+= Array.len(cps) >= 2 && is_ascii_letter(Array.get(cps, 0)) && Array.get(cps, 1) == 58
+
+-- True iff the scalar sequence starts with `/` (scalar 47).
+@complete
+pub fn has_leading_slash(
+  cps: Array(Int),
+) -> Bool
+  ensures match outcome {
+    Ok(b) => b == (Array.len(cps) >= 1 && Array.get(cps, 0) == 47),
+    Fail(_) => false,
+  }
+= Array.len(cps) >= 1 && Array.get(cps, 0) == 47
+
+-- Exact finite-state detector for any `/`-delimited `".."` segment over scalars:
+--   0 = start of segment, 1 = saw ".", 2 = saw "..", 3 = other segment, 4 = found ".."
+fn dotdot_fsm(
+  cps: Array(Int),
+) -> Int
+  ensures match outcome {
+    Ok(st) => 0 <= st && st <= 4 && (Array.len(cps) != 0 || st == 0),
+    Fail(_) => false,
+  }
+= Array.fold(
+  cps,
+  init: 0,
+  invariant (i, st) => 0 <= st && st <= 4 && (i != 0 || st == 0),
+  step: fn(st, cp) => if st == 4 {
+    4
+  } else if cp == 47 {
+    if st == 2 {
+      4
+    } else {
+      0
+    }
+  } else if cp == 46 {
+    if st == 0 {
+      1
+    } else if st == 1 {
+      2
+    } else {
+      3
+    }
+  } else {
+    3
+  },
+)
+
+-- True iff the scalar sequence contains any `/`-delimited `".."` segment.
+pub fn has_dotdot_scalars(
+  cps: Array(Int),
+) -> Bool
+  ensures match outcome {
+    Ok(b) => Array.len(cps) != 0 || b == false,
+    Fail(_) => false,
+  }
+= {
+  let st = dotdot_fsm(cps: cps)
+  st == 2 || st == 4
+}
+
+-- Classifies a raw scalar path into an exhaustive rejection code:
+--   0 = Safe relative path
+--   1 = EmptyPath
+--   2 = NullByteForbidden
+--   3 = BackslashForbidden
+--   4 = AbsolutePath (leading `/`)
+--   5 = DriveLetterForbidden (`C:...`)
+--   6 = TraversalForbidden (`..` segment)
+pub fn classify_scalars(
+  _ cps: Array(Int),
+) -> Int
+  ensures match outcome {
+    Ok(code) => 0 <= code && code <= 6 && (Array.len(cps) != 0 || code == 1) && (!has_leading_slash(cps: cps) || code >= 2) && (!has_drive_prefix(cps: cps) || code >= 2),
+    Fail(_) => false,
+  }
+= if Array.len(cps) == 0 {
+  1
+} else {
+  let bad = scan_forbidden_scalar(cps: cps)
+  if bad == 1 {
+    2
+  } else if bad == 2 {
+    3
+  } else if has_leading_slash(cps: cps) {
+    4
+  } else if has_drive_prefix(cps: cps) {
+    5
+  } else if has_dotdot_scalars(cps: cps) {
+    6
+  } else {
+    0
+  }
+}
+
+@complete
+fn code_to_path_error(
+  _ code: Int,
+) -> PathError
+  requires 1 <= code && code <= 6
+  ensures match outcome {
+    Ok(err) => if code == 1 {
+      err == PathError.EmptyPath
+    } else if code == 2 {
+      err == PathError.NullByteForbidden
+    } else if code == 3 {
+      err == PathError.BackslashForbidden
+    } else if code == 4 {
+      err == PathError.AbsolutePath
+    } else if code == 5 {
+      err == PathError.DriveLetterForbidden
+    } else {
+      err == PathError.TraversalForbidden
+    },
+    Fail(_) => false,
+  }
+= if code == 1 {
+  PathError.EmptyPath
+} else if code == 2 {
+  PathError.NullByteForbidden
+} else if code == 3 {
+  PathError.BackslashForbidden
+} else if code == 4 {
+  PathError.AbsolutePath
+} else if code == 5 {
+  PathError.DriveLetterForbidden
+} else {
+  PathError.TraversalForbidden
+}
+
+-- True iff `cps` attempts traversal or violates relative-path lexical safety:
+-- rejects `..` segments, leading `/`, NUL bytes, Windows drive letters, and `\`.
+pub fn is_traversing(
+  _ cps: Array(Int),
+) -> Bool
+  ensures match outcome {
+    Ok(b) => (Array.len(cps) != 0 || b == false) && (!has_leading_slash(cps: cps) || b == true) && (!has_drive_prefix(cps: cps) || b == true),
+    Fail(_) => false,
+  }
+= classify_scalars(cps) >= 2
+
+-- True iff a segment is strictly `"."` (`[46]`).
+@complete
+fn is_dot_seg(
+  _ seg: Array(Int),
+) -> Bool
+  ensures match outcome {
+    Ok(b) => b == (Array.len(seg) == 1 && Array.get(seg, 0) == 46),
+    Fail(_) => false,
+  }
+= Array.len(seg) == 1 && Array.get(seg, 0) == 46
+
+-- Appends a non-empty, non-`"."` segment onto `out`, inserting `/` if `out` is non-empty.
+fn flush_segment(
+  out: Array(Int),
+  cur: Array(Int),
+) -> Array(Int)
+  requires Array.len(out) + Array.len(cur) + 1 <= 1048576
+  ensures match outcome {
+    Ok(next) => Array.len(next) <= Array.len(out) + Array.len(cur) + 1,
+    Fail(_) => false,
+  }
+= if Array.len(cur) == 0 || is_dot_seg(cur) {
+  out
+} else if Array.len(out) == 0 {
+  cur
+} else {
+  Array.concat(Array.push(out, value: 47), ys: cur)
+}
+
+-- Pure helper collapsing redundant `/` and `.` segments into a non-empty normalized scalar path.
+fn collapse_scalars(
+  _ cps: Array(Int),
+) -> Array(Int)
+  requires Array.len(cps) <= 524288
+  ensures match outcome {
+    Ok(norm) => Array.len(norm) > 0 && Array.len(norm) <= Array.len(cps) + 1,
+    Fail(_) => false,
+  }
+= {
+  let empty_a: Array(Int) = []
+  let empty_b: Array(Int) = []
+  let folded = Array.fold(
+    cps,
+    init: (empty_a, empty_b),
+    invariant (i, acc) => Array.len(acc.0) + Array.len(acc.1) <= i,
+    step: fn(acc, cp) => if cp == 47 {
+      let empty_next: Array(Int) = []
+      (flush_segment(out: acc.0, cur: acc.1), empty_next)
+    } else {
+      (acc.0, Array.push(acc.1, value: cp))
+    },
+  )
+  let final_out = flush_segment(out: folded.0, cur: folded.1)
+  if Array.len(final_out) == 0 {
+    [46]
+  } else {
+    final_out
+  }
+}
+
+-- Pure lexical relative path normalization over Unicode scalars.
+-- Collapses redundant `/` and `.` segments; returns `[46]` (`"."`) for root;
+-- rejects empty paths, `..`, leading `/`, NUL bytes, Windows drive letters, and `\`.
+pub fn normalize_scalars(
+  _ cps: Array(Int),
+) -> Array(Int)
+  fails PathError
+  requires Array.len(cps) <= 524288
+  ensures match outcome {
+    Ok(norm) => Array.len(cps) > 0 && !has_leading_slash(cps: cps) && !has_drive_prefix(cps: cps) && Array.len(norm) > 0 && Array.len(norm) <= Array.len(cps) + 1,
+    Fail(_) => true,
+  }
+= {
+  let code = classify_scalars(cps)
+  let norm = collapse_scalars(cps)
+  if code != 0 {
+    fail code_to_path_error(code)
+  } else {
+    norm
+  }
+}
+
+-- Validates and wraps a lexical relative path in `SafeRelPath`.
+pub fn validate_rel(
+  _ cps: Array(Int),
+) -> SafeRelPath
+  fails PathError
+  requires Array.len(cps) <= 524288
+  ensures match outcome {
+    Ok(sp) => Array.len(cps) > 0 && !has_leading_slash(cps: cps) && !has_drive_prefix(cps: cps) && Array.len(sp.scalars) > 0,
+    Fail(_) => true,
+  }
+= {
+  let code = classify_scalars(cps)
+  let norm = collapse_scalars(cps)
+  if code != 0 {
+    fail code_to_path_error(code)
+  } else {
+    SafeRelPath { scalars: norm }
+  }
+}
+
+-- Safely joins two relative scalar paths (`base` and `rel`) under strict lexical confinement.
+-- Both `base` and `rel` must pass lexical validation (neither may traverse or escape).
+pub fn join_safe(
+  base: Array(Int),
+  rel: Array(Int),
+) -> Array(Int)
+  fails PathError
+  requires Array.len(base) <= 262144 && Array.len(rel) <= 262144
+  ensures match outcome {
+    Ok(joined) => Array.len(base) > 0 && Array.len(rel) > 0 && !has_leading_slash(cps: base) && !has_leading_slash(cps: rel) && !has_drive_prefix(cps: base) && !has_drive_prefix(cps: rel) && Array.len(joined) > 0 && Array.len(joined) <= Array.len(base) + Array.len(rel) + 3,
+    Fail(_) => true,
+  }
+= {
+  let code_base = classify_scalars(base)
+  let code_rel = classify_scalars(rel)
+  let norm_base = collapse_scalars(base)
+  let norm_rel = collapse_scalars(rel)
+  if code_base != 0 {
+    fail code_to_path_error(code_base)
+  } else if code_rel != 0 {
+    fail code_to_path_error(code_rel)
+  } else if is_dot_seg(norm_base) {
+    norm_rel
+  } else if is_dot_seg(norm_rel) {
+    norm_base
+  } else {
+    Array.concat(Array.push(norm_base, value: 47), ys: norm_rel)
+  }
+}
+
+-- Returns the final path component (basename) scalars of a `/`-separated path.
+-- Trailing slashes are ignored; empty paths, `"/"`, and `"."` return `[]`.
+pub fn basename(
+  _ cps: Array(Int),
+) -> Array(Int)
+  requires Array.len(cps) <= 524288
+  ensures match outcome {
+    Ok(base) => Array.len(base) <= Array.len(cps),
+    Fail(_) => false,
+  }
+= {
+  let empty_a: Array(Int) = []
+  let empty_b: Array(Int) = []
+  let folded = Array.fold(
+    cps,
+    init: (empty_a, empty_b),
+    invariant (i, acc) => Array.len(acc.0) <= i && Array.len(acc.1) <= i,
+    step: fn(acc, cp) => if cp == 47 {
+      let empty_next: Array(Int) = []
+      if Array.len(acc.1) > 0 {
+        (acc.1, empty_next)
+      } else {
+        (acc.0, empty_next)
+      }
+    } else {
+      (acc.0, Array.push(acc.1, value: cp))
+    },
+  )
+  let final_seg = if Array.len(folded.1) > 0 {
+    folded.1
+  } else {
+    folded.0
+  }
+  if is_dot_seg(final_seg) {
+    let empty_ret: Array(Int) = []
+    empty_ret
+  } else {
+    final_seg
+  }
+}
+
+-- Finds the index of the last `.` (scalar 46) in `cps`, or -1 if none exists.
+fn find_last_dot_idx(
+  cps: Array(Int),
+) -> Int
+  ensures match outcome {
+    Ok(pos) => pos >= -1 && pos < Array.len(cps),
+    Fail(_) => false,
+  }
+= {
+  let res = Array.fold(
+    cps,
+    init: (0, -1),
+    invariant (i, acc) => acc.0 == i && acc.1 >= -1 && acc.1 < i,
+    step: fn(acc, cp) => if cp == 46 {
+      (acc.0 + 1, acc.0)
+    } else {
+      (acc.0 + 1, acc.1)
+    },
+  )
+  res.1
+}
+
+-- Returns the file extension (including leading `.`) of `basename(cps)`.
+-- Dotfiles with no secondary dot (e.g. `".gitignore"`) and names without a dot
+-- or ending in a dot (e.g. `"foo."`) return `[]`.
+pub fn extname(
+  _ cps: Array(Int),
+) -> Array(Int)
+  requires Array.len(cps) <= 524288
+  ensures match outcome {
+    Ok(ext) => Array.len(ext) <= Array.len(cps),
+    Fail(_) => false,
+  }
+= {
+  let base = basename(cps)
+  let n = Array.len(base)
+  let dot_idx = find_last_dot_idx(cps: base)
+  if dot_idx <= 0 || dot_idx >= n - 1 {
+    let empty_ext: Array(Int) = []
+    empty_ext
+  } else {
+    Array.drop(base, dot_idx)
+  }
+}
+
+-- Segment-level traversal predicate (`true` iff any segment is `".."`).
+pub fn is_traversing_segments(
+  _ segs: Array(Text),
+) -> Bool
+= Array.fold(segs, init: false, invariant (_, _) => true, step: fn(acc, s) => acc || s == "..")
+
+-- Pure helper removing empty and `"."` segments.
+fn collapse_segments(
+  _ segs: Array(Text),
+) -> Array(Text)
+  ensures match outcome {
+    Ok(clean) => Array.len(clean) <= Array.len(segs),
+    Fail(_) => false,
+  }
+= {
+  let empty: Array(Text) = []
+  Array.fold(
+    segs,
+    init: empty,
+    invariant (i, acc) => Array.len(acc) <= i,
+    step: fn(acc, s) => if Text.is_empty(s) || s == "." {
+      acc
+    } else {
+      Array.push(acc, value: s)
+    },
+  )
+}
+
+-- Segment-level normalization collapsing empty and `"."` segments while rejecting `".."`.
+pub fn normalize_segments(
+  _ segs: Array(Text),
+) -> Array(Text)
+  fails PathError
+  ensures match outcome {
+    Ok(clean) => Array.len(clean) <= Array.len(segs),
+    Fail(e) => e == PathError.TraversalForbidden,
+  }
+= {
+  let clean = collapse_segments(segs)
+  if is_traversing_segments(segs) {
+    fail PathError.TraversalForbidden
+  } else {
+    clean
+  }
+}
