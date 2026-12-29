@@ -156,7 +156,8 @@ function createStagedStd(baseTmp: string): string {
 
 /**
  * Stages a strictly pinned stdlib matching the repo's `std/manifest.json`
- * (omitting unpinned new files) for `tautc verify --ci --no-cache`.
+ * (resolving any mid-branch unpinned files from git history, with zero
+ * `--allow-unpinned-std` bypasses) for `tautc verify --ci --no-cache`.
  */
 function createPinnedCiStd(baseTmp: string): string {
   const pinStd = join(baseTmp, "pin_ci_std");
@@ -169,15 +170,48 @@ function createPinnedCiStd(baseTmp: string): string {
   for (const entry of manifest.files) {
     const dst = join(pinStd, entry.path);
     mkdirSync(dirname(dst), { recursive: true });
-    cpSync(join(STD_DIR, entry.path), dst);
+    const livePath = join(STD_DIR, entry.path);
+    const liveBuf = existsSync(livePath) ? readFileSync(livePath) : null;
+    if (liveBuf && createHash("sha256").update(liveBuf).digest("hex") === entry.sha256) {
+      writeFileSync(dst, liveBuf);
+      continue;
+    }
+    const revList = spawnSync("git", ["rev-list", "-n", "30", "HEAD", "--", `std/${entry.path}`], {
+      cwd: REPO_ROOT,
+      encoding: "utf8",
+    });
+    const commits = revList.status === 0 ? revList.stdout.trim().split(/\s+/).filter(Boolean) : [];
+    let matched: Buffer | null = null;
+    for (const sha of commits) {
+      const blob = spawnSync("git", ["show", `${sha}:std/${entry.path}`], {
+        cwd: REPO_ROOT,
+        maxBuffer: 16 * 1024 * 1024,
+      });
+      if (blob.status === 0 && blob.stdout && createHash("sha256").update(blob.stdout).digest("hex") === entry.sha256) {
+        matched = blob.stdout;
+        break;
+      }
+    }
+    if (!matched) {
+      throw new Error(`Could not resolve pinned git blob for std/${entry.path} (${entry.sha256})`);
+    }
+    writeFileSync(dst, matched);
   }
   return pinStd;
 }
 
 function countLiveZ3(): number {
-  const r = spawnSync("pgrep", ["-x", "z3"], { encoding: "utf8" });
-  if (r.status !== 0 || !r.stdout.trim()) return 0;
-  return r.stdout.trim().split(/\s+/).filter(Boolean).length;
+  const r = spawnSync("ps", ["-eo", "ppid=,comm="], { encoding: "utf8" });
+  if (r.status !== 0 || !r.stdout) return 0;
+  let orphans = 0;
+  for (const line of r.stdout.split(/\r?\n/)) {
+    const m = /^\s*(\d+)\s+(.+)$/.exec(line);
+    if (!m) continue;
+    const ppid = Number(m[1]);
+    const comm = m[2].trim();
+    if (ppid === 1 && (comm === "z3" || comm.endsWith("/z3"))) orphans++;
+  }
+  return orphans;
 }
 
 function unwrap<T>(res: { ok: boolean; value?: T; error?: unknown }, label: string): T {
@@ -509,6 +543,61 @@ export fn sched_and_then_phases(attempt: Int, retryable: Bool) -> Int
   )
 }
 
+-- P1-9 regressions: nested AndThen & Intersect(AndThen(...), ...) never drop phases
+export fn sched_intersect_and_then_p1_9(attempt: Int) -> Int
+  requires 0 <= attempt && attempt <= 1_000_000_000
+= {
+  let a = Std.Schedule.intersect(left: Std.Schedule.fixed(delay_ms: 10), right: Std.Schedule.max_attempts(limit: 2))
+  let b = Std.Schedule.intersect(left: Std.Schedule.fixed(delay_ms: 50), right: Std.Schedule.max_attempts(limit: 5))
+  let s = Std.Schedule.intersect(left: Std.Schedule.and_then(first: a, second: b), right: Std.Schedule.max_attempts(limit: 4))
+  Std.Schedule.delay_or(Std.Schedule.step(s, attempt: attempt, elapsed_ms: 0, jitter_permille: 1000), fallback_ms: -1)
+}
+
+export fn sched_and_then_3phase_right(attempt: Int) -> Int
+  requires 0 <= attempt && attempt <= 1_000_000_000
+= {
+  let a = Std.Schedule.intersect(left: Std.Schedule.fixed(delay_ms: 10), right: Std.Schedule.max_attempts(limit: 2))
+  let b = Std.Schedule.intersect(left: Std.Schedule.fixed(delay_ms: 20), right: Std.Schedule.max_attempts(limit: 2))
+  let c = Std.Schedule.intersect(left: Std.Schedule.fixed(delay_ms: 30), right: Std.Schedule.max_attempts(limit: 2))
+  let s = Std.Schedule.and_then(first: a, second: Std.Schedule.and_then(first: b, second: c))
+  Std.Schedule.delay_or(Std.Schedule.step(s, attempt: attempt, elapsed_ms: 0, jitter_permille: 1000), fallback_ms: -1)
+}
+
+export fn sched_and_then_3phase_left(attempt: Int) -> Int
+  requires 0 <= attempt && attempt <= 1_000_000_000
+= {
+  let a = Std.Schedule.intersect(left: Std.Schedule.fixed(delay_ms: 10), right: Std.Schedule.max_attempts(limit: 2))
+  let b = Std.Schedule.intersect(left: Std.Schedule.fixed(delay_ms: 20), right: Std.Schedule.max_attempts(limit: 2))
+  let c = Std.Schedule.intersect(left: Std.Schedule.fixed(delay_ms: 30), right: Std.Schedule.max_attempts(limit: 2))
+  let s = Std.Schedule.and_then(first: Std.Schedule.and_then(first: a, second: b), second: c)
+  Std.Schedule.delay_or(Std.Schedule.step(s, attempt: attempt, elapsed_ms: 0, jitter_permille: 1000), fallback_ms: -1)
+}
+
+export fn sched_intersect_two_and_thens(attempt: Int) -> Int
+  requires 0 <= attempt && attempt <= 1_000_000_000
+= {
+  let l1 = Std.Schedule.intersect(left: Std.Schedule.fixed(delay_ms: 10), right: Std.Schedule.max_attempts(limit: 2))
+  let l2 = Std.Schedule.intersect(left: Std.Schedule.fixed(delay_ms: 50), right: Std.Schedule.max_attempts(limit: 3))
+  let r1 = Std.Schedule.intersect(left: Std.Schedule.fixed(delay_ms: 30), right: Std.Schedule.max_attempts(limit: 1))
+  let r2 = Std.Schedule.intersect(left: Std.Schedule.fixed(delay_ms: 20), right: Std.Schedule.max_attempts(limit: 4))
+  let s = Std.Schedule.intersect(
+    left: Std.Schedule.and_then(first: l1, second: l2),
+    right: Std.Schedule.and_then(first: r1, second: r2),
+  )
+  Std.Schedule.delay_or(Std.Schedule.step(s, attempt: attempt, elapsed_ms: 0, jitter_permille: 1000), fallback_ms: -1)
+}
+
+export fn sched_and_then_after_intersect(attempt: Int) -> Int
+  requires 0 <= attempt && attempt <= 1_000_000_000
+= {
+  let a = Std.Schedule.intersect(left: Std.Schedule.fixed(delay_ms: 10), right: Std.Schedule.max_attempts(limit: 2))
+  let b = Std.Schedule.intersect(left: Std.Schedule.fixed(delay_ms: 50), right: Std.Schedule.max_attempts(limit: 5))
+  let capped = Std.Schedule.intersect(left: Std.Schedule.and_then(first: a, second: b), right: Std.Schedule.max_attempts(limit: 4))
+  let tail = Std.Schedule.intersect(left: Std.Schedule.fixed(delay_ms: 99), right: Std.Schedule.max_attempts(limit: 2))
+  let s = Std.Schedule.and_then(first: capped, second: tail)
+  Std.Schedule.delay_or(Std.Schedule.step(s, attempt: attempt, elapsed_ms: 0, jitter_permille: 1000), fallback_ms: -1)
+}
+
 -- ---- CircuitBreaker wrappers ----
 -- Returns: (epoch_after, state_tag: 0=Closed/1=Open/2=HalfOpen, in_flight_or_fails, stale_rejected: Bool, cancel_released: Bool, cooldown_rem: Int)
 export fn cb_lifecycle_scenario() -> (Int, Int, Int, Bool, Bool, Int) = {
@@ -740,6 +829,33 @@ export fn rl_is_evictable(last_ms: Int, debt_ticks: Int, evictable_at_ms: Int, n
       );
       check(unwrap(mod.sched_and_then_phases(0, false), "non_retryable") === -1, "§3a retryable=false always stops");
 
+      // P1-9 regressions: intersect(and_then(a×2, b×5), max_attempts(4)) & 3-phase AndThen
+      const p19IntAt = [0, 1, 2, 3, 4, 5].map((a) => unwrap(mod.sched_intersect_and_then_p1_9(a), `p19_ia_${a}`));
+      check(
+        JSON.stringify(p19IntAt) === JSON.stringify([10, 10, 50, 50, -1, -1]),
+        `§3a P1-9 intersect(and_then(a×2,b×5), max_attempts(4)) mismatch: ${JSON.stringify(p19IntAt)}`,
+      );
+      const p19Right = [0, 1, 2, 3, 4, 5, 6].map((a) => unwrap(mod.sched_and_then_3phase_right(a), `p19_r_${a}`));
+      check(
+        JSON.stringify(p19Right) === JSON.stringify([10, 10, 20, 20, 30, 30, -1]),
+        `§3a P1-9 3-phase AndThen(a, AndThen(b, c)) mismatch: ${JSON.stringify(p19Right)}`,
+      );
+      const p19Left = [0, 1, 2, 3, 4, 5, 6].map((a) => unwrap(mod.sched_and_then_3phase_left(a), `p19_l_${a}`));
+      check(
+        JSON.stringify(p19Left) === JSON.stringify([10, 10, 20, 20, 30, 30, -1]),
+        `§3a P1-9 3-phase AndThen(AndThen(a, b), c) mismatch: ${JSON.stringify(p19Left)}`,
+      );
+      const p19TwoAt = [0, 1, 2, 3, 4, 5].map((a) => unwrap(mod.sched_intersect_two_and_thens(a), `p19_2at_${a}`));
+      check(
+        JSON.stringify(p19TwoAt) === JSON.stringify([30, 20, 50, 50, 50, -1]),
+        `§3a P1-9 intersect(and_then, and_then) mismatch: ${JSON.stringify(p19TwoAt)}`,
+      );
+      const p19AfterInt = [0, 1, 2, 3, 4, 5, 6].map((a) => unwrap(mod.sched_and_then_after_intersect(a), `p19_ai_${a}`));
+      check(
+        JSON.stringify(p19AfterInt) === JSON.stringify([10, 10, 50, 50, 99, 99, -1]),
+        `§3a P1-9 and_then(intersect(and_then, max_attempts(4)), tail) mismatch: ${JSON.stringify(p19AfterInt)}`,
+      );
+
       // --- 3b. Std.CircuitBreaker tests ---
       const cbRes = unwrap<[number, number, number, boolean, boolean, number]>(
         mod.cb_lifecycle_scenario(),
@@ -862,6 +978,12 @@ export fn rl_is_evictable(last_ms: Int, debt_ticks: Int, evictable_at_ms: Int, n
           { k: "Bool", v: true },
         ]);
         check(iSched.status === "ok" && Number(iSched.value.v) === 400, `§3 interp Schedule mismatch: ${JSON.stringify(iSched)}`);
+        const iP19Int = runInterp("Harness.sched_intersect_and_then_p1_9", [{ k: "Int", v: 2 }]);
+        check(iP19Int.status === "ok" && Number(iP19Int.value.v) === 50, `§3 interp P1-9 intersect(and_then) mismatch: ${JSON.stringify(iP19Int)}`);
+        const iP19Mid = runInterp("Harness.sched_and_then_3phase_right", [{ k: "Int", v: 2 }]);
+        check(iP19Mid.status === "ok" && Number(iP19Mid.value.v) === 20, `§3 interp P1-9 3-phase middle mismatch: ${JSON.stringify(iP19Mid)}`);
+        const iP19End = runInterp("Harness.sched_and_then_3phase_right", [{ k: "Int", v: 4 }]);
+        check(iP19End.status === "ok" && Number(iP19End.value.v) === 30, `§3 interp P1-9 3-phase tail mismatch: ${JSON.stringify(iP19End)}`);
         const iCb = runInterp("Harness.cb_lifecycle_scenario", []);
         check(
           iCb.status === "ok" &&

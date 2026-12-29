@@ -5,6 +5,7 @@ module Std.Schedule
 level L3
 realm shared
 
+import Core.Array
 import Core.Int
 
 -- Explicit jitter policy for exponential backoff:
@@ -31,8 +32,6 @@ pub struct ExpConfig {
   invariant 0 <= self.base_ms && self.base_ms <= self.cap_ms && self.cap_ms <= 1_000_000_000_000
 
 -- Normalized single-phase schedule descriptor (closure-free plain data):
--- captures any conjunction of `Fixed`, `Exponential`, `MaxAttempts`, and
--- `MaxElapsed` policies without nested heap allocation or runtime recursion.
 --   - `max_attempts == -1`   => unbounded attempts
 --   - `max_elapsed_ms == -1` => unbounded elapsed time
 pub struct SchedulePhase {
@@ -50,15 +49,17 @@ pub struct SchedulePhase {
   invariant -1 <= self.max_elapsed_ms && self.max_elapsed_ms <= 315_576_000_000_000
 
 -- Plain data ADT (`Fixed`, `Exponential`, `MaxAttempts`, `MaxElapsed`,
--- `AndThen`, `Intersect`) — zero closures, zero hidden mutable state, O(1)
--- stack-only value representation across JS, C99, and WASM.
+-- `AndThen`, `Intersect`) — zero closures, zero hidden mutable state,
+-- faithfully preserving arbitrary multi-phase `AndThen` and `Intersect` trees
+-- via a compact flat postorder bytecode (`ops: Array(Int)`, 5 `Int`s per node)
+-- across JS, C99, and WASM.
 pub type Schedule =
   | Fixed { delay_ms: Int }
   | Exponential(ExpConfig)
   | MaxAttempts { limit: Int }
   | MaxElapsed { max_ms: Int }
-  | AndThen { first: SchedulePhase, second: SchedulePhase }
-  | Intersect { combined: SchedulePhase }
+  | AndThen { ops: Array(Int) }
+  | Intersect { ops: Array(Int) }
 
 pub type ScheduleDecision =
   | Wait(Int)
@@ -237,14 +238,30 @@ pub fn max_elapsed(
   }
 = Schedule.MaxElapsed { max_ms: max_ms }
 
-fn min_bound(
+fn add_attempt_budgets(
   a: Int,
   b: Int,
 ) -> Int
-  requires -1 <= a && a <= 315_576_000_000_000
-  requires -1 <= b && b <= 315_576_000_000_000
+  requires -1 <= a && a <= 1_000_000_000
+  requires -1 <= b && b <= 1_000_000_000
   ensures match outcome {
-    Ok(r) => -1 <= r && r <= 315_576_000_000_000 && (a < 0 || (r >= 0 && r <= a)) && (b < 0 || (r >= 0 && r <= b)),
+    Ok(r) => -1 <= r && r <= 1_000_000_000,
+    Fail(_) => false,
+  }
+= if a < 0 || b < 0 {
+  -1
+} else {
+  Int.min(1_000_000_000, a + b)
+}
+
+fn min_attempt_budgets(
+  a: Int,
+  b: Int,
+) -> Int
+  requires -1 <= a && a <= 1_000_000_000
+  requires -1 <= b && b <= 1_000_000_000
+  ensures match outcome {
+    Ok(r) => -1 <= r && r <= 1_000_000_000,
     Fail(_) => false,
   }
 = if a >= 0 && b >= 0 {
@@ -255,74 +272,182 @@ fn min_bound(
   b
 }
 
-fn merge_phases(
-  left: SchedulePhase,
-  right: SchedulePhase,
-) -> SchedulePhase
+fn push5(
+  acc: Array(Int),
+  v0: Int,
+  v1: Int,
+  v2: Int,
+  v3: Int,
+  v4: Int,
+) -> Array(Int)
+  requires Array.len(acc) <= 1_000_000
   ensures match outcome {
-    Ok(p) => (left.max_attempts < 0 || (p.max_attempts >= 0 && p.max_attempts <= left.max_attempts)) && (right.max_attempts < 0 || (p.max_attempts >= 0 && p.max_attempts <= right.max_attempts)) && (left.max_elapsed_ms < 0 || (p.max_elapsed_ms >= 0 && p.max_elapsed_ms <= left.max_elapsed_ms)) && (right.max_elapsed_ms < 0 || (p.max_elapsed_ms >= 0 && p.max_elapsed_ms <= right.max_elapsed_ms)),
+    Ok(out) => Array.len(out) == Array.len(acc) + 5,
     Fail(_) => false,
   }
 = {
-  let merged_attempts = min_bound(a: left.max_attempts, b: right.max_attempts)
-  let merged_elapsed = min_bound(a: left.max_elapsed_ms, b: right.max_elapsed_ms)
-  let merged_min_delay = Int.max(left.min_delay_ms, right.min_delay_ms)
-  if left.has_exp && !right.has_exp {
-    SchedulePhase { has_exp: true, base_ms: left.base_ms, cap_ms: left.cap_ms, jitter: left.jitter, min_delay_ms: merged_min_delay, max_attempts: merged_attempts, max_elapsed_ms: merged_elapsed }
-  } else if right.has_exp && !left.has_exp {
-    SchedulePhase { has_exp: true, base_ms: right.base_ms, cap_ms: right.cap_ms, jitter: right.jitter, min_delay_ms: merged_min_delay, max_attempts: merged_attempts, max_elapsed_ms: merged_elapsed }
-  } else if left.has_exp && right.has_exp {
-    let pick_base = Int.max(left.base_ms, right.base_ms)
-    let pick_cap = Int.max(pick_base, Int.max(left.cap_ms, right.cap_ms))
-    SchedulePhase { has_exp: true, base_ms: pick_base, cap_ms: pick_cap, jitter: left.jitter, min_delay_ms: merged_min_delay, max_attempts: merged_attempts, max_elapsed_ms: merged_elapsed }
+  let a1 = Array.push(acc, value: v0)
+  let a2 = Array.push(a1, value: v1)
+  let a3 = Array.push(a2, value: v2)
+  let a4 = Array.push(a3, value: v3)
+  Array.push(a4, value: v4)
+}
+
+fn append_shifted_ops(
+  acc: Array(Int),
+  src: Array(Int),
+  node_idx: Int,
+  node_count: Int,
+  offset: Int,
+) -> Array(Int)
+  requires 0 <= node_idx && node_idx <= node_count && node_count <= 100_000
+  requires node_count * 5 <= Array.len(src)
+  requires 0 <= offset && offset <= 100_000
+  requires Array.len(acc) + (node_count - node_idx) * 5 <= 1_000_000
+  decreases node_count - node_idx
+= if node_idx >= node_count {
+  acc
+} else {
+  let base = node_idx * 5
+  let tag = src[base]
+  let a0 = src[base + 1]
+  let a1 = src[base + 2]
+  let a2 = src[base + 3]
+  let a3 = src[base + 4]
+  let n1 = if tag >= 6 && 0 <= a0 && a0 <= 100_000 {
+    a0 + offset
   } else {
-    SchedulePhase { has_exp: false, base_ms: 0, cap_ms: 0, jitter: JitterMode.None, min_delay_ms: merged_min_delay, max_attempts: merged_attempts, max_elapsed_ms: merged_elapsed }
+    a0
+  }
+  let n2 = if tag >= 6 && 0 <= a1 && a1 <= 100_000 {
+    a1 + offset
+  } else {
+    a1
+  }
+  let next = push5(acc: acc, v0: tag, v1: n1, v2: n2, v3: a2, v4: a3)
+  append_shifted_ops(acc: next, src: src, node_idx: node_idx + 1, node_count: node_count, offset: offset)
+}
+
+fn jitter_tag(
+  _ j: JitterMode,
+) -> Int
+  ensures match outcome {
+    Ok(t) => 1 <= t && t <= 3,
+    Fail(_) => false,
+  }
+= match j {
+  JitterMode.None => 1,
+  JitterMode.Equal => 2,
+  JitterMode.Full => 3,
+}
+
+fn first_phase_of_ops(
+  ops: Array(Int),
+) -> SchedulePhase
+= if Array.len(ops) < 5 {
+  SchedulePhase { has_exp: false, base_ms: 0, cap_ms: 0, jitter: JitterMode.None, min_delay_ms: 0, max_attempts: 0, max_elapsed_ms: -1 }
+} else {
+  let tag = ops[0]
+  let a0 = ops[1]
+  let a1 = ops[2]
+  if tag == 0 {
+    SchedulePhase { has_exp: false, base_ms: 0, cap_ms: 0, jitter: JitterMode.None, min_delay_ms: Int.min(1_000_000_000_000, Int.max(0, a0)), max_attempts: -1, max_elapsed_ms: -1 }
+  } else if tag == 1 || tag == 2 || tag == 3 {
+    let cap = Int.min(1_000_000_000_000, Int.max(0, a1))
+    let base = Int.min(cap, Int.max(0, a0))
+    let jm = if tag == 1 {
+      JitterMode.None
+    } else if tag == 2 {
+      JitterMode.Equal
+    } else {
+      JitterMode.Full
+    }
+    SchedulePhase { has_exp: true, base_ms: base, cap_ms: cap, jitter: jm, min_delay_ms: 0, max_attempts: -1, max_elapsed_ms: -1 }
+  } else if tag == 4 {
+    SchedulePhase { has_exp: false, base_ms: 0, cap_ms: 0, jitter: JitterMode.None, min_delay_ms: 0, max_attempts: Int.min(1_000_000_000, Int.max(0, a0)), max_elapsed_ms: -1 }
+  } else if tag == 5 {
+    SchedulePhase { has_exp: false, base_ms: 0, cap_ms: 0, jitter: JitterMode.None, min_delay_ms: 0, max_attempts: -1, max_elapsed_ms: Int.min(315_576_000_000_000, Int.max(0, a0)) }
+  } else {
+    SchedulePhase { has_exp: false, base_ms: 0, cap_ms: 0, jitter: JitterMode.None, min_delay_ms: 0, max_attempts: -1, max_elapsed_ms: -1 }
   }
 }
 
 -- Projects a single-phase `Schedule` (`Fixed`, `Exponential`, `MaxAttempts`,
--- `MaxElapsed`, or `Intersect`) into a canonical `SchedulePhase`.
+-- `MaxElapsed`) into a canonical `SchedulePhase` (or returns the leading phase
+-- of a composite schedule).
 pub fn to_phase(
   _ sched: Schedule,
 ) -> SchedulePhase
 = match sched {
-  Schedule.Fixed { delay_ms } => {
-    let d = if delay_ms < 0 {
-      0
-    } else if delay_ms > 1_000_000_000_000 {
-      1_000_000_000_000
-    } else {
-      delay_ms
-    }
-    SchedulePhase { has_exp: false, base_ms: 0, cap_ms: 0, jitter: JitterMode.None, min_delay_ms: d, max_attempts: -1, max_elapsed_ms: -1 }
-  },
+  Schedule.Fixed { delay_ms } => SchedulePhase { has_exp: false, base_ms: 0, cap_ms: 0, jitter: JitterMode.None, min_delay_ms: Int.min(1_000_000_000_000, Int.max(0, delay_ms)), max_attempts: -1, max_elapsed_ms: -1 },
   Schedule.Exponential(cfg) => SchedulePhase { has_exp: true, base_ms: cfg.base_ms, cap_ms: cfg.cap_ms, jitter: cfg.jitter, min_delay_ms: 0, max_attempts: -1, max_elapsed_ms: -1 },
+  Schedule.MaxAttempts { limit } => SchedulePhase { has_exp: false, base_ms: 0, cap_ms: 0, jitter: JitterMode.None, min_delay_ms: 0, max_attempts: Int.min(1_000_000_000, Int.max(0, limit)), max_elapsed_ms: -1 },
+  Schedule.MaxElapsed { max_ms } => SchedulePhase { has_exp: false, base_ms: 0, cap_ms: 0, jitter: JitterMode.None, min_delay_ms: 0, max_attempts: -1, max_elapsed_ms: Int.min(315_576_000_000_000, Int.max(0, max_ms)) },
+  Schedule.Intersect { ops } => first_phase_of_ops(ops: ops),
+  Schedule.AndThen { ops } => first_phase_of_ops(ops: ops),
+}
+
+fn to_ops(
+  _ sched: Schedule,
+) -> Array(Int)
+  ensures match outcome {
+    Ok(ns) => Array.len(ns) >= 5,
+    Fail(_) => false,
+  }
+= match sched {
+  Schedule.Fixed { delay_ms } => [0, Int.min(1_000_000_000_000, Int.max(0, delay_ms)), 0, -1, -1],
+  Schedule.Exponential(cfg) => [jitter_tag(cfg.jitter), cfg.base_ms, cfg.cap_ms, -1, -1],
   Schedule.MaxAttempts { limit } => {
-    let lim = if limit < 0 {
-      0
-    } else if limit > 1_000_000_000 {
-      1_000_000_000
-    } else {
-      limit
-    }
-    SchedulePhase { has_exp: false, base_ms: 0, cap_ms: 0, jitter: JitterMode.None, min_delay_ms: 0, max_attempts: lim, max_elapsed_ms: -1 }
+    let lim = Int.min(1_000_000_000, Int.max(0, limit))
+    [4, lim, 0, lim, lim]
   },
-  Schedule.MaxElapsed { max_ms } => {
-    let lim = if max_ms < 0 {
-      0
-    } else if max_ms > 315_576_000_000_000 {
-      315_576_000_000_000
-    } else {
-      max_ms
-    }
-    SchedulePhase { has_exp: false, base_ms: 0, cap_ms: 0, jitter: JitterMode.None, min_delay_ms: 0, max_attempts: -1, max_elapsed_ms: lim }
+  Schedule.MaxElapsed { max_ms } => [5, Int.min(315_576_000_000_000, Int.max(0, max_ms)), 0, -1, -1],
+  Schedule.AndThen { ops } => if Array.len(ops) >= 5 {
+    ops
+  } else {
+    [4, 0, 0, 0, 0]
   },
-  Schedule.Intersect { combined } => combined,
-  Schedule.AndThen { first, .. } => first,
+  Schedule.Intersect { ops } => if Array.len(ops) >= 5 {
+    ops
+  } else {
+    [4, 0, 0, 0, 0]
+  },
+}
+
+fn combine_ops(
+  left_sched: Schedule,
+  right_sched: Schedule,
+  is_seq: Bool,
+) -> Array(Int)
+= {
+  let a = to_ops(left_sched)
+  let b = to_ops(right_sched)
+  let na = Int.div_euclid(lhs: Array.len(a), rhs: 5)
+  let nb = Int.div_euclid(lhs: Array.len(b), rhs: 5)
+  if na >= 1 && nb >= 1 && na <= 100_000 && nb <= 100_000 && na + nb + 1 <= 100_000 && Array.len(a) == na * 5 && Array.len(b) == nb * 5 {
+    let merged = append_shifted_ops(acc: a, src: b, node_idx: 0, node_count: nb, offset: na)
+    let left_idx = na - 1
+    let right_idx = na + nb - 1
+    let b1 = Int.min(1_000_000_000, Int.max(-1, a[left_idx * 5 + 4]))
+    let b2 = Int.min(1_000_000_000, Int.max(-1, b[(nb - 1) * 5 + 4]))
+    if Array.len(merged) <= 1_000_000 {
+      if is_seq {
+        push5(acc: merged, v0: 6, v1: left_idx, v2: right_idx, v3: b1, v4: add_attempt_budgets(a: b1, b: b2))
+      } else {
+        let tb = min_attempt_budgets(a: b1, b: b2)
+        push5(acc: merged, v0: 7, v1: left_idx, v2: right_idx, v3: tb, v4: tb)
+      }
+    } else {
+      a
+    }
+  } else {
+    a
+  }
 }
 
 -- Sequential composition: runs `first` until it returns `Stop`, then transitions
--- to `second` (shifting `attempt` by `first`'s finite `max_attempts` budget).
+-- to `second` (shifting `attempt` by `first`'s total finite attempt budget).
+-- Preserves arbitrary multi-phase chains (`AndThen(a, AndThen(b, c))`, etc.).
 pub fn and_then(
   first: Schedule,
   second: Schedule,
@@ -334,11 +459,11 @@ pub fn and_then(
     },
     Fail(_) => false,
   }
-= Schedule.AndThen { first: to_phase(first), second: to_phase(second) }
+= Schedule.AndThen { ops: combine_ops(left_sched: first, right_sched: second, is_seq: true) }
 
 -- Conjunction composition: stops as soon as EITHER `left` or `right` returns
--- `Stop`; when both wait, waits for the stricter delay (`max`). Composes cleanly
--- across arbitrary chains of `intersect` calls (e.g. `Exponential ∩ MaxAttempts ∩ MaxElapsed`).
+-- `Stop`; when both wait, waits for the stricter delay (`max`). Preserves full
+-- nested phase semantics across `Intersect(AndThen(...), ...)` and chains.
 pub fn intersect(
   left: Schedule,
   right: Schedule,
@@ -350,7 +475,7 @@ pub fn intersect(
     },
     Fail(_) => false,
   }
-= Schedule.Intersect { combined: merge_phases(left: to_phase(left), right: to_phase(right)) }
+= Schedule.Intersect { ops: combine_ops(left_sched: left, right_sched: right, is_seq: false) }
 
 -- ---------------------------------------------------------------------------
 -- Pure Evaluation (`step` & `retry_decision`)
@@ -400,6 +525,125 @@ pub fn step_phase(
   ScheduleDecision.Wait(Int.max(p.min_delay_ms, jit))
 }
 
+fn eval_op(
+  ops: Array(Int),
+  idx: Int,
+  attempt: Int,
+  elapsed_ms: Int,
+  jitter_permille: Int,
+) -> Int
+  requires 0 <= idx && idx <= 100_000
+  requires (idx + 1) * 5 <= Array.len(ops)
+  requires 0 <= attempt && attempt <= 1_000_000_000
+  requires 0 <= elapsed_ms && elapsed_ms <= 315_576_000_000_000
+  requires 0 <= jitter_permille && jitter_permille <= 1000
+  ensures match outcome {
+    Ok(r) => -1 <= r && r <= 1_000_000_000_000,
+    Fail(_) => false,
+  }
+  decreases idx
+= {
+  let base = idx * 5
+  let tag = ops[base]
+  let a0 = ops[base + 1]
+  let a1 = ops[base + 2]
+  let a2 = ops[base + 3]
+  if tag == 0 {
+    Int.min(1_000_000_000_000, Int.max(0, a0))
+  } else if tag == 1 || tag == 2 || tag == 3 {
+    let cap = Int.min(1_000_000_000_000, Int.max(0, a1))
+    let bms = Int.min(cap, Int.max(0, a0))
+    let raw = exp_backoff_ms(base_ms: bms, cap_ms: cap, attempt: attempt)
+    let jm = if tag == 1 {
+      JitterMode.None
+    } else if tag == 2 {
+      JitterMode.Equal
+    } else {
+      JitterMode.Full
+    }
+    apply_jitter_ms(raw_delay_ms: raw, mode: jm, jitter_permille: jitter_permille)
+  } else if tag == 4 {
+    let lim = Int.min(1_000_000_000, Int.max(0, a0))
+    if attempt >= lim {
+      -1
+    } else {
+      0
+    }
+  } else if tag == 5 {
+    let lim = Int.min(315_576_000_000_000, Int.max(0, a0))
+    if elapsed_ms >= lim {
+      -1
+    } else {
+      0
+    }
+  } else if tag == 6 {
+    if a0 < 0 || a0 >= idx || a1 < 0 || a1 >= idx {
+      -1
+    } else {
+      let r1 = Int.min(1_000_000_000_000, Int.max(-1, eval_op(ops: ops, idx: a0, attempt: attempt, elapsed_ms: elapsed_ms, jitter_permille: jitter_permille)))
+      if r1 >= 0 {
+        r1
+      } else {
+        let fb = Int.min(1_000_000_000, Int.max(-1, a2))
+        let next_att = if fb >= 0 && attempt >= fb {
+          attempt - fb
+        } else {
+          0
+        }
+        Int.min(1_000_000_000_000, Int.max(-1, eval_op(ops: ops, idx: a1, attempt: next_att, elapsed_ms: elapsed_ms, jitter_permille: jitter_permille)))
+      }
+    }
+  } else if tag == 7 {
+    if a0 < 0 || a0 >= idx || a1 < 0 || a1 >= idx {
+      -1
+    } else {
+      let r1 = Int.min(1_000_000_000_000, Int.max(-1, eval_op(ops: ops, idx: a0, attempt: attempt, elapsed_ms: elapsed_ms, jitter_permille: jitter_permille)))
+      if r1 < 0 {
+        -1
+      } else {
+        let r2 = Int.min(1_000_000_000_000, Int.max(-1, eval_op(ops: ops, idx: a1, attempt: attempt, elapsed_ms: elapsed_ms, jitter_permille: jitter_permille)))
+        if r2 < 0 {
+          -1
+        } else {
+          Int.max(r1, r2)
+        }
+      }
+    }
+  } else {
+    -1
+  }
+}
+
+fn eval_ops_root(
+  ops: Array(Int),
+  attempt: Int,
+  elapsed_ms: Int,
+  jitter_permille: Int,
+) -> ScheduleDecision
+  requires 0 <= attempt && attempt <= 1_000_000_000
+  requires 0 <= elapsed_ms && elapsed_ms <= 315_576_000_000_000
+  requires 0 <= jitter_permille && jitter_permille <= 1000
+  ensures match outcome {
+    Ok(dec) => match dec {
+      ScheduleDecision.Wait(d) => 0 <= d && d <= 1_000_000_000_000,
+      ScheduleDecision.Stop => true,
+    },
+    Fail(_) => false,
+  }
+= {
+  let n = Int.div_euclid(lhs: Array.len(ops), rhs: 5)
+  if n < 1 || n > 100_000 || n * 5 > Array.len(ops) {
+    ScheduleDecision.Stop
+  } else {
+    let d = eval_op(ops: ops, idx: n - 1, attempt: attempt, elapsed_ms: elapsed_ms, jitter_permille: jitter_permille)
+    if d < 0 {
+      ScheduleDecision.Stop
+    } else {
+      ScheduleDecision.Wait(Int.min(1_000_000_000_000, d))
+    }
+  }
+}
+
 -- Evaluates `sched` at zero-based retry `attempt`, cumulative `elapsed_ms`, and
 -- explicit bounded `jitter_permille` (`0..=1000`).
 pub fn step(
@@ -444,22 +688,12 @@ pub fn step(
         true
       },
       Schedule.AndThen { .. } => true,
-      Schedule.Intersect { combined } => if phase_stopped(combined, attempt: attempt, elapsed_ms: elapsed_ms) {
-        dec == ScheduleDecision.Stop
-      } else {
-        true
-      },
+      Schedule.Intersect { .. } => true,
     },
     Fail(_) => false,
   }
 = match sched {
-  Schedule.Fixed { delay_ms } => if delay_ms < 0 {
-    ScheduleDecision.Wait(0)
-  } else if delay_ms > 1_000_000_000_000 {
-    ScheduleDecision.Wait(1_000_000_000_000)
-  } else {
-    ScheduleDecision.Wait(delay_ms)
-  },
+  Schedule.Fixed { delay_ms } => ScheduleDecision.Wait(Int.min(1_000_000_000_000, Int.max(0, delay_ms))),
   Schedule.Exponential(cfg) => {
     let raw = exp_backoff_ms(base_ms: cfg.base_ms, cap_ms: cfg.cap_ms, attempt: attempt)
     ScheduleDecision.Wait(apply_jitter_ms(raw_delay_ms: raw, mode: cfg.jitter, jitter_permille: jitter_permille))
@@ -474,17 +708,8 @@ pub fn step(
   } else {
     ScheduleDecision.Wait(0)
   },
-  Schedule.AndThen { first, second } => if !phase_stopped(first, attempt: attempt, elapsed_ms: elapsed_ms) {
-    step_phase(first, attempt: attempt, elapsed_ms: elapsed_ms, jitter_permille: jitter_permille)
-  } else {
-    let next_attempt = if first.max_attempts >= 0 && attempt >= first.max_attempts {
-      attempt - first.max_attempts
-    } else {
-      0
-    }
-    step_phase(second, attempt: next_attempt, elapsed_ms: elapsed_ms, jitter_permille: jitter_permille)
-  },
-  Schedule.Intersect { combined } => step_phase(combined, attempt: attempt, elapsed_ms: elapsed_ms, jitter_permille: jitter_permille),
+  Schedule.AndThen { ops } => eval_ops_root(ops: ops, attempt: attempt, elapsed_ms: elapsed_ms, jitter_permille: jitter_permille),
+  Schedule.Intersect { ops } => eval_ops_root(ops: ops, attempt: attempt, elapsed_ms: elapsed_ms, jitter_permille: jitter_permille),
 }
 
 -- Pure decision helper for `Outcome`-based retry loops: immediately stops when

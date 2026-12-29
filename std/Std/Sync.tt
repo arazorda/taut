@@ -124,6 +124,7 @@ foreign fn CoordRt.sem_run(
   try_only: Bool,
   body: f,
 ) -> r
+  fails SyncError
   uses { Async }
   via Promise
   cancel none(grace: 60000)
@@ -135,6 +136,7 @@ foreign fn CoordRt.race_run(
   pin_id: Int,
   tasks: ts,
   first_ok: Bool,
+  wrap: w,
 ) -> r
   uses { Async }
   via Promise
@@ -272,7 +274,7 @@ pub fn semaphore_with_permits(
   if av < 0 {
     fail SyncError.Closed
   } else {
-    with_scope(fn(caller_ctx) => CoordRt.sem_run(ctx: caller_ctx, id: sem.id, count: count, try_only: false, body: body).await).await
+    with_scope(fn(caller_ctx) => CoordRt.sem_run(ctx: caller_ctx, id: sem.id, count: count, try_only: false, body: body).await?).await
   }
 }
 
@@ -294,7 +296,7 @@ pub fn semaphore_with_permits_try(
   if av < 0 {
     fail SyncError.Closed
   } else {
-    with_scope(fn(caller_ctx) => CoordRt.sem_run(ctx: caller_ctx, id: sem.id, count: count, try_only: false, body: body).await).await
+    with_scope(fn(caller_ctx) => CoordRt.sem_run(ctx: caller_ctx, id: sem.id, count: count, try_only: false, body: body).await?).await
   }
 }
 
@@ -319,7 +321,7 @@ pub fn semaphore_try_with_permits(
   } else {
     with_scope(
       fn(caller_ctx) => {
-        let raw: (Bool, a) = CoordRt.sem_run(ctx: caller_ctx, id: sem.id, count: count, try_only: true, body: body).await
+        let raw: (Bool, a) = CoordRt.sem_run(ctx: caller_ctx, id: sem.id, count: count, try_only: true, body: body).await?
         if raw.0 {
           Core.Option.Option.Some(raw.1)
         } else {
@@ -349,7 +351,7 @@ pub fn semaphore_try_with_permits_try(
   } else {
     with_scope(
       fn(caller_ctx) => {
-        let raw: (Bool, a) = CoordRt.sem_run(ctx: caller_ctx, id: sem.id, count: count, try_only: true, body: body).await
+        let raw: (Bool, a) = CoordRt.sem_run(ctx: caller_ctx, id: sem.id, count: count, try_only: true, body: body).await?
         if raw.0 {
           Core.Option.Option.Some(raw.1)
         } else {
@@ -386,6 +388,15 @@ pub fn mutex_try_with_lock(
   fails SyncError
   uses { Async, ..e }
 = semaphore_try_with_permits(sem: mutex.sem, count: 1, body: body).await?
+
+-- Fallible-body variant of `mutex_try_with_lock` for disjoint user error `x`.
+pub fn mutex_try_with_lock_try(
+  mutex: Mutex,
+  body: fn() -> a fails x uses e,
+) -> Core.Option.Option(a)
+  fails { SyncError, ..x }
+  uses { Async, ..e }
+= semaphore_try_with_permits_try(sem: mutex.sem, count: 1, body: body).await?
 
 -- Returns the number of currently available permits on `sem` (0 if closed).
 pub fn semaphore_available(
@@ -489,6 +500,16 @@ pub fn latch_await(
 -- ---------------------------------------------------------------------------
 -- Structured Race (`race` / `race_first_ok`)
 -- ---------------------------------------------------------------------------
+fn wrap_race_left(
+  v: a,
+) -> RaceResult(a, b)
+= RaceResult.Left(v)
+
+fn wrap_race_right(
+  v: b,
+) -> RaceResult(a, b)
+= RaceResult.Right(v)
+
 -- Races `left` and `right` in child scopes under `scope`.
 -- Cancels AND awaits the losing fiber (through all LIFO `Scope.on_exit` and
 -- `Scope.on_abort` finalizers) before returning `RaceResult`.
@@ -501,16 +522,7 @@ pub fn race(
   uses { Async, ..e }
 = {
   let pin: Int = CoordRt.h_mk(sc: scope, kind: "", arg: 0)
-  with_scope(
-    fn(caller_ctx) => {
-      let raw: (Int, a, b) = CoordRt.race_run(ctx: caller_ctx, pin_id: pin, tasks: (left, right), first_ok: false).await
-      if raw.0 == 0 {
-        RaceResult.Left(raw.1)
-      } else {
-        RaceResult.Right(raw.2)
-      }
-    },
-  ).await
+  with_scope(fn(caller_ctx) => CoordRt.race_run(ctx: caller_ctx, pin_id: pin, tasks: (left, right), first_ok: false, wrap: (wrap_race_left, wrap_race_right)).await).await
 }
 
 -- Races all `tasks` in child scopes under `scope` and returns the first `Ok(v)`
@@ -530,7 +542,7 @@ pub fn race_first_ok(
   let pin: Int = CoordRt.h_mk(sc: scope, kind: "", arg: 0)
   with_scope(
     fn(caller_ctx) => {
-      let raw: (Bool, a) = CoordRt.race_run(ctx: caller_ctx, pin_id: pin, tasks: tasks, first_ok: true).await
+      let raw: (Bool, a) = CoordRt.race_run(ctx: caller_ctx, pin_id: pin, tasks: tasks, first_ok: true, wrap: ()).await
       if raw.0 {
         raw.1
       } else {

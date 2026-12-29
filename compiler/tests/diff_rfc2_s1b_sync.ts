@@ -495,6 +495,115 @@ pub export fn sem_fail_body_releases_permits() -> (Int, Int) fails Std.Sync.Sync
   }).await
 }
 
+-- P0-6 regression: semaphore_try_with_permits / semaphore_try_with_permits_try /
+-- mutex_try_with_lock / mutex_try_with_lock_try MUST propagate typed failures
+-- instead of discarding them as Option.None, AND release all permits!
+pub export fn p0_6_sem_try_propagates_sync_fail() -> (Int, Int) fails Std.Sync.SyncError uses { Async } = {
+  with_scope(fn(s) => {
+    let sem = Std.Sync.semaphore_make(scope: s, permits: 3)?
+    let caught = Ref.new(0)
+    try {
+      let opt = Std.Sync.semaphore_try_with_permits(
+        sem: sem,
+        count: 2,
+        body: fn() => fail Std.Sync.SyncError.Closed,
+      ).await?
+      match opt {
+        Core.Option.Option.Some(_) => Ref.set(caught, -1),
+        Core.Option.Option.None => Ref.set(caught, -2),
+      }
+    } catch {
+      Std.Sync.SyncError.Closed => Ref.set(caught, 1),
+      Std.Sync.SyncError.InvalidPermits => (),
+      Std.Sync.SyncError.ExceedsMaxPermits => (),
+      Std.Sync.SyncError.EmptyTasks => (),
+      Std.Sync.SyncError.AllFailed => (),
+      Std.Sync.SyncError.CrashLoop => (),
+      Std.Sync.SyncError.InvalidConfig => (),
+    }
+    (Ref.get(caught), Std.Sync.semaphore_available(sem: sem))
+  }).await
+}
+
+pub export fn p0_6_sem_try_propagates_user_fail() -> (Int, Int) fails Std.Sync.SyncError uses { Async } = {
+  with_scope(fn(s) => {
+    let sem = Std.Sync.semaphore_make(scope: s, permits: 3)?
+    let caught = Ref.new(0)
+    try {
+      let opt = Std.Sync.semaphore_try_with_permits_try(
+        sem: sem,
+        count: 3,
+        body: fn() => {
+          Scope.sleep(1).await
+          fail AppErr.Boom
+        },
+      ).await?
+      match opt {
+        Core.Option.Option.Some(_) => Ref.set(caught, -1),
+        Core.Option.Option.None => Ref.set(caught, -2),
+      }
+    } catch {
+      AppErr.Boom => Ref.set(caught, 1),
+      AppErr.AbortInner => (),
+      Std.Sync.SyncError.InvalidPermits => (),
+      Std.Sync.SyncError.ExceedsMaxPermits => (),
+      Std.Sync.SyncError.Closed => (),
+      Std.Sync.SyncError.EmptyTasks => (),
+      Std.Sync.SyncError.AllFailed => (),
+      Std.Sync.SyncError.CrashLoop => (),
+      Std.Sync.SyncError.InvalidConfig => (),
+    }
+    (Ref.get(caught), Std.Sync.semaphore_available(sem: sem))
+  }).await
+}
+
+pub export fn p0_6_mutex_try_propagates_fails() -> (Int, Int, Int) uses { Async } = {
+  with_scope(fn(s) => {
+    let m = Std.Sync.mutex_make(scope: s)
+    let c1 = Ref.new(0)
+    let c2 = Ref.new(0)
+    try {
+      let opt = Std.Sync.mutex_try_with_lock(
+        mutex: m,
+        body: fn() => fail Std.Sync.SyncError.Closed,
+      ).await?
+      match opt {
+        Core.Option.Option.Some(_) => Ref.set(c1, -1),
+        Core.Option.Option.None => Ref.set(c1, -2),
+      }
+    } catch {
+      Std.Sync.SyncError.Closed => Ref.set(c1, 1),
+      Std.Sync.SyncError.InvalidPermits => (),
+      Std.Sync.SyncError.ExceedsMaxPermits => (),
+      Std.Sync.SyncError.EmptyTasks => (),
+      Std.Sync.SyncError.AllFailed => (),
+      Std.Sync.SyncError.CrashLoop => (),
+      Std.Sync.SyncError.InvalidConfig => (),
+    }
+    try {
+      let opt = Std.Sync.mutex_try_with_lock_try(
+        mutex: m,
+        body: fn() => fail AppErr.AbortInner,
+      ).await?
+      match opt {
+        Core.Option.Option.Some(_) => Ref.set(c2, -1),
+        Core.Option.Option.None => Ref.set(c2, -2),
+      }
+    } catch {
+      AppErr.AbortInner => Ref.set(c2, 1),
+      AppErr.Boom => (),
+      Std.Sync.SyncError.InvalidPermits => (),
+      Std.Sync.SyncError.ExceedsMaxPermits => (),
+      Std.Sync.SyncError.Closed => (),
+      Std.Sync.SyncError.EmptyTasks => (),
+      Std.Sync.SyncError.AllFailed => (),
+      Std.Sync.SyncError.CrashLoop => (),
+      Std.Sync.SyncError.InvalidConfig => (),
+    }
+    (Ref.get(c1), Ref.get(c2), Std.Sync.semaphore_available(sem: m.sem))
+  }).await
+}
+
 pub export fn sem_fifo_fairness_and_try() -> (Array(Int), Bool, Int) fails Std.Sync.SyncError uses { Async } = {
   with_scope(fn(s) => {
     let sem = Std.Sync.semaphore_make(scope: s, permits: 4)?
@@ -820,6 +929,70 @@ pub export fn race_awaits_loser_lifo_finalizers() -> (Int, Bool, Array(Int)) use
       Std.Sync.RaceResult.Right(v) => v,
     }
     (val, done_immediately, order_immediately)
+  }).await
+}
+
+-- P0-6 regression: race MUST propagate typed failures from either left or right
+-- instead of returning Right(undefined), while still awaiting loser finalizers!
+pub export fn p0_6_race_propagates_left_fail() -> (Int, Bool) uses { Async } = {
+  with_scope(fn(s) => {
+    let loser_cleaned = Ref.new(false)
+    let caught = Ref.new(0)
+    try {
+      let _r = Std.Sync.race(
+        scope: s,
+        left: fn() => {
+          Scope.sleep(5).await
+          fail AppErr.Boom
+        },
+        right: fn() => {
+          with_scope(fn(rs) => {
+            Scope.on_exit(rs, fn() => {
+              Scope.sleep(8).await
+              Ref.set(loser_cleaned, true)
+            })
+            Scope.sleep(500).await
+            999
+          }).await
+        },
+      ).await?
+      Ref.set(caught, -1)
+    } catch {
+      AppErr.Boom => Ref.set(caught, 1),
+      AppErr.AbortInner => Ref.set(caught, -2),
+    }
+    (Ref.get(caught), Ref.get(loser_cleaned))
+  }).await
+}
+
+pub export fn p0_6_race_propagates_right_fail() -> (Int, Bool) uses { Async } = {
+  with_scope(fn(s) => {
+    let loser_cleaned = Ref.new(false)
+    let caught = Ref.new(0)
+    try {
+      let _r = Std.Sync.race(
+        scope: s,
+        left: fn() => {
+          with_scope(fn(ls) => {
+            Scope.on_exit(ls, fn() => {
+              Scope.sleep(8).await
+              Ref.set(loser_cleaned, true)
+            })
+            Scope.sleep(500).await
+            111
+          }).await
+        },
+        right: fn() => {
+          Scope.sleep(5).await
+          fail AppErr.AbortInner
+        },
+      ).await?
+      Ref.set(caught, -1)
+    } catch {
+      AppErr.AbortInner => Ref.set(caught, 1),
+      AppErr.Boom => Ref.set(caught, -2),
+    }
+    (Ref.get(caught), Ref.get(loser_cleaned))
   }).await
 }
 
@@ -1280,6 +1453,25 @@ pub export fn sim_fm_concurrent_latest_no_overlap() -> Bool fails Std.Sync.SyncE
         `§3 failing body must release all permits: ${JSON.stringify(failRel)}`,
       );
 
+      // P0-6 regression assertions: try_with_permits / try_with_lock propagate typed failures
+      const p06SemSync = await mod.p0_6_sem_try_propagates_sync_fail();
+      check(
+        p06SemSync.ok && p06SemSync.value[0] === 1 && p06SemSync.value[1] === 3,
+        `§3 P0-6 semaphore_try_with_permits must propagate SyncError (not Option.None) & release permits: ${JSON.stringify(p06SemSync)}`,
+      );
+
+      const p06SemUser = await mod.p0_6_sem_try_propagates_user_fail();
+      check(
+        p06SemUser.ok && p06SemUser.value[0] === 1 && p06SemUser.value[1] === 3,
+        `§3 P0-6 semaphore_try_with_permits_try must propagate user error (not Option.None) & release permits: ${JSON.stringify(p06SemUser)}`,
+      );
+
+      const p06Mutex = await mod.p0_6_mutex_try_propagates_fails();
+      check(
+        p06Mutex.ok && p06Mutex.value[0] === 1 && p06Mutex.value[1] === 1 && p06Mutex.value[2] === 1,
+        `§3 P0-6 mutex_try_with_lock(_try) must propagate typed failures & release lock: ${JSON.stringify(p06Mutex)}`,
+      );
+
       const fifo = await mod.sem_fifo_fairness_and_try();
       check(
         fifo.ok &&
@@ -1508,6 +1700,19 @@ pub export fn sim_fm_concurrent_latest_no_overlap() -> Bool fails Std.Sync.SyncE
 
       const rfAllFail = await mod.race_first_ok_all_failed();
       check(!rfAllFail.ok && errKind(rfAllFail).includes("AllFailed"), `§5 all-failed tasks must fail AllFailed: ${JSON.stringify(rfAllFail)}`);
+
+      // P0-6 regression assertions: race propagates typed failures from left & right while awaiting loser finalizers
+      const p06RaceL = await mod.p0_6_race_propagates_left_fail();
+      check(
+        p06RaceL.ok && p06RaceL.value[0] === 1 && p06RaceL.value[1] === true,
+        `§5 P0-6 race must propagate left typed failure (not Right(undefined)) & await loser finalizer: ${JSON.stringify(p06RaceL)}`,
+      );
+
+      const p06RaceR = await mod.p0_6_race_propagates_right_fail();
+      check(
+        p06RaceR.ok && p06RaceR.value[0] === 1 && p06RaceR.value[1] === true,
+        `§5 P0-6 race must propagate right typed failure (not Right(undefined)) & await loser finalizer: ${JSON.stringify(p06RaceR)}`,
+      );
 
       console.log(`  [§5] race & race_first_ok (loser LIFO finalizers finished BEFORE return, live + DPOR, ${engine}): OK`);
     }

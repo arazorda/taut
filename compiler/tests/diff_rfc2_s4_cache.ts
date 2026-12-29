@@ -1616,7 +1616,7 @@ pub export fn exact_stats_all_counters() -> (Int, Int, Int, Int, Int, Int, Int, 
         `§7 exact_stats_all_counters mismatch (expected [2,7,0,2,1,5,1,1]): ${JSON.stringify(st)}`,
       );
 
-      // Strict ZERO-LEAK check across the entire test suite!
+      // Strict ZERO-LEAK check across §2..§7!
       const rtStats = cacheRt.getCacheRuntimeStats();
       check(
         rtStats.handles === 0 &&
@@ -1627,6 +1627,87 @@ pub export fn exact_stats_all_counters() -> (Int, Int, Int, Int, Int, Int, Int, 
       );
 
       console.log(`  [§7] Exact CacheStats ([2,7,0,2,1,5,1,1]) & global 0-leak check (${JSON.stringify(rtStats)}, ${engine}): OK`);
+    }
+
+    // -------------------------------------------------------------------------
+    // §8. Opus P1-10 Regression: Special-Float & Bytes Key Canonicalization
+    // -------------------------------------------------------------------------
+    {
+      const bytesRt = await import(pathToFileURL(join(STD_DIR, "runtime/_taut_bytes.mjs")).href);
+      const p110Ok = await asyncRt.runAsync(async (root: any) => {
+        let seq = 0;
+        const [cid] = cacheRt.c_mk(
+          root,
+          64,
+          0,
+          0,
+          0,
+          true,
+          undefined,
+          (_k: unknown) => ({ ok: true, value: ++seq }),
+        );
+
+        // 1. Top-level special floats & null must all produce distinct cache entries
+        const topKeys: unknown[] = [NaN, Infinity, -Infinity, -0, 0, null];
+        const topVals: number[] = [];
+        for (const k of topKeys) {
+          const r = await cacheRt.c_get(root, cid, k);
+          topVals.push(r[0] === 0 ? r[1] : r[2]?.value);
+        }
+        if (new Set(topVals).size !== 6) return false;
+
+        // Re-fetching each special float must hit its exact entry!
+        for (let i = 0; i < topKeys.length; i++) {
+          const r = await cacheRt.c_get(root, cid, topKeys[i]);
+          if (r[0] !== 0 || r[1] !== topVals[i]) return false;
+        }
+
+        // 2. Nested struct & array special floats must NEVER collapse to "null"/"0"!
+        const objKeys = [{ x: NaN }, { x: Infinity }, { x: -Infinity }, { x: -0 }, { x: 0 }, { x: null }];
+        const objVals: number[] = [];
+        for (const k of objKeys) {
+          const r = await cacheRt.c_get(root, cid, k);
+          objVals.push(r[0] === 0 ? r[1] : r[2]?.value);
+        }
+        if (new Set(objVals).size !== 6) return false;
+
+        const arrKeys = [[NaN], [Infinity], [-Infinity], [-0], [0], [null]];
+        const arrVals: number[] = [];
+        for (const k of arrKeys) {
+          const r = await cacheRt.c_get(root, cid, k);
+          arrVals.push(r[0] === 0 ? r[1] : r[2]?.value);
+        }
+        if (new Set(arrVals).size !== 6) return false;
+
+        // 3. Core.Bytes cross-rep keys (TautBytes vs Uint8Array vs { data: [...] }) MUST hit same key!
+        const tb = bytesRt.from_utf8("ab");
+        const u8 = new Uint8Array([97, 98]);
+        const objB = { data: [97, 98] };
+        const b1 = await cacheRt.c_get(root, cid, tb);
+        const b1v = b1[2]?.value;
+        const b2 = await cacheRt.c_get(root, cid, u8);
+        const b3 = await cacheRt.c_get(root, cid, objB);
+        if (b2[0] !== 0 || b2[1] !== b1v || b3[0] !== 0 || b3[1] !== b1v) return false;
+
+        // Nested Bytes inside structs must also normalize identically
+        const nb1 = await cacheRt.c_get(root, cid, { k: tb, n: 1 });
+        const nb2 = await cacheRt.c_get(root, cid, { n: 1, k: objB });
+        if (nb2[0] !== 0 || nb2[1] !== nb1[2]?.value) return false;
+
+        // Non-byte structs with `data` must NOT collide with Uint8Array
+        const notB = await cacheRt.c_get(root, cid, { data: [97, 98], extra: 1 });
+        if (notB[0] === 0) return false;
+
+        return true;
+      });
+      check(p110Ok === true, "§8 P1-10 Cache special-float (NaN/±Inf/-0/+0/null) & Bytes cross-rep key canonicalization failed");
+
+      const rtAfter = cacheRt.getCacheRuntimeStats();
+      check(
+        rtAfter.handles === 0 && rtAfter.waiters === 0 && rtAfter.listeners === 0 && rtAfter.inflight === 0,
+        `§8 ZERO-LEAK invariant violated after P1-10 checks: ${JSON.stringify(rtAfter)}`,
+      );
+      console.log(`  [§8] P1-10 Cache key canonicalization (NaN/±Inf/-0/+0/null distinct + Bytes cross-rep normalized, ${engine}): OK`);
     }
   } finally {
     for (const d of tmpDirs) {

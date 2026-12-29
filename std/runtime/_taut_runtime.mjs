@@ -435,12 +435,30 @@ export function _arrayBuild(fn) {
   return _ArrayBuilder._finish(b);
 }
 
+function _bytesDataOf(v) {
+  if (v instanceof Uint8Array) return v;
+  if (v !== null && typeof v === "object" && !Array.isArray(v)) {
+    const ks = Object.keys(v);
+    if (ks.length === 1 && ks[0] === "data") {
+      const d = v.data;
+      if (d instanceof Uint8Array || Array.isArray(d)) return d;
+    }
+  }
+  return null;
+}
+
 export function _tautEq(a, b) {
   const stk = [a, b];
   while (stk.length > 0) {
     const y = stk.pop(), x = stk.pop();
     if (x === y) continue;
     if (x === null || y === null || typeof x !== "object" || typeof y !== "object") return false;
+    if (x instanceof Uint8Array || y instanceof Uint8Array) {
+      const bx = _bytesDataOf(x), by = _bytesDataOf(y);
+      if (bx === null || by === null || bx.length !== by.length) return false;
+      for (let i = 0; i < bx.length; i++) if (bx[i] !== by[i]) return false;
+      continue;
+    }
     if (Array.isArray(x)) {
       if (!Array.isArray(y) || x.length !== y.length) return false;
       for (let i = 0; i < x.length; i++) stk.push(x[i], y[i]);
@@ -566,6 +584,17 @@ export function _cEqOp(a, b) {
     }
     if ((typeof x === "bigint" && typeof y === "number") || (typeof x === "number" && typeof y === "bigint")) { if (x == y) continue; return false; }
     if (x === null || y === null || typeof x !== "object" || typeof y !== "object") return false;
+    if (x instanceof Uint8Array || y instanceof Uint8Array) {
+      const bx = _bytesDataOf(x), by = _bytesDataOf(y);
+      if (bx === null || by === null || bx.length !== by.length) return false;
+      for (let i = 0; i < bx.length; i++) {
+        const xi = bx[i], yi = by[i];
+        if (xi === yi) continue;
+        if ((typeof xi === "bigint" && typeof yi === "number") || (typeof xi === "number" && typeof yi === "bigint")) { if (xi == yi) continue; return false; }
+        return false;
+      }
+      continue;
+    }
     if (Array.isArray(x)) {
       if (!Array.isArray(y) || x.length !== y.length) return false;
       for (let i = x.length - 1; i >= 0; i--) stk.push(x[i], y[i]);
@@ -598,6 +627,17 @@ export function _cEq(a, b) {
     if (x === y) continue;
     if ((typeof x === "bigint" && typeof y === "number") || (typeof x === "number" && typeof y === "bigint")) { if (x == y) continue; return false; }
     if (x === null || y === null || typeof x !== "object" || typeof y !== "object") return false;
+    if (x instanceof Uint8Array || y instanceof Uint8Array) {
+      const bx = _bytesDataOf(x), by = _bytesDataOf(y);
+      if (bx === null || by === null || bx.length !== by.length) return false;
+      for (let i = 0; i < bx.length; i++) {
+        const xi = bx[i], yi = by[i];
+        if (xi === yi) continue;
+        if ((typeof xi === "bigint" && typeof yi === "number") || (typeof xi === "number" && typeof yi === "bigint")) { if (xi == yi) continue; return false; }
+        return false;
+      }
+      continue;
+    }
     if (Array.isArray(x)) {
       if (!Array.isArray(y) || x.length !== y.length) return false;
       for (let i = 0; i < x.length; i++) stk.push(x[i], y[i]);
