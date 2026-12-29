@@ -972,6 +972,113 @@ pub fn taut_server_race_teardown_timeout() -> Int
   Ref.get(log)
 }
 
+pub fn taut_server_finalizer_owner(is_flush: Bool, timeout_ms: Int) -> Int
+  uses { Async }
+= {
+  let srv = Std.Server.create(config: Std.Server.LifecycleConfig { drain_timeout_ms: timeout_ms, flush_timeout_ms: timeout_ms, max_in_flight: 0 })
+  let log = Ref.new(0)
+  let _ = with_scope(fn(s) => {
+    if is_flush {
+      Std.Server.on_telemetry_flush_async(srv: srv, scope: s, cb: fn() => {
+        let _ = with_scope(fn(inner) => {
+          Scope.on_exit(inner, fn() => {
+            Scope.sleep(50).await
+            Scope.on_exit(s, fn() => Ref.set(log, Ref.get(log) * 10 + 3))
+            Ref.set(log, Ref.get(log) * 10 + 2)
+          })
+          Scope.sleep(100).await
+        }).await
+        ()
+      })
+    } else {
+      Std.Server.on_teardown_async(srv: srv, scope: s, cb: fn() => {
+        let _ = with_scope(fn(inner) => {
+          Scope.on_exit(inner, fn() => {
+            Scope.sleep(50).await
+            Scope.on_exit(s, fn() => Ref.set(log, Ref.get(log) * 10 + 3))
+            Ref.set(log, Ref.get(log) * 10 + 2)
+          })
+          Scope.sleep(100).await
+        }).await
+        ()
+      })
+    }
+    Scope.on_exit(s, fn() => Ref.set(log, Ref.get(log) * 10 + 1))
+    let _ = Std.Server.shutdown(srv: srv).await
+    ()
+  }).await
+  Scope.sleep(120).await
+  let _ = Std.Server.destroy(srv: srv)
+  Ref.get(log)
+}
+
+pub fn sim_retry_elapsed_then_attempts(
+  url: Text,
+  is_post_keyed: Bool,
+) -> Outcome(Std.HttpClient.ClientResponse, Std.HttpClient.ClientError)
+  uses { Async, Write, NonIdempotent }
+= {
+  let cfg = Std.HttpClient.ClientConfig {
+    attempt_timeout_ms: 30,
+    total_deadline_ms: 100,
+    max_response_bytes: 65_536,
+    allow_private_ips: false,
+    allowed_hosts: [],
+    max_redirects: 0,
+    trace_propagation: Std.HttpClient.TracePropagation.Disabled,
+  }
+  let sched = Std.Schedule.and_then(
+    first: Std.Schedule.max_elapsed(max_ms: 10),
+    second: Std.Schedule.max_attempts(limit: 1),
+  )
+  with_layer(
+    Std.HttpClient.SimHttpClient,
+    fn() => if is_post_keyed {
+      let key = Std.Ui.OpKey.initial("inst-elapsed-1")
+      let req = Std.HttpClient.ClientRequest {
+        method: Std.HttpClient.HttpMethod.Post,
+        url: url,
+        headers: [],
+        body: Core.Option.Option.None,
+        traceparent: Core.Option.Option.None,
+        idempotency_key: Core.Option.Option.Some(key),
+        config: cfg,
+      }
+      Std.HttpClient.request_with_retry(req: req, schedule: sched, now_ms: 1_700_000_000_000, jitter_permille: 1000).await
+    } else {
+      Std.HttpClient.get_with_retry(url: url, config: cfg, schedule: sched, now_ms: 1_700_000_000_000, jitter_permille: 1000).await
+    },
+  ).await
+}
+
+pub fn sim_retry_redirect_deadlines(
+  url: Text,
+  attempt_to: Int,
+  total_to: Int,
+  max_redirects: Int,
+  max_attempts: Int,
+) -> Outcome(Std.HttpClient.ClientResponse, Std.HttpClient.ClientError)
+  uses { Async }
+= {
+  let cfg = Std.HttpClient.ClientConfig {
+    attempt_timeout_ms: attempt_to,
+    total_deadline_ms: total_to,
+    max_response_bytes: 65_536,
+    allow_private_ips: false,
+    allowed_hosts: [],
+    max_redirects: max_redirects,
+    trace_propagation: Std.HttpClient.TracePropagation.Disabled,
+  }
+  let sched = Std.Schedule.intersect(
+    left: Std.Schedule.fixed(delay_ms: 0),
+    right: Std.Schedule.max_attempts(limit: max_attempts),
+  )
+  with_layer(
+    Std.HttpClient.SimHttpClient,
+    fn() => Std.HttpClient.get_with_retry(url: url, config: cfg, schedule: sched, now_ms: 1_700_000_000_000, jitter_permille: 1000).await,
+  ).await
+}
+
 pub fn sim_raw_read_method(method: Text) -> (Bool, Text)
   uses { Async }
 = with_layer(
@@ -1547,6 +1654,90 @@ pub fn live_scope_timeout(url: Text, allowed: Array(Text)) -> Outcome(Std.HttpCl
           `§2 Astra P1-SimHttpTimeout (101ms -> capped 30ms + 5ms = 35ms) failed: att=${simBigAtt} clk=${httpClientRt.simClock(0)} res=${JSON.stringify(rBigDelay)}`,
         );
 
+        // Astra M4 Finding #5 (schedhttp): Stateful ScheduleState threaded through get_with_retry & request_with_retry
+        // (10ms max_elapsed phase followed by max_attempts(1); two 503s at 5ms each then 200 -> succeeds with 200 at 15ms;
+        //  two 503s at 10ms each then 200 -> stops at second 503 at 20ms!)
+        for (const isPostKeyed of [false, true]) {
+          for (const [delay, expStatus, expCalls, expClk] of [
+            [5, 200, 3, 15],
+            [10, 503, 2, 20],
+          ] as const) {
+            httpClientRt.resetSimClient();
+            let schedCalls = 0;
+            httpClientRt.setSimClientHandler(() => ({
+              ok: true,
+              status: ++schedCalls < 3 ? 503 : 200,
+              bodyText: "ok",
+              delayMs: delay,
+            }));
+            const rSched = await runAsync((ctx) =>
+              fn("sim_retry_elapsed_then_attempts")(ctx, "https://example.org", isPostKeyed),
+            );
+            check(
+              rSched.ok === true &&
+                rSched.value.status === expStatus &&
+                schedCalls === expCalls &&
+                httpClientRt.simClock(0) === expClk,
+              `§2 Astra M4 schedhttp (post=${isPostKeyed}, delay=${delay}): expected status=${expStatus} calls=${expCalls} clk=${expClk}, got status=${rSched.value?.status} calls=${schedCalls} clk=${httpClientRt.simClock(0)}`,
+            );
+          }
+        }
+
+        // Astra M4 Finding #6 (simredirect): Multi-hop redirect shares a single attempt timeout budget!
+        for (const [delay, expCalls, expClk, expUrls] of [
+          [10, 2, 20, ["https://example.org/", "https://example.org/second"]],
+          [20, 3, 35, ["https://example.org/", "https://example.org/second", "https://example.org/"]],
+          [35, 2, 35, ["https://example.org/", "https://example.org/"]],
+        ] as const) {
+          httpClientRt.resetSimClient();
+          let redirCalls = 0;
+          const urls: string[] = [];
+          httpClientRt.setSimClientHandler(async (req: { url: string }) => {
+            urls.push(req.url);
+            if (++redirCalls === 1) {
+              return { status: 302, headers: { location: "/second" }, delayMs: delay };
+            }
+            return {
+              status: 200,
+              bodyText: "ok",
+              delayMs: redirCalls === 2 && req.url.endsWith("/second") ? delay : 5,
+            };
+          });
+          const rRedir = await runAsync((ctx) =>
+            fn("sim_retry_redirect_deadlines")(ctx, "https://example.org", 30, 100, 1, 2),
+          );
+          check(
+            rRedir.ok === true &&
+              rRedir.value.status === 200 &&
+              redirCalls === expCalls &&
+              httpClientRt.simClock(0) === expClk &&
+              JSON.stringify(urls) === JSON.stringify(expUrls),
+            `§2 Astra M4 simredirect (delay=${delay}): expected calls=${expCalls} clk=${expClk} urls=${JSON.stringify(expUrls)}, got calls=${redirCalls} clk=${httpClientRt.simClock(0)} urls=${JSON.stringify(urls)} res=${JSON.stringify(rRedir)}`,
+          );
+        }
+
+        // Live-mode multi-hop redirect also shares a single attempt timeout budget!
+        {
+          let liveHop = 0;
+          const rLiveRedirTo = await httpClientRt.liveRequest({
+            url: "https://example.org/start",
+            maxRedirects: 1,
+            timeoutMs: 50,
+            dnsLookup: async () => [{ address: "93.184.216.34", family: 4 }],
+            fetchImpl: async () => {
+              liveHop++;
+              await new Promise((r) => setTimeout(r, 35));
+              return liveHop === 1
+                ? new Response("", { status: 302, headers: { location: "/target" } })
+                : new Response("late", { status: 200 });
+            },
+          });
+          check(
+            rLiveRedirTo.ok === false && rLiveRedirTo.kind === "timeout" && liveHop === 2,
+            `§2 live multi-hop redirect must share single 50ms attempt budget (35ms+35ms -> timeout): ${JSON.stringify(rLiveRedirTo)} hops=${liveHop}`,
+          );
+        }
+
         // Astra P1-HttpTime: Bounded streaming get_stream delivers chunks incrementally & enforces max_response_bytes
         httpClientRt.setSimClientHandler(() => ({
           ok: true,
@@ -1722,6 +1913,24 @@ pub fn live_scope_timeout(url: Text, allowed: Array(Text)) -> Outcome(Std.HttpCl
       check(
         raceLog === 1,
         `§3 Astra P0-4 (serverrace): timed-out teardown hook MUST be cancelled before scope exit (expected 1, got ${raceLog})`,
+      );
+
+      // Astra M4 P0-4 (serverfinalowner / serverfinalflush): nested uninterruptible inner finalizer inside a timed-out
+      // async teardown OR telemetry flush hook MUST settle strictly BEFORE owner scope cleanup runs (231, NEVER 12)!
+      const finalOwnerTd = await runAsync((ctx) => fn("taut_server_finalizer_owner")(ctx, false, 10));
+      check(
+        finalOwnerTd === 231,
+        `§3 Astra M4 P0-4 (serverfinalowner teardown): nested finalizer MUST settle before owner cleanup (expected 231, got ${finalOwnerTd})`,
+      );
+      const finalOwnerFl = await runAsync((ctx) => fn("taut_server_finalizer_owner")(ctx, true, 10));
+      check(
+        finalOwnerFl === 231,
+        `§3 Astra M4 P0-4 (serverfinalowner flush): nested finalizer MUST settle before owner cleanup (expected 231, got ${finalOwnerFl})`,
+      );
+      const finalOwnerCtrl = await runAsync((ctx) => fn("taut_server_finalizer_owner")(ctx, false, 500));
+      check(
+        finalOwnerCtrl === 231,
+        `§3 Astra M4 P0-4 (serverfinalcontrol): non-timed-out control MUST return 231 (got ${finalOwnerCtrl})`,
       );
 
       // Opus P2-11: Hung on_teardown hook MUST time out cleanly & STILL run outermost onTelemetryFlush!

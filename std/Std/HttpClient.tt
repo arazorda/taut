@@ -1023,16 +1023,16 @@ fn clamp_jitter(
 -- guaranteed `Timeout`).
 fn compute_wait_ms(
   sched: Std.Schedule.Schedule,
-  attempt: Int,
+  state: Std.Schedule.ScheduleState,
   elapsed_ms: Int,
   jitter_permille: Int,
   retry_after_opt: Core.Option.Option(Int),
   total_deadline_ms: Int,
-) -> Core.Option.Option(Int)
+) -> (Std.Schedule.ScheduleState, Core.Option.Option(Int))
 = {
-  let dec = Std.Schedule.retry_decision(sched, attempt: attempt, elapsed_ms: clamp_elapsed(elapsed: elapsed_ms), jitter_permille: clamp_jitter(jitter_permille: jitter_permille), retryable: true)
+  let (next_state, dec) = Std.Schedule.retry_decision_state(sched, state: state, elapsed_ms: clamp_elapsed(elapsed: elapsed_ms), jitter_permille: clamp_jitter(jitter_permille: jitter_permille), retryable: true)
   match dec {
-    Std.Schedule.ScheduleDecision.Stop => Core.Option.Option.None,
+    Std.Schedule.ScheduleDecision.Stop => (next_state, Core.Option.Option.None),
     Std.Schedule.ScheduleDecision.Wait(sched_ms) => {
       let base_wait = match retry_after_opt {
         Core.Option.Option.Some(ra_ms) => Int.max(sched_ms, ra_ms),
@@ -1041,12 +1041,12 @@ fn compute_wait_ms(
       if total_deadline_ms > 0 {
         let rem = total_deadline_ms - elapsed_ms
         if rem <= 0 || base_wait >= rem {
-          Core.Option.Option.None
+          (next_state, Core.Option.Option.None)
         } else {
-          Core.Option.Option.Some(base_wait)
+          (next_state, Core.Option.Option.Some(base_wait))
         }
       } else {
-        Core.Option.Option.Some(base_wait)
+        (next_state, Core.Option.Option.Some(base_wait))
       }
     },
   }
@@ -1064,9 +1064,9 @@ fn get_retry_loop(
   url: Text,
   cfg: ClientConfig,
   schedule: Std.Schedule.Schedule,
+  sched_state: Std.Schedule.ScheduleState,
   now_ms: Int,
   elapsed_ms: Int,
-  attempt: Int,
   jitter_permille: Int,
 ) -> Outcome(ClientResponse, ClientError)
   uses { OutboundHttp, Async }
@@ -1082,7 +1082,7 @@ fn get_retry_loop(
     let req_dt = clamp_elapsed(elapsed: OutboundHttp.now_ms() - t0)
     let elapsed_after = clamp_elapsed(elapsed: elapsed_ms + req_dt)
     let res = map_raw_resp(raw: raw, max_bytes: cfg.max_response_bytes)
-    if attempt >= 1_000_000_000 {
+    if sched_state.attempt >= 1_000_000_000 {
       res
     } else {
       match res {
@@ -1091,7 +1091,8 @@ fn get_retry_loop(
             Core.Option.Option.Some(hv) => parse_retry_after(header_value: hv, now_ms: now_ms + elapsed_after, max_wait_ms: -1),
             Core.Option.Option.None => Core.Option.Option.None,
           }
-          match compute_wait_ms(sched: schedule, attempt: attempt, elapsed_ms: elapsed_after, jitter_permille: jitter_permille, retry_after_opt: ra_opt, total_deadline_ms: total_to) {
+          let (next_state, wait_opt) = compute_wait_ms(sched: schedule, state: sched_state, elapsed_ms: elapsed_after, jitter_permille: jitter_permille, retry_after_opt: ra_opt, total_deadline_ms: total_to)
+          match wait_opt {
             Core.Option.Option.Some(wait_ms) => {
               let s0 = OutboundHttp.now_ms()
               if wait_ms > 0 {
@@ -1100,7 +1101,7 @@ fn get_retry_loop(
                 ()
               }
               let sleep_dt = Int.max(wait_ms, clamp_elapsed(elapsed: OutboundHttp.now_ms() - s0))
-              get_retry_loop(url: url, cfg: cfg, schedule: schedule, now_ms: now_ms, elapsed_ms: clamp_elapsed(elapsed: elapsed_after + sleep_dt), attempt: attempt + 1, jitter_permille: jitter_permille).await
+              get_retry_loop(url: url, cfg: cfg, schedule: schedule, sched_state: next_state, now_ms: now_ms, elapsed_ms: clamp_elapsed(elapsed: elapsed_after + sleep_dt), jitter_permille: jitter_permille).await
             },
             Core.Option.Option.None => Ok(resp),
           }
@@ -1108,18 +1109,21 @@ fn get_retry_loop(
           Ok(resp)
         },
         Fail(err) => match err {
-          ClientError.Transport(_) | ClientError.Timeout => match compute_wait_ms(sched: schedule, attempt: attempt, elapsed_ms: elapsed_after, jitter_permille: jitter_permille, retry_after_opt: Core.Option.Option.None, total_deadline_ms: total_to) {
-            Core.Option.Option.Some(wait_ms) => {
-              let s0 = OutboundHttp.now_ms()
-              if wait_ms > 0 {
-                Scope.sleep(wait_ms).await
-              } else {
-                ()
-              }
-              let sleep_dt = Int.max(wait_ms, clamp_elapsed(elapsed: OutboundHttp.now_ms() - s0))
-              get_retry_loop(url: url, cfg: cfg, schedule: schedule, now_ms: now_ms, elapsed_ms: clamp_elapsed(elapsed: elapsed_after + sleep_dt), attempt: attempt + 1, jitter_permille: jitter_permille).await
-            },
-            Core.Option.Option.None => Fail(err),
+          ClientError.Transport(_) | ClientError.Timeout => {
+            let (next_state, wait_opt) = compute_wait_ms(sched: schedule, state: sched_state, elapsed_ms: elapsed_after, jitter_permille: jitter_permille, retry_after_opt: Core.Option.Option.None, total_deadline_ms: total_to)
+            match wait_opt {
+              Core.Option.Option.Some(wait_ms) => {
+                let s0 = OutboundHttp.now_ms()
+                if wait_ms > 0 {
+                  Scope.sleep(wait_ms).await
+                } else {
+                  ()
+                }
+                let sleep_dt = Int.max(wait_ms, clamp_elapsed(elapsed: OutboundHttp.now_ms() - s0))
+                get_retry_loop(url: url, cfg: cfg, schedule: schedule, sched_state: next_state, now_ms: now_ms, elapsed_ms: clamp_elapsed(elapsed: elapsed_after + sleep_dt), jitter_permille: jitter_permille).await
+              },
+              Core.Option.Option.None => Fail(err),
+            }
           },
           ClientError.SsrfBlocked(_) | ClientError.Aborted(_) | ClientError.ResponseTooLarge { .. } | ClientError.CircuitOpen { .. } | ClientError.RedirectBlocked(_) | ClientError.InvalidConfig(_) => Fail(err),
         },
@@ -1131,9 +1135,9 @@ fn get_retry_loop(
 fn retry_loop(
   req: ClientRequest,
   schedule: Std.Schedule.Schedule,
+  sched_state: Std.Schedule.ScheduleState,
   now_ms: Int,
   elapsed_ms: Int,
-  attempt: Int,
   jitter_permille: Int,
 ) -> Outcome(ClientResponse, ClientError)
   uses { OutboundHttp, Async, Write, NonIdempotent }
@@ -1157,7 +1161,7 @@ fn retry_loop(
     let elapsed_after = clamp_elapsed(elapsed: elapsed_ms + req_dt)
     let res = map_raw_resp(raw: raw, max_bytes: req.config.max_response_bytes)
     let can_retry_method = is_retryable_method(req.method) || has_idempotency_key(key_opt: req.idempotency_key)
-    if !can_retry_method || attempt >= 1_000_000_000 {
+    if !can_retry_method || sched_state.attempt >= 1_000_000_000 {
       res
     } else {
       match res {
@@ -1166,7 +1170,8 @@ fn retry_loop(
             Core.Option.Option.Some(hv) => parse_retry_after(header_value: hv, now_ms: now_ms + elapsed_after, max_wait_ms: -1),
             Core.Option.Option.None => Core.Option.Option.None,
           }
-          match compute_wait_ms(sched: schedule, attempt: attempt, elapsed_ms: elapsed_after, jitter_permille: jitter_permille, retry_after_opt: ra_opt, total_deadline_ms: total_to) {
+          let (next_state, wait_opt) = compute_wait_ms(sched: schedule, state: sched_state, elapsed_ms: elapsed_after, jitter_permille: jitter_permille, retry_after_opt: ra_opt, total_deadline_ms: total_to)
+          match wait_opt {
             Core.Option.Option.Some(wait_ms) => {
               let s0 = OutboundHttp.now_ms()
               if wait_ms > 0 {
@@ -1175,7 +1180,7 @@ fn retry_loop(
                 ()
               }
               let sleep_dt = Int.max(wait_ms, clamp_elapsed(elapsed: OutboundHttp.now_ms() - s0))
-              retry_loop(req: req, schedule: schedule, now_ms: now_ms, elapsed_ms: clamp_elapsed(elapsed: elapsed_after + sleep_dt), attempt: attempt + 1, jitter_permille: jitter_permille).await
+              retry_loop(req: req, schedule: schedule, sched_state: next_state, now_ms: now_ms, elapsed_ms: clamp_elapsed(elapsed: elapsed_after + sleep_dt), jitter_permille: jitter_permille).await
             },
             Core.Option.Option.None => Ok(resp),
           }
@@ -1183,18 +1188,21 @@ fn retry_loop(
           Ok(resp)
         },
         Fail(err) => match err {
-          ClientError.Transport(_) | ClientError.Timeout => match compute_wait_ms(sched: schedule, attempt: attempt, elapsed_ms: elapsed_after, jitter_permille: jitter_permille, retry_after_opt: Core.Option.Option.None, total_deadline_ms: total_to) {
-            Core.Option.Option.Some(wait_ms) => {
-              let s0 = OutboundHttp.now_ms()
-              if wait_ms > 0 {
-                Scope.sleep(wait_ms).await
-              } else {
-                ()
-              }
-              let sleep_dt = Int.max(wait_ms, clamp_elapsed(elapsed: OutboundHttp.now_ms() - s0))
-              retry_loop(req: req, schedule: schedule, now_ms: now_ms, elapsed_ms: clamp_elapsed(elapsed: elapsed_after + sleep_dt), attempt: attempt + 1, jitter_permille: jitter_permille).await
-            },
-            Core.Option.Option.None => Fail(err),
+          ClientError.Transport(_) | ClientError.Timeout => {
+            let (next_state, wait_opt) = compute_wait_ms(sched: schedule, state: sched_state, elapsed_ms: elapsed_after, jitter_permille: jitter_permille, retry_after_opt: Core.Option.Option.None, total_deadline_ms: total_to)
+            match wait_opt {
+              Core.Option.Option.Some(wait_ms) => {
+                let s0 = OutboundHttp.now_ms()
+                if wait_ms > 0 {
+                  Scope.sleep(wait_ms).await
+                } else {
+                  ()
+                }
+                let sleep_dt = Int.max(wait_ms, clamp_elapsed(elapsed: OutboundHttp.now_ms() - s0))
+                retry_loop(req: req, schedule: schedule, sched_state: next_state, now_ms: now_ms, elapsed_ms: clamp_elapsed(elapsed: elapsed_after + sleep_dt), jitter_permille: jitter_permille).await
+              },
+              Core.Option.Option.None => Fail(err),
+            }
           },
           ClientError.SsrfBlocked(_) | ClientError.Aborted(_) | ClientError.ResponseTooLarge { .. } | ClientError.CircuitOpen { .. } | ClientError.RedirectBlocked(_) | ClientError.InvalidConfig(_) => Fail(err),
         },
@@ -1215,7 +1223,7 @@ pub fn get_with_retry(
   uses { OutboundHttp, Async }
 = match validate_config(cfg: config) {
   Core.Option.Option.Some(err) => Fail(err),
-  Core.Option.Option.None => get_retry_loop(url: url, cfg: config, schedule: schedule, now_ms: now_ms, elapsed_ms: 0, attempt: 0, jitter_permille: jitter_permille).await,
+  Core.Option.Option.None => get_retry_loop(url: url, cfg: config, schedule: schedule, sched_state: Std.Schedule.init_state(schedule), now_ms: now_ms, elapsed_ms: 0, jitter_permille: jitter_permille).await,
 }
 
 -- Executes `req` with `Std.Schedule` retries, honoring `Retry-After` headers
@@ -1231,7 +1239,7 @@ pub fn request_with_retry(
   uses { OutboundHttp, Async, Write, NonIdempotent }
 = match validate_config(cfg: req.config) {
   Core.Option.Option.Some(err) => Fail(err),
-  Core.Option.Option.None => retry_loop(req: req, schedule: schedule, now_ms: now_ms, elapsed_ms: 0, attempt: 0, jitter_permille: jitter_permille).await,
+  Core.Option.Option.None => retry_loop(req: req, schedule: schedule, sched_state: Std.Schedule.init_state(schedule), now_ms: now_ms, elapsed_ms: 0, jitter_permille: jitter_permille).await,
 }
 
 -- Read-only `GET` guarded by an epoch-fenced `Std.CircuitBreaker` and
