@@ -102,7 +102,7 @@ test "lsp_uri_percent_encoding" {
 }
 
 test "lsp_lifecycle_and_unknown_method" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
         let st: LspState = LspState.new()
         // Exit before shutdown -> code 1.
         let r_early: LspHandleResult = handle_lsp_message(mut st, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}")
@@ -144,7 +144,7 @@ test "lsp_lifecycle_and_unknown_method" {
 }
 
 test "lsp_diagnostics_didopen_didchange_didclose" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
         let st: LspState = LspState.new()
         let uri: str = "file:///tmp/demo/src/Demo.tt"
         let bad: str = "module Demo\nlevel L3\nrealm shared\npub fn add(x: Int) -> Int = \"oops\"\n"
@@ -169,7 +169,7 @@ test "lsp_diagnostics_didopen_didchange_didclose" {
 }
 
 test "lsp_hover_definition_symbols_completion_fmt_codeaction_codelens" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
         let root: str = "/tmp/taut_lsp_test_proj"
         let cache_dir: str = "${root}/.custom-cache"
         std.sys.Fs.make_dir_all(cache_dir)?
@@ -365,7 +365,7 @@ fn mk_test_tmi(mn: str, fpa: [u8; 32], fpt: [u8; 32], bare: Vec<str>) -> taut_ca
 }
 
 test "lsp_transitive_tmi_staleness_and_custom_src_dir_and_inline_toml_comment" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
         let root: str = "/tmp/taut_lsp_c148_proj"
         let _ = try { std.sys.Fs.remove_tree(root)? } catch { std.sys.IoError { .. } => {} }
         std.sys.Fs.make_dir_all("${root}/lib")?
@@ -449,7 +449,7 @@ test "lsp_transitive_tmi_staleness_and_custom_src_dir_and_inline_toml_comment" {
 }
 
 test "lsp_quoted_trailing_space_cache_dir_and_dot_src_dir" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
         let root: str = "/tmp/taut_lsp_c150_proj"
         let _ = try { std.sys.Fs.remove_tree(root)? } catch { std.sys.IoError { .. } => {} }
         std.sys.Fs.make_dir_all("${root}/proof ")?
@@ -504,7 +504,7 @@ test "lsp_quoted_trailing_space_cache_dir_and_dot_src_dir" {
 }
 
 test "lsp_escaped_toml_basic_string_cache_dir_and_src_dir" {
-    provide { std.sys.SystemFs } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
         let root: str = "/tmp/taut_lsp_c151_proj"
         let _ = try { std.sys.Fs.remove_tree(root)? } catch { std.sys.IoError { .. } => {} }
         let src_real: str = "${root}/li\"b"
@@ -573,6 +573,131 @@ test "lsp_escaped_toml_basic_string_cache_dir_and_src_dir" {
             .Some(_) => assert false,
             .None => {},
         }
+
+        let _ = try { std.sys.Fs.remove_tree(root)? } catch { std.sys.IoError { .. } => {} }
+    }
+}
+
+test "lsp_lazy_catalog_completion_hover_definition_workspace_symbol_and_taut_docs" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let root: str = "/tmp/taut_lsp_w2_catalog_proj"
+        let _ = try { std.sys.Fs.remove_tree(root)? } catch { std.sys.IoError { .. } => {} }
+        std.sys.Fs.make_dir_all("${root}/src")?
+        // Install a mock vendored package `taut-local` under `.taut/vendor/taut-local/src/Local/Outbox.tt`.
+        std.sys.Fs.make_dir_all("${root}/.taut/vendor/taut-local/src/Local")?
+        let outbox_src: str = "module Local.Outbox\nlevel L3\nrealm shared\npub fn enqueue(item: Text) -> Int\n  requires item != \"\"\n= 1\n"
+        std.sys.Fs.write_atomic("${root}/.taut/vendor/taut-local/src/Local/Outbox.tt", std.bytes.of_str(outbox_src).view_of())?
+
+        let app_src: str = "module App\nlevel L3\nrealm shared\nimport Core.Array\nimport Std.Ui.Storage\nimport Local.Outbox\npub fn demo(xs: Array(Int)) -> Int = {\n  let _ = Array.map(xs, fn(x) => x + 1)\n  let _ = Storage.migrate_check(stored_version: 1, current_version: 2)\n  let _ = Outbox.enqueue(item: \"ok\")\n  0\n}\n"
+        let app_uri: str = path_to_uri("${root}/src/App.tt")
+        std.sys.Fs.write_atomic("${root}/src/App.tt", std.bytes.of_str(app_src).view_of())?
+
+        let st: LspState = LspState.new()
+        assert !st.catalog_loaded
+        let r_init: LspHandleResult = handle_lsp_message(mut st, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"rootUri\":${json_str(path_to_uri(root))}}}")
+        assert r_init.messages[0u64].contains("\"workspaceSymbolProvider\":true")
+        // Catalog MUST remain lazily unloaded after initialize!
+        assert !st.catalog_loaded
+
+        let _ = handle_lsp_message(mut st, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":${json_str(app_uri)},\"languageId\":\"taut\",\"version\":1,\"text\":${json_str(app_src)}}}}")
+
+        // 1. Rich intrinsic completion (`Array.` and `Core.Array.`) with typed detail + documentation + example.
+        let cmp_uri: str = path_to_uri("${root}/src/Cmp.tt")
+        let cmp_src: str = "module Cmp\nlevel L3\nrealm shared\nimport Core.Array\nimport Std.Ui.Storage\npub fn f() -> Int = {\n  let _ = Core.Array.\n  let _ = Std.Ui.\n  let _ = Storage.\n  0\n}\n"
+        let _ = handle_lsp_message(mut st, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":${json_str(cmp_uri)},\"languageId\":\"taut\",\"version\":1,\"text\":${json_str(cmp_src)}}}}")
+
+        let r_arr: LspHandleResult = handle_lsp_message(mut st, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/completion\",\"params\":{\"textDocument\":{\"uri\":${json_str(cmp_uri)}},\"position\":{\"line\":6,\"character\":21}}}")
+        assert st.catalog_loaded
+        assert st.catalog.is_some()
+        assert r_arr.messages[0u64].contains("\"label\":\"map\"")
+        assert r_arr.messages[0u64].contains("fn(Array(a), fn(a) -> b) -> Array(b)")
+        assert r_arr.messages[0u64].contains("\"documentation\"")
+        assert r_arr.messages[0u64].contains("Example:")
+
+        // 2. Stdlib namespace completion (`Std.Ui.`) lists submodules like `Storage`, `Form`, `Router`.
+        let r_ui: LspHandleResult = handle_lsp_message(mut st, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/completion\",\"params\":{\"textDocument\":{\"uri\":${json_str(cmp_uri)}},\"position\":{\"line\":7,\"character\":17}}}")
+        assert r_ui.messages[0u64].contains("\"label\":\"Storage\"")
+        assert r_ui.messages[0u64].contains("\"label\":\"Form\"")
+        assert r_ui.messages[0u64].contains("module Std.Ui.Storage")
+
+        // 3. Imported short-qualifier stdlib completion (`Storage.`) lists `migrate_check` with signature + docs.
+        let r_st: LspHandleResult = handle_lsp_message(mut st, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"textDocument/completion\",\"params\":{\"textDocument\":{\"uri\":${json_str(cmp_uri)}},\"position\":{\"line\":8,\"character\":18}}}")
+        assert r_st.messages[0u64].contains("\"label\":\"migrate_check\"")
+        assert r_st.messages[0u64].contains("MigrationCheck")
+        assert r_st.messages[0u64].contains("\"documentation\"")
+
+        // 4. Hover on intrinsic `Array.map`, stdlib `Storage.migrate_check`, stdlib import `Std.Ui.Storage`, and installed pkg `Outbox.enqueue`.
+        let r_hov_arr: LspHandleResult = handle_lsp_message(mut st, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":${json_str(app_uri)}},\"position\":{\"line\":7,\"character\":17}}}")
+        assert r_hov_arr.messages[0u64].contains("Core.Array.map")
+        assert r_hov_arr.messages[0u64].contains("fn(Array(a), fn(a) -> b) -> Array(b)")
+        assert r_hov_arr.messages[0u64].contains("Realm: `shared`")
+        assert r_hov_arr.messages[0u64].contains("Constraints:")
+        assert r_hov_arr.messages[0u64].contains("Example:")
+
+        let r_hov_std: LspHandleResult = handle_lsp_message(mut st, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":${json_str(app_uri)}},\"position\":{\"line\":8,\"character\":20}}}")
+        assert r_hov_std.messages[0u64].contains("Std.Ui.Storage.migrate_check")
+        assert r_hov_std.messages[0u64].contains("MigrationCheck")
+        assert r_hov_std.messages[0u64].contains("requires:")
+        assert r_hov_std.messages[0u64].contains("Example:")
+
+        let r_hov_mod: LspHandleResult = handle_lsp_message(mut st, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":${json_str(app_uri)}},\"position\":{\"line\":4,\"character\":16}}}")
+        assert r_hov_mod.messages[0u64].contains("module Std.Ui.Storage")
+        assert r_hov_mod.messages[0u64].contains("Realm:")
+
+        let r_hov_pkg: LspHandleResult = handle_lsp_message(mut st, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":${json_str(app_uri)}},\"position\":{\"line\":9,\"character\":18}}}")
+        assert r_hov_pkg.messages[0u64].contains("Local.Outbox.enqueue")
+        assert !r_hov_pkg.messages[0u64].contains("[uninstalled package:")
+
+        // 5. Go-to-definition for `import Std.Ui.Storage`, `Storage.migrate_check`, `Array.map`, and vendored `Outbox.enqueue`.
+        let r_def_imp: LspHandleResult = handle_lsp_message(mut st, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"textDocument/definition\",\"params\":{\"textDocument\":{\"uri\":${json_str(app_uri)}},\"position\":{\"line\":4,\"character\":16}}}")
+        assert r_def_imp.messages[0u64].contains("std/Std/Ui/Storage.tt")
+
+        let r_def_std: LspHandleResult = handle_lsp_message(mut st, "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"textDocument/definition\",\"params\":{\"textDocument\":{\"uri\":${json_str(app_uri)}},\"position\":{\"line\":8,\"character\":20}}}")
+        assert r_def_std.messages[0u64].contains("std/Std/Ui/Storage.tt")
+
+        let r_def_arr: LspHandleResult = handle_lsp_message(mut st, "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"textDocument/definition\",\"params\":{\"textDocument\":{\"uri\":${json_str(app_uri)}},\"position\":{\"line\":7,\"character\":17}}}")
+        assert r_def_arr.messages[0u64].contains("std/Core/Array.tt")
+
+        let r_def_pkg: LspHandleResult = handle_lsp_message(mut st, "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"textDocument/definition\",\"params\":{\"textDocument\":{\"uri\":${json_str(app_uri)}},\"position\":{\"line\":9,\"character\":18}}}")
+        assert r_def_pkg.messages[0u64].contains(".taut/vendor/taut-local/src/Local/Outbox.tt")
+
+        // 6. `workspace/symbol` includes project symbols + SDK stdlib/intrinsic + marks uninstalled official packages!
+        let r_ws_proj: LspHandleResult = handle_lsp_message(mut st, "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"workspace/symbol\",\"params\":{\"query\":\"demo\"}}")
+        assert r_ws_proj.messages[0u64].contains("\"name\":\"demo\"")
+
+        let r_ws_std: LspHandleResult = handle_lsp_message(mut st, "{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"workspace/symbol\",\"params\":{\"query\":\"migrate_check\"}}")
+        assert r_ws_std.messages[0u64].contains("Std.Ui.Storage.migrate_check")
+        assert r_ws_std.messages[0u64].contains("std/Std/Ui/Storage.tt")
+
+        // Uninstalled package `taut-money` MUST be marked `[uninstalled package: tautc add taut-money]`!
+        let r_ws_uninst: LspHandleResult = handle_lsp_message(mut st, "{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"workspace/symbol\",\"params\":{\"query\":\"taut-money\"}}")
+        assert r_ws_uninst.messages[0u64].contains("[uninstalled package: tautc add taut-money]")
+
+        // Installed package `taut-local` MUST NOT be marked uninstalled!
+        let r_ws_inst: LspHandleResult = handle_lsp_message(mut st, "{\"jsonrpc\":\"2.0\",\"id\":16,\"method\":\"workspace/symbol\",\"params\":{\"query\":\"Local.Outbox.enqueue\"}}")
+        assert r_ws_inst.messages[0u64].contains("Local.Outbox.enqueue")
+        assert !r_ws_inst.messages[0u64].contains("[uninstalled package: tautc add taut-local]")
+
+        // 7. Custom `taut/docs` LSP request (root, exact id, topic, filtered search).
+        let r_docs_root: LspHandleResult = handle_lsp_message(mut st, "{\"jsonrpc\":\"2.0\",\"id\":17,\"method\":\"taut/docs\",\"params\":{}}")
+        assert r_docs_root.messages[0u64].contains("\"ok\":true")
+        assert r_docs_root.messages[0u64].contains("\"mode\":\"root\"")
+        assert r_docs_root.messages[0u64].contains("\"topics\":[")
+
+        let r_docs_id: LspHandleResult = handle_lsp_message(mut st, "{\"jsonrpc\":\"2.0\",\"id\":18,\"method\":\"taut/docs\",\"params\":{\"id\":\"Core.Array.find_index\",\"example\":true}}")
+        assert r_docs_id.messages[0u64].contains("\"ok\":true")
+        assert r_docs_id.messages[0u64].contains("\"mode\":\"lookup\"")
+        assert r_docs_id.messages[0u64].contains("\"id\":\"Core.Array.find_index\"")
+
+        let r_docs_search: LspHandleResult = handle_lsp_message(mut st, "{\"jsonrpc\":\"2.0\",\"id\":19,\"method\":\"taut/docs\",\"params\":{\"query\":\"array\",\"kind\":\"intrinsic\",\"realm\":\"shared\",\"limit\":3}}")
+        assert r_docs_search.messages[0u64].contains("\"ok\":true")
+        assert r_docs_search.messages[0u64].contains("\"mode\":\"search\"")
+        assert r_docs_search.messages[0u64].contains("\"limit\":3")
+
+        let r_docs_topic: LspHandleResult = handle_lsp_message(mut st, "{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"taut/docs\",\"params\":{\"id\":\"browser\"}}")
+        assert r_docs_topic.messages[0u64].contains("\"ok\":true")
+        assert r_docs_topic.messages[0u64].contains("\"mode\":\"topic\"")
+        assert r_docs_topic.messages[0u64].contains("\"id\":\"browser\"")
 
         let _ = try { std.sys.Fs.remove_tree(root)? } catch { std.sys.IoError { .. } => {} }
     }
