@@ -410,8 +410,43 @@ function main(): void {
       const agentsPath = join(fsProj, "AGENTS.md");
       check(existsSync(agentsPath), `§3d fullstack AGENTS.md created`);
       if (existsSync(agentsPath)) {
-        const agBytes = readFileSync(agentsPath).byteLength;
+        const agRaw = readFileSync(agentsPath, "utf8");
+        const agBytes = Buffer.byteLength(agRaw, "utf8");
         check(agBytes > 0 && agBytes <= MAX_AGENTS_BYTES, `§3d AGENTS.md budget: ${agBytes} B <= ${MAX_AGENTS_BYTES} B`);
+        check(
+          !agRaw.includes("Text.len(") &&
+            agRaw.includes("Text.utf16_len") &&
+            agRaw.includes("Array.fold(xs, init:") &&
+            !agRaw.includes("21 packages"),
+          `§3d AGENTS.md contains stale/invalid Taut snippet`,
+        );
+        // Compile a Taut module exercising the exact idioms taught in AGENTS.md
+        const snipDir = join(emptyCwd, "agents-snip-check");
+        mkdirSync(join(snipDir, "src/Snip"), { recursive: true });
+        writeFileSync(
+          join(snipDir, "taut.toml"),
+          `[package]\nname = "agents-snip"\nversion = "0.1.0"\n`,
+          "utf8",
+        );
+        writeFileSync(
+          join(snipDir, "src/Snip/Idioms.tt"),
+          [
+            "module Snip.Idioms",
+            "level L1",
+            "realm shared",
+            "import Core.Array",
+            "import Core.Text",
+            "pub fn check_idioms(s: Text, xs: Array(Int)) -> Int = {",
+            "  let n = Text.utf16_len(s) + Text.scalar_count(s)",
+            "  let ys = Array.push(xs, value: n)",
+            "  Array.fold(ys, init: 0, step: fn(acc: Int, x: Int) => acc + x)",
+            "}",
+            "",
+          ].join("\n"),
+          "utf8",
+        );
+        const snipChk = runCmd(symTautc, ["check", snipDir], { cwd: emptyCwd, env: isoEnv });
+        check(snipChk.status === 0, `§3d AGENTS.md idioms compile check failed: ${snipChk.stderr}\n${snipChk.stdout}`);
       }
       check(existsSync(join(fsProj, "CLAUDE.md")), `§3d fullstack CLAUDE.md created`);
 
@@ -544,6 +579,7 @@ function main(): void {
         "diff_disc_runtime_query.ts",
         "diff_disc_wire_diag.ts",
         "diff_disc_lsp.ts",
+        "diff_disc_astra_fixes.ts",
         "diff_gap_022_hydrate.ts",
       ];
       for (const s of suites) {
