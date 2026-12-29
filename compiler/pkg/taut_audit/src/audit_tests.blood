@@ -892,3 +892,362 @@ test "commit 136: deep-nested 32-div view body mutation triggers ViewBehaviorCha
     let fs2 = diff_project_asts([b2], [c2], ["src/App/Deep.tt"])
     assert !has_finding_kind(fs2.view_of(), "ViewBehaviorChanged")
 }
+
+// ============================================================================
+// Gate 2 Track 3 — Interaction Table, Separated Diff & Inhabitation Filmstrip Tests
+// ============================================================================
+
+test "gate2_interactions_checkout_e2e_and_opaque_helper" {
+    let pricing_ast = parse_ok("""
+module Checkout.Pricing
+level L3
+realm shared
+
+pub domain AmountCents = Int in 1..=1000000
+
+@complete
+pub fn total(amount: AmountCents) -> AmountCents
+  ensures outcome == Ok(amount)
+= amount
+""")
+    let pay_ast = parse_ok("""
+module Checkout.Payment
+level L3
+realm shared
+import Checkout.Pricing
+
+pub struct Intent {
+  order_id: Int,
+  amount: Checkout.Pricing.AmountCents,
+}
+
+pub type State =
+  | Ready(Intent)
+  | Sending(Intent)
+  | Uncertain(Intent)
+  | Paid { intent: Intent, receipt: Text }
+  | Declined { intent: Intent, reason: Text }
+
+pub type UiMsg =
+  | PayPressed
+  | CheckStatus
+
+pub type ServerMsg =
+  | Accepted(Text)
+  | Refused(Text)
+  | StillUnknown
+
+pub type Cmd =
+  | Submit(Intent)
+  | LookUp(Intent)
+
+pub fn on_ui(state: State, msg: UiMsg) -> (State, Array(Cmd)) = match (state, msg) {
+  (Ready(i), PayPressed) => (Sending(i), [Submit(i)]),
+  (Uncertain(i), CheckStatus) => (Sending(i), [LookUp(i)]),
+  _ => (state, []),
+}
+
+pub fn on_server(state: State, msg: ServerMsg) -> (State, Array(Cmd)) = match state {
+  Sending(i) | Uncertain(i) => match msg {
+    Accepted(r) => (Paid { intent: i, receipt: r }, []),
+    Refused(reason) => (Declined { intent: i, reason: reason }, []),
+    StillUnknown => (Uncertain(i), []),
+  },
+  _ => (state, []),
+}
+
+pub export machine CheckoutFlow {
+  state: State,
+  ui_msg: UiMsg,
+  server_msg: ServerMsg,
+  cmd: Cmd,
+  init: Ready(Intent { order_id: 42, amount: 1999 }),
+  on_ui: on_ui,
+  on_server: on_server,
+}
+""")
+    let view_ast = parse_ok("""
+module Checkout.View
+level L1
+realm shared
+import Checkout.Payment
+
+pub view checkout_view(state: Checkout.Payment.State) -> View(Checkout.Payment.UiMsg) content { Flow, Phrasing, Interactive } = {
+  match state {
+    Ready(_) => div(id: "status_panel") {
+      button(kind: Button, on_click: Checkout.Payment.UiMsg.PayPressed) {
+        "Pay Now"
+      }
+    },
+    Sending(_) => div(id: "status_panel") {
+      button(kind: Button, disabled: true) {
+        "Processing..."
+      }
+    },
+    Uncertain(_) => div(id: "status_panel") {
+      button(kind: Button, on_click: Checkout.Payment.UiMsg.CheckStatus) {
+        "Check Status"
+      }
+    },
+    Paid { receipt, .. } => div(id: "receipt_panel") {
+      p() { text(receipt) }
+    },
+    Declined { reason, .. } => div(id: "declined_panel") {
+      p() { text(reason) }
+    },
+  }
+}
+""")
+    let api_ast = parse_ok("""
+module Checkout.Api
+level L1
+realm shared
+import Checkout.Payment
+
+pub error AuthErr = | Unauthorized
+pub auth Customer -> Int fails { AuthErr }
+
+pub remote fn submit(intent: Checkout.Payment.Intent) -> Checkout.Payment.ServerMsg
+  fails { AuthErr }
+  uses { Async, Write }
+  http POST "/api/payments"
+  auth Customer
+  status { ok: 200, AuthErr: 401 }
+  idempotent true
+""")
+    let server_ast = parse_ok("""
+module Checkout.Server
+level L1
+realm server
+import Checkout.Payment
+import Checkout.Pricing
+import Checkout.Api
+
+pub cap StripeCap in realm server
+foreign npm "stripe" as Stripe
+foreign fn Stripe.charge(cents: Int) -> Text
+  access write
+  idempotent true
+  cancel CancelSafe
+  timeout 5000
+  encode strict
+  decode strict
+  uses { StripeCap }
+
+pub remote fn submit(intent: Checkout.Payment.Intent) -> Checkout.Payment.ServerMsg
+  fails { Checkout.Api.AuthErr }
+  uses { Async, Write, StripeCap }
+  http POST "/api/payments"
+  auth Checkout.Api.Customer
+  status { ok: 200, Checkout.Api.AuthErr: 401 }
+  idempotent true
+= {
+  let tot = Checkout.Pricing.total(amount: intent.amount)
+  let r = Stripe.charge(cents: tot)
+  Checkout.Payment.ServerMsg.Accepted(r)
+}
+""")
+    let app_ast = parse_ok("""
+module Checkout.App
+level L1
+realm client
+import Checkout.Payment
+import Checkout.View
+import Checkout.Api
+
+pub fn perform_cmd(cmd: Checkout.Payment.Cmd) -> Checkout.Payment.ServerMsg
+  uses { Async, Write }
+= match cmd {
+  Submit(i) => try { Checkout.Api.submit(intent: i).await? } catch { _ => Checkout.Payment.ServerMsg.StillUnknown },
+  LookUp(_) => Checkout.Payment.ServerMsg.StillUnknown,
+}
+
+pub fn on_def(d: Text) -> Unit = ()
+
+pub export app CheckoutApp {
+  machine: Checkout.Payment.CheckoutFlow,
+  view: Checkout.View.checkout_view,
+  perform: perform_cmd,
+  on_defect: on_def,
+}
+""")
+
+    let asts = [pricing_ast, pay_ast, view_ast, api_ast, server_ast, app_ast]
+    let irep = analyze_project_interactions(asts, ".")
+    assert irep.ok
+    assert irep.machines.len() == 1u64
+    assert irep.apps.len() == 1u64
+    assert irep.interactions.len() >= 3u64
+
+    let found_pay: bool = false
+    let ii: u64 = 0u64
+    while ii < irep.interactions.len() {
+        let it = irep.interactions[ii]
+        if it.ui_msg == "PayPressed" {
+            found_pay = true
+            assert it.label == "Pay Now"
+            assert it.handler == "Checkout.Payment.on_ui"
+            assert !it.may_touch_anything
+            assert str_slice_contains(it.screen_regions_updated.view_of(), "status_panel")
+            assert it.cmds.len() == 1u64
+            assert it.cmds[0].cmd == "Submit"
+            assert it.cmds[0].remotes.len() == 1u64
+            let rm = it.cmds[0].remotes[0]
+            assert rm.method == "POST"
+            assert rm.path == "/api/payments"
+            assert rm.auth == "Customer"
+            assert rm.idempotent == "true"
+            let saw_l3: bool = false
+            let saw_assumed: bool = false
+            let ci: u64 = 0u64
+            while ci < rm.callees.len() {
+                if rm.callees[ci].qualified == "Checkout.Pricing.total" && rm.callees[ci].trust_tier == "L3 Proved" {
+                    saw_l3 = true
+                }
+                if rm.callees[ci].trust_tier == "Assumed" {
+                    saw_assumed = true
+                }
+                ci = ci + 1u64
+            }
+            assert saw_l3
+            assert saw_assumed
+        }
+        ii = ii + 1u64
+    }
+    assert found_pay
+
+    let hum = format_interactions_human(irep)
+    assert hum.contains("PayPressed")
+    assert hum.contains("POST /api/payments")
+    assert hum.contains("[L3 Proved]")
+    assert hum.contains("[Assumed:")
+    assert hum.contains("Screen regions updated: status_panel")
+    let js = format_interactions_json(irep)
+    assert js.contains("\"write_mask\":")
+    assert js.contains("\"read_mask\":")
+
+    // Test opaque helper honesty: must emit "may touch anything"
+    let opaque_ast = parse_ok("""
+module Opaque.Demo
+level L1
+realm client
+
+pub struct St { status: Text, items: Int }
+pub type Msg = | Ping
+
+pub cap Ext in realm client
+foreign npm "ext" as ExtLib
+foreign fn ExtLib.magic(s: St) -> St
+  access read
+  idempotent true
+  uses { Ext }
+
+pub fn on_ui(state: St, msg: Msg) -> (St, Array(Never)) = match msg {
+  Ping => (ExtLib.magic(s: state), []),
+}
+
+pub machine M {
+  state: St,
+  ui_msg: Msg,
+  server_msg: Never,
+  cmd: Never,
+  init: St { status: "ok", items: 0 },
+  on_ui: on_ui,
+}
+
+pub view v(state: St) -> View(Msg) content { Flow, Phrasing, Interactive } = {
+  div(id: "status_panel") {
+    text(state.status)
+    button(kind: Button, on_click: Msg.Ping) { "Ping" }
+  }
+}
+""")
+    let orep = analyze_project_interactions([opaque_ast], ".")
+    assert orep.interactions.len() == 1u64
+    assert orep.interactions[0].may_touch_anything
+    let ohum = format_interactions_human(orep)
+    assert ohum.contains("may touch anything (opaque helper: ExtLib.magic)")
+
+    // Test filmstrip enumeration of all 5 Checkout state variants
+    let fsrep = extract_project_filmstrip(asts, ".")
+    assert fsrep.machines.len() == 1u64
+    assert fsrep.machines[0].frames.len() == 5u64
+    assert fsrep.machines[0].frames[0].variant == "Ready"
+    assert fsrep.machines[0].frames[0].reachability == "initial"
+    assert fsrep.machines[0].frames[1].variant == "Sending"
+    assert fsrep.machines[0].frames[1].reachability == "reachable"
+    assert fsrep.machines[0].frames[1].disabled_controls.len() >= 1u64
+    assert fsrep.machines[0].frames[2].variant == "Uncertain"
+    assert fsrep.machines[0].frames[3].variant == "Paid"
+    assert fsrep.machines[0].frames[4].variant == "Declined"
+    let fhum = format_filmstrip_human(fsrep)
+    assert fhum.contains("[Ready]") && fhum.contains("[Sending]") && fhum.contains("[Uncertain]") && fhum.contains("[Paid]") && fhum.contains("[Declined]")
+}
+
+test "gate2_separated_diff_visual_vs_hidden_rule_change" {
+    let base_view = parse_ok("""
+module Shop.View
+level L1
+realm shared
+pub type UiMsg = | PayPressed
+foreign element "stripe-card" as StripeCard { attr mode: Text }
+pub view v() -> View(UiMsg) content { Flow, Phrasing, Interactive } = {
+  div() {
+    StripeCard(mode: "live")
+    button(kind: Button, on_click: UiMsg.PayPressed) { "Pay Now" }
+  }
+}
+""")
+    let cur_view = parse_ok("""
+module Shop.View
+level L1
+realm shared
+pub type UiMsg = | PayPressed
+foreign element "stripe-card" as StripeCard { attr mode: Text }
+pub view v() -> View(UiMsg) content { Flow, Phrasing, Interactive } = {
+  div() {
+    StripeCard(mode: "live")
+    button(kind: Button, on_click: UiMsg.PayPressed) { "Place order" }
+  }
+}
+""")
+    let base_price = parse_ok("""
+module Shop.Pricing
+level L3
+realm shared
+pub struct Payload { amount: Int }
+pub fn total(x: Int) -> Int = x + 1
+""")
+    let bad_price = parse_ok("""
+module Shop.Pricing
+level L3
+realm shared
+pub struct Payload { amount: Int }
+pub fn total(x: Int) -> Int = x + 2
+""")
+
+    let base_asts = [base_view.clone(), base_price.clone()]
+    let vis_asts = [cur_view, base_price]
+    let sf_vis = diff_project_asts(base_asts, vis_asts, ["src/Shop/View.tt", "src/Shop/Pricing.tt"])
+    let wi_vis = check_project_wire_compat(base_asts, vis_asts)
+    let empty_sem: Vec<SemanticFnStatus> = Vec.new()
+    let sep_vis = build_separated_diff(base_asts, vis_asts, sf_vis.view_of(), wi_vis.view_of(), empty_sem.view_of())
+    let hum_vis = format_separated_diff_human(sep_vis)
+    assert hum_vis.contains("Changed:")
+    assert hum_vis.contains("\"Pay Now\" -> \"Place order\"")
+    assert hum_vis.contains("Established Unchanged:")
+    assert hum_vis.contains("UI action: PayPressed")
+    assert hum_vis.contains("Shop.Pricing.total")
+    assert hum_vis.contains("Payload schema (Shop.Pricing.Payload)")
+    assert hum_vis.contains("Still Requires Review:")
+    assert hum_vis.contains("Assumed: foreign element <stripe-card>")
+
+    let bad_asts = [base_view, bad_price]
+    let sf_bad = diff_project_asts(base_asts, bad_asts, ["src/Shop/View.tt", "src/Shop/Pricing.tt"])
+    let wi_bad = check_project_wire_compat(base_asts, bad_asts)
+    let sep_bad = build_separated_diff(base_asts, bad_asts, sf_bad.view_of(), wi_bad.view_of(), empty_sem.view_of())
+    assert sep_bad.has_unverified_code_change
+    let hum_bad = format_separated_diff_human(sep_bad)
+    assert hum_bad.contains("Shop.Pricing.total")
+    assert hum_bad.contains("body changed")
+}
