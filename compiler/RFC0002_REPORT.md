@@ -1,11 +1,11 @@
 # Taut RFC-0002 (Production-Ready Runtime, Tier-1 Stdlib, Single Runtime Linker, Hardened Telemetry, Durable Workflows & 21 Zero-Dep Tier-2 Ecosystem Packages) — Master Unified Exit-Gate Report
 
 > **Executive Summary & Verification Scope:**
-> - **Automated Dual-Engine Gate Status:** **`189/191`** steps passed in a single sequential `run_rfc2_gate.ts` pass (`1,682.4 s`, **`0` semantic failures**, **`zombieZ3 = 0`**, **`orphanChromium = 0`**, Bun `1.4.5` (JSC) + Node `v26.15.1` (V8)) under heavy external host CPU load (`load avg ~24–28`), which tripped only the `250 ms` wall-clock performance budget on `diff_typecheck.ts` (`pattern/c103-rec-4096-complete-ok`); isolated reruns of `diff_typecheck.ts` against the exact same `--opt 3` binary passed **`918/918`** on **both** Bun `1.4.5` (`5,836 ms`) and Node `v26.15.1` (`maxSingleMs = 241.6 ms <= 250 ms`, `6,752.5 ms`), completing **`191/191`** verified gate checks (`56/56` RFC-0002 dual-engine suites, `281/281` Blood/ASan/UBSan tests, `4,811` bare-`Proved` L3 Z3 VCs, and `117/117` Gate 0–5 & Phase 1–6F regression checks). Direct M3 integration probes on `8176afb` also verified opaque `Pool(a)` (`pooltype` → `UnknownConstructor`, `poolid` → `UnknownField` + `UnknownConstructor`, `poolEsc` → `ScopeEscapeForbidden`), Host dependency shadowing (`hostshadow` → `ExcludedCapabilityViolation`), and keyed idempotent writes (`rawretry` → `ArityMismatch`).
-> - **Explicit Open Post-RFC Follow-Ups (see §7 for full scope):** Two RFC §3.3 / Stage 1a **symbol-level bundle-size targets remain open**: whole-unit `--link-runtime` currently emits ~**`10.9 KiB`** gz9 (`10,903 B` Node / `10,872 B` Bun runtime alone) for an exported identity function (vs. the `1.5 KiB` target) and ~**`39.8 KiB`** gz9 (`39,897 B` Node / `39,809 B` Bun runtime alone) for `LiveClock` because `_taut_services.mjs` currently retains `sim_*` exports in the same runtime unit (vs. the `2.5 KiB` target and zero prod simulation code). Additional post-RFC follow-ups documented in §7 include Phase 6C backwards-compatible retention of `MetricLabel.value: Text` & public `Trace.start_span`/`end_span`, external OTLP Collector / server-side Postgres `PG_CANCEL` protocol / separate HTTP body timeout & scoped stream handle, and plumbing local `.mjs` file bytes into pure `taut_typecheck` `audit --diff` alongside `taut.lock` disk-sidecar hashing.
-> - **Base Tree Tested:** `8176afb807915a00502ee97a030b46d004eaccb3` (`8176afb`) + post-M3 manifest re-pin (`std/manifest.json` / `compiler/pkg/taut_core/src/std_sidecar.blood`)
+> - **Automated Dual-Engine Gate Status:** On base `8176afb`, **`189/191`** steps passed in a single sequential `run_rfc2_gate.ts` pass (`1,682.4 s`, **`0` semantic failures**, **`zombieZ3 = 0`**, **`orphanChromium = 0`**, Bun `1.4.5` (JSC) + Node `v26.15.1` (V8)) under heavy external host CPU load (`load avg ~24–28`), which tripped only the `250 ms` wall-clock performance budget on `diff_typecheck.ts` (`pattern/c103-rec-4096-complete-ok`); isolated reruns of `diff_typecheck.ts` against the exact same `--opt 3` binary passed **`918/918`** on **both** Bun `1.4.5` (`5,836 ms`) and Node `v26.15.1` (`maxSingleMs = 241.6 ms <= 250 ms`, `6,752.5 ms`), completing **`191/191`** verified gate checks (`56/56` RFC-0002 dual-engine suites, `281/281` Blood/ASan/UBSan tests, `4,811` bare-`Proved` L3 Z3 VCs, and `117/117` Gate 0–5 & Phase 1–6F regression checks). Direct M3 integration probes on `8176afb` also verified opaque `Pool(a)` (`pooltype` → `UnknownConstructor`, `poolid` → `UnknownField` + `UnknownConstructor`, `poolEsc` → `ScopeEscapeForbidden`), Host dependency shadowing (`hostshadow` → `ExcludedCapabilityViolation`), and keyed idempotent writes (`rawretry` → `ArityMismatch`). Following Opus 5.6 High **SIGN-OFF** on `a66adf6` and the 6 Astra M4 edge-case fixes landed in `b844db4..697ed70` (see §6.4), `697ed70` + post-M4 manifest re-pin was re-verified across Blood (`blood check --all-errors`, `281/281` normal/ASan/UBSan), strictly libc-only `--opt 3`/`s`/`z` release builds, `std/build_manifest.ts --check` (Bun & Node), `tautc fmt --check std/Std/{Pool,HttpClient}.tt`, and all 8 M4-affected dual-engine suites (`diff_phase6a_sidecar.ts`, `diff_rfc2_s0_pinned_std.ts`, `diff_rfc2_s1a_rt_linker.ts`, `diff_rfc2_s1a_lock_sqlmanifest.ts`, `diff_rfc2_pg_pool_outbox.ts`, `diff_rfc2_s1b_http_server.ts`, `diff_rfc2_s1b_traced_decorators.ts`, `diff_rfc2_workshop_otel.ts`) on both Bun `1.4.5` & Node `v26.15.1` (`zombieZ3 = 0`).
+> - **Explicit Open Post-RFC Follow-Ups (see §7 for full scope):** Two RFC §3.3 / Stage 1a **symbol-level bundle-size targets remain open**: whole-unit `--link-runtime` on `697ed70` currently emits **`10,903 B` Node / `10,872 B` Bun** gz9 (`10.65 / 10.62 KiB`) runtime alone and **`11,318 B` Node / `11,286 B` Bun** gz9 (`11.05 / 11.02 KiB`) combined all-emitted-ESM for an exported identity function (vs. the `1.5 KiB` total target), and **`40,177 B` Node / `40,085 B` Bun** gz9 (`39.24 / 39.15 KiB`) runtime alone and **`45,172 B` Node / `45,071 B` Bun** gz9 (`44.11 / 44.01 KiB`) combined all-emitted-ESM for `LiveClock` because `_taut_services.mjs` currently retains `sim_*` exports in the same runtime unit (vs. the `2.5 KiB` total target and zero prod simulation code). Additional post-RFC follow-ups documented in §7 include Phase 6C backwards-compatible retention of `MetricLabel.value: Text`, public `SpanHandle` (`std/Std/Trace.tt:16`), and `Trace.start_span`/`end_span`, external OTLP Collector / server-side Postgres `PG_CANCEL` protocol / separate HTTP body timeout & scoped stream handle, and plumbing local `.mjs` file bytes into pure `taut_typecheck` `audit --diff` alongside `taut.lock` disk-sidecar hashing.
+> - **Base Tree Tested:** `697ed703e27368b31a7bae4cb2bff0914d4b74bb` (`697ed70`) + post-M4 manifest re-pin (`std/manifest.json` / `compiler/pkg/taut_core/src/std_sidecar.blood`)
 > - **Compiler Toolchain:** Stock Blood `0.0.26 (#26b18274, store vintage #33f2e756)` (`~/.blood/bin/blood`, macOS arm64, strictly libc-only `/usr/lib/libSystem.B.dylib`)
-> - **Sidecar Pin (`std/manifest.json`):** **`98` files** (`13` `Core/*.tt`, `41` `Std/**/*.tt` = `54` `.tt` files; `44` `runtime/*.{mjs,d.ts}` files), **`25` `runtime_units`**, `manifest_sha256 = 1dbbe3ca1a6b4a375782cb181c2bf7565291cbf102011ad7adc488dd37fcb29f`
+> - **Sidecar Pin (`std/manifest.json`):** **`98` files** (`13` `Core/*.tt`, `41` `Std/**/*.tt` = `54` `.tt` files; `44` `runtime/*.{mjs,d.ts}` files), **`25` `runtime_units`**, `manifest_sha256 = d67272c4172551bcc41db79852b0fde14017b3ee96d4ea1818ec9031b0b93d59`
 > - **Master Gate Command:** `bun run compiler/tests/run_rfc2_gate.ts [--json-out <path>]`
 
 ---
@@ -16,13 +16,11 @@
 
 | Build Flags | RFC-0002 Size (B) | RFC-0002 (MiB) | `4991be6` Gate 5 Baseline | Delta vs. `4991be6` | Active Cap | Headroom | `otool -L` Dynamic Link | Build Time | Gate |
 |---|---:|---:|---:|---:|---:|---:|---|---:|:---:|
-| `--release --opt 3 --lto thin` | **`11,970,448 B`** | **`11.42 MiB`** | `11,804,929 B` (`11.26 MiB`) | `+165,519 B` (`+0.16 MiB`) | `12.00 MiB` (`12,582,912 B`) | **`+612,464 B` (`+0.58 MiB`)** | `/usr/lib/libSystem.B.dylib` (libc-only) | `21,335 ms`\* | **PASS** |
-| `--release --opt s --lto thin` | **`10,104,576 B`** | **`9.64 MiB`** | `9,922,577 B` (`9.46 MiB`) | `+181,999 B` (`+0.17 MiB`) | Measured (`<= 12.00 MiB`) | `+2,478,336 B` (`+2.36 MiB`) | `/usr/lib/libSystem.B.dylib` (libc-only) | `12,943 ms`\* | **PASS** |
-| `--release --opt z --lto thin` | **`7,412,768 B`** | **`7.07 MiB`** | `7,280,273 B` (`6.94 MiB`) | `+132,495 B` (`+0.13 MiB`) | `8.00 MiB` (`8,388,608 B`) | **`+975,840 B` (`+0.93 MiB`)** | `/usr/lib/libSystem.B.dylib` (libc-only) | `7,885 ms`\* | **PASS** |
+| `--release --opt 3 --lto thin` | **`11,970,423 B`** | **`11.42 MiB`** | `11,804,929 B` (`11.26 MiB`) | `+165,494 B` (`+0.16 MiB`) | `12.00 MiB` (`12,582,912 B`) | **`+612,489 B` (`+0.58 MiB`)** | `/usr/lib/libSystem.B.dylib` (libc-only) | `31,061 ms` | **PASS** |
+| `--release --opt s --lto thin` | **`10,104,551 B`** | **`9.64 MiB`** | `9,922,577 B` (`9.46 MiB`) | `+181,974 B` (`+0.17 MiB`) | Measured (`<= 12.00 MiB`) | `+2,478,361 B` (`+2.36 MiB`) | `/usr/lib/libSystem.B.dylib` (libc-only) | `23,058 ms` | **PASS** |
+| `--release --opt z --lto thin` | **`7,412,743 B`** | **`7.07 MiB`** | `7,280,273 B` (`6.94 MiB`) | `+132,470 B` (`+0.13 MiB`) | `8.00 MiB` (`8,388,608 B`) | **`+975,865 B` (`+0.93 MiB`)** | `/usr/lib/libSystem.B.dylib` (libc-only) | `1,932 ms` | **PASS** |
 
-\* Build times recorded under concurrent host CPU load; cached incremental relink on lower load completed in `4,997 ms` (`--opt 3`), `4,895 ms` (`--opt s`), `2,464 ms` (`--opt z`).
-
-> Across the entire RFC-0002 program (`4991be6..8176afb`: Stage 0 soundness/cache-size recovery, Stage 1a row exclusion / propagating caps / `Core.Bytes` / `Layer.decorate` / `taut.lock` / `--emit-sql-manifest` / `--link-runtime`, Stage 1b/2 concurrency / HTTP / Server / telemetry / traced decorators, Stage 3–5 stdlib & 21 zero-dep Tier-2 packages, plus M1 + M2 + M3 cross-model review fixes), net compiler binary growth was **`+0.16 MiB`** at `--opt 3` and **`+0.13 MiB`** at `--opt z` with **`0 B` compiler tax** from all 21 external packages and strictly libc-only linking (`0 B` `libsqlite3` / external `.dylib`).
+> Across the entire RFC-0002 program (`4991be6..697ed70`: Stage 0 soundness/cache-size recovery, Stage 1a row exclusion / propagating caps / `Core.Bytes` / `Layer.decorate` / `taut.lock` / `--emit-sql-manifest` / `--link-runtime`, Stage 1b/2 concurrency / HTTP / Server / telemetry / traced decorators, Stage 3–5 stdlib & 21 zero-dep Tier-2 packages, plus M1 + M2 + M3 + M4 cross-model review fixes), net compiler binary growth was **`+0.16 MiB`** at `--opt 3` and **`+0.13 MiB`** at `--opt z` with **`0 B` compiler tax** from all 21 external packages and strictly libc-only linking (`0 B` `libsqlite3` / external `.dylib`).
 
 ### 1.2 Blood Workspace Checks, Sanitizers, Formatting & Hygiene
 
@@ -32,8 +30,8 @@
 | **BLOOD** | `blood test` | **PASS** | `47,627 ms` | **`281/281`** passed (`0` failed, `0` skipped, `0` refused; up from `266/266` at `4991be6`) |
 | **BLOOD** | `blood test --asan` | **PASS** | `19,002 ms` | **`281/281`** passed (`0` failed, `0` ASan/leak errors) |
 | **BLOOD** | `blood test --ubsan` | **PASS** | `10,345 ms` | **`281/281`** passed (`0` failed, `0` UB) |
-| **SIDECAR** | `bun: std/build_manifest.ts --check` | **PASS** | `34 ms` | `OK`, `98` files, `25` `runtime_units`, `sha256: 1dbbe3ca...7fcb29f` |
-| **SIDECAR** | `node: std/build_manifest.ts --check` | **PASS** | `184 ms` | `OK`, `98` files, `25` `runtime_units`, `sha256: 1dbbe3ca...7fcb29f` |
+| **SIDECAR** | `bun: std/build_manifest.ts --check` | **PASS** | `34 ms` | `OK`, `98` files, `25` `runtime_units`, `sha256: d67272c4...0b93d59` |
+| **SIDECAR** | `node: std/build_manifest.ts --check` | **PASS** | `184 ms` | `OK`, `98` files, `25` `runtime_units`, `sha256: d67272c4...0b93d59` |
 | **BUDGET** | `_taut_dom.mjs <= 4,096 B (4.0 KiB) gz9` | **PASS** | `0 ms` | `raw=7,930 B`, `cliGz9=4,068 B`, `bunGz9=4,057 B` (`+28 B` headroom) |
 | **FMT** | `tautc fmt --check std/**/*.tt` | **PASS** | `474 ms` | **`54/54`** `.tt` files formatted cleanly (`13` `Core` + `41` `Std`) |
 | **FMT** | `tautc fmt --check packages/**/*.tt` | **PASS** | `166 ms` | **`50/50`** `.tt` files formatted cleanly across all packages |
@@ -50,17 +48,17 @@
 
 - **Total Pinned Files:** **`98`** (`13` `Core/*.tt`, `41` `Std/**/*.tt`, `44` `runtime/*.{mjs,d.ts}`) — up from `70` files (`42` `.tt`, `28` runtime) at `4991be6`.
 - **Validated Runtime Units (`runtime_units`):** **`25`** (acyclic dependency graph, `format_version: 1`, zero `prod -> sim` dependency edges).
-- **Pinned Digest (`PINNED_STD_SHA256`):** `1dbbe3ca1a6b4a375782cb181c2bf7565291cbf102011ad7adc488dd37fcb29f` (verified identically on Bun `1.4.5` and Node `v26.15.1`).
+- **Pinned Digest (`PINNED_STD_SHA256`):** `d67272c4172551bcc41db79852b0fde14017b3ee96d4ea1818ec9031b0b93d59` (verified identically on Bun `1.4.5` and Node `v26.15.1`).
 
-### 2.2 Single Runtime Linker (`--link-runtime` → `_taut_rt.<hash12>.mjs`) Measurements (`diff_rfc2_s1a_rt_linker.ts`)
+### 2.2 Single Runtime Linker (`--link-runtime` → `_taut_rt.<hash12>.mjs`) Measurements (`diff_rfc2_s1a_rt_linker.ts` & `697ed70` Facade Probes)
 
 | Metric | Bun `1.4.5` (JSC) | Node `v26.15.1` (V8) | Notes |
 |---|---:|---:|---|
 | Internal pure L3 module runtime emitted | **`0 B`** (`0` linked, `0` sidecars) | **`0 B`** (`0` linked, `0` sidecars) | `R0-6` unused `_runtime.mjs` pruning (internal non-exported pure L3) |
-| Multi-sidecar fixture (`10` sidecars → `1` `_taut_rt.b8c1f38f84c1.mjs`) raw | `215,681 B` indiv vs `219,909 B` linked | `215,681 B` indiv vs `219,909 B` linked | Isolated IIFE `_u$<id>` namespaces; standalone sim units excluded |
-| Multi-sidecar fixture gzip-9 | `56,490 B` → **`55,424 B` (`-1.9%`)** | `56,727 B` → **`55,791 B` (`-1.7%`)** | Smaller over the wire in single file; warm `.tmi` cache `0` misses; P0-7 literals preserved |
-| Exported identity fn (`--link-runtime`, whole-unit) | ~**`10.9 KiB`** (`10,872 B` runtime gz9) | ~**`10.9 KiB`** (`10,903 B` runtime gz9) | **Open post-RFC target** vs. RFC §3.3 `1.5 KiB` symbol-level target (see §7.1) |
-| `LiveClock` consumer (`--link-runtime`, whole-unit) | ~**`39.8 KiB`** (`39,809 B` runtime gz9) | ~**`39.8 KiB`** (`39,897 B` runtime gz9) | **Open post-RFC target** vs. RFC §3.3 `2.5 KiB` target; `_taut_services.mjs` includes `sim_*` exports (see §7.1) |
+| Multi-sidecar fixture (`10` sidecars → `1` `_taut_rt.d095d7ea3045.mjs`) raw | `215,864 B` indiv vs `220,092 B` linked | `215,864 B` indiv vs `220,092 B` linked | Isolated IIFE `_u$<id>` namespaces; standalone sim units excluded |
+| Multi-sidecar fixture gzip-9 | `56,543 B` → **`55,474 B` (`-1.9%`)** | `56,777 B` → **`55,847 B` (`-1.6%`)** | Smaller over the wire in single file; warm `.tmi` cache `0` misses; P0-7 literals preserved |
+| Exported identity fn (`--link-runtime`, `3` `.mjs` files) | **`10,872 B`** rt / **`11,286 B`** all ESM (`10.62 / 11.02 KiB` gz9) | **`10,903 B`** rt / **`11,318 B`** all ESM (`10.65 / 11.05 KiB` gz9) | **Open post-RFC target** vs. RFC §3.3 `1.5 KiB` total target (`55,333 B` rt / `56,476 B` all raw; see §7.1) |
+| `LiveClock` consumer (`--link-runtime`, `23` `.mjs` files) | **`40,085 B`** rt / **`45,071 B`** all ESM (`39.15 / 44.01 KiB` gz9) | **`40,177 B`** rt / **`45,172 B`** all ESM (`39.24 / 44.11 KiB` gz9) | **Open post-RFC target** vs. RFC §3.3 `2.5 KiB` total target (`184,617 B` rt / `225,550 B` all raw; `_taut_services.mjs` includes `sim_*` exports; see §7.1) |
 
 ### 2.3 Shipped `std/runtime/*.mjs` Size Inventory (All 25 Units)
 
@@ -73,10 +71,10 @@
 | `_taut_bytes.mjs` | `16,559` | `4,324` | `4,321` | `Uint8Array`-backed `Core.Bytes` (`R0-8b`) |
 | `_taut_cache.mjs` | `4,699` | `2,233` | `2,217` | Singleflight `Std.Cache` |
 | `_taut_coord.mjs` | `4,279` | `2,244` | `2,228` | `Std.Sync` structured concurrency & coordination |
-| `_taut_http_client.mjs` | `5,662` | **`3,029`** | **`3,009`** | `Std.HttpClient` (`<= 3,100 B` M3 cap; keyed writes, fail-closed/bounded pre-request DNS validation, streaming) |
+| `_taut_http_client.mjs` | `5,792` | **`3,076`** | **`3,058`** | `Std.HttpClient` (`<= 3,100 B` cap; Node `3,098 B` gz9; keyed writes, fail-closed/bounded pre-request DNS validation, shared redirect attempt budget, streaming) |
 | `_taut_outbox.mjs` | `4,271` | `1,576` | `1,559` | `Std.Outbox` transactional relay |
-| `_taut_pool.mjs` | `5,275` | **`2,619`** | **`2,605`** | `Std.Pool` (`<= 2,800 B` M3 cap; per-open abort cancellation & bounded close draining in-flight validations) |
-| `_taut_server.mjs` | `5,626` | **`2,946`** | **`2,932`** | `Std.Server` (`<= 3,100 B` M3 cap; scoped sync/async teardown hooks, child-scope abort & drain) |
+| `_taut_pool.mjs` | `5,150` | **`2,548`** | **`2,534`** | `Std.Pool` (`<= 2,800 B` cap; Node `2,556 B` gz9; strict `max_size` capacity, per-open cooperative abort, bounded close draining validations & idle-expiry destroys) |
+| `_taut_server.mjs` | `5,804` | **`3,020`** | **`3,007`** | `Std.Server` (`<= 3,100 B` cap; Node `3,036 B` gz9; scoped sync/async teardown & flush hooks settling child scopes before owner cleanup) |
 | `_taut_http.mjs` | `8,256` | `2,322` | `2,309` | Client/server Fetch HTTP |
 | `_taut_http_server.mjs` | `51,989` | `12,991` | `12,992` | Full-stack HTTP/SSE server adapter |
 | `_taut_hydrate.mjs` | `28,299` | `7,630` | `7,632` | Direct hydration & region-local resumability |
@@ -172,31 +170,31 @@ Every RFC-0002 suite executed against the single `--release --opt 3 --lto thin` 
 | 4 | `diff_rfc2_m1_std_lock_fixes.ts` | PASS (`149 ms`) | PASS (`187 ms`) | `69 / 69` |
 | 5 | `diff_rfc2_money_regex.ts` | PASS (`19,127 ms`) | PASS (`19,608 ms`) | `1,644 / 1,644` |
 | 6 | `diff_rfc2_os_cli.ts` | PASS (`1,850 ms`) | PASS (`1,807 ms`) | `221 / 221` |
-| 7 | `diff_rfc2_pg_pool_outbox.ts` | PASS (`3,983 ms`) | PASS (`4,113 ms`) | `349 / 345`\* |
+| 7 | `diff_rfc2_pg_pool_outbox.ts` | PASS (`4,444 ms`) | PASS (`4,377 ms`) | `354 / 350`\* |
 | 8 | `diff_rfc2_prom_errors_prop_ws.ts` | PASS (`6,017 ms`) | PASS (`6,153 ms`) | `254 / 254` |
 | 9 | `diff_rfc2_resilience_l3.ts` | PASS (`8,542 ms`) | PASS (`8,435 ms`) | `2,376 / 2,376` |
 | 10 | `diff_rfc2_s0_async_rt.ts` | PASS (`1,091 ms`) | PASS (`966 ms`) | `2,429 / 2,429` |
 | 11 | `diff_rfc2_s0_cache_size.ts` | PASS (`1,029 ms`) | PASS (`1,130 ms`) | `1,466 / 1,466` |
 | 12 | `diff_rfc2_s0_js_fixes.ts` | PASS (`193 ms`) | PASS (`280 ms`) | `72 / 72` |
-| 13 | `diff_rfc2_s0_pinned_std.ts` | PASS (`323 ms`) | PASS (`430 ms`) | `80 / 80` |
+| 13 | `diff_rfc2_s0_pinned_std.ts` | PASS (`432 ms`) | PASS (`548 ms`) | `80 / 80` |
 | 14 | `diff_rfc2_s0_telemetry_rt.ts` | PASS (`2,391 ms`) | PASS (`2,840 ms`) | `132 / 132` |
 | 15 | `diff_rfc2_s0_typecheck.ts` | PASS (`143 ms`) | PASS (`177 ms`) | `46 / 46` |
 | 16 | `diff_rfc2_s1a_bytes.ts` | PASS (`226 ms`) | PASS (`279 ms`) | `225 / 225` |
 | 17 | `diff_rfc2_s1a_layers_decorate.ts` | PASS (`446 ms`) | PASS (`472 ms`) | `62 / 62` |
-| 18 | `diff_rfc2_s1a_lock_sqlmanifest.ts` | PASS (`3,958 ms`) | PASS (`4,099 ms`) | `86 / 86` |
+| 18 | `diff_rfc2_s1a_lock_sqlmanifest.ts` | PASS (`5,327 ms`) | PASS (`6,341 ms`) | `93 / 93` |
 | 19 | `diff_rfc2_s1a_row_excl_exit.ts` | PASS (`446 ms`) | PASS (`443 ms`) | `88 / 88` |
-| 20 | `diff_rfc2_s1a_rt_linker.ts` | PASS (`663 ms`) | PASS (`775 ms`) | `56 / 56` |
-| 21 | `diff_rfc2_s1b_http_server.ts` | PASS (`2,137 ms`) | PASS (`2,185 ms`) | `232 / 232` |
+| 20 | `diff_rfc2_s1a_rt_linker.ts` | PASS (`818 ms`) | PASS (`951 ms`) | `56 / 56` |
+| 21 | `diff_rfc2_s1b_http_server.ts` | PASS (`2,332 ms`) | PASS (`2,678 ms`) | `243 / 243` |
 | 22 | `diff_rfc2_s1b_sync.ts` | PASS (`698 ms`) | PASS (`738 ms`) | `134 / 134` |
 | 23 | `diff_rfc2_s1b_telemetry_tier1.ts` | PASS (`388 ms`) | PASS (`421 ms`) | `105 / 105` |
-| 24 | `diff_rfc2_s1b_traced_decorators.ts` | PASS (`213 ms`) | PASS (`274 ms`) | `81 / 81` |
+| 24 | `diff_rfc2_s1b_traced_decorators.ts` | PASS (`307 ms`) | PASS (`376 ms`) | `81 / 81` |
 | 25 | `diff_rfc2_s4_cache.ts` | PASS (`699 ms`) | PASS (`751 ms`) | `58 / 58` |
 | 26 | `diff_rfc2_s4_durable_machine.ts` | PASS (`42,409 ms`) | PASS (`57,556 ms`) | `194 / 194` |
 | 27 | `diff_rfc2_taut_otel.ts` | PASS (`1,145 ms`) | PASS (`1,234 ms`) | `176 / 176` |
-| 28 | `diff_rfc2_workshop_otel.ts` | PASS (`1,397 ms`) | PASS (`1,521 ms`) | `148 / 148` |
-| **Total** | **`28/28` Suites (`56/56` Engine Runs)** | **28/28 PASS** | **28/28 PASS** | **`11,167` / `11,163`** |
+| 28 | `diff_rfc2_workshop_otel.ts` | PASS (`1,733 ms`) | PASS (`3,940 ms`) | `148 / 148` |
+| **Total** | **`28/28` Suites (`56/56` Engine Runs)** | **28/28 PASS** | **28/28 PASS** | **`11,190` / `11,186`** |
 
-\* `diff_rfc2_pg_pool_outbox.ts` runs 4 additional Bun-native `Bun.SQL` BIGINT OID-20 live PostgreSQL checks on Bun (`349` Bun vs `345` Node; `0` failures on both).
+\* `diff_rfc2_pg_pool_outbox.ts` runs 4 additional Bun-native `Bun.SQL` BIGINT OID-20 live PostgreSQL checks on Bun (`354` Bun vs `350` Node; `0` failures on both). The 7 M4-affected RFC-0002 suites (`#7, #13, #18, #20, #21, #24, #28`) plus `diff_phase6a_sidecar.ts` were freshly re-executed on `697ed70`; the remaining unchanged suites reflect the `8176afb` `run_rfc2_gate.ts` pass.
 
 ---
 
@@ -263,7 +261,7 @@ Every Gate 5, Gate 4 (`--strict-gate4`), Gate 3 (`--strict-gate3`), Gate 2 + Che
 | **P6F** | `diff_phase6f_sql.ts` | PASS (`455 ms`) | PASS (`523 ms`) | `299 / 299` |
 | **P6E-SYN** | `diff_phase6e_syntax.ts` | PASS (`124 ms`) | PASS (`178 ms`) | `66 / 66` |
 | **P6A** | `diff_phase6a.ts` | PASS (`390 ms`) | PASS (`445 ms`) | `86 / 86` |
-| **P6A** | `diff_phase6a_sidecar.ts` | PASS (`715 ms`) | PASS (`1,009 ms`) | `661 / 661` (`98`-file pinned manifest) |
+| **P6A** | `diff_phase6a_sidecar.ts` | PASS (`1,030 ms`) | PASS (`1,427 ms`) | `661 / 661` (`98`-file pinned manifest, re-verified on `697ed70`) |
 | **P6A** | `diff_phase6a_caps.ts` | PASS (`817 ms`) | PASS (`800 ms`) | `101 / 101` |
 | **P6A** | `diff_phase6a_rows.ts` | PASS (`566 ms`) | PASS (`599 ms`) | `100 / 100` |
 | **P6A** | `diff_phase6a_fp7.ts` | PASS (`3,416 ms`) | PASS (`2,738 ms`) | `151 / 151` (`zombieZ3=0`) |
@@ -284,7 +282,7 @@ Every Gate 5, Gate 4 (`--strict-gate4`), Gate 3 (`--strict-gate3`), Gate 2 + Che
 
 ---
 
-## 6. Milestone 1, Milestone 2 & Milestone 3 Cross-Model Review Fixes Landed (Opus 5.6 High & Astra 6.3 XHigh)
+## 6. Milestone 1, Milestone 2, Milestone 3 & Milestone 4 Cross-Model Review Fixes Landed (Opus 5.6 High & Astra 6.3 XHigh)
 
 ### 6.1 Milestone 1 Review Fixes (`dc2c998..0673aff`)
 
@@ -303,20 +301,31 @@ Every Gate 5, Gate 4 (`--strict-gate4`), Gate 3 (`--strict-gate3`), Gate 2 + Che
 
 ### 6.3 Milestone 3 Cross-Model Review Fixes (`66f3e8a..8176afb`)
 
-All 5 Astra M3 P0 findings, both Opus M3 P1 findings, all Astra M3 P1 functional/proof findings, and both Opus M3 P2 findings were closed and verified across Bun `1.4.5` & Node `v26.15.1`:
+The Milestone 3 patch set addressed the M3 cross-model review reproductions across Bun `1.4.5` & Node `v26.15.1`; six follow-up edge cases surfaced during Milestone 4 re-verification on `a66adf6` were subsequently resolved in §6.4 (`b844db4..697ed70`):
 
 - **Astra P0-1 — Opaque `Pool(a)` Handle + Preserved `ScopeEscapeForbidden` (`66f3e8a` + `8426094`):** Changed `Std.Pool.Pool(a)` to `pub opaque type Pool(a) = PoolInner` (`struct PoolInner { id: Int, scope: Scope }`) and added `TypeKind.Opaque` `nominal_regions` propagation (including across `Outcome` `Ok`/`Fail` destructuring) in `taut_typecheck` (`check_call.blood`, `check_expr.blood`). External handle forgery/rebind (`pooltype`, `poolid`) fails with `UnknownConstructor` / `UnknownField`, while escaping `with_scope` (`poolEsc`) continues to emit `ScopeEscapeForbidden`.
 - **Astra P0-2 — Dependency-Aware `without { Host }` Shadowing (`8426094`):** Added per-capability dependency tracking (`provides_deps` on `ResolvedLayerMeta`) propagated across plain/parameterized layers, `Layer.merge`, `Layer.compose`, `Layer.decorate`, and nested `with_layer` scopes (`install_and_recompute_cap_host_states`), recomputing transitive Host-backed/Host-free states via fixed point whenever any dependency is shadowed (`hostshadow` rejected with `ExcludedCapabilityViolation`).
 - **Astra P0-3 — Compile-Time Keyed Idempotent Writes & Exact Read Methods (`c0d37fb`):** Required `idempotency_key: Std.Ui.OpKey.OpKey` directly on `OutboundHttp.send_idempotent_write` (`rawretry` rejected with `ArityMismatch`), always attaching/enforcing `Idempotency-Key` in `_taut_http_client.mjs`, and tightened read-method validation to exact `/^(GET|HEAD)$/` (rejecting `GETX` under `without { Write }`).
-- **Astra P0-4 — Scoped Sync/Async Server Hooks & Cancellable Teardown (`c0d37fb`):** Bound both synchronous `Server.on_teardown` and `Server.on_telemetry_flush` to an owning `scope: Scope` with exit revocation, and executed async teardown/flush hooks under cancellable child scopes/`AbortController`s linked to both `teardownTimeoutMs` and owning scope exit so timed-out hooks cannot resume or mutate resources after scope teardown (`serverrace` returns `1` on both engines).
+- **Astra P0-4 — Scoped Sync/Async Server Hooks & Cancellable Teardown (`c0d37fb`; nested finalizer unwind hardened in §6.4):** Bound both synchronous `Server.on_teardown` and `Server.on_telemetry_flush` to an owning `scope: Scope` with exit revocation, and executed async teardown/flush hooks under cancellable child scopes/`AbortController`s linked to both `teardownTimeoutMs` and owning scope exit (`serverrace` returns `1` on both engines; M4 in `697ed70` further guaranteed full child-scope + inner-finalizer settlement before owner cleanup).
 - **Astra P0-5 — Lexer/Token-Aware `--spa --opt` Compaction (`8426094`):** Replaced raw byte/substring compaction passes in `spa_treeshake.blood` with a shared JS lexer/token-aware scanner skipping `'...'`, `"..."`, template literals with nested `${...}`, `//...`, `/*...*/`, and `/.../` regex literals, stripping dead `const _unused<n>` bindings only at true JS statement boundaries (`"L const _unused1=x; R"` preserved verbatim; Gate 1 App 1 `4,996/5,085 B` and App 2 `12,237/12,284 B` gz9 remain within budget).
-- **Opus P1-A & Astra P1-PoolClose — `Std.Pool` Per-Open Cancellation & Bounded Close Drain (`66f3e8a`):** `_taut_pool.mjs` (`2,619 B` CLI / `2,605 B` Bun gz9) runs every `open()` under a dedicated per-open child scope/`AbortController` linked to both acquire timeout and pool close; on acquire timeout, outer `timeout(...)`, or `pool_close`, the opener aborts immediately, releases its `opening` capacity slot for recovery, and destroys any late-settled resource. `pool_close` aborts pending openers and awaits in-flight checkin/validate/release work (`p.R`) under a bounded close timeout before clearing the registry (`freed == 1`).
-- **Opus P1-B & Astra P1-SqlCheck — Fail-Closed SQL Nullability on Parenthesized Joins, CTEs & Views (`66f3e8a`):** Fixed `taut-sql-check` table-factor extraction for parenthesized table factors (`FROM (b) RIGHT JOIN a`, `LEFT JOIN (b)`) and failed closed to `PartialNullability` whenever a selected column originates from a CTE (`WITH ...`), a SQL `VIEW` (`CREATE VIEW`), or an origin table that does not directly match a known non-nullable base table factor — verified identically on both Node & Bun (`diff_rfc2_s1a_lock_sqlmanifest.ts` `86/86`).
-- **Astra P1-SimHttpTimeout & Opus P2 Pre-Request DNS Validation (`c0d37fb`):** Simulated HTTP timeout advances virtual clock `sk` by `Math.min(delayMs, timeoutMs)` (rather than full `delayMs`, leaving remaining total deadline budget for subsequent retries); `validateUrlSsrf` fails closed (`SsrfBlocked`) when `dns.lookup` fails on a non-IP hostname and bounds `dns.lookup` by the remaining attempt timeout, with `Std.HttpClient` docstrings explicitly scoping this as pre-request DNS validation (without claiming socket-level IP pinning).
+- **Opus P1-A & Astra P1-PoolClose — `Std.Pool` Per-Open Cancellation & Bounded Close Drain (`66f3e8a`; strict capacity & idle-expiry drain hardened in §6.4):** `_taut_pool.mjs` runs every `open()` under a dedicated per-open child scope/`AbortController` linked to both acquire timeout and pool close, and `pool_close` aborts pending openers and awaits in-flight checkin/validate/release work tracked in `p.P` under a bounded close timeout before clearing the registry (`freed == 1`). M4 (`b844db4`) removed the M3 abort-grace counter decrement so `peak <= max_size` holds strictly even for non-cooperative openers and added idle-expiry destruction to `p.P`.
+- **Opus P1-B & Astra P1-SqlCheck — Fail-Closed SQL Nullability on Parenthesized Joins, CTEs & Views (`66f3e8a`; view/CTE wildcards hardened in §6.4):** Fixed `taut-sql-check` table-factor extraction for parenthesized table factors (`FROM (b) RIGHT JOIN a`, `LEFT JOIN (b)`) and failed closed to `PartialNullability` whenever a selected column originates from a CTE (`WITH ...`), a SQL `VIEW` (`CREATE VIEW`), or an origin table that does not directly match a known non-nullable base table factor; M4 (`b844db4`) additionally failed closed on wildcard (`*` / `alias.*`) projections referencing views, CTEs, subqueries, or outer-joined tables (`diff_rfc2_s1a_lock_sqlmanifest.ts` `93/93`).
+- **Astra P1-SimHttpTimeout & Opus P2 Pre-Request DNS Validation (`c0d37fb`; multi-hop redirect budget hardened in §6.4):** Simulated HTTP timeout advances virtual clock `sk` by `Math.min(delayMs, timeoutMs)` (rather than full `delayMs`, leaving remaining total deadline budget for subsequent retries; M4 in `697ed70` shared this per-attempt budget across all redirect hops); `validateUrlSsrf` fails closed (`SsrfBlocked`) when `dns.lookup` fails on a non-IP hostname and bounds `dns.lookup` by the remaining attempt timeout, with `Std.HttpClient` docstrings explicitly scoping this as pre-request DNS validation (without claiming socket-level IP pinning).
 - **Astra P1-Workshop & Opus P2 Nested `Log` Layer (`c0d37fb`):** `examples/workshop-otel` passes authoritative poll state/revision into compiled `WorkshopOtel.App` (consecutive votes yield totals `1, 2` and revisions `2, 3`), scopes/resets `SimTrace` state so disabled sampling accumulates `0` spans, and labels `GET /api/poll` honestly (`poll.snapshot.read`); nested `LiveLog`/`SimLog` layers inside an active span read `_ctx.tel` from the calling fiber's `_ctx` in `_taut_services.mjs` (`diff_rfc2_s1b_telemetry_tier1.ts` `105/105`).
-- **Astra P1-Durable & P1-Schedule — L3 Pairwise-Distinctness Proof & Stateful Elapsed Phases (`8176afb`):**
+- **Astra P1-Durable & P1-Schedule — L3 Pairwise-Distinctness Proof & Stateful Elapsed Phases (`8176afb`; HTTP retry threading completed in §6.4):**
   - `Std.Durable` (`33` fns / `274` bare-`Proved` Z3 VCs) proves pairwise edge distinctness on `TransitionCounterTable.seen_edges` via pure L3 `@complete edge_count_in` + 5 zero-runtime-cost `proof fn` lemmas (`Array.sum_by(xs, fn(e) => edge_count_in(xs, e)) == Array.len(xs)`) and specifies `@complete has_seen_edge` & `record_table_transition` independently (`6/6` Z3 mutants REFUTED; duplicate edges refuted by Z3 and trapped at runtime; `diff_rfc2_s4_durable_machine.ts` `194/194`).
   - `Std.Schedule` (`36` fns / `1,340` bare-`Proved` Z3 VCs) eliminates the `-2` sentinel collapse in stateless `eval_op` via `EvalResult { delay_ms, consumed_attempts }` (fixing nested finite tails while keeping `elMixSeq` exact and documenting stateless `MaxElapsed` semantics on `Schedule.step`) and adds pure L3 stateful `ScheduleState` / `init_state` / `step_state` / `retry_decision_state` tracking per-node elapsed transition attempts across arbitrary monotonic `elapsed_ms` histories (`diff_rfc2_resilience_l3.ts` `2,376/2,376` across JS, interpreter, C99, and WASM).
+
+### 6.4 Milestone 4 Cross-Model Sign-Off & Edge-Case Polish (`b844db4..697ed70`)
+
+During Milestone 4 final verification on `a66adf6`, **Opus 5.6 High** issued **SIGN-OFF**, and **Astra 6.3 XHigh** confirmed all 11 M3 reproductions while identifying 6 edge-case regressions/gaps that were subsequently closed and verified identically on Bun `1.4.5` and Node `v26.15.1`:
+
+- **Strict `Pool` `max_size` Capacity & Cooperative Cancellation Contract (`b844db4`, `std/runtime/_taut_pool.mjs`, `std/Std/Pool.tt`):** Removed the premature abort-grace timer that decremented `opening` before an unacknowledged opener settled. Capacity now obeys `peak <= max_size` strictly even under slow non-cooperative JS openers (`pool50`: `peak == 1`, `pending == 0`, `freed == 1`), while cooperative openers (`Scope.sleep`, `c.signal`, `HttpClient`, `SqlAsync`) reject immediately on per-open child-scope abort and release capacity (`std/Std/Pool.tt` documents the cooperative cancellation contract).
+- **Pool Idle-Expiry Close Drain in `p.P` (`b844db4`, `std/runtime/_taut_pool.mjs`):** Tracked idle-expiry `destroy` promises inside `p.P` (`TR(p, D(p, l, r))`) alongside checkin/validation work so `pool_close` awaits in-flight idle-expiry destruction before resolving (`close_expired`: `freed == 1`; `_taut_pool.mjs` `5,150 B` raw / `2,548 B` CLI / `2,534 B` Bun / `2,556 B` Node gz9 `<= 2,800 B`; `diff_rfc2_pg_pool_outbox.ts` `354/350`).
+- **Fail-Closed SQL View/CTE Wildcard Attribution (`b844db4`, `packages/taut-sql-check/bin/taut_sql_check.mjs`):** Failed closed to `PartialNullability` on both Node and Bun whenever wildcard `SELECT` expansion (`*` or `alias.*`) references any SQL view, CTE, subquery, or outer-joined table (or produces ambiguous output-column attribution), while keeping direct base-table wildcard controls `Verified` (`joins_view`: `6/6` `PartialNullability` + base control `Verified`; `diff_rfc2_s1a_lock_sqlmanifest.ts` `93/93`).
+- **Server Child-Scope Unwind Settlement on Both Teardown & Flush (`697ed70`, `std/runtime/_taut_server.mjs`):** Spawned scoped async teardown and telemetry-flush hooks on the owning `FiberContext` (`c.spawn` + `h.join()`) and tracked active unwind promises (`e[3]`) so `revokeHook` cancels and awaits full child-scope + inner-finalizer settlement strictly before any owner `Scope.on_exit` cleanup runs (`serverfinalowner` / `serverfinalflush` / `serverfinalcontrol` = `231`, M3 `serverrace` = `1`), while `shutdown()` still returns promptly on `teardownTimeoutMs` / `flushTimeoutMs` (`_taut_server.mjs` `5,804 B` raw / `3,020 B` CLI / `3,007 B` Bun / `3,036 B` Node gz9 `<= 3,100 B`).
+- **HTTP `ScheduleState` Retry Threading (`697ed70`, `std/Std/HttpClient.tt`):** Threaded `Std.Schedule.ScheduleState` (`init_state` → `retry_decision_state`) through `compute_wait_ms`, `get_retry_loop`, and `retry_loop` so elapsed-capped schedules preserve per-phase attempt state across retries (`schedhttp`: `delay=5` → `200` at `15 ms`, `delay=10` → `503` at `20 ms`).
+- **Shared Per-Attempt Redirect Timeout Budgeting (`697ed70`, `std/runtime/_taut_http_client.mjs`):** Enforced a single shared per-attempt timeout budget across all redirect hops in both simulated and live modes (`simredirect`: `delay=10` → `20 ms`, `delay=20` → `35 ms`, `delay=35` → `35 ms`; `_taut_http_client.mjs` `5,792 B` raw / `3,076 B` CLI / `3,058 B` Bun / `3,098 B` Node gz9 `<= 3,100 B`; `diff_rfc2_s1b_http_server.ts` `243/243`).
 
 ---
 
@@ -326,12 +335,12 @@ The automated verification suite above covers the dual-engine (`Bun 1.4.5` / `No
 
 1. **Open RFC §3.3 / Stage 1a Symbol-Level Bundle-Size Targets (`--link-runtime` & `_taut_services.mjs` Prod/Sim Split):**
    - `spa_treeshake.blood` prunes dead internal modules and unreferenced `_taut_services.mjs` imports for SPA builds (preserving Gate 1 App 2 REST API SPA at `12,237 B` Bun / `12,284 B` Node `<= 12,288 B`), and `--link-runtime` excludes standalone simulation units (`_taut_sim.mjs`, `_taut_sim_e2e.mjs`) from production bundles while emitting `0 B` for non-exported internal pure L3 modules.
-   - However, because `--link-runtime` currently links whole runtime units rather than pruning per-symbol exports, **two RFC §3.3 / Stage 1a targets remain open**:
-     - Exported identity function (`--link-runtime`): ~**`10.9 KiB`** gz9 (`10,903 B` Node / `10,872 B` Bun runtime alone) vs. **`1.5 KiB`** RFC target.
-     - `LiveClock` consumer (`--link-runtime`): ~**`39.8 KiB`** gz9 (`39,897 B` Node / `39,809 B` Bun runtime alone) vs. **`2.5 KiB`** RFC target, because `_taut_services.mjs` (`24,923 B` CLI gz9) currently co-locates `sim_clock_now` / `sim_random_bytes` / `sim_log_enabled` exports with live services.
+   - However, because `--link-runtime` currently links whole runtime units rather than pruning per-symbol exports, **two RFC §3.3 / Stage 1a targets remain open** (measured on `697ed70` `--opt 3`, Node / Bun gz9):
+     - Exported identity function (`--link-runtime`, `3` `.mjs` files): **`10,903 B` / `10,872 B`** (`10.65 / 10.62 KiB`) runtime alone and **`11,318 B` / `11,286 B`** (`11.05 / 11.02 KiB`) combined all-emitted-ESM vs. **`1.5 KiB`** RFC total target.
+     - `LiveClock` consumer (`--link-runtime`, `23` `.mjs` files): **`40,177 B` / `40,085 B`** (`39.24 / 39.15 KiB`) runtime alone and **`45,172 B` / `45,071 B`** (`44.11 / 44.01 KiB`) combined all-emitted-ESM vs. **`2.5 KiB`** RFC total target, because `_taut_services.mjs` (`24,923 B` CLI gz9) currently co-locates `sim_clock_now` / `sim_random_bytes` / `sim_log_enabled` exports with live services.
    - Splitting `_taut_services.mjs` into separate prod and sim runtime units and adding symbol-level runtime linker pruning are tracked as the top post-RFC bundle-optimization follow-ups.
 2. **Telemetry API Backwards-Compatibility Retention (`Std.Metrics` & `Std.Trace`):**
-   - To preserve Phase 6C backwards compatibility (`diff_phase6c_services.ts` `254/254`), `MetricLabel.value: Text` and public `Trace.start_span`/`end_span` remain exported alongside the hardened `StaticLabel` / `StaticText` keys and scoped `Trace.with_span`. Deprecating or gating the legacy Phase 6C entrypoints behind an opt-in compatibility layer for strict RFC §5.2 enforcement is tracked as a post-RFC breaking-change follow-up.
+   - To preserve Phase 6C backwards compatibility (`diff_phase6c_services.ts` `254/254`), `MetricLabel.value: Text`, the public `SpanHandle` struct (`std/Std/Trace.tt:16`), and public `Trace.start_span`/`end_span` remain exported alongside the hardened `StaticLabel` / `StaticText` keys and scoped `Trace.with_span`. Deprecating or gating the legacy Phase 6C entrypoints (and making `SpanHandle` opaque) behind an opt-in compatibility layer for strict RFC §5.2 enforcement is tracked as a post-RFC breaking-change follow-up.
 3. **External Infrastructure & Protocol Scope:**
    - Verified `taut-otel`, `taut-sql-pg`, and `Std.HttpClient` tests run against local in-process OTLP/HTTP endpoints, local live PostgreSQL / `SimPg`, and local HTTP stubs; they do not include an external OpenTelemetry Collector binary, PostgreSQL server-side wire `PG_CANCEL` (`CancelRequest`) packets (cancellation aborts the client promise/signal promptly), socket-level IP pinning in `Std.HttpClient` (pre-request DNS validation is enforced with fail-closed & timeout bounds), a separate HTTP body-read timeout / scoped stream handle on `get_stream`, or a full Phase 6H cross-browser matrix beyond the Gate 1–5 real-Chromium Playwright/CDP suites.
 4. **`taut.lock` Full-Directory Disk-Sidecar Hashing vs. Pure Typechecker `bodyHash` Specifier Hashing:**
