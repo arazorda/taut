@@ -342,12 +342,17 @@ function collectInnerSubqueryTables(toks, startIdx, endIdx, targetSet) {
   }
 }
 
-function detectQueryJoinsAndTables(sql) {
+function detectQueryJoinsAndTables(sql, views = new Set()) {
   const clean = stripSqlStringsAndComments(sql);
   const outerJoinTables = new Set();
   const referencedTables = new Set();
+  const directBaseTables = new Set();
+  const referencedCtes = new Set();
+  const referencedViews = new Set();
+  const subqueryAliases = new Set();
   const aliasToTable = new Map();
   const seenTablesAndAliases = [];
+  const cteNames = new Set();
 
   const hasLeftJoin = /\bleft\s+(?:outer\s+)?join\b/i.test(clean);
   const hasRightJoin = /\bright\s+(?:outer\s+)?join\b/i.test(clean);
@@ -355,12 +360,54 @@ function detectQueryJoinsAndTables(sql) {
   const hasSubqueryOuterJoin = /\b(?:left|right|full)\s+(?:outer\s+)?join\s*\(/i.test(clean);
   const hasUnion = /\b(?:union|intersect|except)\b/i.test(clean);
   let hasAnyOuterJoin = hasLeftJoin || hasRightJoin || hasFullJoin;
+  let hasCte = false;
 
   const toks = tokenizeCleanSql(clean);
 
-  function parseTableFactor(pos, joinKind, topLevel) {
+  // Parse leading WITH [RECURSIVE] cte1 [(cols)] AS [NOT] [MATERIALIZED] (...), ...
+  let mainQueryStart = 0;
+  if (toks.length > 0 && toks[0].kind === "word" && !toks[0].quoted && toks[0].val === "with") {
+    hasCte = true;
+    let i = 1;
+    if (i < toks.length && toks[i].kind === "word" && !toks[i].quoted && toks[i].val === "recursive") i++;
+    while (i < toks.length && isIdentOrWord(toks[i])) {
+      cteNames.add(toks[i].val);
+      i++;
+      if (i < toks.length && toks[i].kind === "punct" && toks[i].val === "(") {
+        let d = 1;
+        i++;
+        while (i < toks.length && d > 0) {
+          if (toks[i].kind === "punct" && toks[i].val === "(") d++;
+          else if (toks[i].kind === "punct" && toks[i].val === ")") d--;
+          i++;
+        }
+      }
+      if (i < toks.length && toks[i].kind === "word" && !toks[i].quoted && toks[i].val === "as") i++;
+      if (i < toks.length && toks[i].kind === "word" && !toks[i].quoted && toks[i].val === "not") i++;
+      if (i < toks.length && toks[i].kind === "word" && !toks[i].quoted && toks[i].val === "materialized") i++;
+      if (i < toks.length && toks[i].kind === "punct" && toks[i].val === "(") {
+        let d = 1;
+        i++;
+        while (i < toks.length && d > 0) {
+          if (toks[i].kind === "punct" && toks[i].val === "(") d++;
+          else if (toks[i].kind === "punct" && toks[i].val === ")") d--;
+          i++;
+        }
+      }
+      if (i < toks.length && toks[i].kind === "punct" && toks[i].val === ",") {
+        i++;
+        continue;
+      }
+      break;
+    }
+    mainQueryStart = i;
+  }
+
+  function parseTableFactor(pos, joinKind, topLevel, forceOuter = false) {
     if (pos >= toks.length) return pos;
-    if (joinKind === "right" || joinKind === "full") {
+    const isRightOrFull = joinKind === "right" || joinKind === "full";
+    const isNullableSide = forceOuter || joinKind === "left" || joinKind === "full";
+    if (isRightOrFull) {
       hasAnyOuterJoin = true;
       for (const prev of seenTablesAndAliases) outerJoinTables.add(prev);
     }
@@ -375,14 +422,33 @@ function detectQueryJoinsAndTables(sql) {
       }
       const subEnd = Math.max(pos + 1, p - 1);
       const { alias, next } = parseOptionalAlias(toks, p);
-      if (joinKind === "left" || joinKind === "right" || joinKind === "full") {
+      const firstInner = pos + 1 < subEnd ? toks[pos + 1] : null;
+      const isSubquery = Boolean(
+        firstInner &&
+        firstInner.kind === "word" &&
+        !firstInner.quoted &&
+        (firstInner.val === "select" || firstInner.val === "values" || firstInner.val === "with"),
+      );
+      if (isNullableSide || isRightOrFull) {
         hasAnyOuterJoin = true;
-        collectInnerSubqueryTables(toks, pos + 1, subEnd, outerJoinTables);
+        if (isSubquery) {
+          collectInnerSubqueryTables(toks, pos + 1, subEnd, outerJoinTables);
+        }
         if (alias) outerJoinTables.add(alias);
       }
-      if (alias) seenTablesAndAliases.push(alias);
-      // Also inspect any nested joins inside the subquery
-      scanRange(pos + 1, subEnd, false);
+      if (alias) {
+        seenTablesAndAliases.push(alias);
+        if (topLevel && isSubquery) subqueryAliases.add(alias);
+      }
+      if (isSubquery) {
+        // Inspect any nested joins inside the derived subquery (not top-level base tables)
+        scanRange(pos + 1, subEnd, false, false);
+      } else {
+        // Parenthesized table factor or parenthesized join expression: `(b)`, `(b) RIGHT JOIN a`,
+        // `LEFT JOIN (b)`, `LEFT JOIN (c JOIN d ON ...)`, `FROM (a LEFT JOIN b ON ...)`
+        const afterFirst = parseTableFactor(pos + 1, isNullableSide ? "left" : "from", topLevel, isNullableSide);
+        scanRange(afterFirst, subEnd, topLevel, isNullableSide);
+      }
       return next;
     }
     if (!isIdentOrWord(cur)) return pos;
@@ -395,19 +461,30 @@ function detectQueryJoinsAndTables(sql) {
       p += 2;
     }
     const { alias, next } = parseOptionalAlias(toks, p);
+    const isCteRef = !schema && cteNames.has(tbl);
+    const isViewRef = views.has(tbl);
     if (topLevel) {
       referencedTables.add(tbl);
+      if (isCteRef) {
+        referencedCtes.add(tbl);
+        if (alias) referencedCtes.add(alias);
+      } else if (isViewRef) {
+        referencedViews.add(tbl);
+        if (alias) referencedViews.add(alias);
+      } else {
+        directBaseTables.add(tbl);
+      }
     }
     seenTablesAndAliases.push(tbl);
     if (schema) {
-      aliasToTable.set(`${schema}.${tbl}`, tbl);
+      if (!isCteRef && !isViewRef) aliasToTable.set(`${schema}.${tbl}`, tbl);
       seenTablesAndAliases.push(`${schema}.${tbl}`);
     }
     if (alias) {
-      aliasToTable.set(alias, tbl);
+      if (!isCteRef && !isViewRef) aliasToTable.set(alias, tbl);
       seenTablesAndAliases.push(alias);
     }
-    if (joinKind === "left" || joinKind === "full") {
+    if (isNullableSide) {
       hasAnyOuterJoin = true;
       outerJoinTables.add(tbl);
       if (schema) outerJoinTables.add(`${schema}.${tbl}`);
@@ -416,7 +493,7 @@ function detectQueryJoinsAndTables(sql) {
     return next;
   }
 
-  function scanRange(startIdx, endIdx, topLevel) {
+  function scanRange(startIdx, endIdx, topLevel, forceOuter = false) {
     let i = startIdx;
     let inFromList = false;
     let depth = 0;
@@ -439,7 +516,7 @@ function detectQueryJoinsAndTables(sql) {
           let k = i + 1;
           if (k < endIdx && toks[k].kind === "word" && !toks[k].quoted && toks[k].val === "outer") k++;
           if (k < endIdx && toks[k].kind === "word" && !toks[k].quoted && toks[k].val === "join") {
-            i = parseTableFactor(k + 1, jk, false);
+            i = parseTableFactor(k + 1, jk, false, false);
             continue;
           }
         }
@@ -449,7 +526,7 @@ function detectQueryJoinsAndTables(sql) {
       if (t.kind === "word" && !t.quoted) {
         if (t.val === "from") {
           inFromList = true;
-          i = parseTableFactor(i + 1, "from", topLevel);
+          i = parseTableFactor(i + 1, "from", topLevel, forceOuter);
           continue;
         }
         if (t.val === "left" || t.val === "right" || t.val === "full") {
@@ -458,7 +535,7 @@ function detectQueryJoinsAndTables(sql) {
           if (k < endIdx && toks[k].kind === "word" && !toks[k].quoted && toks[k].val === "outer") k++;
           if (k < endIdx && toks[k].kind === "word" && !toks[k].quoted && toks[k].val === "join") {
             inFromList = false;
-            i = parseTableFactor(k + 1, jk, topLevel);
+            i = parseTableFactor(k + 1, jk, topLevel, forceOuter);
             continue;
           }
         }
@@ -474,32 +551,35 @@ function detectQueryJoinsAndTables(sql) {
           }
           if (k < endIdx && toks[k].kind === "word" && !toks[k].quoted && toks[k].val === "join") {
             inFromList = false;
-            i = parseTableFactor(k + 1, jk, topLevel);
+            i = parseTableFactor(k + 1, jk, topLevel, forceOuter);
             continue;
           }
         }
         if ((t.val === "inner" || t.val === "cross") && i + 1 < endIdx && toks[i + 1].kind === "word" && !toks[i + 1].quoted && toks[i + 1].val === "join") {
           inFromList = false;
-          i = parseTableFactor(i + 2, "inner", topLevel);
+          i = parseTableFactor(i + 2, "inner", topLevel, forceOuter);
           continue;
         }
         if (t.val === "join") {
           inFromList = false;
-          i = parseTableFactor(i + 1, "inner", topLevel);
+          i = parseTableFactor(i + 1, "inner", topLevel, forceOuter);
           continue;
         }
         if (SQL_CLAUSE_STOP_KEYWORDS.has(t.val)) {
           inFromList = false;
         }
       } else if (inFromList && t.kind === "punct" && t.val === ",") {
-        i = parseTableFactor(i + 1, "from", topLevel);
+        i = parseTableFactor(i + 1, "from", topLevel, forceOuter);
         continue;
       }
       i++;
     }
   }
 
-  scanRange(0, toks.length, true);
+  if (mainQueryStart > 0) {
+    scanRange(0, mainQueryStart, false, false);
+  }
+  scanRange(mainQueryStart, toks.length, true, false);
   if (hasFullJoin) {
     for (const prev of seenTablesAndAliases) outerJoinTables.add(prev);
   }
@@ -510,8 +590,14 @@ function detectQueryJoinsAndTables(sql) {
     hasFullJoin,
     hasSubqueryOuterJoin,
     hasUnion,
+    hasCte,
+    cteNames,
     outerJoinTables,
     referencedTables,
+    directBaseTables,
+    referencedCtes,
+    referencedViews,
+    subqueryAliases,
     aliasToTable,
     projections,
   };
@@ -691,11 +777,17 @@ function deriveQueryId(q) {
 
 function introspectTables(db) {
   const tableRows = db.all(
-    "SELECT name, sql FROM sqlite_master WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%'",
+    "SELECT name, type, sql FROM sqlite_master WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%'",
   );
   const tables = new Map();
+  const views = new Set();
   for (const r of tableRows) {
     const tname = String(r.name);
+    const ttype = String(r.type ?? "table").toLowerCase();
+    const tlow = tname.toLowerCase();
+    if (ttype === "view") {
+      views.add(tlow);
+    }
     const tblSql = String(r.sql ?? "");
     const withoutRowid = /\bwithout\s+rowid\b/i.test(tblSql);
     const safeIdent = tname.replace(/"/g, '""');
@@ -709,8 +801,9 @@ function introspectTables(db) {
       const colType = c.type ? String(c.type) : "";
       // In SQLite, ONLY a single-column `INTEGER PRIMARY KEY` on a rowid table is
       // implicitly NOT NULL. `TEXT PRIMARY KEY` (or composite PK) allows NULL
-      // unless `NOT NULL` is explicitly specified!
+      // unless `NOT NULL` is explicitly specified! Views are NEVER trusted as NOT NULL.
       const isRowidIntPk =
+        ttype !== "view" &&
         !withoutRowid &&
         pkCount === 1 &&
         Number(c.pk) === 1 &&
@@ -718,40 +811,88 @@ function introspectTables(db) {
       cols.set(String(c.name).toLowerCase(), {
         name: String(c.name),
         type: colType,
-        notNull: Number(c.notnull) === 1 || isRowidIntPk,
+        notNull: ttype !== "view" && (Number(c.notnull) === 1 || isRowidIntPk),
         pk: Number(c.pk) > 0,
       });
     }
-    tables.set(tname.toLowerCase(), cols);
+    tables.set(tlow, cols);
   }
-  return tables;
+  return { tables, views };
 }
 
-function resolveColumnMeta(colEntry, colIdx, tables, queryMeta) {
-  // Default conservatively to PartialNullability when UNION/subquery outer join obscures origin
+function resolveColumnMeta(colEntry, colIdx, tables, views, queryMeta) {
+  const unknown = {
+    foundTableMeta: false,
+    tableName: null,
+    notNull: false,
+    declaredType: colEntry.type || null,
+  };
+  // Default conservatively to PartialNullability when UNION/subquery obscures origin
   if (queryMeta.hasUnion) {
-    return {
-      foundTableMeta: false,
-      tableName: null,
-      notNull: false,
-      declaredType: colEntry.type || null,
-    };
+    return unknown;
   }
   const proj = Array.isArray(queryMeta.projections) ? queryMeta.projections[colIdx] : null;
   // Scalar subqueries and computed expressions cannot be assumed NOT NULL even
   // if a driver attaches an underlying column affinity!
   if (proj && proj.kind === "expr") {
-    return {
-      foundTableMeta: false,
-      tableName: null,
-      notNull: false,
-      declaredType: colEntry.type || null,
-    };
+    return unknown;
   }
-  // 1. Direct table/column attribution from node:sqlite `stmt.columns()`
+  // Fail closed whenever the selected column explicitly targets a CTE, SQL VIEW,
+  // derived subquery alias, or outer-joined table/alias.
+  let expectedDirectTable = null;
+  if (proj && proj.kind === "col") {
+    if (proj.qualifier) {
+      const qualKey = proj.schema ? `${proj.schema}.${proj.qualifier}` : proj.qualifier;
+      if (
+        queryMeta.cteNames.has(proj.qualifier) ||
+        queryMeta.referencedCtes.has(proj.qualifier) ||
+        queryMeta.referencedViews.has(proj.qualifier) ||
+        queryMeta.subqueryAliases.has(proj.qualifier) ||
+        views.has(proj.qualifier) ||
+        queryMeta.outerJoinTables.has(qualKey) ||
+        queryMeta.outerJoinTables.has(proj.qualifier)
+      ) {
+        return unknown;
+      }
+      const mapped =
+        queryMeta.aliasToTable.get(qualKey) ??
+        queryMeta.aliasToTable.get(proj.qualifier) ??
+        (queryMeta.directBaseTables.has(proj.qualifier) ? proj.qualifier : null);
+      if (!mapped || !queryMeta.directBaseTables.has(mapped) || views.has(mapped)) {
+        return unknown;
+      }
+      expectedDirectTable = mapped;
+    } else if (
+      queryMeta.referencedCtes.size > 0 ||
+      queryMeta.referencedViews.size > 0 ||
+      queryMeta.subqueryAliases.size > 0
+    ) {
+      // Unqualified column in a query selecting from a CTE, VIEW, or derived subquery -> fail closed
+      return unknown;
+    }
+  } else if (
+    proj &&
+    proj.kind === "star" &&
+    (queryMeta.referencedCtes.size > 0 ||
+      queryMeta.referencedViews.size > 0 ||
+      queryMeta.subqueryAliases.size > 0)
+  ) {
+    return unknown;
+  }
+
+  // 1. Direct table/column attribution from node:sqlite `stmt.columns()`.
+  //    Fail-closed: ONLY trust when the origin table is a direct non-view base table
+  //    in the query's main FROM/JOIN factors (never through a CTE, VIEW, or derived table!).
   if (colEntry.table && colEntry.column) {
     const tblLow = colEntry.table.toLowerCase();
     const colLow = colEntry.column.toLowerCase();
+    if (
+      views.has(tblLow) ||
+      !queryMeta.directBaseTables.has(tblLow) ||
+      (expectedDirectTable && expectedDirectTable !== tblLow)
+    ) {
+      return unknown;
+    }
     const t = tables.get(tblLow);
     if (t) {
       const c = t.get(colLow);
@@ -764,26 +905,23 @@ function resolveColumnMeta(colEntry, colIdx, tables, queryMeta) {
         };
       }
     }
+    return unknown;
   }
   // 2. Honest projection-aware attribution for bun:sqlite (where `.table`/`.column` are null).
   //    Never blindly match an alias name like `b AS a` against column `a`!
   if (queryMeta.hasSubqueryOuterJoin || !Array.isArray(queryMeta.projections)) {
-    return {
-      foundTableMeta: false,
-      tableName: null,
-      notNull: false,
-      declaredType: colEntry.type || null,
-    };
+    return unknown;
   }
-  // Handle single-table `SELECT *` with no outer joins
+  // Handle single-table `SELECT *` with no outer joins, CTEs, views, or derived tables
   if (
     queryMeta.projections.length === 1 &&
     queryMeta.projections[0].kind === "star" &&
     !queryMeta.hasAnyOuterJoin &&
+    queryMeta.directBaseTables.size === 1 &&
     queryMeta.referencedTables.size === 1
   ) {
-    const onlyTbl = [...queryMeta.referencedTables][0];
-    const t = tables.get(onlyTbl);
+    const onlyTbl = [...queryMeta.directBaseTables][0];
+    const t = !views.has(onlyTbl) ? tables.get(onlyTbl) : null;
     const colLow = colEntry.name.toLowerCase();
     if (t && t.has(colLow)) {
       const m = t.get(colLow);
@@ -796,37 +934,27 @@ function resolveColumnMeta(colEntry, colIdx, tables, queryMeta) {
     }
   }
   if (!proj || proj.kind !== "col") {
-    return {
-      foundTableMeta: false,
-      tableName: null,
-      notNull: false,
-      declaredType: colEntry.type || null,
-    };
+    return unknown;
   }
   // Resolve source column (e.g., for `SELECT b AS a FROM t`, `proj.column` is `b`, NOT `a`!)
   const srcCol = proj.column;
   if (proj.qualifier) {
-    const qualKey = proj.schema ? `${proj.schema}.${proj.qualifier}` : proj.qualifier;
-    const resolvedTbl = queryMeta.aliasToTable.get(qualKey) ?? queryMeta.aliasToTable.get(proj.qualifier) ?? proj.qualifier;
-    const t = tables.get(resolvedTbl);
+    if (!expectedDirectTable) return unknown;
+    const t = tables.get(expectedDirectTable);
     if (t && t.has(srcCol)) {
       const m = t.get(srcCol);
       return {
         foundTableMeta: true,
-        tableName: resolvedTbl,
+        tableName: expectedDirectTable,
         notNull: m.notNull,
         declaredType: colEntry.type || m.type || null,
       };
     }
-    return {
-      foundTableMeta: false,
-      tableName: null,
-      notNull: false,
-      declaredType: colEntry.type || null,
-    };
+    return unknown;
   }
   const matches = [];
-  for (const tblName of queryMeta.referencedTables) {
+  for (const tblName of queryMeta.directBaseTables) {
+    if (views.has(tblName)) continue;
     const t = tables.get(tblName);
     if (t && t.has(srcCol)) {
       matches.push({ tableName: tblName, meta: t.get(srcCol) });
@@ -840,12 +968,7 @@ function resolveColumnMeta(colEntry, colIdx, tables, queryMeta) {
       declaredType: colEntry.type || matches[0].meta.type || null,
     };
   }
-  return {
-    foundTableMeta: false,
-    tableName: null,
-    notNull: false,
-    declaredType: colEntry.type || null,
-  };
+  return unknown;
 }
 
 const BANNED_SQLITE_READ_KEYWORDS = new Set([
@@ -922,7 +1045,7 @@ export function verifySqlManifest(manifest, opts = {}) {
       };
     }
 
-    const tables = introspectTables(db);
+    const { tables, views } = introspectTables(db);
     const queries = Array.isArray(manifest?.queries) ? manifest.queries : [];
     const queryReports = [];
     let overallStatus = "Verified";
@@ -945,7 +1068,7 @@ export function verifySqlManifest(manifest, opts = {}) {
         let vStatus = "Verified";
         const errors = [];
         const uncertainties = [];
-        const queryMeta = detectQueryJoinsAndTables(v.sql);
+        const queryMeta = detectQueryJoinsAndTables(v.sql, views);
 
         if (truncated) {
           vStatus = combineStatus(vStatus, "PartialNullability");
@@ -1010,7 +1133,7 @@ export function verifySqlManifest(manifest, opts = {}) {
                 continue;
               }
               const actualCol = entry.col;
-              const meta = resolveColumnMeta(actualCol, entry.idx, tables, queryMeta);
+              const meta = resolveColumnMeta(actualCol, entry.idx, tables, views, queryMeta);
               const affCheck = checkAffinityCompatible(expectedType, meta.declaredType);
               if (!affCheck.compatible) {
                 vStatus = "Error";

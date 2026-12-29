@@ -1005,6 +1005,95 @@ pub fn stream_items(scope: Scope(r)) -> Std.Stream.Stream(Outcome(Item, Std.Sql.
     console.log(
       `  [§2c] Real Std.SqlAsync tx_* extraction (tx_execute, tx_all, tx_one, tx_maybe_one, tx_all_writing, stream) + unaliased LEFT JOIN PartialNullability: OK`,
     );
+
+    // 2d. M3 Regressions (Opus P1-B + Astra P1-SqlCheck):
+    //     Parenthesized RIGHT JOIN / LEFT JOIN, CTE LEFT JOIN, and SQL VIEW containing LEFT JOIN
+    //     MUST ALL fail-closed to `PartialNullability` (strict rc=1) on BOTH Node & Bun, while
+    //     direct non-nullable base-table queries stay `Verified` (strict rc=0)!
+    const m3Migrations = [
+      {
+        version: 1,
+        name: "001_m3_joins_views",
+        sql: "CREATE TABLE a (id INTEGER PRIMARY KEY NOT NULL); CREATE TABLE b (id INTEGER PRIMARY KEY NOT NULL, title TEXT NOT NULL); CREATE TABLE orders (id INTEGER PRIMARY KEY NOT NULL, cid INTEGER NOT NULL); CREATE TABLE customers (id INTEGER PRIMARY KEY NOT NULL, name TEXT NOT NULL); CREATE VIEW ov AS SELECT o.id AS id, c.name AS name FROM orders o LEFT JOIN customers c ON c.id = o.cid;",
+      },
+    ];
+    const m3PartialCases: Array<{ id: string; sql: string; col: string }> = [
+      { id: "paren_right_join", sql: "SELECT b.title FROM (b) RIGHT JOIN a ON a.id = b.id", col: "title" },
+      { id: "paren_left_join", sql: "SELECT b.title FROM a LEFT JOIN (b) ON a.id = b.id", col: "title" },
+      { id: "cte_left_join_inner", sql: "WITH bb AS (SELECT * FROM b) SELECT bb.title FROM a LEFT JOIN bb ON bb.id = a.id", col: "title" },
+      { id: "cte_left_join_outer", sql: "WITH s AS (SELECT c.name AS name FROM orders o LEFT JOIN customers c ON c.id = o.cid) SELECT name FROM s", col: "name" },
+      { id: "view_with_left_join", sql: "SELECT name FROM ov", col: "name" },
+    ];
+    for (const tc of m3PartialCases) {
+      const m = {
+        schema_version: 1,
+        project: "m3_sqlcheck",
+        migrations: m3Migrations,
+        queries: [
+          {
+            module: "App",
+            fn: tc.id,
+            file: "src/App.tt",
+            line: 1,
+            mode: "query",
+            sql: tc.sql,
+            param_count: 0,
+            row_schema: "Row.schema",
+            row_columns: [{ name: tc.col, type: "Text", nullable: false }],
+            has_when: false,
+            variants: [{ sql: tc.sql, param_count: 0, branch_bits: "" }],
+          },
+        ],
+      };
+      const pr = spawnSync(process.execPath, [sqlCheckBin, "-", "--json", "--strict"], {
+        input: JSON.stringify(m),
+        encoding: "utf8",
+      });
+      const rep = JSON.parse(pr.stdout.trim()) as { status: string };
+      check(
+        pr.status === 1 && rep.status === "PartialNullability",
+        `§2d ${tc.id} MUST report PartialNullability (strict rc=1) on ${ENGINE}, got rc=${pr.status} status=${rep.status}`,
+      );
+    }
+    const m3VerifiedCases: Array<{ id: string; sql: string }> = [
+      { id: "inner_join_ok", sql: "SELECT c.name FROM orders o JOIN customers c ON c.id = o.cid" },
+      { id: "plain_table_ok", sql: "SELECT name FROM customers" },
+      { id: "left_keep_side_ok", sql: "SELECT cu.name FROM customers cu LEFT JOIN orders o ON cu.id = o.cid" },
+    ];
+    for (const tc of m3VerifiedCases) {
+      const m = {
+        schema_version: 1,
+        project: "m3_sqlcheck_ok",
+        migrations: m3Migrations,
+        queries: [
+          {
+            module: "App",
+            fn: tc.id,
+            file: "src/App.tt",
+            line: 1,
+            mode: "query",
+            sql: tc.sql,
+            param_count: 0,
+            row_schema: "Row.schema",
+            row_columns: [{ name: "name", type: "Text", nullable: false }],
+            has_when: false,
+            variants: [{ sql: tc.sql, param_count: 0, branch_bits: "" }],
+          },
+        ],
+      };
+      const pr = spawnSync(process.execPath, [sqlCheckBin, "-", "--json", "--strict"], {
+        input: JSON.stringify(m),
+        encoding: "utf8",
+      });
+      const rep = JSON.parse(pr.stdout.trim()) as { status: string };
+      check(
+        pr.status === 0 && rep.status === "Verified",
+        `§2d ${tc.id} MUST stay Verified (strict rc=0) on ${ENGINE}, got rc=${pr.status} status=${rep.status}`,
+      );
+    }
+    console.log(
+      `  [§2d] M3 SQL-check regressions (paren RIGHT/LEFT JOIN, CTE LEFT JOIN, VIEW w/ LEFT JOIN -> PartialNullability; controls -> Verified, ${ENGINE}): OK`,
+    );
   }
 
   // =========================================================================

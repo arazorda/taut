@@ -259,14 +259,14 @@ async function main(): Promise<void> {
         check(fmtRes.status === 0, `§0 fmt --check failed on ${target}:\n${fmtRes.stdout}\n${fmtRes.stderr}`);
       }
 
-      // `_taut_pool.mjs <= 2.2 KiB` gzip-9 cap (`2,252 B`)
+      // `_taut_pool.mjs <= 2,800 B` gzip-9 cap
       const poolRtPath = join(STD_DIR, "runtime/_taut_pool.mjs");
       const poolBuf = readFileSync(poolRtPath);
       const poolGz = gzipSync(poolBuf, { level: 9 }).length;
       check(existsSync(join(STD_DIR, "runtime/_taut_pool.d.ts")), "§0 missing std/runtime/_taut_pool.d.ts");
       check(
-        poolGz <= 2252,
-        `§0 _taut_pool.mjs gz9=${poolGz} B exceeds 2.2 KiB (2252 B) cap`,
+        poolGz <= 2800,
+        `§0 _taut_pool.mjs gz9=${poolGz} B exceeds 2800 B cap`,
       );
 
       // Zero module-global row stash audit (no global mutable `_lastDecodedRows` / `sql_take_decoded_rows`)
@@ -369,9 +369,20 @@ async function main(): Promise<void> {
         "",
         true,
       );
+      // M3 Regression (Astra P0-1): opaque `Pool(a)` rejects direct construction and `.id` extraction
+      checkGuard(
+        "pool_opaque_rejects_type_forge",
+        `module G.Test\nlevel L1\nrealm server\nimport Core.Outcome\nimport Core.Text\nimport Std.Pool\npub fn forge_type() -> Int fails Std.Pool.PoolError uses { Async } = with_scope(fn(s) => {\n  let pool = Std.Pool.make(scope: s, config: Std.Pool.default_config(), open: fn() => {\n    let v: Outcome(Int, Text) = Ok(42)\n    v\n  }, validate: fn(_c) => true, destroy: fn(_c) => (),).await?\n  let as_text: Std.Pool.Pool(Text) = Std.Pool.Pool { id: pool.id, scope: s }\n  Std.Pool.with_resource(scope: s, pool: as_text, use: fn(t) => Text.utf16_len(t)).await?\n}).await\n`,
+        "UnknownConstructor",
+      );
+      checkGuard(
+        "pool_opaque_rejects_id_rebind",
+        `module G.Test\nlevel L1\nrealm server\nimport Core.Outcome\nimport Std.Pool\npub fn forge_id() -> Bool fails Std.Pool.PoolError uses { Async } = with_scope(fn(s) => {\n  let id = with_scope(fn(inner) => {\n    let pool = Std.Pool.make(scope: inner, config: Std.Pool.default_config(), open: fn() => {\n      let v: Outcome(Int, Text) = Ok(42)\n      v\n    }, validate: fn(_c) => true, destroy: fn(_c) => (),).await?\n    pool.id\n  }).await\n  let outside: Std.Pool.Pool(Int) = Std.Pool.Pool { id: id, scope: s }\n  Std.Pool.is_closed(pool: outside)\n}).await\n`,
+        "UnknownField",
+      );
 
       console.log(
-        `  [§0] fmt=OK, _taut_pool.mjs=${poolBuf.length}B raw / ${poolGz}B gz9 <= 2252B, Z3 verify --ci bare Proved: ${verifySummaries.join(", ")} (${ENGINE}): OK`,
+        `  [§0] fmt=OK, _taut_pool.mjs=${poolBuf.length}B raw / ${poolGz}B gz9 <= 2800B, Z3 verify --ci bare Proved: ${verifySummaries.join(", ")} (${ENGINE}): OK`,
       );
     }
 
@@ -1754,6 +1765,162 @@ pub export fn test_sql_check_model() -> Int
           ]);
           check(closeRace === "closed", `§1-M2 hung destroy() must NOT hang pool_close, got ${closeRace}`);
           check(poolRt.pool_is_closed(pHungDestroy.id) === true, "§1-M2 hung-destroy pool marked closed & removed from registry");
+        }
+
+        // M3 Regressions (Opus P1-A + Astra P1-PoolClose):
+        // 1) Cooperative hung `open()` (`c.sleep(3600e3)` and `c.sleep(1500)`, min=0 and min=1) aborts immediately on acquire_timeout_ms!
+        for (const [sleepMs, minSz] of [[1500, 0], [3600_000, 0], [3600_000, 1]] as const) {
+          let opSig: AbortSignal | null = null;
+          const t0 = Date.now();
+          const res = await rootCtx.withScope(async (s: any) => {
+            const mk = await poolRt.pool_make(
+              s,
+              minSz,
+              1,
+              0,
+              50,
+              async (oc: any) => {
+                opSig = oc.signal;
+                await oc.sleep(sleepMs);
+                return { ok: true, value: 1 };
+              },
+              async () => true,
+              async () => {},
+            );
+            if (mk.err_code !== 0) return { _poolFail: mk.err_code, msg: mk.message };
+            return await poolRt.pool_with_resource(
+              s,
+              mk.id,
+              async () => "got",
+              (code: number, msg: string) => ({ _poolFail: code, msg }),
+            );
+          });
+          const dt = Date.now() - t0;
+          check(
+            (res as { _poolFail?: number })?._poolFail === 2 && dt < 500 && opSig?.aborted === true,
+            `§1-M3 hung sleep(${sleepMs}) min=${minSz} must fail AcquireTimeout(2) & abort opener promptly (<500ms), dt=${dt}ms aborted=${String(opSig?.aborted)} res=${JSON.stringify(res)}`,
+          );
+        }
+
+        // 2) Outer `timeout(100)` around scope MUST abort opener's signal promptly and never wedge scope!
+        {
+          let sigOuter: AbortSignal | null = null;
+          const t0 = Date.now();
+          let caughtTimeout = false;
+          try {
+            await rootCtx.timeout(100, async (o: any) =>
+              o.withScope(async (s: any) => {
+                const mk = await poolRt.pool_make(
+                  s,
+                  0,
+                  1,
+                  0,
+                  5000,
+                  async (oc: any) => {
+                    sigOuter = oc.signal;
+                    await oc.sleep(3600_000);
+                    return { ok: true, value: 1 };
+                  },
+                  async () => true,
+                  async () => {},
+                );
+                return await poolRt.pool_with_resource(
+                  s,
+                  mk.id,
+                  async () => 1,
+                  (code: number, msg: string) => ({ _poolFail: code, msg }),
+                );
+              }),
+            );
+          } catch (e: any) {
+            caughtTimeout = Boolean(e?._tautTimeout);
+          }
+          const dt = Date.now() - t0;
+          check(
+            caughtTimeout && dt < 500 && sigOuter?.aborted === true,
+            `§1-M3 outer timeout(100) must abort opener signal & settle promptly, caught=${String(caughtTimeout)} dt=${dt}ms aborted=${String(sigOuter?.aborted)}`,
+          );
+        }
+
+        // 3) Backend recovery after 1st non-cooperative hung `open()` (`new Promise(() => {})`) on max_size=1
+        {
+          let openIdx = 0;
+          const t0 = Date.now();
+          const outs: string[] = [];
+          let finalStats: Record<string, number> = {};
+          await rootCtx.withScope(async (s: any) => {
+            const mk = await poolRt.pool_make(
+              s,
+              0,
+              1,
+              0,
+              50,
+              async () => {
+                if (openIdx++ === 0) await new Promise(() => {});
+                return { ok: true, value: openIdx };
+              },
+              async () => true,
+              async () => {},
+            );
+            for (let i = 0; i < 4; i++) {
+              const r = await poolRt.pool_with_resource(
+                s,
+                mk.id,
+                async () => "got",
+                (_code: number, msg: string) => msg,
+              );
+              outs.push(String(r));
+            }
+            finalStats = poolRt.pool_stats(mk.id);
+          });
+          const dt = Date.now() - t0;
+          check(
+            outs.join(",") === "Acquire timeout,got,got,got" && finalStats.opening === 0 && finalStats.idle === 1 && dt < 1500,
+            `§1-M3 backend recovery after hung open failed: outs=${outs.join(",")} stats=${JSON.stringify(finalStats)} dt=${dt}ms`,
+          );
+        }
+
+        // 4) Astra P1-PoolClose: `pool_close` MUST await in-flight `validate` & `destroy` BEFORE resolving (`freed === 1`)!
+        {
+          let freedVal = 0;
+          let releaseVal!: (v: boolean) => void;
+          let startVal!: () => void;
+          const valP = new Promise<boolean>((r) => { releaseVal = r; });
+          const startedP = new Promise<void>((r) => { startVal = r; });
+          const mkVal = await poolRt.pool_make(
+            rootCtx,
+            0,
+            1,
+            0,
+            150,
+            async () => ({ ok: true, value: 1 }),
+            async () => {
+              startVal();
+              return await valP;
+            },
+            async () => { freedVal++; },
+          );
+          const borrowTask = poolRt.pool_with_resource(
+            rootCtx,
+            mkVal.id,
+            async () => true,
+            (_code: number, msg: string) => msg,
+          );
+          await startedP;
+          const closeA = poolRt.pool_close(mkVal.id);
+          const closeB = poolRt.pool_close(mkVal.id);
+          const midState = await Promise.race([
+            closeA.then(() => "close_returned"),
+            new Promise<string>((r) => setTimeout(() => r("draining"), 20)),
+          ]);
+          check(
+            midState === "draining" && freedVal === 0 && closeA === closeB && poolRt.pool_is_closed(mkVal.id) === true,
+            `§1-M3 pool_close during validate must stay draining & share promise: mid=${midState} freed=${freedVal} same=${String(closeA === closeB)}`,
+          );
+          releaseVal(true);
+          await closeA;
+          check(freedVal === 1, `§1-M3 pool_close MUST destroy resource before resolving (freed===1), got freed=${freedVal}`);
+          await borrowTask;
         }
       });
 

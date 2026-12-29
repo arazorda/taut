@@ -14,6 +14,19 @@ export interface RawPoolStats {
   total_timeouts: number;
 }
 
+export function pool_acq<A, B>(
+  scope: {
+    acquireRelease: <X, Y>(
+      acquire: (ctx: unknown) => Promise<X> | X,
+      release: (item: X, ctx: unknown) => Promise<void> | void,
+      use: (item: X, ctx: unknown) => Promise<Y> | Y,
+    ) => Promise<Y>;
+  },
+  acquireFn: (ctx: unknown) => Promise<A> | A,
+  releaseFn: (ctx: unknown, item: A) => Promise<void> | void,
+  useFn: (ctx: unknown, item: A) => Promise<B> | B,
+): Promise<B>;
+
 export function pool_make<A>(
   scope: unknown,
   minSize: number,
