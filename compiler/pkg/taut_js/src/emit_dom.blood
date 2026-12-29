@@ -151,6 +151,17 @@ pub fn emit_dom_runtime_imports(mut out: std.bytes.Bytes, path: view str, used_m
     out.push_str(" } from \"${path}\";\n")
 }
 
+fn dom_is_pure_int_lit(s: view str) -> bool {
+    let b: [u8] = s
+    if b.len() == 0u64 { return false }
+    let i: u64 = 0u64
+    while i < b.len() {
+        if b[i] < 48u8 || b[i] > 57u8 { return false }
+        i = i + 1u64
+    }
+    true
+}
+
 struct DomEventBinding {
     ev_name: str,
     el_var: str,
@@ -590,24 +601,34 @@ fn dom_emit_html_attrs(
             continue
         }
         let lnm: view str = ctx.ast.idents[ca.label.to_u64()].name
-        if is_input_ctrl && (lnm == "default_value" || lnm == "defaultValue" || lnm == "value") {
+        if is_input_ctrl && (lnm == "default_value" || lnm == "defaultValue" || lnm == "value" || (has_default_value && (lnm == "data_reset_rev" || lnm == "reset_rev"))) {
             i = i + 1u32
             continue
         }
         if taut_core.is_html_event_attr(lnm) {
             if !st.is_never_msg {
                 let (ev_dom, prev_def, pkind) = dom_event_dom_name(lnm)
-                let hvar: str = dom_fresh_var(mut st, "_h")
-                blk.decls.push_str("  let ${hvar};\n")
                 let hexpr: str = dom_capture_event_handler_expr(mut ctx, ca.value, pkind)
-                blk.patch.push_str("      ${hvar} = ${hexpr};\n")
-                blk.events.push(DomEventBinding {
-                    ev_name: ev_dom,
-                    el_var: el_var.to_owned(),
-                    handler_var: hvar,
-                    prevent_default: prev_def,
-                    payload_kind: pkind,
-                })
+                if pkind == 0u8 && dom_is_pure_int_lit(hexpr) {
+                    blk.events.push(DomEventBinding {
+                        ev_name: ev_dom,
+                        el_var: el_var.to_owned(),
+                        handler_var: "#${hexpr}",
+                        prevent_default: prev_def,
+                        payload_kind: 0u8,
+                    })
+                } else {
+                    let hvar: str = dom_fresh_var(mut st, "_h")
+                    blk.decls.push_str("  let ${hvar};\n")
+                    blk.patch.push_str("      ${hvar} = ${hexpr};\n")
+                    blk.events.push(DomEventBinding {
+                        ev_name: ev_dom,
+                        el_var: el_var.to_owned(),
+                        handler_var: hvar,
+                        prevent_default: prev_def,
+                        payload_kind: pkind,
+                    })
+                }
             }
             i = i + 1u32
             continue
@@ -916,6 +937,9 @@ fn dom_emit_delegated_events_setup(
                     } else if evb.payload_kind == 4u8 {
                         out.push_str("            const _m = typeof ${evb.handler_var} === \"function\" ? ${evb.handler_var}(_e) : ${evb.handler_var};\n")
                         out.push_str("            if (_m !== undefined) _d(_m);\n")
+                    } else if evb.handler_var.starts_with("#") {
+                        let lit: view str = evb.handler_var[1u64..evb.handler_var.len()]
+                        out.push_str("            _d(${lit});\n")
                     } else {
                         out.push_str("            const _m = typeof ${evb.handler_var} === \"function\" ? ${evb.handler_var}() : ${evb.handler_var};\n")
                         out.push_str("            if (_m !== undefined) _d(_m);\n")
@@ -961,8 +985,8 @@ fn dom_emit_dynamic_slot_at(
                 "({ create() { return null; }, patch() {}, destroy() {} })"
             }
             blk.patch.push_str("      const ${cb_var} = _dom_patchCond(${parent_var}, ${anchor_var}, ${slot_var}, (${cond_js}) ? 0 : 1, [(_p, _anc) => { const _b = (${then_fac}); _b.create(_p, _anc, _d); return _b; }, (_p, _anc) => { const _b = (${else_fac}); _b.create(_p, _anc, _d); return _b; }]);\n")
-            blk.patch.push_str("      if (${cb_var} && typeof ${cb_var}.patch === \"function\") ${cb_var}.patch();\n")
-            blk.destroy.push_str("      if (${slot_var}.blk && typeof ${slot_var}.blk.destroy === \"function\") ${slot_var}.blk.destroy();\n")
+            blk.patch.push_str("      ${cb_var}?.patch?.();\n")
+            blk.destroy.push_str("      ${slot_var}.b?.destroy?.();\n")
             return
         },
         taut_syntax.ExprKind.Match { scrutinee, arms } => {
@@ -974,8 +998,9 @@ fn dom_emit_dynamic_slot_at(
             let scr_ty: taut_typecheck.TypeId = ctx.expr_ty(scrutinee)
             let scr_js: str = dom_capture_expr_clean(mut ctx, scrutinee)
             blk.patch.push_str("      const ${scr_var} = ${scr_js};\n")
-            blk.patch.push_str("      let ${bidx_var} = -1;\n")
+            let arm_conds: Vec<str> = Vec.with_capacity(arms.len.to_u64())
             let arm_facs: Vec<str> = Vec.with_capacity(arms.len.to_u64())
+            let is_seq_enum: bool = arms.len > 0u32
             let ai: u32 = 0u32
             while ai < arms.len {
                 let arm = ctx.ast.match_arms[(arms.start + ai).to_u64()]
@@ -984,11 +1009,8 @@ fn dom_emit_dynamic_slot_at(
                 emit_pat_match_cond(mut ctx, arm.pat, scr_var, scr_ty)
                 let cond_s: str = bytes_to_str_lossy(ctx.out)
                 ctx.out = move saved_out
-                if ai == 0u32 {
-                    blk.patch.push_str("      if (${cond_s}) { ${bidx_var} = ${ai}; }\n")
-                } else {
-                    blk.patch.push_str("      else if (${cond_s}) { ${bidx_var} = ${ai}; }\n")
-                }
+                if cond_s != "(${scr_var} === ${ai})" { is_seq_enum = false }
+                arm_conds.push(cond_s)
                 // Compile arm subblock with pattern bindings executed inside patch(_scr)!
                 ctx.push_scope()
                 let saved_out2 = clone_bytes(ctx.out)
@@ -1005,54 +1027,64 @@ fn dom_emit_dynamic_slot_at(
                 ctx.pop_scope()
 
                 let fb = std.bytes.Bytes.new()
-                fb.push_str("(() => {\n")
+                fb.push_str("(_p, _anc) => {\n")
                 fb.push_bytes(sub_blk.decls.view_of())
-                fb.push_str("  let _d, _u = [];\n")
-                fb.push_str("  return {\n")
-                fb.push_str("    create(_p, _anc, _disp) {\n")
-                fb.push_str("      _d = _disp;\n")
+                if sub_blk.events.len() > 0u64 { fb.push_str("  let _u = [];\n") }
                 fb.push_bytes(sub_blk.create.view_of())
                 let ri: u64 = 0u64
                 while ri < sub_blk.root_vars.len() {
                     let rv: view str = sub_blk.root_vars[ri]
-                    fb.push_str("      if (_p) { if (_anc) _p.insertBefore(${rv}, _anc); else _p.appendChild(${rv}); }\n")
+                    fb.push_str("  _p?.insertBefore(${rv}, _anc || null);\n")
                     ri = ri + 1u64
                 }
                 dom_emit_delegated_events_setup(mut st, sub_blk.events.view_of(), sub_blk.root_vars.view_of(), "_p", mut fb)
-                fb.push_str("      return ${if sub_blk.root_vars.len() == 1u64 { sub_blk.root_vars[0] } else { "null" }};\n")
-                fb.push_str("    },\n")
+                fb.push_str("  return {\n")
                 fb.push_str("    patch(_scr) {\n")
                 fb.push_str(bind_js)
                 fb.push_bytes(sub_blk.patch.view_of())
                 fb.push_str("    },\n")
                 fb.push_str("    destroy() {\n")
-                fb.push_str("      for (let _i = 0; _i < _u.length; _i++) _u[_i]();\n")
-                fb.push_str("      _u.length = 0;\n")
+                if sub_blk.events.len() > 0u64 {
+                    fb.push_str("      for (const _f of _u) _f(); _u.length = 0;\n")
+                }
                 fb.push_bytes(sub_blk.destroy.view_of())
                 let rk: u64 = 0u64
                 while rk < sub_blk.root_vars.len() {
                     let rv: view str = sub_blk.root_vars[rk]
-                    fb.push_str("      if (${rv} && ${rv}.parentNode) ${rv}.parentNode.removeChild(${rv});\n")
+                    fb.push_str("      ${rv}?.remove();\n")
                     rk = rk + 1u64
                 }
                 fb.push_str("    }\n")
                 fb.push_str("  };\n")
-                fb.push_str("})()")
+                fb.push_str("}")
                 let fstr: str = try { std.bytes.Bytes.into_str(move fb)? } catch { _ => "null" }
                 arm_facs.push(fstr)
                 ai = ai + 1u32
             }
+            if !is_seq_enum {
+                blk.patch.push_str("      let ${bidx_var} = -1;\n")
+                let ci: u64 = 0u64
+                while ci < arm_conds.len() {
+                    if ci == 0u64 {
+                        blk.patch.push_str("      if (${arm_conds[ci]}) { ${bidx_var} = ${ci}; }\n")
+                    } else {
+                        blk.patch.push_str("      else if (${arm_conds[ci]}) { ${bidx_var} = ${ci}; }\n")
+                    }
+                    ci = ci + 1u64
+                }
+            }
             let cb_var: str = dom_fresh_var(mut st, "_mb")
-            blk.patch.push_str("      const ${cb_var} = _dom_patchCond(${parent_var}, ${anchor_var}, ${slot_var}, ${bidx_var}, [")
+            let idx_arg: view str = if is_seq_enum { scr_var } else { bidx_var }
+            blk.patch.push_str("      const ${cb_var} = _dom_patchCond(${parent_var}, ${anchor_var}, ${slot_var}, ${idx_arg}, [")
             let fi: u64 = 0u64
             while fi < arm_facs.len() {
                 if fi > 0u64 { blk.patch.push_str(", ") }
-                blk.patch.push_str("(_p, _anc) => { const _b = (${arm_facs[fi]}); _b.create(_p, _anc, _d); return _b; }")
+                blk.patch.push_str(arm_facs[fi])
                 fi = fi + 1u64
             }
             blk.patch.push_str("]);\n")
-            blk.patch.push_str("      if (${cb_var} && typeof ${cb_var}.patch === \"function\") ${cb_var}.patch(${scr_var});\n")
-            blk.destroy.push_str("      if (${slot_var}.blk && typeof ${slot_var}.blk.destroy === \"function\") ${slot_var}.blk.destroy();\n")
+            blk.patch.push_str("      ${cb_var}?.patch?.(${scr_var});\n")
+            blk.destroy.push_str("      ${slot_var}.b?.destroy?.();\n")
             return
         },
         taut_syntax.ExprKind.For { pat, iter, key, body } => {
@@ -1094,9 +1126,9 @@ fn dom_emit_dynamic_slot_at(
             ctx.pop_scope()
 
             let rb = std.bytes.Bytes.new()
-            rb.push_str("((_it) => {\n")
+            rb.push_str("(_it) => {\n")
             rb.push_bytes(row_blk.decls.view_of())
-            rb.push_str("  let _u = [];\n")
+            if row_blk.events.len() > 0u64 { rb.push_str("  let _u = [];\n") }
             rb.push_bytes(row_blk.create.view_of())
             let r_el: view str = if row_blk.root_vars.len() == 1u64 { row_blk.root_vars[0] } else { "null" }
             dom_emit_delegated_events_setup(mut st, row_blk.events.view_of(), row_blk.root_vars.view_of(), parent_var, mut rb)
@@ -1111,23 +1143,24 @@ fn dom_emit_dynamic_slot_at(
             rb.push_str(rbind_js)
             rb.push_bytes(row_blk.patch.view_of())
             rb.push_str("  }, destroy() {\n")
-            rb.push_str("    for (let _i = 0; _i < _u.length; _i++) _u[_i]();\n")
-            rb.push_str("    _u.length = 0;\n")
+            if row_blk.events.len() > 0u64 {
+                rb.push_str("    for (const _f of _u) _f(); _u.length = 0;\n")
+            }
             rb.push_bytes(row_blk.destroy.view_of())
             let rnk: u64 = 0u64
             while rnk < row_blk.root_vars.len() {
                 let rv: view str = row_blk.root_vars[rnk]
-                rb.push_str("    if (${rv} && ${rv}.parentNode) ${rv}.parentNode.removeChild(${rv});\n")
+                rb.push_str("    ${rv}?.remove();\n")
                 rnk = rnk + 1u64
             }
             rb.push_str("  } };\n")
             rb.push_str("  _row.patch(_it);\n")
             rb.push_str("  return _row;\n")
-            rb.push_str("})")
+            rb.push_str("}")
             let row_fac: str = try { std.bytes.Bytes.into_str(move rb)? } catch { _ => "null" }
 
             blk.patch.push_str("      _dom_patchKeyed(${parent_var}, ${anchor_var}, ${map_var}, ${iter_js}, (_it, _idx) => { ${kbind_js} return ${key_js}; }, ${row_fac}, (_rb, _it) => _rb.patch(_it));\n")
-            blk.destroy.push_str("      ${map_var}.forEach((_rb) => { if (_rb && typeof _rb.destroy === \"function\") _rb.destroy(); }); ${map_var}.clear();\n")
+            blk.destroy.push_str("      ${map_var}.forEach(_rb => _rb?.destroy?.()); ${map_var}.clear();\n")
             return
         },
         taut_syntax.ExprKind.Call { callee, args, trailing_block } => {
@@ -1348,6 +1381,57 @@ fn dom_build_foreign_elem_args(
     (ps, as_, es)
 }
 
+fn dom_child_is_pure_static(ctx: JsEmitCtx, cid: u32) -> bool {
+    if dom_capture_static_str(ctx.ast, cid) is Option.Some(_) { return true }
+    match dom_is_text_call(ctx, cid) {
+        Option.Some(texpr) => {
+            if dom_capture_static_str(ctx.ast, texpr) is Option.Some(_) { return true }
+            return false
+        },
+        Option.None => {},
+    }
+    match dom_is_pure_static_html_elem(ctx, cid) {
+        Option.Some((tag, args, tb)) => {
+            let i: u32 = 0u32
+            while i < args.len {
+                let ca: view taut_syntax.CallArg = ctx.ast.call_args[(args.start + i).to_u64()]
+                if ca.kind == 1u8 {
+                    let lnm: view str = ctx.ast.idents[ca.label.to_u64()].name
+                    if taut_core.is_html_event_attr(lnm) { return false }
+                    if tag == "input" || tag == "textarea" || tag == "select" { return false }
+                    if lnm == "kind" && tag == "button" {
+                        // static button kind is pure static
+                    } else if dom_capture_static_str(ctx.ast, ca.value) is Option.None
+                        && dom_capture_static_bool(ctx.ast, ca.value) is Option.None
+                    {
+                        return false
+                    }
+                }
+                i = i + 1u32
+            }
+            if tb == taut_syntax.NO_ID { return true }
+            let (ls, kids) = dom_extract_children_ids(ctx.ast, tb)
+            if ls.len() > 0u64 { return false }
+            let ki: u64 = 0u64
+            while ki < kids.len() {
+                if !dom_child_is_pure_static(ctx, kids[ki]) { return false }
+                ki = ki + 1u64
+            }
+            true
+        },
+        Option.None => false,
+    }
+}
+
+fn dom_has_dynamic_after(ctx: JsEmitCtx, kids: [u32], ki: u64) -> bool {
+    let j: u64 = ki + 1u64
+    while j < kids.len() {
+        if !dom_child_is_pure_static(ctx, kids[j]) { return true }
+        j = j + 1u64
+    }
+    false
+}
+
 /// Recursively compiles a static HTML element into the hoisted `html` string and extracts
 /// dynamic child/text/anchor nodes via compile-time `firstChild`/`nextSibling` chains!
 @inline(never)
@@ -1377,9 +1461,8 @@ fn dom_build_html_elem_in_tpl(
             match dom_capture_static_str(ctx.ast, cid) {
                 Option.Some(sv) => {
                     dom_push_html_escaped(mut html, sv)
-                    // Track sibling node if subsequent children need extraction
-                    let need_cursor: bool = ki + 1u64 < kids.len()
-                    if need_cursor {
+                    // Track sibling node only if a subsequent sibling is dynamic
+                    if dom_has_dynamic_after(ctx, kids.view_of(), ki) {
                         let cur: str = dom_fresh_var(mut st, "_s")
                         if prev_child_var.is_empty() {
                             blk.create.push_str("      const ${cur} = ${el_var}.firstChild;\n")
@@ -1391,30 +1474,74 @@ fn dom_build_html_elem_in_tpl(
                 },
                 Option.None => match dom_is_text_call(ctx, cid) {
                     Option.Some(texpr) => {
-                        st.used_mask = st.used_mask | DOM_USE_PATCH_TEXT
-                        html.push_str(" ")
-                        let tv: str = dom_fresh_var(mut st, "_t")
-                        blk.decls.push_str("  let ${tv};\n")
-                        if prev_child_var.is_empty() {
-                            blk.create.push_str("      ${tv} = ${el_var}.firstChild;\n")
-                        } else {
-                            blk.create.push_str("      ${tv} = ${prev_child_var}.nextSibling;\n")
+                        match dom_capture_static_str(ctx.ast, texpr) {
+                            Option.Some(sv) => {
+                                dom_push_html_escaped(mut html, sv)
+                                if dom_has_dynamic_after(ctx, kids.view_of(), ki) {
+                                    let cur: str = dom_fresh_var(mut st, "_s")
+                                    if prev_child_var.is_empty() {
+                                        blk.create.push_str("      const ${cur} = ${el_var}.firstChild;\n")
+                                    } else {
+                                        blk.create.push_str("      const ${cur} = ${prev_child_var}.nextSibling;\n")
+                                    }
+                                    prev_child_var = cur
+                                }
+                            },
+                            Option.None => {
+                                st.used_mask = st.used_mask | DOM_USE_PATCH_TEXT
+                                html.push_str(" ")
+                                let tv: str = dom_fresh_var(mut st, "_t")
+                                blk.decls.push_str("  let ${tv};\n")
+                                if prev_child_var.is_empty() {
+                                    blk.create.push_str("      ${tv} = ${el_var}.firstChild;\n")
+                                } else {
+                                    blk.create.push_str("      ${tv} = ${prev_child_var}.nextSibling;\n")
+                                }
+                                prev_child_var = tv.clone()
+                                let tjs: str = dom_capture_expr_clean(mut ctx, texpr)
+                                blk.patch.push_str("      _dom_patchText(${tv}, ${tjs});\n")
+                            },
                         }
-                        prev_child_var = tv.clone()
-                        let tjs: str = dom_capture_expr_clean(mut ctx, texpr)
-                        blk.patch.push_str("      _dom_patchText(${tv}, ${tjs});\n")
                     },
                     Option.None => match dom_is_pure_static_html_elem(ctx, cid) {
                         Option.Some((ctag, cargs, ctb)) => {
                             let cv: str = dom_fresh_var(mut st, "_e")
-                            blk.decls.push_str("  let ${cv};\n")
-                            if prev_child_var.is_empty() {
-                                blk.create.push_str("      ${cv} = ${el_var}.firstChild;\n")
-                            } else {
-                                blk.create.push_str("      ${cv} = ${prev_child_var}.nextSibling;\n")
+                            let sub_b: DomBlockBuf = DomBlockBuf.new()
+                            dom_build_html_elem_in_tpl(mut ctx, mut st, mut sub_b, ctag, cargs, ctb, cv, mut html)
+                            let sub_is_pure: bool = sub_b.decls.len() == 0u64
+                                && sub_b.create.len() == 0u64
+                                && sub_b.patch.len() == 0u64
+                                && sub_b.destroy.len() == 0u64
+                                && sub_b.events.len() == 0u64
+                            let need_cursor: bool = !sub_is_pure || dom_has_dynamic_after(ctx, kids.view_of(), ki)
+                            if need_cursor {
+                                if sub_is_pure {
+                                    if prev_child_var.is_empty() {
+                                        blk.create.push_str("      const ${cv} = ${el_var}.firstChild;\n")
+                                    } else {
+                                        blk.create.push_str("      const ${cv} = ${prev_child_var}.nextSibling;\n")
+                                    }
+                                } else {
+                                    blk.decls.push_str("  let ${cv};\n")
+                                    if prev_child_var.is_empty() {
+                                        blk.create.push_str("      ${cv} = ${el_var}.firstChild;\n")
+                                    } else {
+                                        blk.create.push_str("      ${cv} = ${prev_child_var}.nextSibling;\n")
+                                    }
+                                }
+                                prev_child_var = cv.clone()
                             }
-                            prev_child_var = cv.clone()
-                            dom_build_html_elem_in_tpl(mut ctx, mut st, mut blk, ctag, cargs, ctb, cv, mut html)
+                            if !sub_is_pure {
+                                blk.decls.push_bytes(sub_b.decls.view_of())
+                                blk.create.push_bytes(sub_b.create.view_of())
+                                blk.patch.push_bytes(sub_b.patch.view_of())
+                                blk.destroy.push_bytes(sub_b.destroy.view_of())
+                                let sei: u64 = 0u64
+                                while sei < sub_b.events.len() {
+                                    blk.events.push(sub_b.events[sei].clone())
+                                    sei = sei + 1u64
+                                }
+                            }
                         },
                         Option.None => {
                             // Dynamic slot (`if`, `match`, `for`, SVG, `foreign element`, `foreign surface`, nested view)
@@ -1462,13 +1589,25 @@ fn dom_emit_top_children(
             },
             Option.None => match dom_is_text_call(ctx, cid) {
                 Option.Some(texpr) => {
-                    st.used_mask = st.used_mask | DOM_USE_PATCH_TEXT
-                    let tv: str = dom_fresh_var(mut st, "_t")
-                    blk.decls.push_str("  let ${tv};\n")
-                    blk.create.push_str("      ${tv} = document.createTextNode(\"\");\n")
-                    let tjs: str = dom_capture_expr_clean(mut ctx, texpr)
-                    blk.patch.push_str("      _dom_patchText(${tv}, ${tjs});\n")
-                    blk.root_vars.push(tv)
+                    match dom_capture_static_str(ctx.ast, texpr) {
+                        Option.Some(sv) => {
+                            let tv: str = dom_fresh_var(mut st, "_t")
+                            blk.decls.push_str("  let ${tv};\n")
+                            blk.create.push_str("      ${tv} = document.createTextNode(")
+                            push_ui_json_str(mut blk.create, sv)
+                            blk.create.push_str(");\n")
+                            blk.root_vars.push(tv)
+                        },
+                        Option.None => {
+                            st.used_mask = st.used_mask | DOM_USE_PATCH_TEXT
+                            let tv: str = dom_fresh_var(mut st, "_t")
+                            blk.decls.push_str("  let ${tv};\n")
+                            blk.create.push_str("      ${tv} = document.createTextNode(\"\");\n")
+                            let tjs: str = dom_capture_expr_clean(mut ctx, texpr)
+                            blk.patch.push_str("      _dom_patchText(${tv}, ${tjs});\n")
+                            blk.root_vars.push(tv)
+                        },
+                    }
                 },
                 Option.None => match dom_is_pure_static_html_elem(ctx, cid) {
                     Option.Some((tag, args, tb)) => {
@@ -1480,8 +1619,7 @@ fn dom_emit_top_children(
                         let html_s: str = try { std.bytes.Bytes.into_str(move html)? } catch { _ => "<div></div>" }
                         let tpl_sym: str = dom_hoist_tpl(mut st, html_s)
                         blk.decls.push_bytes(child_blk.decls.view_of())
-                        blk.create.push_str("      const _f_${root_v} = ${tpl_sym}();\n")
-                        blk.create.push_str("      ${root_v} = _f_${root_v}.firstChild;\n")
+                        blk.create.push_str("      ${root_v} = ${tpl_sym}().firstChild;\n")
                         blk.create.push_bytes(child_blk.create.view_of())
                         blk.patch.push_bytes(child_blk.patch.view_of())
                         blk.destroy.push_bytes(child_blk.destroy.view_of())
@@ -1534,11 +1672,16 @@ pub fn emit_dom_view_decl_js(
 
     ctx.push_scope()
     let params_b = std.bytes.Bytes.new()
+    let cell_decls_b = std.bytes.Bytes.new()
+    let cell_assigns_b = std.bytes.Bytes.new()
     let pi: u64 = 0u64
     while pi < vinfo.param_names.len() {
         if pi > 0u64 { params_b.push_str(", ") }
         let mnm: str = mangle_js_ident(vinfo.param_names[pi])
-        params_b.push_str(mnm)
+        let arg_nm: str = "_va${pi}"
+        params_b.push_str(arg_nm)
+        cell_decls_b.push_str("  let ${mnm};\n")
+        cell_assigns_b.push_str("      ${mnm} = ${arg_nm};\n")
         ctx.bind_local(vinfo.param_names[pi], mnm, vinfo.param_types[pi], false)
         pi = pi + 1u64
     }
@@ -1550,6 +1693,7 @@ pub fn emit_dom_view_decl_js(
 
     let fn_b = std.bytes.Bytes.new()
     fn_b.push_str("export function ${raw_sym}() {\n")
+    fn_b.push_bytes(cell_decls_b.view_of())
     fn_b.push_bytes(blk.decls.view_of())
     fn_b.push_str("  let _d, _root, _u = [];\n")
     fn_b.push_str("  return {\n")
@@ -1578,16 +1722,18 @@ pub fn emit_dom_view_decl_js(
     }
     fn_b.push_str("    },\n")
     fn_b.push_str("    patch(${params_s}) {\n")
+    fn_b.push_bytes(cell_assigns_b.view_of())
     fn_b.push_bytes(blk.patch.view_of())
     fn_b.push_str("    },\n")
     fn_b.push_str("    destroy() {\n")
-    fn_b.push_str("      for (let _i = 0; _i < _u.length; _i++) _u[_i]();\n")
-    fn_b.push_str("      _u.length = 0;\n")
+    if blk.events.len() > 0u64 {
+        fn_b.push_str("      for (const _f of _u) _f(); _u.length = 0;\n")
+    }
     fn_b.push_bytes(blk.destroy.view_of())
     let rk: u64 = 0u64
     while rk < blk.root_vars.len() {
         let rv: view str = blk.root_vars[rk]
-        fn_b.push_str("      if (${rv} && ${rv}.parentNode) ${rv}.parentNode.removeChild(${rv});\n")
+        fn_b.push_str("      ${rv}?.remove();\n")
         rk = rk + 1u64
     }
     fn_b.push_str("    }\n")

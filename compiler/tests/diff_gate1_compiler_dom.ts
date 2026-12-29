@@ -190,6 +190,9 @@ class MiniNode {
     node.parentNode = null;
     return node;
   }
+  remove(): void {
+    if (this.parentNode) this.parentNode.removeChild(this);
+  }
   cloneNode(_deep?: boolean): MiniNode {
     return new MiniNode(this.nodeType);
   }
@@ -199,6 +202,12 @@ class MiniText extends MiniNode {
   constructor(val: string) {
     super(3);
     this.nodeValue = val;
+  }
+  get data(): string {
+    return this.nodeValue ?? "";
+  }
+  set data(v: string) {
+    this.nodeValue = String(v);
   }
   override cloneNode(): MiniText {
     return new MiniText(this.nodeValue ?? "");
@@ -260,6 +269,20 @@ class MiniElement extends MiniNode {
     super(1);
     this.tagName = ns === "http://www.w3.org/1999/xhtml" ? tag.toLowerCase() : tag;
     this.namespaceURI = ns;
+  }
+  get ownerDocument(): any {
+    return (globalThis as any).document ?? null;
+  }
+  get isConnected(): boolean {
+    return true;
+  }
+  get textContent(): string {
+    return this.childNodes.map((c) => (c instanceof MiniText ? c.data : c instanceof MiniElement ? c.textContent : "")).join("");
+  }
+  set textContent(v: string) {
+    for (const c of this.childNodes) c.parentNode = null;
+    this.childNodes = [];
+    if (v) this.appendChild(new MiniText(String(v)));
   }
   get className(): string {
     return this.attrs.get("class") ?? "";

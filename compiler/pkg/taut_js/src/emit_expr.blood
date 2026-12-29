@@ -10453,6 +10453,8 @@ fn emit_generic_call_cbv_mask_eq(
                 let saved_p_s = clone_bytes(ctx.pending_stmts)
                 let stmts_s_b: std.bytes.Bytes = std.bytes.Bytes.new()
                 let tmps_s: Vec<str> = Vec.with_capacity(arg_ids.len())
+                let vals_s: Vec<str> = Vec.with_capacity(arg_ids.len())
+                let any_pend_s: bool = false
                 let ai_s: u64 = 0u64
                 while ai_s < arg_ids.len() {
                     let t_s = ctx.fresh_tmp()
@@ -10469,14 +10471,25 @@ fn emit_generic_call_cbv_mask_eq(
                     ctx.defer_compound_narrow = saved_dcn_s
                     ctx.cur_expected_ty = saved_ea_s
                     if ctx.pending_stmts.len() > 0u64 {
+                        any_pend_s = true
                         stmts_s_b.push_bytes(ctx.pending_stmts.view_of())
                     }
                     stmts_s_b.push_str("const ${t_s} = ${vjs_s};\n")
                     tmps_s.push(t_s)
+                    vals_s.push(vjs_s)
                     ai_s = ai_s + 1u64
                 }
                 ctx.pending_stmts = move saved_p_s
-                if any_try {
+                if !any_try && !any_pend_s {
+                    ctx.out.push_str(open_js)
+                    let j_s: u64 = 0u64
+                    while j_s < vals_s.len() {
+                        if j_s > 0u64 { ctx.out.push_str(", ") }
+                        ctx.out.push_str(vals_s[j_s])
+                        j_s = j_s + 1u64
+                    }
+                    ctx.out.push_str(close_js)
+                } else if any_try {
                     ctx.pending_stmts.push_bytes(stmts_s_b.view_of())
                     ctx.out.push_str(open_js)
                     let j_s: u64 = 0u64
@@ -12339,11 +12352,17 @@ fn try_emit_contains_op_generic_call_js(mut ctx: JsEmitCtx, elem_ty: taut_typech
             let saved_p = clone_bytes(ctx.pending_stmts)
             ctx.pending_stmts = std.bytes.Bytes.new()
             let sb: std.bytes.Bytes = std.bytes.Bytes.new()
+            let any_p_nm: bool = false
             let cjs = capture_expr_js(mut ctx, callee_id)
-            if ctx.pending_stmts.len() > 0u64 { sb.push_bytes(ctx.pending_stmts.view_of()); ctx.pending_stmts = std.bytes.Bytes.new() }
+            if ctx.pending_stmts.len() > 0u64 { any_p_nm = true; sb.push_bytes(ctx.pending_stmts.view_of()); ctx.pending_stmts = std.bytes.Bytes.new() }
+            let slot_vals: Vec<str> = Vec.with_capacity(n_params)
+            let sv_i: u64 = 0u64
+            while sv_i < n_params { slot_vals.push(""); sv_i = sv_i + 1u64 }
+            let in_order: bool = order_slots.len() == n_params
             let oi: u64 = 0u64
             while oi < order_slots.len() {
                 let sl = order_slots[oi]
+                if sl != oi { in_order = false }
                 let ae = order_exprs[oi]
                 let is_ret_mis: bool = match ctx.type_env.pool.kind(fi.param_types[sl]) {
                     taut_typecheck.TypeKind.TypeVar { id, .. } => id == ret_tv && expr_has_nested_opaque_mismatch(ctx, elem_ty, ae, depth + 1u32),
@@ -12355,12 +12374,25 @@ fn try_emit_contains_op_generic_call_js(mut ctx: JsEmitCtx, elem_ty: taut_typech
                 } else {
                     capture_expr_js(mut ctx, ae)
                 }
-                if ctx.pending_stmts.len() > 0u64 { sb.push_bytes(ctx.pending_stmts.view_of()); ctx.pending_stmts = std.bytes.Bytes.new() }
+                if ctx.pending_stmts.len() > 0u64 { any_p_nm = true; sb.push_bytes(ctx.pending_stmts.view_of()); ctx.pending_stmts = std.bytes.Bytes.new() }
                 sb.push_str("const ${t} = ${v}; ")
                 slot_js[sl] = t
+                slot_vals[sl] = v
                 oi = oi + 1u64
             }
             let hoist_b: bool = ctx.in_try_body || ctx.cur_fn_has_fails || (!ctx.contract_mode && expr_has_fail_or_try(ctx.ast, expr_id))
+            if !hoist_b && in_order && !any_p_nm {
+                ctx.pending_stmts = move saved_p
+                ctx.out.push_str("${cjs}(")
+                let pi: u64 = 0u64
+                while pi < n_params {
+                    if pi > 0u64 { ctx.out.push_str(", ") }
+                    ctx.out.push_str(slot_vals[pi])
+                    pi = pi + 1u64
+                }
+                ctx.out.push_str(")")
+                return true
+            }
             if hoist_b {
                 ctx.pending_stmts = move saved_p
                 ctx.pending_stmts.push_bytes(sb.view_of())
@@ -14739,8 +14771,19 @@ fn emit_schema_expr_from_id(mut ctx: JsEmitCtx, expr_id: u32) -> bool {
         }
     }
     ctx.uses_schema_prelude = true
+    let mode_tag: view str = if mode == taut_typecheck.SchemaMode.ConfigDecodeOnly { "C" } else { "W" }
+    let vis_sc: std.Set<u32> = std.Set.new()
+    let sc_cache_key: str = "__sc:${mode_tag}:${ty_key_pool_rec(ctx.type_env, ctx.type_env.pool, target_ty, mut vis_sc)}"
+    match ctx.narrow_helper_ids.get_view(sc_cache_key) {
+        Option.Some(existing_id) => {
+            ctx.out.push_str("_scDesc$$${existing_id}")
+            return true
+        },
+        Option.None => {},
+    }
     let sc_id = ctx.narrow_helper_counter
     ctx.narrow_helper_counter = sc_id + 1u32
+    ctx.narrow_helper_ids.insert(sc_cache_key, sc_id)
     let mprefix = mangle_mod_prefix(ctx.mod_name)
     let (helpers_js, desc_js) = emit_schema_descriptor_inline_helpers(
         ctx.type_env,
@@ -14752,7 +14795,8 @@ fn emit_schema_expr_from_id(mut ctx: JsEmitCtx, expr_id: u32) -> bool {
     if !helpers_js.is_empty() {
         ctx.narrow_helpers_out.push_str(helpers_js)
     }
-    ctx.out.push_str(desc_js)
+    ctx.narrow_helpers_out.push_str("const _scDesc$$${sc_id} = ${desc_js};\n")
+    ctx.out.push_str("_scDesc$$${sc_id}")
     true
 }
 
