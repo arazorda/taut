@@ -4221,6 +4221,241 @@ fn sync_linked_requested_forwards(
     changed
 }
 
+fn js_is_ident_start(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8 || b == 36u8
+}
+
+fn js_is_ident_cont(b: u8) -> bool {
+    js_is_ident_start(b) || (b >= 48u8 && b <= 57u8)
+}
+
+fn js_is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 12u8
+}
+
+@inline(never)
+fn js_skip_ws_and_comments(b: [u8], pos: u64) -> u64 {
+    let n: u64 = b.len()
+    let i: u64 = pos
+    while i < n {
+        if js_is_ws(b[i]) {
+            i = i + 1u64
+        } else if i + 1u64 < n && b[i] == 47u8 && b[i + 1u64] == 47u8 {
+            i = i + 2u64
+            while i < n && b[i] != 10u8 { i = i + 1u64 }
+        } else if i + 1u64 < n && b[i] == 47u8 && b[i + 1u64] == 42u8 {
+            i = i + 2u64
+            while i + 1u64 < n && !(b[i] == 42u8 && b[i + 1u64] == 47u8) { i = i + 1u64 }
+            if i + 1u64 < n { i = i + 2u64 } else { i = n }
+        } else {
+            break
+        }
+    }
+    i
+}
+
+@inline(never)
+fn js_skip_quoted_str(b: [u8], pos: u64, quote: u8) -> u64 {
+    let n: u64 = b.len()
+    let i: u64 = pos + 1u64
+    while i < n {
+        let c: u8 = b[i]
+        if c == 92u8 {
+            i = if i + 2u64 <= n { i + 2u64 } else { n }
+        } else if c == quote {
+            return i + 1u64
+        } else {
+            i = i + 1u64
+        }
+    }
+    n
+}
+
+@inline(never)
+fn js_skip_template_lit(b: [u8], pos: u64) -> u64 {
+    let n: u64 = b.len()
+    let i: u64 = pos + 1u64
+    while i < n {
+        let c: u8 = b[i]
+        if c == 92u8 {
+            i = if i + 2u64 <= n { i + 2u64 } else { n }
+        } else if c == 96u8 {
+            return i + 1u64
+        } else if c == 36u8 && i + 1u64 < n && b[i + 1u64] == 123u8 {
+            i = i + 2u64
+            let td: i32 = 1i32
+            while i < n && td > 0i32 {
+                let tc: u8 = b[i]
+                if tc == 34u8 || tc == 39u8 {
+                    i = js_skip_quoted_str(b, i, tc)
+                } else if tc == 96u8 {
+                    i = js_skip_template_lit(b, i)
+                } else if i + 1u64 < n && tc == 47u8 && (b[i + 1u64] == 47u8 || b[i + 1u64] == 42u8) {
+                    i = js_skip_ws_and_comments(b, i)
+                } else if tc == 123u8 {
+                    td = td + 1i32
+                    i = i + 1u64
+                } else if tc == 125u8 {
+                    td = td - 1i32
+                    i = i + 1u64
+                } else {
+                    i = i + 1u64
+                }
+            }
+        } else {
+            i = i + 1u64
+        }
+    }
+    n
+}
+
+fn js_read_ident_at(s: view str, b: [u8], pos: u64) -> (str, u64) {
+    let n: u64 = b.len()
+    if pos >= n || !js_is_ident_start(b[pos]) {
+        return ("", pos)
+    }
+    let end: u64 = pos + 1u64
+    while end < n && js_is_ident_cont(b[end]) {
+        end = end + 1u64
+    }
+    (s[pos..end].clone(), end)
+}
+
+/// Extracts exact public ES module export names strictly from the emitted public facade
+/// `<Mod>.mjs` bytes (`export function`, `export async function`, `export const`/`let`/`var`,
+/// `export class`, and `export { ... }` including `a as b` aliases), never including
+/// `_internal/<Mod>.mjs`-only symbols.
+@inline(never)
+pub fn extract_public_js_exports(js_bytes: [u8]) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let raw: str = try {
+        std.text.from_utf8_slice(js_bytes)?
+    } catch {
+        std.Malformed { .. } => return out,
+    }
+    let b: [u8] = raw
+    let n: u64 = b.len()
+    let i: u64 = 0u64
+    let depth: i32 = 0i32
+    let prev_dot: bool = false
+    while i < n {
+        let c: u8 = b[i]
+        if js_is_ws(c) {
+            i = i + 1u64
+            continue
+        }
+        if i + 1u64 < n && c == 47u8 && (b[i + 1u64] == 47u8 || b[i + 1u64] == 42u8) {
+            i = js_skip_ws_and_comments(b, i)
+            continue
+        }
+        if c == 34u8 || c == 39u8 {
+            i = js_skip_quoted_str(b, i, c)
+            prev_dot = false
+            continue
+        }
+        if c == 96u8 {
+            i = js_skip_template_lit(b, i)
+            prev_dot = false
+            continue
+        }
+        if c == 123u8 {
+            depth = depth + 1i32
+            i = i + 1u64
+            prev_dot = false
+            continue
+        }
+        if c == 125u8 {
+            if depth > 0i32 { depth = depth - 1i32 }
+            i = i + 1u64
+            prev_dot = false
+            continue
+        }
+        if c == 46u8 {
+            prev_dot = true
+            i = i + 1u64
+            continue
+        }
+        if js_is_ident_start(c) {
+            let (tok, next_i) = js_read_ident_at(raw, b, i)
+            i = next_i
+            if depth == 0i32 && !prev_dot && tok == "export" {
+                let p: u64 = js_skip_ws_and_comments(b, i)
+                if p < n && b[p] == 123u8 {
+                    // `export { a, b as c, ... }`
+                    p = p + 1u64
+                    while p < n {
+                        p = js_skip_ws_and_comments(b, p)
+                        if p >= n || b[p] == 125u8 {
+                            if p < n { p = p + 1u64 }
+                            break
+                        }
+                        let (loc_nm, p2) = js_read_ident_at(raw, b, p)
+                        if loc_nm.len() == 0u64 {
+                            p = p + 1u64
+                            continue
+                        }
+                        p = js_skip_ws_and_comments(b, p2)
+                        let exp_nm: str = loc_nm
+                        if p < n && js_is_ident_start(b[p]) {
+                            let (kw_as, p3) = js_read_ident_at(raw, b, p)
+                            if kw_as == "as" {
+                                p = js_skip_ws_and_comments(b, p3)
+                                let (aliased, p4) = js_read_ident_at(raw, b, p)
+                                if aliased.len() > 0u64 {
+                                    exp_nm = aliased
+                                }
+                                p = js_skip_ws_and_comments(b, p4)
+                            }
+                        }
+                        push_unique_str(mut out, exp_nm)
+                        if p < n && b[p] == 44u8 {
+                            p = p + 1u64
+                        }
+                    }
+                    i = p
+                    prev_dot = false
+                    continue
+                } else if p < n && js_is_ident_start(b[p]) {
+                    let (kw, p2) = js_read_ident_at(raw, b, p)
+                    if kw == "async" {
+                        let p3: u64 = js_skip_ws_and_comments(b, p2)
+                        let (kw2, p4) = js_read_ident_at(raw, b, p3)
+                        if kw2 == "function" {
+                            let p5: u64 = js_skip_ws_and_comments(b, p4)
+                            let (fn_nm, p6) = js_read_ident_at(raw, b, p5)
+                            if fn_nm.len() > 0u64 {
+                                push_unique_str(mut out, fn_nm)
+                            }
+                            i = p6
+                            prev_dot = false
+                            continue
+                        }
+                    } else if kw == "function" || kw == "const" || kw == "let" || kw == "var" || kw == "class" {
+                        let p3: u64 = js_skip_ws_and_comments(b, p2)
+                        let (sym_nm, p4) = js_read_ident_at(raw, b, p3)
+                        if sym_nm.len() > 0u64 {
+                            push_unique_str(mut out, sym_nm)
+                        }
+                        i = p4
+                        prev_dot = false
+                        continue
+                    } else if kw == "default" {
+                        push_unique_str(mut out, "default")
+                        i = p2
+                        prev_dot = false
+                        continue
+                    }
+                }
+            }
+            prev_dot = false
+            continue
+        }
+        prev_dot = false
+        i = i + 1u64
+    }
+    out
+}
+
 struct ArtifactModInfo {
     module_name: str,
     file_name: str,
@@ -4323,6 +4558,10 @@ fn compute_host_surface_lines(
         }
         ri = ri + 1u64
     }
+    taut_core.sort_strs(mut ssr_syms)
+    taut_core.sort_strs(mut dom_syms)
+    taut_core.sort_strs(mut http_syms)
+    taut_core.sort_strs(mut browser_rt)
     let lines: Vec<str> = Vec.new()
     if ssr_syms.len() > 0u64 {
         lines.push("host: ${join_csv_space(ssr_syms)} (docs: tautc docs ssr)")
@@ -4529,7 +4768,7 @@ fn build_cold_uncached(
                 module_name: res.files[cmi].module_name.clone(),
                 file_name: res.files[cmi].file_name.clone(),
                 dts_file_name: res.files[cmi].dts_file_name.clone(),
-                exports: clone_strs(res.files[cmi].exports),
+                exports: extract_public_js_exports(res.files[cmi].js.view_of()),
             })
             cmi = cmi + 1u64
         }
@@ -4833,7 +5072,7 @@ fn finish_warm_incremental(
                         module_name: e.module_name.clone(),
                         file_name: e.file_name.clone(),
                         dts_file_name: e.dts_file_name.clone(),
-                        exports: clone_strs(e.exports),
+                        exports: extract_public_js_exports(e.js_bytes.view_of()),
                     })
                     files.push(taut_js.EmittedJsFile {
                         module_name: e.module_name.clone(),
@@ -5581,7 +5820,7 @@ pub fn build_project_incremental_linked_with_shims_and_runtime_units(
                             module_name: f.module_name.clone(),
                             file_name: f.file_name.clone(),
                             dts_file_name: f.dts_file_name.clone(),
-                            exports: clone_strs(f.exports),
+                            exports: extract_public_js_exports(eff_js_b.view_of()),
                         })
                         cache_hits = cache_hits + 1u32
                     } else {
@@ -5640,7 +5879,7 @@ pub fn build_project_incremental_linked_with_shims_and_runtime_units(
                             module_name: f.module_name.clone(),
                             file_name: f.file_name.clone(),
                             dts_file_name: f.dts_file_name.clone(),
-                            exports: clone_strs(f.exports),
+                            exports: extract_public_js_exports(f.js.view_of()),
                         })
                         cache_misses = cache_misses + 1u32
                     }
@@ -5790,7 +6029,7 @@ pub fn build_project_incremental_linked_with_shims_and_runtime_units(
                             module_name: e.module_name.clone(),
                             file_name: e.file_name.clone(),
                             dts_file_name: e.dts_file_name.clone(),
-                            exports: clone_strs(e.exports),
+                            exports: extract_public_js_exports(e.js_bytes.view_of()),
                         })
                     }
                 },
@@ -6094,4 +6333,23 @@ test "p1 runtime_units validation, transitive closure, and host surface summary"
     let lines = compute_host_surface_lines(mods, req)
     assert lines.len() >= 3u64
     assert lines[0u64].contains("heroSsr") && lines[0u64].contains("__tautSsrMeta") && lines[0u64].contains("tautc docs ssr")
+
+    let pub_js: str = r#"// comment export function fake() {}
+import { init, on_ui } from "./_internal/App.Machine.mjs";
+export { _Fail, _TautTrap };
+export {
+  __taut_tests,
+  foo as bar,
+};
+export async function save_count_handler() { const s = "export const fake2 = 1;"; const t = `export function fake3() {} ${1}`; return s + t; }
+export const __tautRemoteHandlers = Object.freeze({});
+"#
+    let pub_exps: Vec<str> = extract_public_js_exports(std.bytes.of_str(pub_js).view_of())
+    assert pub_exps.len() == 6u64
+    assert pub_exps[0u64] == "_Fail"
+    assert pub_exps[1u64] == "_TautTrap"
+    assert pub_exps[2u64] == "__taut_tests"
+    assert pub_exps[3u64] == "bar"
+    assert pub_exps[4u64] == "save_count_handler"
+    assert pub_exps[5u64] == "__tautRemoteHandlers"
 }

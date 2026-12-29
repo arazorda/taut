@@ -758,7 +758,7 @@ fn classify_emitted_symbol(sym: view str) -> (str, str) {
     if sym.ends_with("_handler") || sym.ends_with("_route") || sym.ends_with("_endpoint") {
         return ("remote_fn", "http")
     }
-    if sym.starts_with("mount") || (sym.starts_with("create") && sym.ends_with("Controller")) {
+    if sym.starts_with("mount") || sym.starts_with("hydrate") || (sym.starts_with("create") && sym.ends_with("Controller")) {
         return ("app_host", "browser")
     }
     if sym.starts_with("register") {
@@ -1162,10 +1162,38 @@ fn format_emitted_symbols_output(
     try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "{\"ok\":false,\"matches\":[]}" }
 }
 
+fn capitalize_first_ascii(s: view str) -> str {
+    if s.len() == 0u64 { return "" }
+    let b0: u8 = s.byte(0u64)
+    if b0 >= 97u8 && b0 <= 122u8 {
+        let out = std.bytes.Bytes.with_capacity(s.len())
+        out.push_byte(b0 - 32u8)
+        if s.len() > 1u64 { out.push_str(s[1u64..s.len()]) }
+        return try { std.bytes.Bytes.into_str(move out)? } catch { _ => s.to_owned() }
+    }
+    s.to_owned()
+}
+
+fn fn_has_attr_named(ast: view taut_syntax.Ast, attrs: taut_syntax.SliceRange, want: view str) -> bool {
+    let ai: u32 = 0u32
+    while ai < attrs.len {
+        let idx: u64 = (attrs.start + ai).to_u64()
+        if idx < ast.attrs.len() {
+            let nm_id: u64 = ast.attrs[idx].name.to_u64()
+            if nm_id < ast.idents.len() && ast.idents[nm_id].name == want {
+                return true
+            }
+        }
+        ai = ai + 1u32
+    }
+    false
+}
+
 /// Inspects compiled `dist/_taut_artifacts.json` (or scans project AST for `pub view` /
-/// `pub remote fn` / `pub export fn` / `pub app` / `pub machine` / `pub widget` / `auth`
-/// to predict exact emitted JS symbol names like `<view>Ssr`, `<view>Block`, `__tautSsrMeta`,
-/// `__tautHttpRoutes`, `__tautAuthVerifiers` even before `tautc build`).
+/// `pub remote fn` / `pub export fn` / `pub export app` / `pub export machine` / `pub widget`
+/// / `@auth_verifier` to predict exact emitted public JS symbol names like `<view>Ssr`,
+/// `<view>Block`, `__tautSsrMeta`, `__tautHttpRoutes`, `__tautRemoteHandlers`,
+/// `__tautAuthVerifiers` even before `tautc build`).
 @inline(never)
 pub fn query_emitted_symbols(
     project_dir: view str,
@@ -1210,15 +1238,16 @@ pub fn query_emitted_symbols_in_src(
         },
     }
     taut_core.sort_strs(mut collected)
-    let matches: Vec<EmittedSymbolMatch> = Vec.new()
-    let i: u64 = 0u64
-    while i < collected.len() {
-        let rel: view str = collected[i]
+    let parsed_asts: Vec<taut_syntax.Ast> = Vec.new()
+    let http_stub_fns: std.Set<str> = std.Set.new()
+    let i0: u64 = 0u64
+    while i0 < collected.len() {
+        let rel: view str = collected[i0]
         let src: str = try {
             std.sys.Fs.read_text("${project_dir}/${rel}")?
         } catch {
             _ => {
-                i = i + 1u64
+                i0 = i0 + 1u64
                 continue
             },
         }
@@ -1226,15 +1255,42 @@ pub fn query_emitted_symbols_in_src(
             taut_syntax.parse_module(src, false)?
         } catch {
             taut_syntax.SyntaxDiag { .. } => {
-                i = i + 1u64
+                i0 = i0 + 1u64
                 continue
             },
         }
+        let di0: u64 = 0u64
+        while di0 < ast.decls.len() {
+            match ast.decls[di0] {
+                taut_syntax.TopDecl.Fn(fd) => {
+                    if fd.modifier == taut_syntax.FnModifier.Remote
+                        && fd.remote_meta != taut_syntax.NO_ID
+                        && fd.remote_meta.to_u64() < ast.remote_metas.len()
+                        && ast.remote_metas[fd.remote_meta.to_u64()].has_http
+                    {
+                        let fnm: view str = ast.idents[fd.name.to_u64()].name
+                        let _ = http_stub_fns.insert(fnm.to_owned())
+                    }
+                },
+                _ => {},
+            }
+            di0 = di0 + 1u64
+        }
+        parsed_asts.push(ast)
+        i0 = i0 + 1u64
+    }
+
+    let matches: Vec<EmittedSymbolMatch> = Vec.new()
+    let i: u64 = 0u64
+    while i < parsed_asts.len() {
+        let ast: view taut_syntax.Ast = parsed_asts[i]
         let mname: str = taut_syntax.Ast.path_str(ast, ast.header.name)
         let has_pub_view: bool = false
-        let has_remote: bool = false
+        let has_remote_handler: bool = false
         let has_http_route: bool = false
-        let has_auth: bool = false
+        let has_auth_verifier: bool = false
+        let has_tests: bool = false
+        let emitted_top_app_alias: bool = false
         let di: u64 = 0u64
         while di < ast.decls.len() {
             let d: view taut_syntax.TopDecl = ast.decls[di]
@@ -1244,59 +1300,84 @@ pub fn query_emitted_symbols_in_src(
                         let vname: view str = ast.idents[vd.name.to_u64()].name
                         has_pub_view = true
                         push_pred_emitted(mut matches, mname, vname, "view", "browser", pattern)
-                        push_pred_emitted(mut matches, mname, "${vname}Ssr", "view_ssr", "ssr", pattern)
                         push_pred_emitted(mut matches, mname, "${vname}Block", "view_block", "browser", pattern)
+                        push_pred_emitted(mut matches, mname, "${vname}Ssr", "view_ssr", "ssr", pattern)
                     }
                 },
                 taut_syntax.TopDecl.Fn(fd) => {
                     let fname: view str = ast.idents[fd.name.to_u64()].name
-                    if fd.remote_meta != taut_syntax.NO_ID {
-                        has_remote = true
-                        let fn_has_http: bool = false
-                        if fd.remote_meta.to_u64() < ast.remote_metas.len() {
-                            if ast.remote_metas[fd.remote_meta.to_u64()].has_http {
-                                fn_has_http = true
-                                has_http_route = true
-                            }
+                    if fn_has_attr_named(ast, fd.attrs, "auth_verifier") {
+                        has_auth_verifier = true
+                    }
+                    if fd.modifier == taut_syntax.FnModifier.Remote {
+                        let fn_has_http: bool = fd.remote_meta != taut_syntax.NO_ID
+                            && fd.remote_meta.to_u64() < ast.remote_metas.len()
+                            && ast.remote_metas[fd.remote_meta.to_u64()].has_http
+                        if !fn_has_http && fd.body != taut_syntax.NO_ID && http_stub_fns.contains(fname.to_owned()) {
+                            fn_has_http = true
                         }
-                        if fd.is_pub {
-                            push_pred_emitted(mut matches, mname, fname, "remote_fn", "http", pattern)
-                            push_pred_emitted(mut matches, mname, "${fname}_endpoint", "remote_fn", "http", pattern)
-                            push_pred_emitted(mut matches, mname, "${fname}_handler", "remote_fn", "http", pattern)
+                        if fd.body == taut_syntax.NO_ID {
+                            // Remote stub (e.g. `App.Api`): emits client facade in `<Mod>.mjs`.
+                            if fd.is_pub || fd.is_export {
+                                push_pred_emitted(mut matches, mname, "${fname}_endpoint", "remote_fn", "http", pattern)
+                                if !fn_has_http {
+                                    let cap_fn: str = capitalize_first_ascii(fname)
+                                    push_pred_emitted(mut matches, mname, "create${cap_fn}Client", "remote_fn", "http", pattern)
+                                }
+                                push_pred_emitted(mut matches, mname, fname, "remote_fn", "http", pattern)
+                            }
+                        } else {
+                            // Server remote implementation (e.g. `App.Server`): emits `_route` or `_handler`
+                            // (and bare `fname` ONLY if explicitly `export`).
+                            if fd.is_export {
+                                push_pred_emitted(mut matches, mname, fname, "export_fn", "", pattern)
+                            }
                             if fn_has_http {
+                                has_http_route = true
                                 push_pred_emitted(mut matches, mname, "${fname}_route", "remote_fn", "http", pattern)
+                            } else {
+                                has_remote_handler = true
+                                push_pred_emitted(mut matches, mname, "${fname}_handler", "remote_fn", "http", pattern)
                             }
                         }
-                    } else if fd.is_export {
+                    } else if fd.is_export && fd.modifier == taut_syntax.FnModifier.Fn {
                         push_pred_emitted(mut matches, mname, fname, "export_fn", "", pattern)
-                    } else if fd.is_pub {
-                        push_pred_emitted(mut matches, mname, fname, "pub_fn", "", pattern)
                     }
                 },
-                taut_syntax.TopDecl.Auth(_) => {
-                    has_auth = true
-                },
                 taut_syntax.TopDecl.Machine(md) => {
-                    if md.is_pub {
+                    if md.is_export {
                         let mn: view str = ast.idents[md.name.to_u64()].name
                         push_pred_emitted(mut matches, mname, mn, "machine", "browser", pattern)
                         push_pred_emitted(mut matches, mname, "create${mn}", "machine", "browser", pattern)
                     }
                 },
                 taut_syntax.TopDecl.App(apd) => {
-                    if apd.is_pub {
+                    if apd.is_export {
                         let an: view str = ast.idents[apd.name.to_u64()].name
                         push_pred_emitted(mut matches, mname, an, "app_host", "browser", pattern)
                         push_pred_emitted(mut matches, mname, "create${an}Controller", "app_host", "browser", pattern)
                         push_pred_emitted(mut matches, mname, "mount${an}", "app_host", "browser", pattern)
+                        push_pred_emitted(mut matches, mname, "hydrate${an}", "app_host", "browser", pattern)
+                        if !emitted_top_app_alias {
+                            emitted_top_app_alias = true
+                            push_pred_emitted(mut matches, mname, "createController", "app_host", "browser", pattern)
+                            push_pred_emitted(mut matches, mname, "mount", "app_host", "browser", pattern)
+                            push_pred_emitted(mut matches, mname, "hydrate", "app_host", "browser", pattern)
+                        }
                     }
                 },
                 taut_syntax.TopDecl.Widget(wd) => {
-                    if wd.is_pub {
+                    if wd.is_pub || wd.is_export {
                         let wn: view str = ast.idents[wd.name.to_u64()].name
                         push_pred_emitted(mut matches, mname, wn, "widget_host", "browser", pattern)
                         push_pred_emitted(mut matches, mname, "register${wn}", "widget_host", "browser", pattern)
                     }
+                },
+                taut_syntax.TopDecl.Test(_) => {
+                    has_tests = true
+                },
+                taut_syntax.TopDecl.Simulate(_) => {
+                    has_tests = true
                 },
                 _ => {},
             }
@@ -1305,14 +1386,17 @@ pub fn query_emitted_symbols_in_src(
         if has_pub_view {
             push_pred_emitted(mut matches, mname, "__tautSsrMeta", "ssr_meta", "ssr", pattern)
         }
-        if has_remote {
+        if has_remote_handler {
             push_pred_emitted(mut matches, mname, "__tautRemoteHandlers", "remote_handlers", "http", pattern)
         }
         if has_http_route {
             push_pred_emitted(mut matches, mname, "__tautHttpRoutes", "http_routes", "http", pattern)
         }
-        if has_auth {
+        if has_auth_verifier {
             push_pred_emitted(mut matches, mname, "__tautAuthVerifiers", "auth_verifiers", "http", pattern)
+        }
+        if has_tests {
+            push_pred_emitted(mut matches, mname, "__taut_tests", "export", "", pattern)
         }
         i = i + 1u64
     }
