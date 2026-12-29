@@ -167,32 +167,160 @@ function stripSqlStringsAndComments(sql) {
   return out;
 }
 
+function extractSelectProjections(cleanSql) {
+  // Locate the main top-level SELECT ... FROM clause (skipping leading WITH CTEs)
+  const n = cleanSql.length;
+  let depth = 0;
+  let i = 0;
+  let selectStart = -1;
+  let fromStart = -1;
+  const wordAt = (pos) => {
+    let j = pos;
+    while (j < n && /[A-Za-z0-9_]/.test(cleanSql[j])) j++;
+    return { word: cleanSql.slice(pos, j).toLowerCase(), end: j };
+  };
+  while (i < n) {
+    const ch = cleanSql[i];
+    if (ch === "(") { depth++; i++; continue; }
+    if (ch === ")") { depth = Math.max(0, depth - 1); i++; continue; }
+    if (depth === 0 && /[A-Za-z_]/.test(ch)) {
+      const { word, end } = wordAt(i);
+      if (word === "select" && selectStart < 0) {
+        selectStart = end;
+      } else if (word === "from" && selectStart >= 0) {
+        fromStart = i;
+        break;
+      } else if ((word === "union" || word === "intersect" || word === "except") && selectStart >= 0) {
+        fromStart = i;
+        break;
+      }
+      i = end;
+      continue;
+    }
+    i++;
+  }
+  if (selectStart < 0) return null;
+  let listStr = cleanSql.slice(selectStart, fromStart >= 0 ? fromStart : n).trim();
+  listStr = listStr.replace(/^(?:distinct|all)\b\s*/i, "");
+  // Split on top-level commas
+  const items = [];
+  let cur = "";
+  depth = 0;
+  for (let k = 0; k < listStr.length; k++) {
+    const ch = listStr[k];
+    if (ch === "(") depth++;
+    else if (ch === ")") depth = Math.max(0, depth - 1);
+    else if (ch === "," && depth === 0) {
+      items.push(cur.trim());
+      cur = "";
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur.trim().length > 0) items.push(cur.trim());
+  return items.map((item) => {
+    if (item === "*") return { kind: "star", qualifier: null };
+    const qStar = item.match(/^["`[]?([A-Za-z_][A-Za-z0-9_]*)["`\]]?\.\*$/);
+    if (qStar) return { kind: "star", qualifier: qStar[1].toLowerCase() };
+    // Simple column reference with optional table/alias qualifier and optional alias:
+    //   col | tbl.col | col AS alias | tbl.col AS alias | col alias | tbl.col alias
+    const simple = item.match(
+      /^(?:["`[]?([A-Za-z_][A-Za-z0-9_]*)["`\]]?\.)?["`[]?([A-Za-z_][A-Za-z0-9_]*)["`\]]?(?:\s+(?:as\s+)?["`[]?([A-Za-z_][A-Za-z0-9_]*)["`\]]?)?$/i,
+    );
+    if (simple) {
+      return {
+        kind: "col",
+        qualifier: simple[1] ? simple[1].toLowerCase() : null,
+        column: simple[2].toLowerCase(),
+        alias: simple[3] ? simple[3].toLowerCase() : simple[2].toLowerCase(),
+      };
+    }
+    return { kind: "expr" };
+  });
+}
+
 function detectQueryJoinsAndTables(sql) {
   const clean = stripSqlStringsAndComments(sql);
   const outerJoinTables = new Set();
   const referencedTables = new Set();
   const aliasToTable = new Map();
+  const seenTablesAndAliases = [];
 
-  // Match FROM/JOIN <table_name> [AS] [alias]
-  const re = /\b(from|(?:left|right|full)\s+(?:outer\s+)?join|(?:inner\s+|cross\s+|natural\s+)?join)\s+["`[]?([A-Za-z_][A-Za-z0-9_]*)["`\]]?(?:\s+(?:as\s+)?["`[]?([A-Za-z_][A-Za-z0-9_]*)["`\]]?)?/gi;
+  // Detect any subquery outer joins (e.g. `LEFT JOIN (SELECT ...) sub`)
+  const hasLeftJoin = /\bleft\s+(?:outer\s+)?join\b/i.test(clean);
+  const hasRightJoin = /\bright\s+(?:outer\s+)?join\b/i.test(clean);
+  const hasFullJoin = /\bfull\s+(?:outer\s+)?join\b/i.test(clean);
+  const hasSubqueryOuterJoin = /\b(?:left|right|full)\s+(?:outer\s+)?join\s*\(/i.test(clean);
+  const hasUnion = /\b(?:union|intersect|except)\b/i.test(clean);
+
+  // Match FROM/JOIN <table_name> [AS] [alias] (also track `JOIN (` subqueries)
+  const re = /\b(from|(?:left|right|full)\s+(?:outer\s+)?join|(?:inner\s+|cross\s+|natural\s+)?join)\s+(?:(\()|["`[]?([A-Za-z_][A-Za-z0-9_]*)["`\]]?(?:\s+(?:as\s+)?["`[]?([A-Za-z_][A-Za-z0-9_]*)["`\]]?)?)/gi;
   const kwSkip = new Set(["on", "where", "group", "order", "limit", "join", "left", "right", "full", "inner", "outer", "cross", "union", "set", "values"]);
   let m;
-  let hasAnyOuterJoin = false;
+  let hasAnyOuterJoin = hasLeftJoin || hasRightJoin || hasFullJoin;
   while ((m = re.exec(clean)) !== null) {
     const clause = m[1].toLowerCase().replace(/\s+/g, " ");
-    const tbl = m[2].toLowerCase();
-    const rawAlias = m[3] ? m[3].toLowerCase() : null;
-    referencedTables.add(tbl);
-    if (rawAlias && !kwSkip.has(rawAlias)) {
-      aliasToTable.set(rawAlias, tbl);
-    }
-    if (clause.startsWith("left ") || clause.startsWith("right ") || clause.startsWith("full ")) {
+    const isSubq = Boolean(m[2]);
+    const tbl = m[3] ? m[3].toLowerCase() : null;
+    const rawAlias = m[4] ? m[4].toLowerCase() : null;
+    const alias = rawAlias && !kwSkip.has(rawAlias) ? rawAlias : null;
+
+    if (clause.startsWith("right ") || clause.startsWith("full ")) {
       hasAnyOuterJoin = true;
-      outerJoinTables.add(tbl);
-      if (rawAlias && !kwSkip.has(rawAlias)) outerJoinTables.add(rawAlias);
+      // Left-hand side tables seen so far can become NULL!
+      for (const prev of seenTablesAndAliases) outerJoinTables.add(prev);
+    }
+    if (!isSubq && tbl) {
+      referencedTables.add(tbl);
+      seenTablesAndAliases.push(tbl);
+      if (alias) {
+        aliasToTable.set(alias, tbl);
+        seenTablesAndAliases.push(alias);
+      }
+      if (clause.startsWith("left ") || clause.startsWith("full ")) {
+        hasAnyOuterJoin = true;
+        outerJoinTables.add(tbl);
+        if (alias) outerJoinTables.add(alias);
+      }
+    } else if (isSubq && (clause.startsWith("left ") || clause.startsWith("right ") || clause.startsWith("full "))) {
+      hasAnyOuterJoin = true;
+      // Scan the parenthesized subquery body and mark every table referenced inside
+      // as outer-joined (so flattened node:sqlite origin attribution `table="orders"`
+      // is still caught as nullable!).
+      let depth = 1;
+      let pos = re.lastIndex;
+      while (pos < clean.length && depth > 0) {
+        if (clean[pos] === "(") depth++;
+        else if (clean[pos] === ")") depth--;
+        pos++;
+      }
+      const subBody = clean.slice(re.lastIndex, Math.max(re.lastIndex, pos - 1));
+      const subTblRe = /\b(?:from|join)\s+["`[]?([A-Za-z_][A-Za-z0-9_]*)["`\]]?/gi;
+      let sm;
+      while ((sm = subTblRe.exec(subBody)) !== null) {
+        outerJoinTables.add(sm[1].toLowerCase());
+      }
+      const afterSub = clean.slice(pos).match(/^\s*(?:as\s+)?["`[]?([A-Za-z_][A-Za-z0-9_]*)["`\]]?/i);
+      if (afterSub && !kwSkip.has(afterSub[1].toLowerCase())) {
+        outerJoinTables.add(afterSub[1].toLowerCase());
+      }
     }
   }
-  return { hasAnyOuterJoin, outerJoinTables, referencedTables, aliasToTable };
+  if (hasFullJoin) {
+    for (const prev of seenTablesAndAliases) outerJoinTables.add(prev);
+  }
+  const projections = extractSelectProjections(clean);
+  return {
+    hasAnyOuterJoin,
+    hasRightJoin,
+    hasFullJoin,
+    hasSubqueryOuterJoin,
+    hasUnion,
+    outerJoinTables,
+    referencedTables,
+    aliasToTable,
+    projections,
+  };
 }
 
 function normalizeAffinity(declaredType) {
@@ -241,16 +369,53 @@ function combineStatus(a, b) {
 }
 
 /**
- * Enumerates `Sql.when` branch variants (`2^k`, capped at `maxVariants`).
+ * Enumerates `Sql.when` branch variants (`2^k`, capped at `maxVariants`), OR
+ * consumes pre-enumerated `query.variants` emitted by `tautc check --emit-sql-manifest`.
  */
 export function enumerateWhenVariants(query, maxVariants = 64) {
-  const branches = Array.isArray(query.when_branches) ? query.when_branches : [];
+  // 1. Pre-enumerated `variants: [{ sql, param_count, branch_bits }]` from `tautc check --emit-sql-manifest`
+  if (Array.isArray(query?.variants) && query.variants.length > 0) {
+    const truncated = Boolean(query.truncated) || query.variants.length > maxVariants;
+    const slice = query.variants.slice(0, maxVariants);
+    const fallbackParamCount = Number.isSafeInteger(query.param_count)
+      ? query.param_count
+      : (Array.isArray(query.params) ? query.params.length : 0);
+    const variants = slice.map((v, idx) => {
+      const branchBits = typeof v?.branch_bits === "string" ? v.branch_bits : "";
+      const mask = Number.isSafeInteger(v?.mask)
+        ? v.mask
+        : (branchBits.length > 0 && /^[01]+$/.test(branchBits) ? parseInt(branchBits, 2) : idx);
+      const activeNames = Array.isArray(v?.active_branches)
+        ? v.active_branches
+        : (branchBits.length > 0
+            ? [...branchBits].map((ch, bi) => (ch === "1" ? `when_${bi}` : null)).filter(Boolean)
+            : []);
+      const expectedParamCount = Number.isSafeInteger(v?.param_count)
+        ? v.param_count
+        : (Array.isArray(v?.params) ? v.params.length : fallbackParamCount);
+      return {
+        mask,
+        branch_bits: branchBits,
+        active_branches: activeNames,
+        sql: String(v?.sql ?? "").trim(),
+        params: Array.isArray(v?.params) ? v.params : [],
+        expected_param_count: expectedParamCount,
+      };
+    });
+    return { variants, truncated, totalPossible: query.variants.length };
+  }
+
+  // 2. Declarative `when_branches: [{ name, sql, params | param_count }]`
+  const branches = Array.isArray(query?.when_branches) ? query.when_branches : [];
   const k = branches.length;
   const fullCount = k <= 20 ? 1 << k : maxVariants + 1;
   const truncated = fullCount > maxVariants;
   const count = truncated ? maxVariants : fullCount;
-  const baseSql = String(query.sql ?? "").trim();
-  const baseParams = Array.isArray(query.params) ? query.params : [];
+  const baseSql = String(query?.sql ?? "").trim();
+  const baseParams = Array.isArray(query?.params) ? query.params : [];
+  const baseParamCount = Array.isArray(query?.params)
+    ? query.params.length
+    : (Number.isSafeInteger(query?.param_count) ? query.param_count : 0);
   const variants = [];
 
   for (let mask = 0; mask < count; mask++) {
@@ -258,6 +423,7 @@ export function enumerateWhenVariants(query, maxVariants = 64) {
     if (baseSql.length > 0) parts.push(baseSql);
     const activeNames = [];
     const params = baseParams.slice();
+    let expectedParamCount = baseParamCount;
     for (let b = 0; b < k; b++) {
       if ((mask & (1 << b)) !== 0) {
         const br = branches[b];
@@ -266,6 +432,9 @@ export function enumerateWhenVariants(query, maxVariants = 64) {
         activeNames.push(String(br?.name ?? `branch_${b}`));
         if (Array.isArray(br?.params)) {
           for (const p of br.params) params.push(p);
+          expectedParamCount += br.params.length;
+        } else if (Number.isSafeInteger(br?.param_count)) {
+          expectedParamCount += br.param_count;
         }
       }
     }
@@ -274,26 +443,88 @@ export function enumerateWhenVariants(query, maxVariants = 64) {
       active_branches: activeNames,
       sql: parts.join(" "),
       params,
+      expected_param_count: expectedParamCount,
     });
   }
   return { variants, truncated, totalPossible: fullCount };
 }
 
+function normalizeRowSchemaColumns(q) {
+  if (Array.isArray(q?.row_columns) && q.row_columns.length > 0) {
+    const cols = q.row_columns
+      .map((c) => ({
+        name: String(c?.name ?? ""),
+        type: String(c?.type ?? "Any"),
+        nullable: Boolean(c?.nullable),
+      }))
+      .filter((c) => c.name.length > 0);
+    return cols.length > 0 ? cols : null;
+  }
+  if (q?.row_schema && typeof q.row_schema === "object" && !Array.isArray(q.row_schema)) {
+    if (Array.isArray(q.row_schema.columns)) {
+      const cols = q.row_schema.columns
+        .map((c) => ({
+          name: String(c?.name ?? ""),
+          type: String(c?.type ?? "Any"),
+          nullable: Boolean(c?.nullable),
+        }))
+        .filter((c) => c.name.length > 0);
+      return cols.length > 0 ? cols : null;
+    }
+    const cols = [];
+    for (const [fieldName, specRaw] of Object.entries(q.row_schema)) {
+      const spec = typeof specRaw === "string" ? { type: specRaw, nullable: false } : specRaw;
+      cols.push({
+        name: fieldName,
+        type: String(spec?.type ?? "Any"),
+        nullable: Boolean(spec?.nullable),
+      });
+    }
+    return cols.length > 0 ? cols : null;
+  }
+  return null;
+}
+
+function deriveQueryId(q) {
+  if (q?.id != null && String(q.id).length > 0) return String(q.id);
+  const mod = q?.module != null ? String(q.module) : "";
+  const fn = q?.fn != null ? String(q.fn) : "";
+  if (mod && fn) return `${mod}.${fn}`;
+  if (fn) return fn;
+  if (mod) return mod;
+  return "anonymous_query";
+}
+
 function introspectTables(db) {
   const tableRows = db.all(
-    "SELECT name FROM sqlite_master WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%'",
+    "SELECT name, sql FROM sqlite_master WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%'",
   );
   const tables = new Map();
   for (const r of tableRows) {
     const tname = String(r.name);
+    const tblSql = String(r.sql ?? "");
+    const withoutRowid = /\bwithout\s+rowid\b/i.test(tblSql);
     const safeIdent = tname.replace(/"/g, '""');
     const info = db.all(`PRAGMA table_info("${safeIdent}")`);
+    let pkCount = 0;
+    for (const c of info) {
+      if (Number(c.pk) > 0) pkCount++;
+    }
     const cols = new Map();
     for (const c of info) {
+      const colType = c.type ? String(c.type) : "";
+      // In SQLite, ONLY a single-column `INTEGER PRIMARY KEY` on a rowid table is
+      // implicitly NOT NULL. `TEXT PRIMARY KEY` (or composite PK) allows NULL
+      // unless `NOT NULL` is explicitly specified!
+      const isRowidIntPk =
+        !withoutRowid &&
+        pkCount === 1 &&
+        Number(c.pk) === 1 &&
+        colType.trim().toUpperCase() === "INTEGER";
       cols.set(String(c.name).toLowerCase(), {
         name: String(c.name),
-        type: c.type ? String(c.type) : "",
-        notNull: Number(c.notnull) === 1 || Number(c.pk) > 0,
+        type: colType,
+        notNull: Number(c.notnull) === 1 || isRowidIntPk,
         pk: Number(c.pk) > 0,
       });
     }
@@ -302,29 +533,98 @@ function introspectTables(db) {
   return tables;
 }
 
-function resolveColumnMeta(colEntry, tables, queryMeta) {
+function resolveColumnMeta(colEntry, colIdx, tables, queryMeta) {
+  // Default conservatively to PartialNullability when UNION/subquery outer join obscures origin
+  if (queryMeta.hasUnion) {
+    return {
+      foundTableMeta: false,
+      tableName: null,
+      notNull: false,
+      declaredType: colEntry.type || null,
+    };
+  }
   // 1. Direct table/column attribution from node:sqlite `stmt.columns()`
   if (colEntry.table && colEntry.column) {
-    const t = tables.get(colEntry.table.toLowerCase());
+    const tblLow = colEntry.table.toLowerCase();
+    const colLow = colEntry.column.toLowerCase();
+    const t = tables.get(tblLow);
     if (t) {
-      const c = t.get(colEntry.column.toLowerCase());
+      const c = t.get(colLow);
       if (c) {
         return {
           foundTableMeta: true,
-          tableName: colEntry.table.toLowerCase(),
+          tableName: tblLow,
           notNull: c.notNull,
           declaredType: colEntry.type || c.type || null,
         };
       }
     }
   }
-  // 2. Fallback attribution across referenced tables (for bun:sqlite where `.table` is null)
-  const colLow = colEntry.name.toLowerCase();
+  // 2. Honest projection-aware attribution for bun:sqlite (where `.table`/`.column` are null).
+  //    Never blindly match an alias name like `b AS a` against column `a`!
+  if (queryMeta.hasSubqueryOuterJoin || !Array.isArray(queryMeta.projections)) {
+    return {
+      foundTableMeta: false,
+      tableName: null,
+      notNull: false,
+      declaredType: colEntry.type || null,
+    };
+  }
+  // Handle single-table `SELECT *` with no outer joins
+  if (
+    queryMeta.projections.length === 1 &&
+    queryMeta.projections[0].kind === "star" &&
+    !queryMeta.hasAnyOuterJoin &&
+    queryMeta.referencedTables.size === 1
+  ) {
+    const onlyTbl = [...queryMeta.referencedTables][0];
+    const t = tables.get(onlyTbl);
+    const colLow = colEntry.name.toLowerCase();
+    if (t && t.has(colLow)) {
+      const m = t.get(colLow);
+      return {
+        foundTableMeta: true,
+        tableName: onlyTbl,
+        notNull: m.notNull,
+        declaredType: colEntry.type || m.type || null,
+      };
+    }
+  }
+  const proj = queryMeta.projections[colIdx];
+  if (!proj || proj.kind !== "col") {
+    return {
+      foundTableMeta: false,
+      tableName: null,
+      notNull: false,
+      declaredType: colEntry.type || null,
+    };
+  }
+  // Resolve source column (e.g., for `SELECT b AS a FROM t`, `proj.column` is `b`, NOT `a`!)
+  const srcCol = proj.column;
+  if (proj.qualifier) {
+    const resolvedTbl = queryMeta.aliasToTable.get(proj.qualifier) ?? proj.qualifier;
+    const t = tables.get(resolvedTbl);
+    if (t && t.has(srcCol)) {
+      const m = t.get(srcCol);
+      return {
+        foundTableMeta: true,
+        tableName: resolvedTbl,
+        notNull: m.notNull,
+        declaredType: colEntry.type || m.type || null,
+      };
+    }
+    return {
+      foundTableMeta: false,
+      tableName: null,
+      notNull: false,
+      declaredType: colEntry.type || null,
+    };
+  }
   const matches = [];
   for (const tblName of queryMeta.referencedTables) {
     const t = tables.get(tblName);
-    if (t && t.has(colLow)) {
-      matches.push({ tableName: tblName, meta: t.get(colLow) });
+    if (t && t.has(srcCol)) {
+      matches.push({ tableName: tblName, meta: t.get(srcCol) });
     }
   }
   if (matches.length === 1) {
@@ -427,9 +727,10 @@ export function verifySqlManifest(manifest, opts = {}) {
     let totalVariants = 0;
 
     for (const q of queries) {
-      const qid = String(q?.id ?? "anonymous_query");
+      const qid = deriveQueryId(q);
       const mode = String(q?.mode ?? "read");
-      const rowSchema = q?.row_schema && typeof q.row_schema === "object" ? q.row_schema : null;
+      const enforceReadOnly = mode === "read" || mode === "stream";
+      const rowCols = normalizeRowSchemaColumns(q);
       const { variants, truncated } = enumerateWhenVariants(q, maxVariants);
       const variantReports = [];
       let qStatus = "Verified";
@@ -448,7 +749,7 @@ export function verifySqlManifest(manifest, opts = {}) {
 
         // Enforce read-only guard on read queries (lexical + PRAGMA query_only = ON)
         let prepared = null;
-        if (mode === "read") {
+        if (enforceReadOnly) {
           const roErr = validateReadOnlySql(v.sql);
           if (roErr) {
             vStatus = "Error";
@@ -458,7 +759,7 @@ export function verifySqlManifest(manifest, opts = {}) {
         let setQueryOnly = false;
         if (vStatus !== "Error") {
           try {
-            if (mode === "read") {
+            if (enforceReadOnly) {
               db.exec("PRAGMA query_only = ON");
               setQueryOnly = true;
             }
@@ -477,31 +778,34 @@ export function verifySqlManifest(manifest, opts = {}) {
           // 1. Parameter count verification (lexer count + bun:sqlite paramsCount when available)
           const lexParams = countSqlPlaceholders(v.sql);
           const actualParams = prepared.paramsCount !== null ? prepared.paramsCount : lexParams;
-          const expectedParams = v.params.length;
+          const expectedParams = Number.isSafeInteger(v.expected_param_count)
+            ? v.expected_param_count
+            : (Array.isArray(v.params) ? v.params.length : 0);
           if (actualParams !== expectedParams) {
             vStatus = "Error";
             errors.push(`Parameter count mismatch: SQL expects ${actualParams}, manifest declares ${expectedParams}`);
           }
 
           // 2. Column name, declared affinity, and honest nullability/dynamic-type check
-          if (rowSchema) {
+          if (rowCols) {
             const actualColsByName = new Map();
-            for (const c of prepared.columns) {
-              actualColsByName.set(c.name, c);
+            for (let ci = 0; ci < prepared.columns.length; ci++) {
+              const c = prepared.columns[ci];
+              actualColsByName.set(c.name, { col: c, idx: ci });
             }
-            for (const [fieldName, specRaw] of Object.entries(rowSchema)) {
-              const spec = typeof specRaw === "string" ? { type: specRaw, nullable: false } : specRaw;
-              const expectedType = String(spec?.type ?? "Any");
-              const schemaNullable = Boolean(spec?.nullable);
-              const actualCol = actualColsByName.get(fieldName);
+            for (const spec of rowCols) {
+              const fieldName = spec.name;
+              const expectedType = spec.type;
+              const schemaNullable = spec.nullable;
+              const entry = actualColsByName.get(fieldName);
 
-              if (!actualCol) {
+              if (!entry) {
                 vStatus = "Error";
                 errors.push(`Missing column '${fieldName}' required by row_schema (available: [${prepared.columns.map((c) => c.name).join(", ")}])`);
                 continue;
               }
-
-              const meta = resolveColumnMeta(actualCol, tables, queryMeta);
+              const actualCol = entry.col;
+              const meta = resolveColumnMeta(actualCol, entry.idx, tables, queryMeta);
               const affCheck = checkAffinityCompatible(expectedType, meta.declaredType);
               if (!affCheck.compatible) {
                 vStatus = "Error";
@@ -584,13 +888,15 @@ if (isMain) {
   for (let i = 0; i < args.length; i++) {
     if (args[i] === "--strict") strict = true;
     else if (args[i] === "--json") emitJson = true;
+    else if (args[i] === "-" && !manifestPath) manifestPath = "-";
     else if (!args[i].startsWith("--") && !manifestPath) manifestPath = args[i];
   }
   if (!manifestPath) {
-    console.error("Usage: taut_sql_check.mjs <manifest.json> [--json] [--strict]");
+    console.error("Usage: taut_sql_check.mjs <manifest.json | -> [--json] [--strict]");
     process.exit(2);
   }
-  const manifest = JSON.parse(readFileSync(resolve(manifestPath), "utf8"));
+  const rawManifest = manifestPath === "-" ? readFileSync(0, "utf8") : readFileSync(resolve(manifestPath), "utf8");
+  const manifest = JSON.parse(rawManifest);
   const report = verifySqlManifest(manifest);
   if (emitJson) {
     process.stdout.write(JSON.stringify(report, null, 2) + "\n");

@@ -643,7 +643,7 @@ fn make_range(
 }
 
 pub export fn test_pg_interleaved_1000(key: Text) -> Text
-  uses { Write, Async }
+  uses { Host, Write, Async }
 = {
   TautPg.Driver.sim_reset(key: key)
   try {
@@ -714,7 +714,7 @@ pub export fn test_pg_interleaved_1000(key: Text) -> Text
 }
 
 pub export fn test_pg_tx_outcomes_readonly_and_nested(key: Text) -> Text
-  uses { Write, Async }
+  uses { Host, Write, Async }
 = {
   TautPg.Driver.sim_reset(key: key)
   try {
@@ -753,7 +753,7 @@ pub export fn test_pg_tx_outcomes_readonly_and_nested(key: Text) -> Text
           Std.SqlAsync.CommitOutcome.CommitUnknown => "CommitUnknown",
         }
         let after_rb = Std.SqlAsync.one(q: Std.SqlAsync.read(sql: "SELECT id, balance FROM accounts WHERE id = ?", params: [Std.Sql.SqlParam.Int(1)]), row: AccountRow.schema).await?
-        -- 3. Nested transaction checkout MUST fail cleanly with TransactionError (no pool deadlock!)
+        -- 3. Nested transaction checkout AND unpinned pool checkout inside tx MUST fail cleanly with TransactionError (no pool deadlock!)
         let nested_rejected = try {
           let _ = Std.SqlAsync.transaction(
             body: fn(_tx_outer) => {
@@ -763,6 +763,28 @@ pub export fn test_pg_tx_outcomes_readonly_and_nested(key: Text) -> Text
                   o
                 },
               ).await?
+              let o: Outcome(Int, Text) = Ok(1)
+              o
+            },
+          ).await?
+          false
+        } catch {
+          Std.Sql.SqlError.TransactionError(_) => true,
+          Std.Sql.SqlError.ReadOnlyViolation(_) => false,
+          Std.Sql.SqlError.SyntaxError(_) => false,
+          Std.Sql.SqlError.ConstraintViolation(_) => false,
+          Std.Sql.SqlError.Decode(_) => false,
+          Std.Sql.SqlError.NotFound => false,
+          Std.Sql.SqlError.MultipleRows(_) => false,
+          Std.Sql.SqlError.MigrationTampered(_, _) => false,
+          Std.Sql.SqlError.MigrationMissing(_, _) => false,
+          Std.Sql.SqlError.MigrationError(_) => false,
+          Std.Sql.SqlError.DriverError(_) => false,
+        }
+        let unpinned_rejected = try {
+          let _ = Std.SqlAsync.transaction(
+            body: fn(_tx_outer) => {
+              let _ = Std.SqlAsync.all(q: Std.SqlAsync.read(sql: "SELECT id, balance FROM accounts", params: []), row: AccountRow.schema).await?
               let o: Outcome(Int, Text) = Ok(1)
               o
             },
@@ -822,7 +844,7 @@ pub export fn test_pg_tx_outcomes_readonly_and_nested(key: Text) -> Text
           Std.SqlAsync.CommitOutcome.CommitUnknown => "CommitUnknown",
         }
         let pstats = TautPg.Driver.sim_pool_stats(key: key)
-        "t1=" ++ tag1 ++ "|t2=" ++ tag2 ++ "|after_rb=" ++ Int.to_text(after_rb.balance) ++ "|nested_rej=" ++ (if nested_rejected { "1" } else { "0" }) ++ "|ro_blk=" ++ (if ro_write_blocked { "1" } else { "0" }) ++ "|set_ro=" ++ (if saw_set_ro { "1" } else { "0" }) ++ "|t3=" ++ tag3 ++ "|quar=" ++ Int.to_text(pstats.quarantined)
+        "t1=" ++ tag1 ++ "|t2=" ++ tag2 ++ "|after_rb=" ++ Int.to_text(after_rb.balance) ++ "|nested_rej=" ++ (if nested_rejected { "1" } else { "0" }) ++ "|unpin_rej=" ++ (if unpinned_rejected { "1" } else { "0" }) ++ "|ro_blk=" ++ (if ro_write_blocked { "1" } else { "0" }) ++ "|set_ro=" ++ (if saw_set_ro { "1" } else { "0" }) ++ "|t3=" ++ tag3 ++ "|quar=" ++ Int.to_text(pstats.quarantined)
       },
     ).await?
   } catch {
@@ -841,7 +863,7 @@ pub export fn test_pg_tx_outcomes_readonly_and_nested(key: Text) -> Text
 }
 
 pub export fn test_pg_read_guard_runtime(key: Text, sql: StaticText) -> Text
-  uses { Async }
+  uses { Host, Async }
 = try {
   TautPg.Driver.with_sim_pg(
     key: key,
@@ -865,7 +887,7 @@ pub export fn test_pg_read_guard_runtime(key: Text, sql: StaticText) -> Text
 }
 
 pub export fn test_pg_stream_bounds_and_idle(key: Text) -> Text
-  uses { Write, Async }
+  uses { Host, Write, Async }
 = {
   TautPg.Driver.sim_reset(key: key)
   try {
@@ -1081,7 +1103,7 @@ fn outbox_sqlite_impl() -> Text
             let k0 = Std.Outbox.OutboxKey { tenant: "t1", op_key: "op_1", event_type: "OrderCreated", event_seq: 0 }
             let e0 = enqueue_or_abort(tx: tx, key: k0, payload_json: "{\\"amount\\":2500}", trace_ctx: Core.Option.Option.Some("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"), max_retries: 3, now_ms: 1000)?
             let k1 = Std.Outbox.OutboxKey { tenant: "t1", op_key: "op_1", event_type: "OrderCreated", event_seq: 1 }
-            let e1 = enqueue_or_abort(tx: tx, key: k1, payload_json: "{\\"step\\":\\"notify\\"}", trace_ctx: Core.Option.Option.None, max_retries: 2, now_ms: 1000)?
+            let e1 = enqueue_or_abort(tx: tx, key: k1, payload_json: "{\\"step\\":\\"notify\\"}", trace_ctx: Core.Option.Option.None, max_retries: 3, now_ms: 1798540800000)?
             (e0, e1)
           },
         )?
@@ -1117,7 +1139,7 @@ fn outbox_sqlite_impl() -> Text
         Std.Sql.SqlError.DriverError(_) => false,
       }
       -- 3d. Crash-after-delivery-before-ack + lease expiry + consumer dedup!
-      let b_w1 = TautPg.Outbox.sqlite_claim_batch(worker_id: "w1", now_ms: 1000, cfg: cfg)?
+      let b_w1 = TautPg.Outbox.sqlite_claim_batch(worker_id: "w1", now_ms: 1798540800000, cfg: cfg)?
       let r0 = Array.get(b_w1, 0)
       let r1 = Array.get(b_w1, 1)
       let has_trace = match r0.trace_ctx {
@@ -1130,48 +1152,54 @@ fn outbox_sqlite_impl() -> Text
       }
       -- w1 delivers r0 to consumer ("c1"), then CRASHES before calling ack!
       let k0 = Std.Outbox.OutboxKey { tenant: r0.tenant, op_key: r0.op_key, event_type: r0.event_type, event_seq: r0.event_seq }
-      let d1 = TautPg.Outbox.sqlite_record_consumer_dedup(consumer_id: "c1", key: k0, now_ms: 1010)?
+      let d1 = TautPg.Outbox.sqlite_record_consumer_dedup(consumer_id: "c1", key: k0, now_ms: 1798540800010)?
       let d1_fresh = match d1 {
         Std.Outbox.DedupDecision.ProcessOnce => true,
         Std.Outbox.DedupDecision.AlreadyProcessed => false,
       }
-      -- Stale ack from w1 after lease expiry (now_ms = 2500 > lease_until_ms = 2000) is REJECTED!
-      let stale_ack = TautPg.Outbox.sqlite_ack(id: id0, worker_id: "w1", now_ms: 2500)?
+      -- Stale ack from w1 after lease expiry (now_ms = +1500 > lease_until_ms = +1000) is REJECTED!
+      let stale_ack = TautPg.Outbox.sqlite_ack(id: id0, worker_id: "w1", now_ms: 1798540801500)?
       let stale_rej = match stale_ack {
         Std.Outbox.AckDecision.AckRejectedStaleLease => true,
         Std.Outbox.AckDecision.AckAccepted => false,
         Std.Outbox.AckDecision.AckRejectedWrongStatus => false,
       }
-      -- w2 re-claims after lease expiry (now_ms = 2500) -> 0 lost events!
-      let b_w2 = TautPg.Outbox.sqlite_claim_batch(worker_id: "w2", now_ms: 2500, cfg: cfg)?
+      -- w2 re-claims after lease expiry -> 0 lost events!
+      let b_w2 = TautPg.Outbox.sqlite_claim_batch(worker_id: "w2", now_ms: 1798540801500, cfg: cfg)?
       -- w2 redelivers r0 -> consumer deduplicates cleanly (AlreadyProcessed)!
-      let d2 = TautPg.Outbox.sqlite_record_consumer_dedup(consumer_id: "c1", key: k0, now_ms: 2510)?
+      let d2 = TautPg.Outbox.sqlite_record_consumer_dedup(consumer_id: "c1", key: k0, now_ms: 1798540801510)?
       let d2_dup = match d2 {
         Std.Outbox.DedupDecision.AlreadyProcessed => true,
         Std.Outbox.DedupDecision.ProcessOnce => false,
       }
-      let ack_ok = match TautPg.Outbox.sqlite_ack(id: id0, worker_id: "w2", now_ms: 2520)? {
+      let ack_ok = match TautPg.Outbox.sqlite_ack(id: id0, worker_id: "w2", now_ms: 1798540801520)? {
         Std.Outbox.AckDecision.AckAccepted => true,
         Std.Outbox.AckDecision.AckRejectedStaleLease => false,
         Std.Outbox.AckDecision.AckRejectedWrongStatus => false,
       }
-      -- 3e. Poison event r1 (max_retries = 2): 1st failure retries, 2nd failure moves to _taut_outbox_dlq!
-      let f1 = TautPg.Outbox.sqlite_fail_or_dlq(id: id1, error_msg: "transient_503", now_ms: 2600, cfg: cfg)?
+      -- Wrong-worker fencing on fail_or_dlq MUST ignore!
+      let wrong_worker_ign = match TautPg.Outbox.sqlite_fail_or_dlq(id: id1, worker_id: "w1", error_msg: "stale_w1", now_ms: 1798540801600, cfg: cfg)? {
+        Std.Outbox.FailureDecision.FailureIgnored => true,
+        Std.Outbox.FailureDecision.ScheduleRetry { .. } => false,
+        Std.Outbox.FailureDecision.MoveToDlq { .. } => false,
+      }
+      -- 3e. Poison event r1 (max_retries = 3; attempt 1 crashed on w1, attempt 2 on w2 retries, attempt 3 moves to _taut_outbox_dlq!)
+      let f1 = TautPg.Outbox.sqlite_fail_or_dlq(id: id1, worker_id: "w2", error_msg: "transient_503", now_ms: 1798540801600, cfg: cfg)?
       let f1_retry = match f1 {
-        Std.Outbox.FailureDecision.ScheduleRetry { next_attempts, available_at_ms } => next_attempts == 1 && available_at_ms == 2700,
+        Std.Outbox.FailureDecision.ScheduleRetry { next_attempts, available_at_ms } => next_attempts == 2 && available_at_ms == 1798540801800,
         Std.Outbox.FailureDecision.MoveToDlq { .. } => false,
         Std.Outbox.FailureDecision.FailureIgnored => false,
       }
-      let _ = TautPg.Outbox.sqlite_claim_batch(worker_id: "w2", now_ms: 2800, cfg: cfg)?
-      let f2 = TautPg.Outbox.sqlite_fail_or_dlq(id: id1, error_msg: "poison_schema", now_ms: 2850, cfg: cfg)?
+      let _ = TautPg.Outbox.sqlite_claim_batch(worker_id: "w2", now_ms: 1798540801900, cfg: cfg)?
+      let f2 = TautPg.Outbox.sqlite_fail_or_dlq(id: id1, worker_id: "w2", error_msg: "poison_schema", now_ms: 1798540801950, cfg: cfg)?
       let f2_dlq = match f2 {
-        Std.Outbox.FailureDecision.MoveToDlq { final_attempts } => final_attempts == 2,
+        Std.Outbox.FailureDecision.MoveToDlq { final_attempts } => final_attempts == 3,
         Std.Outbox.FailureDecision.ScheduleRetry { .. } => false,
         Std.Outbox.FailureDecision.FailureIgnored => false,
       }
       let dlq = TautPg.Outbox.sqlite_list_dlq()?
-      let after_dlq_claim = TautPg.Outbox.sqlite_claim_batch(worker_id: "w3", now_ms: 99999, cfg: cfg)?
-      "crashed=" ++ (if crashed { "1" } else { "0" }) ++ "|phantom=" ++ Int.to_text(phantom_count) ++ "|ids=" ++ Int.to_text(id0) ++ "," ++ Int.to_text(id1) ++ "|dup=" ++ (if dup_blocked { "1" } else { "0" }) ++ "|trace=" ++ (if has_trace && none_trace { "1" } else { "0" }) ++ "|d1=" ++ (if d1_fresh { "1" } else { "0" }) ++ "|stale=" ++ (if stale_rej { "1" } else { "0" }) ++ "|reclaim=" ++ Int.to_text(Array.len(b_w2)) ++ "|d2=" ++ (if d2_dup { "1" } else { "0" }) ++ "|ack=" ++ (if ack_ok { "1" } else { "0" }) ++ "|f1=" ++ (if f1_retry { "1" } else { "0" }) ++ "|f2=" ++ (if f2_dlq { "1" } else { "0" }) ++ "|dlq=" ++ Int.to_text(Array.len(dlq)) ++ "|left=" ++ Int.to_text(Array.len(after_dlq_claim))
+      let after_dlq_claim = TautPg.Outbox.sqlite_claim_batch(worker_id: "w3", now_ms: 1798540900000, cfg: cfg)?
+      "crashed=" ++ (if crashed { "1" } else { "0" }) ++ "|phantom=" ++ Int.to_text(phantom_count) ++ "|ids=" ++ Int.to_text(id0) ++ "," ++ Int.to_text(id1) ++ "|dup=" ++ (if dup_blocked { "1" } else { "0" }) ++ "|trace=" ++ (if has_trace && none_trace { "1" } else { "0" }) ++ "|d1=" ++ (if d1_fresh { "1" } else { "0" }) ++ "|stale=" ++ (if stale_rej { "1" } else { "0" }) ++ "|reclaim=" ++ Int.to_text(Array.len(b_w2)) ++ "|d2=" ++ (if d2_dup { "1" } else { "0" }) ++ "|ack=" ++ (if ack_ok { "1" } else { "0" }) ++ "|wfence=" ++ (if wrong_worker_ign { "1" } else { "0" }) ++ "|f1=" ++ (if f1_retry { "1" } else { "0" }) ++ "|f2=" ++ (if f2_dlq { "1" } else { "0" }) ++ "|dlq=" ++ Int.to_text(Array.len(dlq)) ++ "|left=" ++ Int.to_text(Array.len(after_dlq_claim))
 }
 
 pub export fn test_outbox_sqlite_full() -> Text
@@ -1193,7 +1221,7 @@ pub export fn test_outbox_sqlite_full() -> Text
 }
 
 pub export fn test_outbox_sim_pg_crash_and_dedup(key: Text) -> Text
-  uses { Write, Async }
+  uses { Host, Write, Async }
 = {
   TautPg.Driver.sim_reset(key: key)
   try {
@@ -1203,10 +1231,10 @@ pub export fn test_outbox_sim_pg_crash_and_dedup(key: Text) -> Text
         Std.SqlAsync.migrate(
           migrations: Array.concat(
             [Std.Sql.Migration { version: 1, name: "pg_orders", sql: "CREATE TABLE pg_orders (id TEXT PRIMARY KEY, amount INTEGER NOT NULL)" }],
-            ys: TautPg.Outbox.migrations(),
+            ys: TautPg.Outbox.pg_migrations(),
           ),
         ).await?
-        let cfg = Std.Outbox.OutboxConfig { lease_duration_ms: 500, max_retries: 2, batch_size: 10, base_backoff_ms: 50, max_backoff_ms: 500 }
+        let cfg = Std.Outbox.OutboxConfig { lease_duration_ms: 500, max_retries: 3, batch_size: 10, base_backoff_ms: 50, max_backoff_ms: 500 }
         -- Crash at statement 1 & statement 2 inside tx -> clean rollback, 0 lost/phantom events!
         TautPg.Driver.sim_inject_statement_crash(key: key, after_n_stmts: 2)
         let stmt2_crashed = try {
@@ -1214,7 +1242,7 @@ pub export fn test_outbox_sim_pg_crash_and_dedup(key: Text) -> Text
             body: fn(tx) => {
               let _ = Std.SqlAsync.tx_execute(tx: tx, q: Std.SqlAsync.write(sql: "INSERT INTO pg_orders (id, amount) VALUES (?, ?)", params: [Std.Sql.SqlParam.Text("pg_crash"), Std.Sql.SqlParam.Int(99)])).await?
               let k = Std.Outbox.OutboxKey { tenant: "acme", op_key: "op_crash", event_type: "Charged", event_seq: 0 }
-              let _ = TautPg.Outbox.pg_enqueue(tx: tx, key: k, payload_json: "{}", trace_ctx: Core.Option.Option.None, max_retries: 2, now_ms: 1000).await?
+              let _ = TautPg.Outbox.pg_enqueue(tx: tx, key: k, payload_json: "{}", trace_ctx: Core.Option.Option.None, max_retries: 2, now_ms: 1798540800000).await?
               let o: Outcome(Int, Unit) = Ok(1)
               o
             },
@@ -1235,51 +1263,80 @@ pub export fn test_outbox_sim_pg_crash_and_dedup(key: Text) -> Text
         }
         let orders_after_crash = Std.SqlAsync.one(q: Std.SqlAsync.read(sql: "SELECT COUNT(*) FROM pg_orders", params: []), row: Int.schema).await?
         let outbox_after_crash = Std.SqlAsync.one(q: Std.SqlAsync.read(sql: "SELECT COUNT(*) FROM _taut_outbox", params: []), row: Int.schema).await?
-        -- Clean retry commits BOTH order + 2 outbox events atomically
+        -- Clean retry commits BOTH order + 3 outbox events atomically (id2 tests crash-loop DLQ!)
         let committed = Std.SqlAsync.transaction(
           body: fn(tx) => {
             let _ = Std.SqlAsync.tx_execute(tx: tx, q: Std.SqlAsync.write(sql: "INSERT INTO pg_orders (id, amount) VALUES (?, ?)", params: [Std.Sql.SqlParam.Text("pg_ok"), Std.Sql.SqlParam.Int(4200)])).await?
             let k0 = Std.Outbox.OutboxKey { tenant: "acme", op_key: "op_pg_1", event_type: "PaymentCaptured", event_seq: 0 }
             let k1 = Std.Outbox.OutboxKey { tenant: "acme", op_key: "op_pg_1", event_type: "ReceiptRequested", event_seq: 1 }
-            let id0 = TautPg.Outbox.pg_enqueue(tx: tx, key: k0, payload_json: "{\\"cents\\":4200}", trace_ctx: Core.Option.Option.Some("00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01"), max_retries: 2, now_ms: 1000).await?
-            let id1 = TautPg.Outbox.pg_enqueue(tx: tx, key: k1, payload_json: "{\\"email\\":\\"a@b.c\\"}", trace_ctx: Core.Option.Option.None, max_retries: 2, now_ms: 1000).await?
-            let o: Outcome((Int, Int), Unit) = Ok((id0, id1))
+            let k2 = Std.Outbox.OutboxKey { tenant: "acme", op_key: "op_pg_1", event_type: "CrashLoopEvent", event_seq: 2 }
+            let id0 = TautPg.Outbox.pg_enqueue(tx: tx, key: k0, payload_json: "{\\"cents\\":4200}", trace_ctx: Core.Option.Option.Some("00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01"), max_retries: 3, now_ms: 1798540800000).await?
+            let id1 = TautPg.Outbox.pg_enqueue(tx: tx, key: k1, payload_json: "{\\"email\\":\\"a@b.c\\"}", trace_ctx: Core.Option.Option.None, max_retries: 3, now_ms: 1798540800000).await?
+            let id2 = TautPg.Outbox.pg_enqueue(tx: tx, key: k2, payload_json: "{\\"loop\\":true}", trace_ctx: Core.Option.Option.None, max_retries: 2, now_ms: 1798540800000).await?
+            let o: Outcome((Int, Int, Int), Unit) = Ok((id0, id1, id2))
             o
           },
         ).await?
-        let (id0, id1) = match committed {
-          Std.SqlAsync.CommitOutcome.Committed(pair) => pair,
-          Std.SqlAsync.CommitOutcome.RolledBack(_) => (-1, -1),
-          Std.SqlAsync.CommitOutcome.CommitUnknown => (-2, -2),
+        let (id0, id1, _id2) = match committed {
+          Std.SqlAsync.CommitOutcome.Committed(triple) => triple,
+          Std.SqlAsync.CommitOutcome.RolledBack(_) => (-1, -1, -1),
+          Std.SqlAsync.CommitOutcome.CommitUnknown => (-2, -2, -2),
         }
-        -- Worker 1 claims, delivers id0 to consumer, crashes BEFORE ack!
-        let c_w1 = TautPg.Outbox.pg_claim_batch(worker_id: "pg_w1", now_ms: 1000, cfg: cfg).await?
+        -- Worker 1 claims (attempt 1), delivers id0 inside atomic tx dedup, crashes BEFORE ack!
+        TautPg.Driver.sim_clear_query_log(key: key)
+        let c_w1 = TautPg.Outbox.pg_claim_batch(worker_id: "pg_w1", now_ms: 1798540800000, cfg: cfg).await?
+        let claim_log = TautPg.Driver.sim_query_log(key: key)
+        let saw_skip_locked = Array.any(claim_log, fn(s) => Text.contains(s, "FOR UPDATE SKIP LOCKED"))
         let k0 = Std.Outbox.OutboxKey { tenant: "acme", op_key: "op_pg_1", event_type: "PaymentCaptured", event_seq: 0 }
-        let p1 = match TautPg.Outbox.pg_record_consumer_dedup(consumer_id: "pg_c1", key: k0, now_ms: 1010).await? {
-          Std.Outbox.DedupDecision.ProcessOnce => true,
-          Std.Outbox.DedupDecision.AlreadyProcessed => false,
+        -- Rolled-back effect tx MUST roll back atomic dedup too!
+        let _ = Std.SqlAsync.transaction(
+          body: fn(tx) => {
+            let _ = TautPg.Outbox.pg_record_consumer_dedup_tx(tx: tx, consumer_id: "pg_c1", key: k0, now_ms: 1798540800005).await?
+            let o: Outcome(Int, Text) = Fail("effect_aborted")
+            o
+          },
+        ).await?
+        let p1_tx = Std.SqlAsync.transaction(
+          body: fn(tx) => {
+            let d = TautPg.Outbox.pg_record_consumer_dedup_tx(tx: tx, consumer_id: "pg_c1", key: k0, now_ms: 1798540800010).await?
+            let o: Outcome(Std.Outbox.DedupDecision, Unit) = Ok(d)
+            o
+          },
+        ).await?
+        let p1 = match p1_tx {
+          Std.SqlAsync.CommitOutcome.Committed(Std.Outbox.DedupDecision.ProcessOnce) => true,
+          Std.SqlAsync.CommitOutcome.Committed(Std.Outbox.DedupDecision.AlreadyProcessed) => false,
+          Std.SqlAsync.CommitOutcome.RolledBack(_) => false,
+          Std.SqlAsync.CommitOutcome.CommitUnknown => false,
         }
-        -- Lease expires at 1500; Worker 2 reclaims at 1600, consumer deduplicates, Worker 2 acks!
-        let c_w2 = TautPg.Outbox.pg_claim_batch(worker_id: "pg_w2", now_ms: 1600, cfg: cfg).await?
-        let p2 = match TautPg.Outbox.pg_record_consumer_dedup(consumer_id: "pg_c1", key: k0, now_ms: 1610).await? {
+        -- Lease expires at +500; Worker 2 reclaims at +600 (attempt 2), consumer deduplicates, Worker 2 acks!
+        let c_w2 = TautPg.Outbox.pg_claim_batch(worker_id: "pg_w2", now_ms: 1798540800600, cfg: cfg).await?
+        let p2 = match TautPg.Outbox.pg_record_consumer_dedup(consumer_id: "pg_c1", key: k0, now_ms: 1798540800610).await? {
           Std.Outbox.DedupDecision.AlreadyProcessed => true,
           Std.Outbox.DedupDecision.ProcessOnce => false,
         }
-        let ack0 = match TautPg.Outbox.pg_ack(id: id0, worker_id: "pg_w2", now_ms: 1620).await? {
+        let ack0 = match TautPg.Outbox.pg_ack(id: id0, worker_id: "pg_w2", now_ms: 1798540800620).await? {
           Std.Outbox.AckDecision.AckAccepted => true,
           Std.Outbox.AckDecision.AckRejectedStaleLease => false,
           Std.Outbox.AckDecision.AckRejectedWrongStatus => false,
         }
-        -- Poison id1 moves to DLQ after 2 failures
-        let _ = TautPg.Outbox.pg_fail_or_dlq(id: id1, error_msg: "err1", now_ms: 1630, cfg: cfg).await?
-        let _ = TautPg.Outbox.pg_claim_batch(worker_id: "pg_w2", now_ms: 1700, cfg: cfg).await?
-        let dlq_res = match TautPg.Outbox.pg_fail_or_dlq(id: id1, error_msg: "err2_poison", now_ms: 1710, cfg: cfg).await? {
-          Std.Outbox.FailureDecision.MoveToDlq { final_attempts } => final_attempts == 2,
+        -- Wrong worker on pg_fail_or_dlq is fenced out (FailureIgnored)
+        let pg_wfence = match TautPg.Outbox.pg_fail_or_dlq(id: id1, worker_id: "pg_w1", error_msg: "wrong_worker", now_ms: 1798540800625, cfg: cfg).await? {
+          Std.Outbox.FailureDecision.FailureIgnored => true,
+          Std.Outbox.FailureDecision.ScheduleRetry { .. } => false,
+          Std.Outbox.FailureDecision.MoveToDlq { .. } => false,
+        }
+        -- Poison id1 (max_retries = 3; attempt 1 crashed on w1, attempt 2 fails on w2 -> retry, attempt 3 fails -> DLQ!)
+        let _ = TautPg.Outbox.pg_fail_or_dlq(id: id1, worker_id: "pg_w2", error_msg: "err1", now_ms: 1798540800630, cfg: cfg).await?
+        -- At +1200: id1 is claimed for attempt 3, AND crash-looping id2 (max_retries=2, already claimed 2x!) is automatically moved to DLQ on claim!
+        let c_w3 = TautPg.Outbox.pg_claim_batch(worker_id: "pg_w2", now_ms: 1798540801200, cfg: cfg).await?
+        let dlq_res = match TautPg.Outbox.pg_fail_or_dlq(id: id1, worker_id: "pg_w2", error_msg: "err2_poison", now_ms: 1798540801210, cfg: cfg).await? {
+          Std.Outbox.FailureDecision.MoveToDlq { final_attempts } => final_attempts == 3,
           Std.Outbox.FailureDecision.ScheduleRetry { .. } => false,
           Std.Outbox.FailureDecision.FailureIgnored => false,
         }
         let dlq_rows = TautPg.Outbox.pg_list_dlq().await?
-        "crashed=" ++ (if stmt2_crashed { "1" } else { "0" }) ++ "|after_crash=" ++ Int.to_text(orders_after_crash) ++ "," ++ Int.to_text(outbox_after_crash) ++ "|w1=" ++ Int.to_text(Array.len(c_w1)) ++ "|w2=" ++ Int.to_text(Array.len(c_w2)) ++ "|p1=" ++ (if p1 { "1" } else { "0" }) ++ "|p2=" ++ (if p2 { "1" } else { "0" }) ++ "|ack=" ++ (if ack0 { "1" } else { "0" }) ++ "|dlq=" ++ (if dlq_res { "1" } else { "0" }) ++ ":" ++ Int.to_text(Array.len(dlq_rows))
+        "crashed=" ++ (if stmt2_crashed { "1" } else { "0" }) ++ "|after_crash=" ++ Int.to_text(orders_after_crash) ++ "," ++ Int.to_text(outbox_after_crash) ++ "|skiplock=" ++ (if saw_skip_locked { "1" } else { "0" }) ++ "|w1=" ++ Int.to_text(Array.len(c_w1)) ++ "|w2=" ++ Int.to_text(Array.len(c_w2)) ++ "|w3=" ++ Int.to_text(Array.len(c_w3)) ++ "|p1=" ++ (if p1 { "1" } else { "0" }) ++ "|p2=" ++ (if p2 { "1" } else { "0" }) ++ "|ack=" ++ (if ack0 { "1" } else { "0" }) ++ "|wfence=" ++ (if pg_wfence { "1" } else { "0" }) ++ "|dlq=" ++ (if dlq_res { "1" } else { "0" }) ++ ":" ++ Int.to_text(Array.len(dlq_rows))
       },
     ).await?
   } catch {
@@ -1339,11 +1396,23 @@ pub export fn test_sql_check_model() -> Int
       registerPgAdapter: (name: string, adapter: unknown) => void;
       unregisterPgAdapter: (name: string) => void;
       wrapNodePgPool: (pool: unknown) => unknown;
+      wrapBunSql: (bunSql: unknown) => { connect: () => Promise<{ query: (s: string, p: unknown[]) => Promise<unknown>; release: (d?: boolean) => Promise<void> }> };
       pg_open_stream: (sig: AbortSignal | null, hid: number, sql: string, frags: string[], params: unknown[], mr: number, mb: number, to: number) => Promise<{ err_code: number; cursor_id: number }>;
-      pg_stream_next: (sig: AbortSignal | null, hid: number, cid: number) => Promise<{ err_code: number; message: string; done: boolean }>;
+      pg_stream_next: (sig: AbortSignal | null, hid: number, cid: number) => Promise<{ err_code: number; message: string; done: boolean; row_json: string }>;
+      pg_stream_close: (hid: number, cid: number) => Promise<void>;
       pg_configure_sim_key: (k: string) => void;
-      pg_open_sim_pending: () => { handle_id: number };
+      pg_configure_live_adapter: (name: string) => void;
+      pg_open_sim_pending: () => { err_code: number; handle_id: number };
+      pg_open_live_pending: () => { err_code: number; handle_id: number };
       pg_close_handle: (hid: number) => void;
+      pg_migrate: (hid: number, migrations: unknown[]) => Promise<{ err_code: number; message: string }>;
+      pg_begin_tx: (sig: AbortSignal | null, hid: number, ro: boolean) => Promise<{ err_code: number; message: string; conn_id: number; tx_id: number }>;
+      pg_commit_tx: (hid: number, cid: number, tid: number) => Promise<{ status: number; err_code: number; message: string }>;
+      pg_rollback_tx: (hid: number, cid: number, tid: number) => Promise<void>;
+      pg_tx_execute: (sig: AbortSignal | null, hid: number, cid: number, tid: number, sql: string, params: unknown[]) => Promise<{ err_code: number; message: string; changes: number }>;
+      pg_execute: (sig: AbortSignal | null, hid: number, sql: string, params: unknown[]) => Promise<{ err_code: number; message: string; changes: number }>;
+      pg_query_read: (sig: AbortSignal | null, hid: number, sql: string, frags: string[], params: unknown[]) => Promise<{ err_code: number; message: string; rows_json: string[] }>;
+      sim_pg_reset: (k: string) => void;
     };
     const poolRt = (await import(pathToFileURL(join(distDir, "_taut_pool.mjs")).href)) as {
       pool_make: (...args: unknown[]) => Promise<{ err_code: number; id: number }>;
@@ -1487,7 +1556,131 @@ pub export fn test_sql_check_model() -> Int
       });
       check(openingObserved === 2, "§1 observed opening===2");
 
-      console.log(`  [§1] Std.Pool (Opening cap, idle_ttl, acquire_timeout, cancel/Defect quarantine on uninterruptible ctx, stats, ${ENGINE}): OK`);
+      // M1 Regression: capacity race during async `validate` (`max_size = 1` MUST NEVER finish with `idle: 2`!)
+      // + `pool_close` during `Opening` (wakes borrower cleanly, never hangs, destroys late-opened resource!)
+      // + `acquire_timeout_ms` bounding stuck `open` and stuck `validate`!
+      await asyncRt.runAsync(async (rootCtx) => {
+        let openCount = 0;
+        let resolveValidate!: (v: boolean) => void;
+        let enteredValidate!: () => void;
+        const validateEnteredP = new Promise<void>((r) => { enteredValidate = r; });
+        let firstValidate = true;
+
+        const pCap = await poolRt.pool_make(
+          rootCtx,
+          0,
+          1,
+          0,
+          2000,
+          async () => ({ ok: true, value: ++openCount }),
+          async () => {
+            if (firstValidate) {
+              firstValidate = false;
+              enteredValidate();
+              return await new Promise<boolean>((r) => { resolveValidate = r; });
+            }
+            return true;
+          },
+          async () => {},
+        );
+        check(pCap.err_code === 0, "§1-M1 cap race pool_make ok");
+
+        const b1 = poolRt.pool_with_resource(
+          rootCtx,
+          pCap.id,
+          async (_c: unknown, id: number) => id,
+          (code: number, msg: string) => ({ _poolFail: code, msg }),
+        );
+        await validateEnteredP;
+        // Borrower #2 arrives WHILE borrower #1's item is awaiting `validate`!
+        const b2 = poolRt.pool_with_resource(
+          rootCtx,
+          pCap.id,
+          async (_c: unknown, id: number) => id,
+          (code: number, msg: string) => ({ _poolFail: code, msg }),
+        );
+        await new Promise((r) => setTimeout(r, 15));
+        check(openCount === 1, `§1-M1 max_size=1 must NOT open 2nd item during validate, openCount=${openCount}`);
+        resolveValidate(true);
+        const [rB1, rB2] = await Promise.all([b1, b2]);
+        const stCap = poolRt.pool_stats(pCap.id);
+        check(rB1 === 1 && rB2 === 1, `§1-M1 both borrowers should reuse item #1, got ${String(rB1)}, ${String(rB2)}`);
+        check(stCap.idle === 1 && openCount === 1, `§1-M1 pool MUST finish with idle===1 (never 2!), got stats=${JSON.stringify(stCap)} openCount=${openCount}`);
+        await poolRt.pool_close(pCap.id);
+
+        // `pool_close` during pending `Opening`: wakes borrower immediately with PoolClosed AND destroys late-opened resource!
+        let resolveOpen!: (r: { ok: boolean; value: number }) => void;
+        let openStarted!: () => void;
+        const openStartedP = new Promise<void>((r) => { openStarted = r; });
+        const lateDestroyed: number[] = [];
+        const pCloseOpen = await poolRt.pool_make(
+          rootCtx,
+          0,
+          1,
+          0,
+          0,
+          async () => {
+            openStarted();
+            return await new Promise((r) => { resolveOpen = r; });
+          },
+          async () => true,
+          async (_c: unknown, v: number) => { lateDestroyed.push(v); },
+        );
+        const pendingBorrow = poolRt.pool_with_resource(
+          rootCtx,
+          pCloseOpen.id,
+          async (_c: unknown, id: number) => id,
+          (code: number, msg: string) => ({ _poolFail: code, msg }),
+        );
+        await openStartedP;
+        const closeP = poolRt.pool_close(pCloseOpen.id);
+        const borrowRes = (await pendingBorrow) as { _poolFail?: number };
+        check(borrowRes?._poolFail === 3, `§1-M1 pool_close during Opening must fail waiting borrower with PoolClosed(3), got ${JSON.stringify(borrowRes)}`);
+        resolveOpen({ ok: true, value: 777 });
+        await closeP;
+        check(lateDestroyed.includes(777), `§1-M1 late-opened resource #777 must be destroyed on pool_close, destroyed=${JSON.stringify(lateDestroyed)}`);
+
+        // Bounded `open` timeout (`acquire_timeout_ms = 40`): pool_make pre-warm open times out & late-opened #888 is destroyed!
+        let stuckOpenResolve!: (r: { ok: boolean; value: number }) => void;
+        const stuckDestroyed: number[] = [];
+        const pStuck = await poolRt.pool_make(
+          rootCtx,
+          1,
+          1,
+          0,
+          40,
+          async () => await new Promise((r) => { stuckOpenResolve = r; }),
+          async () => true,
+          async (_c: unknown, v: number) => { stuckDestroyed.push(v); },
+        );
+        check(pStuck.err_code === 2, `§1-M1 stuck open() in pool_make must fail with AcquireTimeout(2), got ${JSON.stringify(pStuck)}`);
+        stuckOpenResolve({ ok: true, value: 888 });
+        await new Promise((r) => setTimeout(r, 20));
+        check(stuckDestroyed.includes(888), `§1-M1 timed-out late-opened resource #888 must be destroyed, got ${JSON.stringify(stuckDestroyed)}`);
+
+        // Stuck `validate()` must time out, quarantine, and destroy item (never hanging checkin!)
+        const valDestroyed: number[] = [];
+        const pStuckVal = await poolRt.pool_make(
+          rootCtx,
+          0,
+          1,
+          0,
+          40,
+          async () => ({ ok: true, value: 999 }),
+          async () => await new Promise<boolean>(() => {}),
+          async (_c: unknown, v: number) => { valDestroyed.push(v); },
+        );
+        const vRes = await poolRt.pool_with_resource(
+          rootCtx,
+          pStuckVal.id,
+          async (_c: unknown, id: number) => id,
+          (code: number, msg: string) => ({ _poolFail: code, msg }),
+        );
+        check(vRes === 999 && valDestroyed.includes(999) && poolRt.pool_stats(pStuckVal.id).quarantined === 1, `§1-M1 stuck validate() must timeout & quarantine item #999, destroyed=${JSON.stringify(valDestroyed)} stats=${JSON.stringify(poolRt.pool_stats(pStuckVal.id))}`);
+        await poolRt.pool_close(pStuckVal.id);
+      });
+
+      console.log(`  [§1] Std.Pool (Opening cap, validate race, pool_close during Opening, bounded open/validate timeout, idle_ttl, cancel/Defect quarantine, ${ENGINE}): OK`);
     }
 
     // =========================================================================
@@ -1511,12 +1704,25 @@ pub export fn test_sql_check_model() -> Int
           expected: "SELECT * FROM t WHERE a = $1 AND b = $2 AND c = $3",
           count: 3,
         },
+        {
+          sql: "SELECT a$b$ FROM t WHERE name LIKE'\\' AND data ?? 'k' AND id = ?",
+          expected: "SELECT a$b$ FROM t WHERE name LIKE'\\' AND data ? 'k' AND id = $1",
+          count: 1,
+        },
       ];
       for (const rc of rewriteCases) {
         const ttRes = String(unwrap(harness.pg_rewrite_placeholders_tt(rc.sql), "§2 tt rewrite"));
         check(ttRes === `OK:${rc.count}:${rc.expected}`, `§2 pure .tt rewriter mismatch:\n  got: ${ttRes}\n  exp: OK:${rc.count}:${rc.expected}`);
         const jsRes = pgRt.rewritePgPlaceholders(rc.sql);
         check(jsRes.ok === true && jsRes.paramCount === rc.count && jsRes.sql === rc.expected, `§2 JS rewriter mismatch: ${JSON.stringify(jsRes)}`);
+      }
+      // Mixing `$n` and `?` MUST be rejected in both `.tt` and JS
+      {
+        const mixSql = "SELECT * FROM t WHERE a = $1 AND b = ?";
+        const ttMix = String(unwrap(harness.pg_rewrite_placeholders_tt(mixSql), "§2 tt mix"));
+        const jsMix = pgRt.rewritePgPlaceholders(mixSql);
+        check(ttMix.startsWith("ERR:"), `§2 pure .tt rewriter must reject mixed $1/?: ${ttMix}`);
+        check(jsMix.ok === false, `§2 JS rewriter must reject mixed $1/?: ${JSON.stringify(jsMix)}`);
       }
 
       // 2c. Postgres read-validator (BOTH pure `.tt` AND JS defense-in-depth)
@@ -1559,7 +1765,17 @@ pub export fn test_sql_check_model() -> Int
         "SELECT nextval('order_seq')",
         "SELECT \"nextval\"('order_seq')",
         "SELECT setval('order_seq', 100)",
+        "SELECT pg_notify('ch', 'payload')",
         "SELECT pg_advisory_lock(1)",
+        "SELECT pg_advisory_lock_shared(1)",
+        "SELECT pg_advisory_xact_lock_shared(1)",
+        "SELECT pg_logical_emit_message(true, 'p', 'msg')",
+        "SELECT pg_sleep(10)",
+        "SELECT pg_reload_conf()",
+        "SELECT pg_rotate_logfile()",
+        "SELECT set_config('work_mem', '1GB', false)",
+        "SELECT U&\"\\006eextval\"('order_seq')",
+        "SELECT u&'test'",
         "SELECT pg_terminate_backend(123)",
         "SELECT pg_cancel_backend(123)",
         "SELECT lo_import('/etc/passwd')",
@@ -1593,6 +1809,7 @@ pub export fn test_sql_check_model() -> Int
       check(rTx.includes("t2=RolledBack:insufficient_funds"), `§2 RolledBack expected, got ${rTx}`);
       check(rTx.includes("after_rb=100"), `§2 RolledBack must revert UPDATE, got ${rTx}`);
       check(rTx.includes("nested_rej=1"), `§2 nested transaction checkout MUST be rejected, got ${rTx}`);
+      check(rTx.includes("unpin_rej=1"), `§2 unpinned pool query inside tx MUST be rejected, got ${rTx}`);
       check(rTx.includes("ro_blk=1") && rTx.includes("set_ro=1"), `§2 read_transaction must emit SET TRANSACTION READ ONLY & block writes, got ${rTx}`);
       check(rTx.includes("t3=CommitUnknown"), `§2 mid-COMMIT socket kill MUST return CommitUnknown, got ${rTx}`);
       check(rTx.includes("quar=1"), `§2 mid-COMMIT socket kill MUST quarantine connection, got ${rTx}`);
@@ -1643,8 +1860,201 @@ pub export fn test_sql_check_model() -> Int
       check(liveLog.some((s) => s.includes("BEGIN TRANSACTION READ ONLY")), `§2 LivePg read must run BEGIN TRANSACTION READ ONLY, log=${JSON.stringify(liveLog)}`);
       check(liveLog.some((s) => s.includes("WHERE id = $1")), `§2 LivePg must rewrite ? -> $1, log=${JSON.stringify(liveLog)}`);
 
+      // 2g. M1 Regressions: SimPg tx isolation, PG COMMIT->ROLLBACK command tag, fail-closed CommitUnknown,
+      //     int8 safe-integer decoding, cancel-during-BEGIN rollback, server-side streaming cursor, advisory-locked migrations, wrapBunSql destroy!
+      {
+        // SimPg tx isolation: outside auto-committed pg_execute MUST NOT be rolled back by pg_rollback_tx!
+        pgRt.sim_pg_reset("pg_iso");
+        pgRt.pg_configure_sim_key("pg_iso");
+        const isoH = pgRt.pg_open_sim_pending();
+        await pgRt.pg_migrate(isoH.handle_id, [{ version: 1, name: "iso", sql: "CREATE TABLE iso_t (id INTEGER PRIMARY KEY, val TEXT NOT NULL)" }]);
+        const txIso = await pgRt.pg_begin_tx(null, isoH.handle_id, false);
+        check(txIso.err_code === 0, "§2g SimPg iso begin ok");
+        await pgRt.pg_tx_execute(null, isoH.handle_id, txIso.conn_id, txIso.tx_id, "INSERT INTO iso_t (id, val) VALUES (?, ?)", [{ tag: "Int", value: 1 }, { tag: "Text", value: "inside_tx" }]);
+        // Unrelated auto-committed outside pg_execute while tx is open!
+        const outExec = await pgRt.pg_execute(null, isoH.handle_id, "INSERT INTO iso_t (id, val) VALUES (?, ?)", [{ tag: "Int", value: 2 }, { tag: "Text", value: "outside_tx" }]);
+        check(outExec.err_code === 0 && outExec.changes === 1, "§2g SimPg outside pg_execute succeeded while tx open");
+        await pgRt.pg_rollback_tx(isoH.handle_id, txIso.conn_id, txIso.tx_id);
+        const afterIso = await pgRt.pg_query_read(null, isoH.handle_id, "SELECT id, val FROM iso_t ORDER BY id ASC", ["SELECT id, val FROM iso_t ORDER BY id ASC"], []);
+        check(
+          afterIso.err_code === 0 && afterIso.rows_json.length === 1 && JSON.parse(afterIso.rows_json[0]).id === 2,
+          `§2g SimPg rollback MUST preserve unrelated outside pg_execute row #2, got ${JSON.stringify(afterIso)}`,
+        );
+        pgRt.pg_close_handle(isoH.handle_id);
+
+        // LivePg: COMMIT returning command="ROLLBACK" (P0-2), fail-closed CommitUnknown (P1-2), int8 decoding (P1-1),
+        // cancel-during-BEGIN cleanup (P0-4), server-side DECLARE/FETCH cursor (P1-5), advisory lock migration (P2), wrapBunSql release(true) (P2)
+        const advLog: string[] = [];
+        let cancelBeginRolledBack = false;
+        let cancelBeginDestroyed = false;
+        let fetchedTotal = 0;
+        let cursorClosed = false;
+        let commitMode = "rollback_tag";
+
+        const advMockPool = {
+          async connect() {
+            return {
+              async query(sql: string, _params: unknown[]) {
+                advLog.push(sql);
+                if (sql === "BEGIN" && commitMode === "cancel_begin") {
+                  await new Promise((r) => setTimeout(r, 30));
+                  return { rows: [], rowCount: 0, command: "BEGIN" };
+                }
+                if (sql === "ROLLBACK" && commitMode === "cancel_begin") {
+                  cancelBeginRolledBack = true;
+                  return { rows: [], rowCount: 0, command: "ROLLBACK" };
+                }
+                if (sql === "COMMIT") {
+                  if (commitMode === "rollback_tag") return { rows: [], rowCount: 0, command: "ROLLBACK" };
+                  if (commitMode === "sqlstate_08007") {
+                    const e = new Error("tx resolution unknown") as Error & { code?: string };
+                    e.code = "08007";
+                    throw e;
+                  }
+                  if (commitMode === "sqlstate_40001") {
+                    const e = new Error("serialization failure") as Error & { code?: string };
+                    e.code = "40001";
+                    throw e;
+                  }
+                }
+                if (sql.startsWith("SELECT COUNT(*) AS cnt")) {
+                  return { rows: [{ cnt: "42" }], rowCount: 1, fields: [{ name: "cnt", dataTypeID: 20 }] };
+                }
+                if (sql.startsWith("SELECT 9223372036854775807")) {
+                  return { rows: [{ big: "9223372036854775807" }], rowCount: 1, fields: [{ name: "big", dataTypeID: 20 }] };
+                }
+                if (sql.startsWith("FETCH ")) {
+                  const m = sql.match(/^FETCH (\d+)/);
+                  const n = m ? Number(m[1]) : 1;
+                  const rows = [];
+                  for (let k = 0; k < n && fetchedTotal < 100000; k++) {
+                    fetchedTotal++;
+                    rows.push({ id: fetchedTotal, label: `r_${fetchedTotal}` });
+                  }
+                  return { rows, rowCount: rows.length };
+                }
+                if (sql.startsWith("CLOSE ")) {
+                  cursorClosed = true;
+                  return { rows: [], rowCount: 0 };
+                }
+                return { rows: [], rowCount: 0, command: "SELECT" };
+              },
+              release(err?: Error) {
+                if (commitMode === "cancel_begin" && err) cancelBeginDestroyed = true;
+              },
+            };
+          },
+        };
+        pgRt.registerPgAdapter("adv_live_pg", pgRt.wrapNodePgPool(advMockPool));
+        pgRt.pg_configure_live_adapter("adv_live_pg");
+        const liveH = pgRt.pg_open_live_pending();
+        check(liveH.err_code === 0, "§2g adv live handle ok");
+
+        // P0-2: COMMIT returning command="ROLLBACK" must NOT report status 0 (Committed)!
+        commitMode = "rollback_tag";
+        const txRbTag = await pgRt.pg_begin_tx(null, liveH.handle_id, false);
+        const cRbTag = await pgRt.pg_commit_tx(liveH.handle_id, txRbTag.conn_id, txRbTag.tx_id);
+        check(cRbTag.status === 1 && cRbTag.err_code === 7, `§2g P0-2 COMMIT->ROLLBACK tag must fail with status=1/TransactionError, got ${JSON.stringify(cRbTag)}`);
+
+        // P1-2: 08007 -> fail-closed CommitUnknown (status 2); 40001 -> definite abort (status 1)
+        commitMode = "sqlstate_08007";
+        const tx08007 = await pgRt.pg_begin_tx(null, liveH.handle_id, false);
+        const c08007 = await pgRt.pg_commit_tx(liveH.handle_id, tx08007.conn_id, tx08007.tx_id);
+        check(c08007.status === 2, `§2g P1-2 SQLSTATE 08007 must return CommitUnknown(2), got ${JSON.stringify(c08007)}`);
+
+        commitMode = "sqlstate_40001";
+        const tx40001 = await pgRt.pg_begin_tx(null, liveH.handle_id, false);
+        const c40001 = await pgRt.pg_commit_tx(liveH.handle_id, tx40001.conn_id, tx40001.tx_id);
+        check(c40001.status === 1 && c40001.err_code === 7, `§2g P1-2 SQLSTATE 40001 must return definite abort status=1, got ${JSON.stringify(c40001)}`);
+
+        // P1-1: PG int8 string "42" -> JSON number 42; unsafe int8 -> Decode error (err_code 4)
+        commitMode = "normal";
+        const rCnt = await pgRt.pg_query_read(null, liveH.handle_id, "SELECT COUNT(*) AS cnt FROM items", ["SELECT COUNT(*) AS cnt FROM items"], []);
+        check(rCnt.err_code === 0 && JSON.parse(rCnt.rows_json[0]).cnt === 42, `§2g P1-1 PG int8 "42" must decode to number 42, got ${JSON.stringify(rCnt)}`);
+        const rBig = await pgRt.pg_query_read(null, liveH.handle_id, "SELECT 9223372036854775807 AS big", ["SELECT 9223372036854775807 AS big"], []);
+        check(rBig.err_code === 4, `§2g P1-1 unsafe PG int8 must fail with Decode(4), got ${JSON.stringify(rBig)}`);
+
+        // P0-4: AbortSignal fired during BEGIN -> immediate ROLLBACK + release(true), 0 leaked idle-in-tx!
+        commitMode = "cancel_begin";
+        const acBegin = new AbortController();
+        const beginP = pgRt.pg_begin_tx(acBegin.signal, liveH.handle_id, false);
+        await new Promise((r) => setTimeout(r, 5));
+        acBegin.abort(new Error("cancelled"));
+        const beginRes = await beginP;
+        check(beginRes.err_code !== 0 && cancelBeginRolledBack && cancelBeginDestroyed, `§2g P0-4 cancel during BEGIN must ROLLBACK & destroy conn: res=${JSON.stringify(beginRes)} rb=${cancelBeginRolledBack} dest=${cancelBeginDestroyed}`);
+
+        // P1-5: Server-side DECLARE ... NO SCROLL CURSOR + bounded FETCH (fetches <= 4 rows out of 100,000!)
+        commitMode = "normal";
+        const curLive = await pgRt.pg_open_stream(null, liveH.handle_id, "SELECT id, label FROM huge_tbl", ["SELECT id, label FROM huge_tbl"], [], 3, 10000, 5000);
+        check(curLive.err_code === 0, `§2g P1-5 live cursor open ok: ${JSON.stringify(curLive)}`);
+        const n1 = await pgRt.pg_stream_next(null, liveH.handle_id, curLive.cursor_id);
+        check(n1.err_code === 0 && !n1.done && JSON.parse(n1.row_json).id === 1, "§2g P1-5 live cursor row 1 ok");
+        await pgRt.pg_stream_close(liveH.handle_id, curLive.cursor_id);
+        check(fetchedTotal <= 4 && cursorClosed && advLog.some((s) => s.includes("DECLARE ") && s.includes("NO SCROLL CURSOR")), `§2g P1-5 server cursor fetched=${fetchedTotal} closed=${cursorClosed}`);
+
+        // P2: LivePg migrations acquire/release pg_advisory_lock and use BIGINT applied_at
+        const migRes = await pgRt.pg_migrate(liveH.handle_id, [{ version: 1, name: "m1", sql: "SELECT 1" }]);
+        check(migRes.err_code === 0, `§2g P2 live migrate ok: ${JSON.stringify(migRes)}`);
+        check(advLog.some((s) => s.includes("pg_advisory_lock(")) && advLog.some((s) => s.includes("pg_advisory_unlock(")), "§2g P2 live migrate uses pg_advisory_lock/unlock");
+        check(advLog.some((s) => s.includes("applied_at BIGINT NOT NULL")), "§2g P0-3 _taut_migrations uses applied_at BIGINT NOT NULL");
+
+        // P2: wrapBunSql release(true) destroys/closes reserved connection
+        let bunClosed = false;
+        const wrappedBun = pgRt.wrapBunSql({
+          async reserve() {
+            return {
+              async unsafe() { return []; },
+              async close() { bunClosed = true; },
+              async release() {},
+            };
+          },
+        });
+        const bunCli = await wrappedBun.connect();
+        await bunCli.release(true);
+        check(bunClosed === true, "§2g P2 wrapBunSql release(true) must close/destroy quarantined connection");
+
+        pgRt.pg_close_handle(liveH.handle_id);
+        pgRt.unregisterPgAdapter("adv_live_pg");
+      }
+
+      // 2h. Real local PostgreSQL verification (`initdb` + `pg_ctl` + `psql`) when available in PATH!
+      {
+        const hasInitdb = spawnSync("which", ["initdb"], { encoding: "utf8" }).status === 0;
+        const hasPgCtl = spawnSync("which", ["pg_ctl"], { encoding: "utf8" }).status === 0;
+        const hasPsql = spawnSync("which", ["psql"], { encoding: "utf8" }).status === 0;
+        if (hasInitdb && hasPgCtl && hasPsql) {
+          const pgDataDir = mkTmp("taut_real_pg_");
+          const pgSockDir = mkTmp("taut_real_pg_sock_");
+          const initR = spawnSync("initdb", ["-D", pgDataDir, "--auth=trust", "--no-locale", "--encoding=UTF8", "-U", "postgres"], { encoding: "utf8" });
+          check(initR.status === 0, `§2h real initdb failed: ${initR.stderr}`);
+          if (initR.status === 0) {
+            const startR = spawnSync("pg_ctl", ["-D", pgDataDir, "-l", join(pgDataDir, "pg.log"), "-o", `-k ${pgSockDir} -h ''`, "start"], { encoding: "utf8" });
+            check(startR.status === 0, `§2h real pg_ctl start failed: ${startR.stderr}`);
+            try {
+              if (startR.status === 0) {
+                const realPgSql = `
+CREATE TABLE IF NOT EXISTS _taut_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, sha256 TEXT NOT NULL, applied_at BIGINT NOT NULL);
+INSERT INTO _taut_migrations (version, name, sha256, applied_at) VALUES (1001, 'taut_outbox_table', 'abc', 1798540800000);
+CREATE TABLE IF NOT EXISTS _taut_outbox (id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, tenant TEXT NOT NULL, op_key TEXT NOT NULL, event_type TEXT NOT NULL, event_seq INTEGER NOT NULL, payload_json TEXT NOT NULL, trace_ctx TEXT NULL, status_code INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0, max_retries INTEGER NOT NULL DEFAULT 5, lease_until_ms BIGINT NOT NULL DEFAULT 0, available_at_ms BIGINT NOT NULL DEFAULT 0, worker_id TEXT NOT NULL DEFAULT '', last_error TEXT NOT NULL DEFAULT '', created_at_ms BIGINT NOT NULL, UNIQUE (tenant, op_key, event_type, event_seq));
+CREATE TABLE IF NOT EXISTS _taut_outbox_dlq (id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, outbox_id BIGINT NOT NULL, tenant TEXT NOT NULL, op_key TEXT NOT NULL, event_type TEXT NOT NULL, event_seq INTEGER NOT NULL, payload_json TEXT NOT NULL, trace_ctx TEXT NULL, attempts INTEGER NOT NULL, last_error TEXT NOT NULL, failed_at_ms BIGINT NOT NULL);
+CREATE TABLE IF NOT EXISTS _taut_outbox_consumer_dedup (consumer_id TEXT NOT NULL, tenant TEXT NOT NULL, op_key TEXT NOT NULL, event_type TEXT NOT NULL, event_seq INTEGER NOT NULL, processed_at_ms BIGINT NOT NULL, PRIMARY KEY (consumer_id, tenant, op_key, event_type, event_seq));
+INSERT INTO _taut_outbox (tenant, op_key, event_type, event_seq, payload_json, trace_ctx, max_retries, available_at_ms, created_at_ms) VALUES ('t1', 'op1', 'Ev', 0, '{}', NULL, 3, 1798540800000, 1798540800000) RETURNING id, created_at_ms;
+BEGIN;
+SELECT id, created_at_ms FROM _taut_outbox WHERE status_code = 0 AND available_at_ms <= 1798540800000 ORDER BY id ASC LIMIT 10 FOR UPDATE SKIP LOCKED;
+COMMIT;
+`;
+                const psqlR = spawnSync("psql", ["-h", pgSockDir, "-U", "postgres", "-d", "postgres", "-v", "ON_ERROR_STOP=1", "-At", "-c", realPgSql], { encoding: "utf8" });
+                check(psqlR.status === 0 && psqlR.stdout.includes("1|1798540800000"), `§2h real Postgres DDL + 1798540800000 BIGINT + FOR UPDATE SKIP LOCKED failed: rc=${psqlR.status}\nstdout=${psqlR.stdout}\nstderr=${psqlR.stderr}`);
+              }
+            } finally {
+              spawnSync("pg_ctl", ["-D", pgDataDir, "-m", "immediate", "stop"], { encoding: "utf8" });
+            }
+          }
+        }
+      }
+
       console.log(
-        `  [§2] Std.SqlAsync + taut-sql-pg (1,000 interleaved=0 mismatches, $1..$N, ${bannedReadQueries.length} PG read attacks blocked, CommitUnknown, bounded stream, LivePg, ${ENGINE}): OK`,
+        `  [§2] Std.SqlAsync + taut-sql-pg (1,000 interleaved=0 mismatches, $1..$N + ?? + ident lexing, ${bannedReadQueries.length} PG read attacks blocked, SimPg tx iso, CommitUnknown fail-closed, int8, cursor FETCH, real psql DDL, ${ENGINE}): OK`,
       );
     }
 
@@ -1654,13 +2064,13 @@ pub export fn test_sql_check_model() -> Int
     {
       const rSqlite = String(unwrap(harness.test_outbox_sqlite_full(), "§3 sqlite outbox"));
       check(
-        rSqlite === "crashed=1|phantom=0|ids=1,2|dup=1|trace=1|d1=1|stale=1|reclaim=2|d2=1|ack=1|f1=1|f2=1|dlq=1|left=0",
+        rSqlite === "crashed=1|phantom=0|ids=1,2|dup=1|trace=1|d1=1|stale=1|reclaim=2|d2=1|ack=1|wfence=1|f1=1|f2=1|dlq=1|left=0",
         `§3 SQLite outbox mismatch: ${rSqlite}`,
       );
 
       const rPgOutbox = String(unwrap(await harness.test_outbox_sim_pg_crash_and_dedup("pg_outbox"), "§3 simpg outbox"));
       check(
-        rPgOutbox === "crashed=1|after_crash=0,0|w1=2|w2=2|p1=1|p2=1|ack=1|dlq=1:1",
+        rPgOutbox === "crashed=1|after_crash=0,0|skiplock=1|w1=3|w2=3|w3=1|p1=1|p2=1|ack=1|wfence=1|dlq=1:2",
         `§3 SimPg outbox mismatch: ${rPgOutbox}`,
       );
 
@@ -1765,6 +2175,55 @@ pub export fn test_sql_check_model() -> Int
         `§4b expected outer JOIN & dynamic uncertainties, got ${JSON.stringify(repPartial.queries[0].variants[0].uncertainties)}`,
       );
       check(repPartial.queries[1].status === "PartialNullability", `§4b nullable bio mapped to non-null must be PartialNullability`);
+
+      // 4b-2. Opus P1-26 honest PartialNullability: TEXT PRIMARY KEY, RIGHT JOIN left side, FULL JOIN, LEFT JOIN subquery, Bun alias `bio AS email`!
+      const repP126 = sqlCheckMod.verifySqlManifest({
+        migrations: [
+          ...baseMigrations,
+          { version: 3, name: "003_text_pk", sql: "CREATE TABLE codes (code TEXT PRIMARY KEY, label TEXT NOT NULL);" },
+        ],
+        queries: [
+          {
+            id: "text_pk_nullable",
+            mode: "read",
+            sql: "SELECT code, label FROM codes",
+            params: [],
+            row_schema: { code: { type: "Text", nullable: false }, label: { type: "Text", nullable: false } },
+          },
+          {
+            id: "right_join_left_nullable",
+            mode: "read",
+            sql: "SELECT u.id, o.total FROM users u RIGHT JOIN orders o ON o.user_id = u.id",
+            params: [],
+            row_schema: { id: { type: "Int", nullable: false }, total: { type: "Int", nullable: false } },
+          },
+          {
+            id: "full_join_both_nullable",
+            mode: "read",
+            sql: "SELECT u.id, o.total FROM users u FULL JOIN orders o ON o.user_id = u.id",
+            params: [],
+            row_schema: { id: { type: "Int", nullable: false }, total: { type: "Int", nullable: false } },
+          },
+          {
+            id: "left_join_subquery",
+            mode: "read",
+            sql: "SELECT u.id, sub.total FROM users u LEFT JOIN (SELECT user_id, total FROM orders) sub ON sub.user_id = u.id",
+            params: [],
+            row_schema: { id: { type: "Int", nullable: false }, total: { type: "Int", nullable: false } },
+          },
+          {
+            id: "alias_nullable_as_nonnull",
+            mode: "read",
+            sql: "SELECT id, bio AS email FROM users",
+            params: [],
+            row_schema: { id: { type: "Int", nullable: false }, email: { type: "Text", nullable: false } },
+          },
+        ],
+      });
+      check(
+        repP126.status === "PartialNullability" && repP126.summary.partial_nullability === 5 && repP126.summary.verified === 0,
+        `§4b-2 P1-26 all 5 edge cases must report PartialNullability (never false Verified), got ${JSON.stringify(repP126.queries.map((q) => ({ id: q.id, status: q.status })))}`,
+      );
 
       // 4c. Error detection: missing column, type mismatch, param count mismatch, broken `Sql.when` branch, write in read!
       const repErrors = sqlCheckMod.verifySqlManifest({

@@ -103,9 +103,14 @@ const BANNED_PG_KEYWORDS = new Set([
 
 const BANNED_PG_FUNCTIONS = new Set([
   "nextval", "setval",
-  "pg_advisory_lock", "pg_advisory_xact_lock",
-  "pg_try_advisory_lock", "pg_try_advisory_xact_lock",
-  "pg_advisory_unlock", "pg_advisory_unlock_all",
+  "pg_notify",
+  "pg_advisory_lock", "pg_advisory_lock_shared",
+  "pg_advisory_xact_lock", "pg_advisory_xact_lock_shared",
+  "pg_try_advisory_lock", "pg_try_advisory_lock_shared",
+  "pg_try_advisory_xact_lock", "pg_try_advisory_xact_lock_shared",
+  "pg_advisory_unlock", "pg_advisory_unlock_shared", "pg_advisory_unlock_all",
+  "pg_logical_emit_message",
+  "pg_sleep", "pg_sleep_for", "pg_sleep_until",
   "pg_terminate_backend", "pg_cancel_backend",
   "lo_import", "lo_export", "lo_create", "lo_unlink", "lo_from_bytea", "lo_put",
   "dblink", "dblink_exec", "dblink_connect", "dblink_send_query",
@@ -232,6 +237,9 @@ export function validatePgReadLiteral(sql, requireLeadingReadKw = true) {
     if (c === 59) {
       return "SqlAsync.read forbids unquoted semicolon ';'";
     }
+    if ((c === 85 || c === 117) && i + 1 < n && sql.charCodeAt(i + 1) === 38) {
+      return "SqlAsync.read forbids U& Unicode-escaped identifiers and string literals";
+    }
     if ((c === 69 || c === 101) && i + 1 < n && sql.charCodeAt(i + 1) === 39) {
       const end = scanEscapeString(sql, i + 2);
       if (end < 0) return "SqlAsync.read forbids unclosed E'...' escape string literal";
@@ -331,6 +339,7 @@ export function rewritePgPlaceholders(sql) {
   const n = sql.length;
   let out = "";
   let pnum = 0;
+  let sawDollarParam = false;
   let i = 0;
   while (i < n) {
     const c = sql.charCodeAt(i);
@@ -354,6 +363,13 @@ export function rewritePgPlaceholders(sql) {
       if (end < 0) return { ok: false, error: "Unclosed E'...' escape string literal" };
       out += sql.slice(i, end);
       i = end;
+      continue;
+    }
+    if (isIdentStart(c)) {
+      const start = i;
+      i++;
+      while (i < n && isIdentCont(sql.charCodeAt(i))) i++;
+      out += sql.slice(start, i);
       continue;
     }
     if (c === 39) {
@@ -391,17 +407,33 @@ export function rewritePgPlaceholders(sql) {
         i = end;
         continue;
       }
+      if (i + 1 < n && isDigit(sql.charCodeAt(i + 1))) {
+        const start = i;
+        i++;
+        while (i < n && isDigit(sql.charCodeAt(i))) i++;
+        sawDollarParam = true;
+        out += sql.slice(start, i);
+        continue;
+      }
       out += "$";
       i++;
       continue;
     }
     if (c === 63) {
+      if (i + 1 < n && sql.charCodeAt(i + 1) === 63) {
+        out += "?";
+        i += 2;
+        continue;
+      }
       pnum++;
       out += `$${pnum}`;
       i++;
       continue;
     }
     out += sql[i++];
+  }
+  if (sawDollarParam && pnum > 0) {
+    return { ok: false, error: "Cannot mix positional '$n' parameters with canonical '?' placeholders" };
   }
   return { ok: true, sql: out, paramCount: pnum };
 }
@@ -484,10 +516,38 @@ function bindParams(params, boolAsInt) {
   return out;
 }
 
-function normalizeForJson(v) {
+function normalizeInt8Val(raw, colName) {
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw === "number") {
+    if (!Number.isSafeInteger(raw)) {
+      throw new RangeError(`Postgres int8 column '${colName}' overflows JS safe integer range: ${raw}`);
+    }
+    return raw === 0 ? 0 : raw;
+  }
+  if (typeof raw === "bigint") {
+    if (raw < MIN_SAFE_BIG || raw > MAX_SAFE_BIG) {
+      throw new RangeError(`Postgres int8 column '${colName}' overflows JS safe integer range: ${raw.toString(10)}`);
+    }
+    return Number(raw);
+  }
+  if (typeof raw === "string" && /^-?\d+$/.test(raw.trim())) {
+    const bi = BigInt(raw.trim());
+    if (bi < MIN_SAFE_BIG || bi > MAX_SAFE_BIG) {
+      throw new RangeError(`Postgres int8 column '${colName}' overflows JS safe integer range: ${raw}`);
+    }
+    return Number(bi);
+  }
+  return raw;
+}
+
+function normalizeForJson(v, colName = "", isInt8 = false) {
   if (v === null || v === undefined) return null;
+  if (isInt8) return normalizeInt8Val(v, colName);
   if (typeof v === "bigint") {
-    return v >= MIN_SAFE_BIG && v <= MAX_SAFE_BIG ? Number(v) : v.toString(10);
+    if (v < MIN_SAFE_BIG || v > MAX_SAFE_BIG) {
+      throw new RangeError(`Postgres int8 column '${colName}' overflows JS safe integer range: ${v.toString(10)}`);
+    }
+    return Number(v);
   }
   if (typeof v === "number") return v === 0 ? 0 : v;
   if (typeof v === "string" || typeof v === "boolean") return v;
@@ -497,12 +557,25 @@ function normalizeForJson(v) {
   return v;
 }
 
-function rowToJson(rawRow) {
+function extractInt8FieldSet(fields) {
+  if (!Array.isArray(fields) || fields.length === 0) return null;
+  let set = null;
+  for (let i = 0; i < fields.length; i++) {
+    const f = fields[i];
+    if (f && Number(f.dataTypeID) === 20 && typeof f.name === "string") {
+      if (!set) set = new Set();
+      set.add(f.name);
+    }
+  }
+  return set;
+}
+
+function rowToJson(rawRow, int8Cols = null) {
   if (rawRow === null || typeof rawRow !== "object") return JSON.stringify(rawRow);
   const plain = {};
   for (const k of Object.keys(rawRow)) {
     if (k === "__proto__" || k === "constructor" || k === "prototype") continue;
-    plain[k] = normalizeForJson(rawRow[k]);
+    plain[k] = normalizeForJson(rawRow[k], k, Boolean(int8Cols && int8Cols.has(k)));
   }
   return JSON.stringify(plain);
 }
@@ -511,6 +584,9 @@ function classifyPgError(err) {
   const msg = String(err?.message ?? err ?? "Unknown Postgres driver error");
   const code = String(err?.code ?? "");
   const low = msg.toLowerCase();
+  if (err instanceof RangeError || low.includes("overflows js safe integer")) {
+    return { err_code: PG_ERR.Decode, message: msg };
+  }
   if (
     code === "25006" ||
     low.includes("read-only") ||
@@ -532,23 +608,32 @@ function classifyPgError(err) {
   if (code.startsWith("42") || low.includes("syntax error") || low.includes("no such")) {
     return { err_code: PG_ERR.SyntaxError, message: msg };
   }
+  if (code === "25P01" || code === "25P02" || code === "40001" || code === "40P01" || code === "40002") {
+    return { err_code: PG_ERR.TransactionError, message: msg };
+  }
   return { err_code: PG_ERR.DriverError, message: msg };
 }
 
-function isCommitUnknownError(err) {
-  const code = String(err?.code ?? "");
-  const low = String(err?.message ?? err ?? "").toLowerCase();
+/**
+ * Fail-closed COMMIT error classification:
+ * Returns `true` ONLY when PostgreSQL returned an explicit SQLSTATE proving
+ * the transaction definitely aborted and did NOT commit (e.g. `25P02`, `40001`,
+ * `40P01`, `23*`, `22*`, `42*`).
+ * All other failures — including `08007`, `40003`, `57P01`/`57P02`, network
+ * errors, connection-closed, timeouts, and missing SQLSTATE — return `false`
+ * so `pg_commit_tx` fails closed with `CommitUnknown` (`status: 2`).
+ */
+function isDefiniteCommitAbortError(err) {
+  const code = String(err?.code ?? "").toUpperCase();
+  if (!code) return false;
+  if (code.startsWith("23") || code.startsWith("22") || code.startsWith("42")) return true;
   return (
-    code === "ECONNRESET" ||
-    code === "EPIPE" ||
-    code === "ETIMEDOUT" ||
-    code === "57P01" ||
-    code === "08006" ||
-    code === "08003" ||
-    low.includes("connection terminated") ||
-    low.includes("socket") ||
-    low.includes("connection lost") ||
-    low.includes("commit_unknown")
+    code === "25P01" ||
+    code === "25P02" ||
+    code === "25006" ||
+    code === "40001" ||
+    code === "40002" ||
+    code === "40P01"
   );
 }
 
@@ -558,43 +643,52 @@ function isCommitUnknownError(err) {
 const _req = createRequire(import.meta.url);
 let _sqliteLoader = null;
 
+function wrapSimSqlite(db, cloneFn) {
+  return {
+    exec: (s) => db.exec(s),
+    all: (s, args) => {
+      const st = db.prepare(s);
+      if (typeof st.setReadBigInts === "function") st.setReadBigInts(true);
+      return st.all(...args);
+    },
+    run: (s, args) => {
+      const r = db.prepare(s).run(...args);
+      return Number(r?.changes ?? 0);
+    },
+    clone: () => cloneFn(db),
+    close: () => db.close(),
+  };
+}
+
 function openSimSqliteDb() {
   if (!_sqliteLoader) {
     if (typeof globalThis.Bun !== "undefined") {
       const { Database } = _req("bun:sqlite");
-      _sqliteLoader = () => {
-        const db = new Database(":memory:");
-        return {
-          exec: (s) => db.exec(s),
-          all: (s, args) => db.prepare(s).all(...args),
-          run: (s, args) => {
-            const r = db.prepare(s).run(...args);
-            return Number(r?.changes ?? 0);
-          },
-          close: () => db.close(),
-        };
+      const cloneBun = (srcDb) => {
+        const buf = srcDb.serialize();
+        const copy = buf && buf.length > 0 ? Database.deserialize(buf) : new Database(":memory:");
+        return wrapSimSqlite(copy, cloneBun);
       };
+      _sqliteLoader = () => wrapSimSqlite(new Database(":memory:"), cloneBun);
     } else {
       const { DatabaseSync } = _req("node:sqlite");
-      _sqliteLoader = () => {
-        const db = new DatabaseSync(":memory:");
-        return {
-          exec: (s) => db.exec(s),
-          all: (s, args) => {
-            const st = db.prepare(s);
-            if (typeof st.setReadBigInts === "function") st.setReadBigInts(true);
-            return st.all(...args);
-          },
-          run: (s, args) => {
-            const r = db.prepare(s).run(...args);
-            return Number(r?.changes ?? 0);
-          },
-          close: () => db.close(),
-        };
+      const cloneNode = (srcDb) => {
+        const buf = srcDb.serialize();
+        const copy = new DatabaseSync(":memory:");
+        if (buf && buf.length > 0) copy.deserialize(buf);
+        return wrapSimSqlite(copy, cloneNode);
       };
+      _sqliteLoader = () => wrapSimSqlite(new DatabaseSync(":memory:"), cloneNode);
     }
   }
   return _sqliteLoader();
+}
+
+function pgMigrationDdlForSimSqlite(sql) {
+  return String(sql)
+    .replace(/\bBIGINT\s+GENERATED\s+(?:BY\s+DEFAULT|ALWAYS)\s+AS\s+IDENTITY\s+PRIMARY\s+KEY\b/gi, "INTEGER PRIMARY KEY AUTOINCREMENT")
+    .replace(/\bBIGSERIAL\s+PRIMARY\s+KEY\b/gi, "INTEGER PRIMARY KEY AUTOINCREMENT")
+    .replace(/\bSERIAL\s+PRIMARY\s+KEY\b/gi, "INTEGER PRIMARY KEY AUTOINCREMENT");
 }
 
 // Translates `$1, $2, ...` back to SQLite `?` ONLY for the in-process `SimPg`
@@ -672,7 +766,7 @@ function pgDollarsToSqliteQ(pgSql) {
     }
     out += pgSql[i++];
   }
-  return out;
+  return out.replace(/\s+FOR\s+UPDATE(?:\s+SKIP\s+LOCKED|\s+NOWAIT)?\s*$/i, "");
 }
 
 // ---------------------------------------------------------------------------
@@ -823,7 +917,7 @@ function validateReadFragmentsAndQuery(sql, fragments) {
   return validatePgReadLiteral(sql, true);
 }
 
-function simExecRead(inst, sql, fragments, params) {
+function simExecRead(inst, targetDb, sql, fragments, params) {
   const verr = validateReadFragmentsAndQuery(sql, fragments);
   if (verr) return { err_code: PG_ERR.ReadOnlyViolation, message: verr, detail_int: 0, rows_json: [] };
   const rw = rewritePgPlaceholders(sql);
@@ -844,9 +938,9 @@ function simExecRead(inst, sql, fragments, params) {
   const localSql = pgDollarsToSqliteQ(rw.sql);
   let prevReadOnly = false;
   try {
-    inst.db.exec("PRAGMA query_only = ON");
+    targetDb.exec("PRAGMA query_only = ON");
     prevReadOnly = true;
-    const rawRows = inst.db.all(localSql, bound);
+    const rawRows = targetDb.all(localSql, bound);
     const rows_json = new Array(rawRows.length);
     for (let i = 0; i < rawRows.length; i++) rows_json[i] = rowToJson(rawRows[i]);
     return { err_code: PG_ERR.Ok, message: "", detail_int: rows_json.length, rows_json };
@@ -855,12 +949,12 @@ function simExecRead(inst, sql, fragments, params) {
     return { err_code: mapped.err_code, message: mapped.message, detail_int: 0, rows_json: [] };
   } finally {
     if (prevReadOnly) {
-      try { inst.db.exec("PRAGMA query_only = OFF"); } catch {}
+      try { targetDb.exec("PRAGMA query_only = OFF"); } catch {}
     }
   }
 }
 
-function simExecWrite(inst, sql, params, returningRows) {
+function simExecWrite(inst, targetDb, sql, params, returningRows, txRecordOps = null) {
   const rw = rewritePgPlaceholders(sql);
   if (!rw.ok) {
     return returningRows
@@ -884,18 +978,36 @@ function simExecWrite(inst, sql, params, returningRows) {
   const localSql = pgDollarsToSqliteQ(rw.sql);
   try {
     if (returningRows) {
-      const rawRows = inst.db.all(localSql, bound);
+      const rawRows = targetDb.all(localSql, bound);
       const rows_json = new Array(rawRows.length);
       for (let i = 0; i < rawRows.length; i++) rows_json[i] = rowToJson(rawRows[i]);
+      if (txRecordOps) txRecordOps.push({ localSql, bound, returningRows: true });
       return { err_code: PG_ERR.Ok, message: "", detail_int: rows_json.length, rows_json };
     }
-    const changes = inst.db.run(localSql, bound);
+    const changes = targetDb.run(localSql, bound);
+    if (txRecordOps) txRecordOps.push({ localSql, bound, returningRows: false });
     return { err_code: PG_ERR.Ok, message: "", changes };
   } catch (e) {
     const mapped = classifyPgError(e);
     return returningRows
       ? { err_code: mapped.err_code, message: mapped.message, detail_int: 0, rows_json: [] }
       : { err_code: mapped.err_code, message: mapped.message, changes: 0 };
+  }
+}
+
+function simApplyTxWriteOps(baseDb, writeOps) {
+  if (!writeOps || writeOps.length === 0) return;
+  baseDb.exec("BEGIN IMMEDIATE");
+  try {
+    for (let i = 0; i < writeOps.length; i++) {
+      const op = writeOps[i];
+      if (op.returningRows) baseDb.all(op.localSql, op.bound);
+      else baseDb.run(op.localSql, op.bound);
+    }
+    baseDb.exec("COMMIT");
+  } catch (e) {
+    try { baseDb.exec("ROLLBACK"); } catch {}
+    throw e;
   }
 }
 
@@ -931,7 +1043,12 @@ export function wrapNodePgPool(pgPool) {
       return {
         async query(sql, params) {
           const r = await client.query(sql, params);
-          return { rows: Array.isArray(r?.rows) ? r.rows : [], rowCount: Number(r?.rowCount ?? 0) };
+          return {
+            rows: Array.isArray(r?.rows) ? r.rows : [],
+            rowCount: Number(r?.rowCount ?? 0),
+            command: typeof r?.command === "string" ? r.command : undefined,
+            fields: Array.isArray(r?.fields) ? r.fields : undefined,
+          };
         },
         release(destroy = false) {
           client.release(destroy ? new Error("Quarantined connection") : undefined);
@@ -953,10 +1070,24 @@ export function wrapBunSql(bunSql) {
         async query(sql, params) {
           const rows = await reserved.unsafe(sql, params);
           const arr = Array.isArray(rows) ? rows : [];
-          return { rows: arr, rowCount: Number(rows?.count ?? arr.length) };
+          return {
+            rows: arr,
+            rowCount: Number(rows?.count ?? arr.length),
+            command: typeof rows?.command === "string" ? rows.command : undefined,
+            fields: Array.isArray(rows?.fields) ? rows.fields : undefined,
+          };
         },
-        release() {
-          if (reserved !== bunSql && typeof reserved.release === "function") reserved.release();
+        async release(destroy = false) {
+          if (destroy) {
+            if (typeof reserved.close === "function") { await reserved.close(); return; }
+            if (typeof reserved.end === "function") { await reserved.end(); return; }
+            if (typeof reserved.destroy === "function") { await reserved.destroy(); return; }
+            if (reserved !== bunSql && typeof reserved.release === "function") {
+              await reserved.release(new Error("Quarantined connection"));
+            }
+            return;
+          }
+          if (reserved !== bunSql && typeof reserved.release === "function") await reserved.release();
         },
       };
     },
@@ -1016,9 +1147,21 @@ export function pg_close_handle(handleId) {
     for (const [, cur] of h.inst.cursors) {
       if (cur.handleId === handleId) h.inst.cursors.delete(cur.id);
     }
+    for (const [tid, tx] of h.inst.activeTxs) {
+      if (tx.handleId === handleId) {
+        tx.open = false;
+        h.inst.activeTxs.delete(tid);
+        try { tx.db?.close(); } catch {}
+        simReleaseConn(h.inst, tx.conn, true);
+      }
+    }
   } else if (h.kind === "live") {
     for (const [, tx] of h.txs) {
       try { tx.client.release(true); } catch {}
+    }
+    for (const [, cur] of h.cursors) {
+      cur.closed = true;
+      try { cur.client?.release(true); } catch {}
     }
     h.txs.clear();
     h.cursors.clear();
@@ -1034,7 +1177,7 @@ export async function pg_query_read(signal, handleId, sql, fragments, params) {
     if (!acq.ok) return { err_code: PG_ERR.DriverError, message: acq.error, detail_int: 0, rows_json: [] };
     try {
       await yieldTick(h.inst.asyncYieldTicks);
-      return simExecRead(h.inst, sql, fragments, params);
+      return simExecRead(h.inst, h.inst.db, sql, fragments, params);
     } finally {
       simReleaseConn(h.inst, acq.conn, false);
     }
@@ -1052,11 +1195,20 @@ export async function pg_query_read(signal, handleId, sql, fragments, params) {
   let poisoned = false;
   try {
     client = await h.adapter.connect();
+    if (signal?.aborted) {
+      return { err_code: PG_ERR.DriverError, message: "Query aborted", detail_int: 0, rows_json: [] };
+    }
     await client.query("BEGIN TRANSACTION READ ONLY", []);
+    if (signal?.aborted) {
+      poisoned = true;
+      try { await client.query("ROLLBACK", []); } catch {}
+      return { err_code: PG_ERR.DriverError, message: "Query aborted", detail_int: 0, rows_json: [] };
+    }
     const r = await client.query(rw.sql, bound);
     await client.query("COMMIT", []);
     const rows = Array.isArray(r?.rows) ? r.rows : [];
-    return { err_code: PG_ERR.Ok, message: "", detail_int: rows.length, rows_json: rows.map(rowToJson) };
+    const int8Cols = extractInt8FieldSet(r?.fields);
+    return { err_code: PG_ERR.Ok, message: "", detail_int: rows.length, rows_json: rows.map((row) => rowToJson(row, int8Cols)) };
   } catch (e) {
     poisoned = true;
     try { if (client) await client.query("ROLLBACK", []); } catch {}
@@ -1076,7 +1228,7 @@ export async function pg_query_write(signal, handleId, sql, params) {
     if (!acq.ok) return { err_code: PG_ERR.DriverError, message: acq.error, detail_int: 0, rows_json: [] };
     try {
       await yieldTick(h.inst.asyncYieldTicks);
-      return simExecWrite(h.inst, sql, params, true);
+      return simExecWrite(h.inst, h.inst.db, sql, params, true);
     } finally {
       simReleaseConn(h.inst, acq.conn, false);
     }
@@ -1088,11 +1240,15 @@ export async function pg_query_write(signal, handleId, sql, params) {
   let poisoned = false;
   try {
     client = await h.adapter.connect();
+    if (signal?.aborted) {
+      return { err_code: PG_ERR.DriverError, message: "Query aborted", detail_int: 0, rows_json: [] };
+    }
     const r = await client.query(rw.sql, bound);
     const rows = Array.isArray(r?.rows) ? r.rows : [];
-    return { err_code: PG_ERR.Ok, message: "", detail_int: rows.length, rows_json: rows.map(rowToJson) };
+    const int8Cols = extractInt8FieldSet(r?.fields);
+    return { err_code: PG_ERR.Ok, message: "", detail_int: rows.length, rows_json: rows.map((row) => rowToJson(row, int8Cols)) };
   } catch (e) {
-    poisoned = isCommitUnknownError(e);
+    poisoned = !isDefiniteCommitAbortError(e);
     const mapped = classifyPgError(e);
     return { err_code: mapped.err_code, message: mapped.message, detail_int: 0, rows_json: [] };
   } finally {
@@ -1109,7 +1265,7 @@ export async function pg_execute(signal, handleId, sql, params) {
     if (!acq.ok) return { err_code: PG_ERR.DriverError, message: acq.error, changes: 0 };
     try {
       await yieldTick(h.inst.asyncYieldTicks);
-      return simExecWrite(h.inst, sql, params, false);
+      return simExecWrite(h.inst, h.inst.db, sql, params, false);
     } finally {
       simReleaseConn(h.inst, acq.conn, false);
     }
@@ -1121,10 +1277,13 @@ export async function pg_execute(signal, handleId, sql, params) {
   let poisoned = false;
   try {
     client = await h.adapter.connect();
+    if (signal?.aborted) {
+      return { err_code: PG_ERR.DriverError, message: "Query aborted", changes: 0 };
+    }
     const r = await client.query(rw.sql, bound);
     return { err_code: PG_ERR.Ok, message: "", changes: Number(r?.rowCount ?? 0) };
   } catch (e) {
-    poisoned = isCommitUnknownError(e);
+    poisoned = !isDefiniteCommitAbortError(e);
     const mapped = classifyPgError(e);
     return { err_code: mapped.err_code, message: mapped.message, changes: 0 };
   } finally {
@@ -1139,31 +1298,63 @@ export async function pg_begin_tx(signal, handleId, readOnly) {
   if (h.kind === "sim") {
     const acq = await simAcquireConn(h.inst);
     if (!acq.ok) return { err_code: PG_ERR.DriverError, message: acq.error, conn_id: 0, tx_id: 0 };
+    let txDb = null;
     try {
       await yieldTick(h.inst.asyncYieldTicks);
-      h.inst.db.exec("BEGIN IMMEDIATE");
+      if (signal?.aborted) {
+        simReleaseConn(h.inst, acq.conn, false);
+        return { err_code: PG_ERR.DriverError, message: "Transaction begin aborted", conn_id: 0, tx_id: 0 };
+      }
+      // Isolate transaction state in a private SQLite snapshot so auto-committed
+      // outside queries (`pg_execute`/`pg_query_write`) never share this tx or
+      // get rolled back by `pg_rollback_tx`.
+      txDb = h.inst.db.clone();
       h.inst.queryLog.push("BEGIN");
       if (readOnly) {
         h.inst.queryLog.push("SET TRANSACTION READ ONLY");
       }
       const txId = h.inst.nextTxId++;
-      h.inst.activeTxs.set(txId, { txId, conn: acq.conn, readOnly: Boolean(readOnly), open: true });
+      h.inst.activeTxs.set(txId, {
+        txId,
+        handleId,
+        conn: acq.conn,
+        db: txDb,
+        writeOps: [],
+        readOnly: Boolean(readOnly),
+        failed: false,
+        open: true,
+      });
       return { err_code: PG_ERR.Ok, message: "", conn_id: acq.conn.id, tx_id: txId };
     } catch (e) {
+      try { txDb?.close(); } catch {}
       simReleaseConn(h.inst, acq.conn, true);
       const mapped = classifyPgError(e);
       return { err_code: mapped.err_code, message: mapped.message, conn_id: 0, tx_id: 0 };
     }
   }
   let client;
+  let beganOnServer = false;
   try {
     client = await h.adapter.connect();
+    if (signal?.aborted) {
+      try { await client.release(false); } catch {}
+      return { err_code: PG_ERR.DriverError, message: "Transaction begin aborted", conn_id: 0, tx_id: 0 };
+    }
     await client.query("BEGIN", []);
+    beganOnServer = true;
     if (readOnly) await client.query("SET TRANSACTION READ ONLY", []);
+    if (signal?.aborted) {
+      try { await client.query("ROLLBACK", []); } catch {}
+      try { await client.release(true); } catch {}
+      return { err_code: PG_ERR.DriverError, message: "Transaction begin aborted", conn_id: 0, tx_id: 0 };
+    }
     const txId = h.nextTxId++;
-    h.txs.set(txId, { txId, client, readOnly: Boolean(readOnly), open: true });
+    h.txs.set(txId, { txId, client, readOnly: Boolean(readOnly), failed: false, open: true });
     return { err_code: PG_ERR.Ok, message: "", conn_id: txId, tx_id: txId };
   } catch (e) {
+    if (beganOnServer) {
+      try { await client.query("ROLLBACK", []); } catch {}
+    }
     try { if (client) await client.release(true); } catch {}
     const mapped = classifyPgError(e);
     return { err_code: mapped.err_code, message: mapped.message, conn_id: 0, tx_id: 0 };
@@ -1181,24 +1372,32 @@ export async function pg_commit_tx(handleId, _connId, txId) {
     tx.open = false;
     h.inst.activeTxs.delete(txId);
     await yieldTick(h.inst.asyncYieldTicks);
+    if (tx.failed) {
+      try { tx.db?.close(); } catch {}
+      h.inst.queryLog.push("ROLLBACK");
+      simReleaseConn(h.inst, tx.conn, false);
+      return { status: 1, err_code: PG_ERR.TransactionError, message: "Transaction was aborted due to prior statement error and rolled back" };
+    }
     if (h.inst.commitDropArmed) {
       const applyBefore = h.inst.commitDropApplyBefore;
       h.inst.commitDropArmed = false;
       try {
-        h.inst.db.exec(applyBefore ? "COMMIT" : "ROLLBACK");
+        if (applyBefore) simApplyTxWriteOps(h.inst.db, tx.writeOps);
       } catch {}
+      try { tx.db?.close(); } catch {}
       h.inst.queryLog.push("COMMIT /* SOCKET_DROP -> CommitUnknown */");
       // Quarantine and destroy connection — never recycle after mid-COMMIT socket kill!
       simReleaseConn(h.inst, tx.conn, true);
       return { status: 2, err_code: PG_ERR.Ok, message: "Socket dropped mid-COMMIT; commit outcome unknown" };
     }
     try {
-      h.inst.db.exec("COMMIT");
+      simApplyTxWriteOps(h.inst.db, tx.writeOps);
+      try { tx.db?.close(); } catch {}
       h.inst.queryLog.push("COMMIT");
       simReleaseConn(h.inst, tx.conn, false);
       return { status: 0, err_code: PG_ERR.Ok, message: "" };
     } catch (e) {
-      try { h.inst.db.exec("ROLLBACK"); } catch {}
+      try { tx.db?.close(); } catch {}
       simReleaseConn(h.inst, tx.conn, true);
       const mapped = classifyPgError(e);
       return { status: 1, err_code: mapped.err_code, message: mapped.message };
@@ -1209,14 +1408,19 @@ export async function pg_commit_tx(handleId, _connId, txId) {
   tx.open = false;
   h.txs.delete(txId);
   try {
-    await tx.client.query("COMMIT", []);
+    const r = await tx.client.query("COMMIT", []);
+    const cmd = typeof r?.command === "string" ? r.command.toUpperCase() : "";
     await tx.client.release(false);
+    // Postgres answers `COMMIT` on an aborted transaction with command tag `ROLLBACK`!
+    if (cmd === "ROLLBACK" || tx.failed) {
+      return { status: 1, err_code: PG_ERR.TransactionError, message: "Transaction was aborted and rolled back by Postgres (COMMIT returned ROLLBACK)" };
+    }
     return { status: 0, err_code: PG_ERR.Ok, message: "" };
   } catch (e) {
-    const unknown = isCommitUnknownError(e);
-    try { await tx.client.release(true); } catch {}
-    if (unknown) {
-      return { status: 2, err_code: PG_ERR.Ok, message: String(e?.message ?? "Socket dropped mid-COMMIT") };
+    const definiteAbort = isDefiniteCommitAbortError(e);
+    try { await tx.client.release(!definiteAbort); } catch {}
+    if (!definiteAbort) {
+      return { status: 2, err_code: PG_ERR.Ok, message: String(e?.message ?? "Commit outcome unknown") };
     }
     const mapped = classifyPgError(e);
     return { status: 1, err_code: mapped.err_code, message: mapped.message };
@@ -1233,7 +1437,7 @@ export async function pg_rollback_tx(handleId, _connId, txId) {
     h.inst.activeTxs.delete(txId);
     let quarantine = false;
     try {
-      h.inst.db.exec("ROLLBACK");
+      tx.db?.close();
       h.inst.queryLog.push("ROLLBACK");
     } catch {
       quarantine = true;
@@ -1261,8 +1465,11 @@ export async function pg_tx_query_read(signal, handleId, _connId, txId, sql, fra
   if (h.kind === "sim") {
     const tx = h.inst.activeTxs.get(txId);
     if (!tx || !tx.open) return { err_code: PG_ERR.TransactionError, message: "Transaction is not active", detail_int: 0, rows_json: [] };
+    if (tx.failed) return { err_code: PG_ERR.TransactionError, message: "current transaction is aborted, commands ignored until end of transaction block", detail_int: 0, rows_json: [] };
     await yieldTick(h.inst.asyncYieldTicks);
-    return simExecRead(h.inst, sql, fragments, params);
+    const res = simExecRead(h.inst, tx.db, sql, fragments, params);
+    if (res.err_code !== PG_ERR.Ok && res.err_code !== PG_ERR.ReadOnlyViolation) tx.failed = true;
+    return res;
   }
   const tx = h.txs.get(txId);
   if (!tx || !tx.open) return { err_code: PG_ERR.TransactionError, message: "Transaction is not active", detail_int: 0, rows_json: [] };
@@ -1273,8 +1480,10 @@ export async function pg_tx_query_read(signal, handleId, _connId, txId, sql, fra
   try {
     const r = await tx.client.query(rw.sql, bindParams(params, false));
     const rows = Array.isArray(r?.rows) ? r.rows : [];
-    return { err_code: PG_ERR.Ok, message: "", detail_int: rows.length, rows_json: rows.map(rowToJson) };
+    const int8Cols = extractInt8FieldSet(r?.fields);
+    return { err_code: PG_ERR.Ok, message: "", detail_int: rows.length, rows_json: rows.map((row) => rowToJson(row, int8Cols)) };
   } catch (e) {
+    tx.failed = true;
     const mapped = classifyPgError(e);
     return { err_code: mapped.err_code, message: mapped.message, detail_int: 0, rows_json: [] };
   }
@@ -1290,8 +1499,11 @@ export async function pg_tx_query_write(signal, handleId, _connId, txId, sql, pa
     if (tx.readOnly) {
       return { err_code: PG_ERR.ReadOnlyViolation, message: "cannot execute write query in a read-only transaction (SET TRANSACTION READ ONLY)", detail_int: 0, rows_json: [] };
     }
+    if (tx.failed) return { err_code: PG_ERR.TransactionError, message: "current transaction is aborted, commands ignored until end of transaction block", detail_int: 0, rows_json: [] };
     await yieldTick(h.inst.asyncYieldTicks);
-    return simExecWrite(h.inst, sql, params, true);
+    const res = simExecWrite(h.inst, tx.db, sql, params, true, tx.writeOps);
+    if (res.err_code !== PG_ERR.Ok) tx.failed = true;
+    return res;
   }
   const tx = h.txs.get(txId);
   if (!tx || !tx.open) return { err_code: PG_ERR.TransactionError, message: "Transaction is not active", detail_int: 0, rows_json: [] };
@@ -1303,8 +1515,10 @@ export async function pg_tx_query_write(signal, handleId, _connId, txId, sql, pa
   try {
     const r = await tx.client.query(rw.sql, bindParams(params, false));
     const rows = Array.isArray(r?.rows) ? r.rows : [];
-    return { err_code: PG_ERR.Ok, message: "", detail_int: rows.length, rows_json: rows.map(rowToJson) };
+    const int8Cols = extractInt8FieldSet(r?.fields);
+    return { err_code: PG_ERR.Ok, message: "", detail_int: rows.length, rows_json: rows.map((row) => rowToJson(row, int8Cols)) };
   } catch (e) {
+    tx.failed = true;
     const mapped = classifyPgError(e);
     return { err_code: mapped.err_code, message: mapped.message, detail_int: 0, rows_json: [] };
   }
@@ -1320,8 +1534,11 @@ export async function pg_tx_execute(signal, handleId, _connId, txId, sql, params
     if (tx.readOnly) {
       return { err_code: PG_ERR.ReadOnlyViolation, message: "cannot execute write statement in a read-only transaction (SET TRANSACTION READ ONLY)", changes: 0 };
     }
+    if (tx.failed) return { err_code: PG_ERR.TransactionError, message: "current transaction is aborted, commands ignored until end of transaction block", changes: 0 };
     await yieldTick(h.inst.asyncYieldTicks);
-    return simExecWrite(h.inst, sql, params, false);
+    const res = simExecWrite(h.inst, tx.db, sql, params, false, tx.writeOps);
+    if (res.err_code !== PG_ERR.Ok) tx.failed = true;
+    return res;
   }
   const tx = h.txs.get(txId);
   if (!tx || !tx.open) return { err_code: PG_ERR.TransactionError, message: "Transaction is not active", changes: 0 };
@@ -1334,8 +1551,26 @@ export async function pg_tx_execute(signal, handleId, _connId, txId, sql, params
     const r = await tx.client.query(rw.sql, bindParams(params, false));
     return { err_code: PG_ERR.Ok, message: "", changes: Number(r?.rowCount ?? 0) };
   } catch (e) {
+    tx.failed = true;
     const mapped = classifyPgError(e);
     return { err_code: mapped.err_code, message: mapped.message, changes: 0 };
+  }
+}
+
+async function closeLiveCursor(cur, poisoned = false) {
+  if (!cur || cur.closed) return;
+  cur.closed = true;
+  if (!cur.client) return;
+  try {
+    if (!poisoned) {
+      try { await cur.client.query(`CLOSE ${cur.cursorName}`, []); } catch {}
+      try { await cur.client.query("COMMIT", []); } catch { poisoned = true; }
+    } else {
+      try { await cur.client.query("ROLLBACK", []); } catch {}
+    }
+  } finally {
+    try { await cur.client.release(poisoned); } catch {}
+    cur.client = null;
   }
 }
 
@@ -1346,22 +1581,79 @@ export async function pg_open_stream(signal, handleId, sql, fragments, params, m
   if (maxRows <= 0 || maxBytes <= 0 || idleTimeoutMs < 0) {
     return { err_code: PG_ERR.DriverError, message: "Invalid stream limits", cursor_id: 0 };
   }
-  const res = await pg_query_read(signal, handleId, sql, fragments, params);
-  if (res.err_code !== PG_ERR.Ok) {
-    return { err_code: res.err_code, message: res.message, cursor_id: 0 };
+  if (h.kind === "sim") {
+    const res = await pg_query_read(signal, handleId, sql, fragments, params);
+    if (res.err_code !== PG_ERR.Ok) {
+      return { err_code: res.err_code, message: res.message, cursor_id: 0 };
+    }
+    const cid = h.inst.nextCursorId++;
+    const cur = {
+      id: cid,
+      kind: "sim",
+      handleId,
+      rows: res.rows_json,
+      idx: 0,
+      idleTimeoutMs,
+      lastActivityAt: Date.now(),
+      closed: false,
+    };
+    h.inst.cursors.set(cid, cur);
+    return { err_code: PG_ERR.Ok, message: "", cursor_id: cid };
   }
-  const cid = h.kind === "sim" ? h.inst.nextCursorId++ : h.nextCursorId++;
-  const cur = {
-    id: cid,
-    handleId,
-    rows: res.rows_json,
-    idx: 0,
-    idleTimeoutMs,
-    lastActivityAt: Date.now(),
-    closed: false,
-  };
-  (h.kind === "sim" ? h.inst.cursors : h.cursors).set(cid, cur);
-  return { err_code: PG_ERR.Ok, message: "", cursor_id: cid };
+  // LivePg: real server-side cursor (`DECLARE ... NO SCROLL CURSOR` + bounded `FETCH`)
+  // so `max_rows` / `max_bytes` are enforced BEFORE buffering large result sets!
+  const verr = validateReadFragmentsAndQuery(sql, fragments);
+  if (verr) return { err_code: PG_ERR.ReadOnlyViolation, message: verr, cursor_id: 0 };
+  const rw = rewritePgPlaceholders(sql);
+  if (!rw.ok) return { err_code: PG_ERR.SyntaxError, message: rw.error, cursor_id: 0 };
+  const bound = bindParams(params, false);
+  if (rw.paramCount !== bound.length) {
+    return { err_code: PG_ERR.SyntaxError, message: `Parameter count mismatch (${rw.paramCount} vs ${bound.length})`, cursor_id: 0 };
+  }
+  let client;
+  let began = false;
+  try {
+    client = await h.adapter.connect();
+    if (signal?.aborted) {
+      try { await client.release(false); } catch {}
+      return { err_code: PG_ERR.DriverError, message: "Stream open aborted", cursor_id: 0 };
+    }
+    await client.query("BEGIN TRANSACTION READ ONLY", []);
+    began = true;
+    const cid = h.nextCursorId++;
+    const cursorName = `_taut_cur_${cid}`;
+    await client.query(`DECLARE ${cursorName} NO SCROLL CURSOR FOR ${rw.sql}`, bound);
+    if (signal?.aborted) {
+      try { await client.query("ROLLBACK", []); } catch {}
+      try { await client.release(true); } catch {}
+      return { err_code: PG_ERR.DriverError, message: "Stream open aborted", cursor_id: 0 };
+    }
+    const cur = {
+      id: cid,
+      kind: "live",
+      handleId,
+      client,
+      cursorName,
+      maxRows,
+      deliveredRows: 0,
+      batchSize: Math.min(64, Math.max(1, maxRows + 1)),
+      buffer: [],
+      idx: 0,
+      exhausted: false,
+      idleTimeoutMs,
+      lastActivityAt: Date.now(),
+      closed: false,
+    };
+    h.cursors.set(cid, cur);
+    return { err_code: PG_ERR.Ok, message: "", cursor_id: cid };
+  } catch (e) {
+    if (began) {
+      try { await client.query("ROLLBACK", []); } catch {}
+    }
+    try { if (client) await client.release(true); } catch {}
+    const mapped = classifyPgError(e);
+    return { err_code: mapped.err_code, message: mapped.message, cursor_id: 0 };
+  }
 }
 
 export async function pg_stream_next(signal, handleId, cursorId) {
@@ -1375,19 +1667,52 @@ export async function pg_stream_next(signal, handleId, cursorId) {
   }
   const now = Date.now();
   if (cur.idleTimeoutMs > 0 && now - cur.lastActivityAt > cur.idleTimeoutMs) {
-    cur.closed = true;
     map.delete(cursorId);
+    if (cur.kind === "live") await closeLiveCursor(cur, false);
+    else cur.closed = true;
     return { err_code: PG_ERR.DriverError, message: "Postgres cursor idle timeout exceeded", done: true, row_json: "", row_bytes: 0 };
   }
   cur.lastActivityAt = now;
-  if (cur.idx >= cur.rows.length) {
-    cur.closed = true;
-    map.delete(cursorId);
-    return { err_code: PG_ERR.Ok, message: "", done: true, row_json: "", row_bytes: 0 };
+  if (cur.kind === "sim") {
+    if (cur.idx >= cur.rows.length) {
+      cur.closed = true;
+      map.delete(cursorId);
+      return { err_code: PG_ERR.Ok, message: "", done: true, row_json: "", row_bytes: 0 };
+    }
+    const rowJson = cur.rows[cur.idx++];
+    const rowBytes = TEXT_ENCODER.encode(rowJson).byteLength;
+    return { err_code: PG_ERR.Ok, message: "", done: false, row_json: rowJson, row_bytes: rowBytes };
   }
-  const rowJson = cur.rows[cur.idx++];
-  const rowBytes = TEXT_ENCODER.encode(rowJson).byteLength;
-  return { err_code: PG_ERR.Ok, message: "", done: false, row_json: rowJson, row_bytes: rowBytes };
+  // LivePg bounded server-side `FETCH`
+  try {
+    if (cur.idx >= cur.buffer.length && !cur.exhausted) {
+      const remaining = Math.max(1, cur.maxRows + 1 - cur.deliveredRows);
+      const fetchN = Math.min(cur.batchSize, remaining);
+      const r = await cur.client.query(`FETCH ${fetchN} FROM ${cur.cursorName}`, []);
+      const rows = Array.isArray(r?.rows) ? r.rows : [];
+      if (rows.length === 0) {
+        cur.exhausted = true;
+      } else {
+        const int8Cols = extractInt8FieldSet(r?.fields);
+        cur.buffer = rows.map((row) => rowToJson(row, int8Cols));
+        cur.idx = 0;
+      }
+    }
+    if (cur.idx >= cur.buffer.length) {
+      map.delete(cursorId);
+      await closeLiveCursor(cur, false);
+      return { err_code: PG_ERR.Ok, message: "", done: true, row_json: "", row_bytes: 0 };
+    }
+    const rowJson = cur.buffer[cur.idx++];
+    cur.deliveredRows++;
+    const rowBytes = TEXT_ENCODER.encode(rowJson).byteLength;
+    return { err_code: PG_ERR.Ok, message: "", done: false, row_json: rowJson, row_bytes: rowBytes };
+  } catch (e) {
+    map.delete(cursorId);
+    await closeLiveCursor(cur, true);
+    const mapped = classifyPgError(e);
+    return { err_code: mapped.err_code, message: mapped.message, done: true, row_json: "", row_bytes: 0 };
+  }
 }
 
 export async function pg_stream_close(handleId, cursorId) {
@@ -1396,8 +1721,9 @@ export async function pg_stream_close(handleId, cursorId) {
   const map = h.kind === "sim" ? h.inst.cursors : h.cursors;
   const cur = map.get(cursorId);
   if (cur) {
-    cur.closed = true;
     map.delete(cursorId);
+    if (cur.kind === "live") await closeLiveCursor(cur, false);
+    else cur.closed = true;
   }
 }
 
@@ -1408,7 +1734,7 @@ export async function pg_migrate(handleId, migrations) {
     return { err_code: PG_ERR.MigrationError, message: "Expected migrations array", detail_int: 0 };
   }
   const createSql =
-    "CREATE TABLE IF NOT EXISTS _taut_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, sha256 TEXT NOT NULL, applied_at INTEGER NOT NULL)";
+    "CREATE TABLE IF NOT EXISTS _taut_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, sha256 TEXT NOT NULL, applied_at BIGINT NOT NULL)";
   if (h.kind === "sim") {
     try {
       h.inst.db.exec(createSql);
@@ -1434,7 +1760,7 @@ export async function pg_migrate(handleId, migrations) {
         }
         h.inst.db.exec("BEGIN IMMEDIATE");
         try {
-          h.inst.db.exec(String(m.sql));
+          h.inst.db.exec(pgMigrationDdlForSimSqlite(String(m.sql)));
           h.inst.db.run(
             "INSERT INTO _taut_migrations (version, name, sha256, applied_at) VALUES (?, ?, ?, ?)",
             [v, String(m.name), hash, Date.now()],
@@ -1455,10 +1781,14 @@ export async function pg_migrate(handleId, migrations) {
       return { err_code: PG_ERR.MigrationError, message: String(e?.message ?? e), detail_int: 0 };
     }
   }
-  // LivePg migrations
+  // LivePg migrations (serialized via Postgres session advisory lock)
+  const PG_MIGRATION_ADVISORY_LOCK_KEY = 746175740001;
   let client;
+  let locked = false;
   try {
     client = await h.adapter.connect();
+    await client.query(`SELECT pg_advisory_lock(${PG_MIGRATION_ADVISORY_LOCK_KEY})`, []);
+    locked = true;
     await client.query(createSql, []);
     const res = await client.query("SELECT version, name, sha256 FROM _taut_migrations ORDER BY version ASC", []);
     const byVer = new Map();
@@ -1495,6 +1825,9 @@ export async function pg_migrate(handleId, migrations) {
   } catch (e) {
     return { err_code: PG_ERR.MigrationError, message: String(e?.message ?? e), detail_int: 0 };
   } finally {
+    if (locked && client) {
+      try { await client.query(`SELECT pg_advisory_unlock(${PG_MIGRATION_ADVISORY_LOCK_KEY})`, []); } catch {}
+    }
     try { if (client) await client.release(false); } catch {}
   }
 }
@@ -1506,6 +1839,10 @@ export function sim_pg_reset(key) {
   const k = String(key || "default");
   const prev = _simInstances.get(k);
   if (prev) {
+    for (const [, tx] of prev.activeTxs) {
+      try { tx.db?.close(); } catch {}
+    }
+    prev.activeTxs.clear();
     try { prev.db.close(); } catch {}
     _simInstances.delete(k);
   }

@@ -342,6 +342,8 @@ fn validate_read_loop(
     Fail("SqlAsync.read forbids unmatched '*/' block comment terminator")
   } else if c == 59 {
     Fail("SqlAsync.read forbids unquoted semicolon ';'")
+  } else if (c == 85 || c == 117) && i + 1 < n && char_at(cs: cs, idx: i + 1) == 38 {
+    Fail("SqlAsync.read forbids U& Unicode-escaped identifiers and string literals")
   } else if (c == 69 || c == 101) && i + 1 < n && char_at(cs: cs, idx: i + 1) == 39 {
     let end_e = scan_escape_string(cs: cs, i: i + 2, n: n)
     if end_e < 0 {
@@ -417,40 +419,62 @@ pub fn validate_pg_read_sql(
 
 -- Rewrites canonical `?` placeholders outside strings, dollar-quotes, identifiers,
 -- and nested comments into PostgreSQL positional `$1, $2, ...` parameters.
+-- Supports `??` escape for PostgreSQL jsonb `?` operator, lexes identifiers as
+-- whole tokens (so `LIKE'\'` and `a$b$` are never misparsed), and rejects mixing
+-- positional `$n` parameters with `?`.
+fn scan_digits_end(
+  cs: Array(Int),
+  i: Int,
+  n: Int,
+) -> Int
+= if i < n && TautPg.Lexer.is_ascii_digit(char_at(cs: cs, idx: i)) {
+  scan_digits_end(cs: cs, i: i + 1, n: n)
+} else {
+  i
+}
+
 fn rewrite_loop(
   cs: Array(Int),
   i: Int,
   n: Int,
   pnum: Int,
+  saw_dollar_param: Bool,
   chunks: Array(Text),
 ) -> Outcome(RewriteResult, Text)
 = if i >= n {
-  Ok(RewriteResult { sql: Text.join(chunks, ""), param_count: pnum })
+  if saw_dollar_param && pnum > 0 {
+    Fail("Cannot mix positional '$n' parameters with canonical '?' placeholders")
+  } else {
+    Ok(RewriteResult { sql: Text.join(chunks, ""), param_count: pnum })
+  }
 } else {
   let c = char_at(cs: cs, idx: i)
   if c == 45 && i + 1 < n && char_at(cs: cs, idx: i + 1) == 45 {
     let eol = scan_to_eol(cs: cs, i: i + 2, n: n)
-    rewrite_loop(cs: cs, i: eol, n: n, pnum: pnum, chunks: Array.push(chunks, value: slice_text(cs: cs, start: i, end_idx: eol)))
+    rewrite_loop(cs: cs, i: eol, n: n, pnum: pnum, saw_dollar_param: saw_dollar_param, chunks: Array.push(chunks, value: slice_text(cs: cs, start: i, end_idx: eol)))
   } else if c == 47 && i + 1 < n && char_at(cs: cs, idx: i + 1) == 42 {
     let end_c = scan_nested_block_comment(cs: cs, i: i + 2, n: n, depth: 1)
     if end_c < 0 {
       Fail("Unclosed nested '/* ... */' block comment")
     } else {
-      rewrite_loop(cs: cs, i: end_c, n: n, pnum: pnum, chunks: Array.push(chunks, value: slice_text(cs: cs, start: i, end_idx: end_c)))
+      rewrite_loop(cs: cs, i: end_c, n: n, pnum: pnum, saw_dollar_param: saw_dollar_param, chunks: Array.push(chunks, value: slice_text(cs: cs, start: i, end_idx: end_c)))
     }
   } else if (c == 69 || c == 101) && i + 1 < n && char_at(cs: cs, idx: i + 1) == 39 {
     let end_e = scan_escape_string(cs: cs, i: i + 2, n: n)
     if end_e < 0 {
       Fail("Unclosed E'...' escape string literal")
     } else {
-      rewrite_loop(cs: cs, i: end_e, n: n, pnum: pnum, chunks: Array.push(chunks, value: slice_text(cs: cs, start: i, end_idx: end_e)))
+      rewrite_loop(cs: cs, i: end_e, n: n, pnum: pnum, saw_dollar_param: saw_dollar_param, chunks: Array.push(chunks, value: slice_text(cs: cs, start: i, end_idx: end_e)))
     }
+  } else if TautPg.Lexer.is_ident_start(c) {
+    let id_end = scan_ident_end(cs: cs, i: i + 1, n: n)
+    rewrite_loop(cs: cs, i: id_end, n: n, pnum: pnum, saw_dollar_param: saw_dollar_param, chunks: Array.push(chunks, value: slice_text(cs: cs, start: i, end_idx: id_end)))
   } else if c == 39 {
     let end_s = scan_single_quote(cs: cs, i: i + 1, n: n)
     if end_s < 0 {
       Fail("Unclosed single-quoted string literal")
     } else {
-      rewrite_loop(cs: cs, i: end_s, n: n, pnum: pnum, chunks: Array.push(chunks, value: slice_text(cs: cs, start: i, end_idx: end_s)))
+      rewrite_loop(cs: cs, i: end_s, n: n, pnum: pnum, saw_dollar_param: saw_dollar_param, chunks: Array.push(chunks, value: slice_text(cs: cs, start: i, end_idx: end_s)))
     }
   } else if c == 34 {
     let empty_acc: Array(Int) = []
@@ -458,7 +482,7 @@ fn rewrite_loop(
     if end_q < 0 {
       Fail("Unclosed double-quoted identifier")
     } else {
-      rewrite_loop(cs: cs, i: end_q, n: n, pnum: pnum, chunks: Array.push(chunks, value: slice_text(cs: cs, start: i, end_idx: end_q)))
+      rewrite_loop(cs: cs, i: end_q, n: n, pnum: pnum, saw_dollar_param: saw_dollar_param, chunks: Array.push(chunks, value: slice_text(cs: cs, start: i, end_idx: end_q)))
     }
   } else if c == 36 {
     let tag_end = parse_dollar_tag_end(cs: cs, start: i)
@@ -468,17 +492,24 @@ fn rewrite_loop(
       if body_end < 0 {
         Fail("Unclosed dollar-quoted string literal")
       } else {
-        rewrite_loop(cs: cs, i: body_end, n: n, pnum: pnum, chunks: Array.push(chunks, value: slice_text(cs: cs, start: i, end_idx: body_end)))
+        rewrite_loop(cs: cs, i: body_end, n: n, pnum: pnum, saw_dollar_param: saw_dollar_param, chunks: Array.push(chunks, value: slice_text(cs: cs, start: i, end_idx: body_end)))
       }
+    } else if i + 1 < n && TautPg.Lexer.is_ascii_digit(char_at(cs: cs, idx: i + 1)) {
+      let d_end = scan_digits_end(cs: cs, i: i + 1, n: n)
+      rewrite_loop(cs: cs, i: d_end, n: n, pnum: pnum, saw_dollar_param: true, chunks: Array.push(chunks, value: slice_text(cs: cs, start: i, end_idx: d_end)))
     } else {
-      rewrite_loop(cs: cs, i: i + 1, n: n, pnum: pnum, chunks: Array.push(chunks, value: "$"))
+      rewrite_loop(cs: cs, i: i + 1, n: n, pnum: pnum, saw_dollar_param: saw_dollar_param, chunks: Array.push(chunks, value: "$"))
     }
   } else if c == 63 {
-    let next_n = pnum + 1
-    let ph = "$" ++ Int.to_text(next_n)
-    rewrite_loop(cs: cs, i: i + 1, n: n, pnum: next_n, chunks: Array.push(chunks, value: ph))
+    if i + 1 < n && char_at(cs: cs, idx: i + 1) == 63 {
+      rewrite_loop(cs: cs, i: i + 2, n: n, pnum: pnum, saw_dollar_param: saw_dollar_param, chunks: Array.push(chunks, value: "?"))
+    } else {
+      let next_n = pnum + 1
+      let ph = "$" ++ Int.to_text(next_n)
+      rewrite_loop(cs: cs, i: i + 1, n: n, pnum: next_n, saw_dollar_param: saw_dollar_param, chunks: Array.push(chunks, value: ph))
+    }
   } else {
-    rewrite_loop(cs: cs, i: i + 1, n: n, pnum: pnum, chunks: Array.push(chunks, value: Text.from_scalars([c])))
+    rewrite_loop(cs: cs, i: i + 1, n: n, pnum: pnum, saw_dollar_param: saw_dollar_param, chunks: Array.push(chunks, value: Text.from_scalars([c])))
   }
 }
 
@@ -501,5 +532,5 @@ pub fn rewrite_pg_placeholders(
 = {
   let cs = Text.scalars(sql)
   let empty_chunks: Array(Text) = []
-  rewrite_loop(cs: cs, i: 0, n: Array.len(cs), pnum: 0, chunks: empty_chunks)
+  rewrite_loop(cs: cs, i: 0, n: Array.len(cs), pnum: 0, saw_dollar_param: false, chunks: empty_chunks)
 }

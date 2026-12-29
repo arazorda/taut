@@ -200,6 +200,11 @@ interface SqlManifestJson {
     sql: string;
     param_count: number;
     row_schema: string | null;
+    row_columns?: Array<{
+      name: string;
+      type: string;
+      nullable: boolean;
+    }>;
     has_when: boolean;
     truncated?: boolean;
     variants: Array<{
@@ -648,9 +653,21 @@ pub fn capped_variants(a: Bool, b: Bool, c: Bool, d: Bool, e: Bool, f: Bool, g: 
 
   const byFn = new Map(parsed.queries.map((q) => [q.fn, q]));
 
-  // 1. find_users: 2 Sql.when -> 4 variants ("00", "01", "10", "11")
+  // 1. find_users: 2 Sql.when -> 4 variants ("00", "01", "10", "11") + resolved row_columns
   const qFind = byFn.get("find_users");
   check(qFind && qFind.mode === "query" && qFind.row_schema === "User.schema", "§2 find_users mode & row_schema");
+  check(
+    qFind &&
+      Array.isArray(qFind.row_columns) &&
+      qFind.row_columns.length === 2 &&
+      qFind.row_columns[0].name === "id" &&
+      qFind.row_columns[0].type === "Int" &&
+      qFind.row_columns[0].nullable === false &&
+      qFind.row_columns[1].name === "email" &&
+      qFind.row_columns[1].type === "Text" &&
+      qFind.row_columns[1].nullable === false,
+    `§2 find_users row_columns mismatch: ${JSON.stringify(qFind?.row_columns)}`,
+  );
   check(qFind && qFind.has_when === true && !qFind.truncated, "§2 find_users has_when=true, not truncated");
   check(qFind && qFind.variants.length === 4, `§2 find_users expected 4 variants, got ${qFind?.variants.length}`);
   check(
@@ -725,8 +742,153 @@ pub fn capped_variants(a: Bool, b: Bool, c: Bool, d: Bool, e: Bool, f: Bool, g: 
     "§2 failed typecheck must exit non-zero and NOT write SQL manifest",
   );
   console.log(
-    `  [§2] --emit-sql-manifest: 7 queries (Std.Sql + SqlAsync, concat, nested when, 64-cap truncated, stdout & file byte-identical): OK`,
+    `  [§2] --emit-sql-manifest: 7 queries (Std.Sql + SqlAsync, concat, nested when, 64-cap truncated, row_columns, stdout & file byte-identical): OK`,
   );
+
+  // =========================================================================
+  // §2b. End-to-End Pipe: `tautc check --emit-sql-manifest` -> `taut_sql_check.mjs`
+  //      (Verifies missing `email` column caught, 1-param query accepted, and
+  //      all `Sql.when` variants checked!)
+  // =========================================================================
+  {
+    const sqlCheckBin = resolve(REPO_ROOT, "packages/taut-sql-check/bin/taut_sql_check.mjs");
+
+    // 2b-1: Project with missing `email` column (`SELECT 1 AS id`) + 2 `Sql.when` variants -> MUST fail as Error!
+    const missingColProj = mkTmp("taut_rfc2_e2e_missing_col_");
+    writeFiles(missingColProj, {
+      "taut.toml": `[package]\nname = "e2e_missing_col"\nversion = "0.1.0"\nedition = "2026"\n`,
+      "src/Demo/BadQuery.tt": `module Demo.BadQuery
+level L1
+realm server
+
+import Std.Sql
+
+pub struct User {
+  id: Int,
+  email: Text,
+}
+
+pub fn missing_email(filter: Bool) -> Array(User)
+  fails Std.Sql.SqlError
+  uses { Std.Sql.Db }
+= {
+  let q = Std.Sql.concat(parts: [
+    Std.Sql.read(sql: "SELECT 1 AS id", params: []),
+    Std.Sql.when(cond: filter, piece: Std.Sql.read(sql: "WHERE 1 = 1", params: [])),
+  ])
+  Std.Sql.all(q: q, row: User.schema)?
+}
+`,
+    });
+    const badManRes = runTautc(bin, ["check", "--emit-sql-manifest=-", missingColProj]);
+    check(badManRes.status === 0, `§2b-1 emit-sql-manifest failed: ${badManRes.stderr}`);
+    const badPipe = spawnSync(process.execPath, [sqlCheckBin, "-", "--json"], {
+      input: badManRes.stdout,
+      encoding: "utf8",
+    });
+    check(badPipe.status === 1, `§2b-1 taut_sql_check must exit 1 on missing email column, got rc=${badPipe.status}\n${badPipe.stdout}\n${badPipe.stderr}`);
+    const badRep = JSON.parse(badPipe.stdout.trim()) as {
+      ok: boolean;
+      status: string;
+      queries: Array<{
+        id: string;
+        status: string;
+        variants_checked: number;
+        variants: Array<{ errors: string[] }>;
+      }>;
+    };
+    check(
+      badRep.ok === false &&
+        badRep.status === "Error" &&
+        badRep.queries.length === 1 &&
+        badRep.queries[0].id === "Demo.BadQuery.missing_email" &&
+        badRep.queries[0].variants_checked === 2 &&
+        badRep.queries[0].variants.every((v) => v.errors.some((e) => e.includes("Missing column 'email'"))),
+      `§2b-1 expected 2 variants catching missing 'email' on Demo.BadQuery.missing_email, got ${JSON.stringify(badRep)}`,
+    );
+
+    // 2b-2: Valid 1-param query (`SELECT ? AS id, 'a' AS email`) + `Sql.when` -> MUST NOT fail with param mismatch!
+    const validParamProj = mkTmp("taut_rfc2_e2e_valid_param_");
+    writeFiles(validParamProj, {
+      "taut.toml": `[package]\nname = "e2e_valid_param"\nversion = "0.1.0"\nedition = "2026"\n`,
+      "src/Demo/GoodQuery.tt": `module Demo.GoodQuery
+level L1
+realm server
+
+import Core.Option
+import Std.Sql
+
+pub struct User {
+  id: Int,
+  email: Text,
+  bio: Core.Option.Option(Text),
+}
+
+pub fn valid_one_param(uid: Int, extra: Bool) -> Array(User)
+  fails Std.Sql.SqlError
+  uses { Std.Sql.Db }
+= {
+  let q = Std.Sql.concat(parts: [
+    Std.Sql.read(sql: "SELECT ? AS id, 'a' AS email, NULL AS bio", params: [Std.Sql.SqlParam.Int(uid)]),
+    Std.Sql.when(cond: extra, piece: Std.Sql.read(sql: "WHERE ? = 1", params: [Std.Sql.SqlParam.Int(1)])),
+  ])
+  Std.Sql.all(q: q, row: User.schema)?
+}
+`,
+    });
+    const okManRes = runTautc(bin, ["check", "--emit-sql-manifest=-", validParamProj]);
+    check(okManRes.status === 0, `§2b-2 emit-sql-manifest failed: ${okManRes.stderr}`);
+    const okManParsed = JSON.parse(okManRes.stdout) as SqlManifestJson;
+    check(
+      okManParsed.queries[0]?.row_columns?.length === 3 &&
+        okManParsed.queries[0].row_columns[2].name === "bio" &&
+        okManParsed.queries[0].row_columns[2].nullable === true,
+      `§2b-2 Option(Text) field 'bio' must emit nullable:true in row_columns: ${JSON.stringify(okManParsed.queries[0]?.row_columns)}`,
+    );
+    const okPipe = spawnSync(process.execPath, [sqlCheckBin, "-", "--json"], {
+      input: okManRes.stdout,
+      encoding: "utf8",
+    });
+    check(okPipe.status === 0, `§2b-2 valid 1-param query piped to taut_sql_check must exit 0, got rc=${okPipe.status}\n${okPipe.stdout}\n${okPipe.stderr}`);
+    const okRep = JSON.parse(okPipe.stdout.trim()) as {
+      ok: boolean;
+      status: string;
+      queries: Array<{ id: string; variants_checked: number; variants: Array<{ errors: string[] }> }>;
+    };
+    check(
+      okRep.ok === true &&
+        okRep.queries[0].id === "Demo.GoodQuery.valid_one_param" &&
+        okRep.queries[0].variants_checked === 2 &&
+        okRep.queries[0].variants.every((v) => v.errors.length === 0),
+      `§2b-2 expected 2 error-free variants, got ${JSON.stringify(okRep)}`,
+    );
+
+    // 2b-3: Real table-backed manifest (from `sqlProj` + migrations) -> 100% `Verified` across all 4 `find_users` variants!
+    const tableManifest = {
+      migrations: [
+        {
+          version: 1,
+          name: "001_users",
+          sql: "CREATE TABLE users (id INTEGER PRIMARY KEY NOT NULL, email TEXT NOT NULL, org_id INTEGER NOT NULL, active INTEGER NOT NULL, role TEXT NOT NULL, tier TEXT NOT NULL, a INTEGER, b INTEGER, c INTEGER, d INTEGER, e INTEGER, f INTEGER, g INTEGER);",
+        },
+      ],
+      queries: [parsed.queries.find((q) => q.fn === "find_users")!],
+    };
+    const tblPipe = spawnSync(process.execPath, [sqlCheckBin, "-", "--json", "--strict"], {
+      input: JSON.stringify(tableManifest),
+      encoding: "utf8",
+    });
+    check(tblPipe.status === 0, `§2b-3 strict Verified table-backed find_users must exit 0, got rc=${tblPipe.status}\n${tblPipe.stdout}\n${tblPipe.stderr}`);
+    const tblRep = JSON.parse(tblPipe.stdout.trim()) as { ok: boolean; status: string; queries: Array<{ variants_checked: number }> };
+    check(
+      tblRep.ok === true && tblRep.status === "Verified" && tblRep.queries[0].variants_checked === 4,
+      `§2b-3 expected Verified with 4 variants, got ${JSON.stringify(tblRep)}`,
+    );
+
+    console.log(
+      `  [§2b] End-to-end pipe (tautc --emit-sql-manifest -> taut_sql_check.mjs): missing email caught (2 variants), valid 1-param accepted, table-backed find_users 4-variant strict Verified: OK`,
+    );
+  }
 
   // =========================================================================
   // §3. Binary Hygiene: 0 B `libsqlite3` in `tautc` (macOS otool -L)

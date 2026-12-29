@@ -1,5 +1,13 @@
 export interface PgAdapterClient {
-  query(sql: string, params: unknown[]): Promise<{ rows: Record<string, unknown>[]; rowCount?: number }>;
+  query(
+    sql: string,
+    params: unknown[],
+  ): Promise<{
+    rows: Record<string, unknown>[];
+    rowCount?: number;
+    command?: string;
+    fields?: Array<{ name: string; dataTypeID?: number }>;
+  }>;
   release(destroy?: boolean): void | Promise<void>;
 }
 

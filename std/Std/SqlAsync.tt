@@ -306,6 +306,30 @@ struct RawDecodedRows(a) {
 
 foreign npm "../_taut_outbox.mjs" as OutboxRt
 
+foreign npm "../_taut_pool.mjs" as PoolRt
+
+foreign fn PoolRt.pool_acq(
+  scope: Scope,
+  acq_fn: fa,
+  rel_fn: fr,
+  use_fn: fu,
+) -> b
+  uses { Async }
+  via Promise
+  cancel none
+  access read
+  idempotent true
+
+fn invoke_pool_acq(
+  scope: Scope(r),
+  acq_fn: fn() -> x uses { AsyncDb, Async, ..u },
+  rel_fn: fn(x) -> Unit uses { AsyncDb, Async },
+  use_fn: fn(x) -> CommitOutcome(a, e) fails Std.Sql.SqlError uses { AsyncDb, Async, ..u },
+) -> CommitOutcome(a, e)
+  fails Std.Sql.SqlError
+  uses { AsyncDb, Async, ..u }
+= PoolRt.pool_acq(scope: scope, acq_fn: acq_fn, rel_fn: rel_fn, use_fn: use_fn).await
+
 foreign fn OutboxRt.decode_one_row_json(
   row_json: Text,
   schema: Schema(a, rd, re),
@@ -521,15 +545,26 @@ pub fn tx_all_writing(
   }
 }
 
+fn empty_tx_rows_err(
+  msg: Text,
+) -> RawAsyncRows
+= {
+  let empty: Array(Text) = []
+  RawAsyncRows { err_code: 7, message: msg, detail_int: 0, rows_json: empty }
+}
+
 -- Internal guard layer preventing nested `transaction` / `read_transaction`
--- checkouts from deadlocking a connection pool while forwarding all other ops
--- to the outer `AsyncDb` provider.
-layer PinnedTxGuard provides { AsyncDb } uses { AsyncDb } = provide { AsyncDb: { raw_query_read: fn(sql: Text, fragments: Array(Text), params: Array(Std.Sql.SqlParam)) => AsyncDb.raw_query_read(sql: sql, fragments: fragments, params: params).await, raw_query_write: fn(sql: Text, params: Array(Std.Sql.SqlParam)) => AsyncDb.raw_query_write(sql: sql, params: params).await, raw_execute: fn(sql: Text, params: Array(Std.Sql.SqlParam)) => AsyncDb.raw_execute(sql: sql, params: params).await, raw_begin_write_tx: fn() => RawAsyncTxBegin { err_code: 7, message: "Nested AsyncDb transaction checkout forbidden (1 pinned connection per tx)", conn_id: 0, tx_id: 0 }, raw_begin_read_tx: fn() => RawAsyncTxBegin { err_code: 7, message: "Nested AsyncDb transaction checkout forbidden (1 pinned connection per tx)", conn_id: 0, tx_id: 0 }, raw_commit_tx: fn(conn_id: Int, tx_id: Int) => AsyncDb.raw_commit_tx(conn_id: conn_id, tx_id: tx_id).await, raw_commit_read_tx: fn(conn_id: Int, tx_id: Int) => AsyncDb.raw_commit_read_tx(conn_id: conn_id, tx_id: tx_id).await, raw_rollback_tx: fn(conn_id: Int, tx_id: Int) => AsyncDb.raw_rollback_tx(conn_id: conn_id, tx_id: tx_id).await, raw_tx_query_read: fn(conn_id: Int, tx_id: Int, sql: Text, fragments: Array(Text), params: Array(Std.Sql.SqlParam)) => AsyncDb.raw_tx_query_read(conn_id: conn_id, tx_id: tx_id, sql: sql, fragments: fragments, params: params).await, raw_tx_query_write: fn(conn_id: Int, tx_id: Int, sql: Text, params: Array(Std.Sql.SqlParam)) => AsyncDb.raw_tx_query_write(conn_id: conn_id, tx_id: tx_id, sql: sql, params: params).await, raw_tx_execute: fn(conn_id: Int, tx_id: Int, sql: Text, params: Array(Std.Sql.SqlParam)) => AsyncDb.raw_tx_execute(conn_id: conn_id, tx_id: tx_id, sql: sql, params: params).await, raw_open_stream: fn(sql: Text, fragments: Array(Text), params: Array(Std.Sql.SqlParam), max_rows: Int, max_bytes: Int, idle_timeout_ms: Int) => AsyncDb.raw_open_stream(sql: sql, fragments: fragments, params: params, max_rows: max_rows, max_bytes: max_bytes, idle_timeout_ms: idle_timeout_ms).await, raw_stream_next: fn(cursor_id: Int) => AsyncDb.raw_stream_next(cursor_id: cursor_id).await, raw_stream_close: fn(cursor_id: Int) => AsyncDb.raw_stream_close(cursor_id: cursor_id).await, raw_migrate: fn(migrations: Array(Std.Sql.Migration)) => AsyncDb.raw_migrate(migrations: migrations).await } }
+-- checkouts AND unpinned pool queries (`SqlAsync.all`/`execute`/`stream`/
+-- `migrate`) inside an active transaction, ensuring callers NEVER silently
+-- escape the pinned transaction connection onto a separate pool connection.
+layer PinnedTxGuard provides { AsyncDb } uses { AsyncDb } = provide { AsyncDb: { raw_query_read: fn(_sql: Text, _fragments: Array(Text), _params: Array(Std.Sql.SqlParam)) => empty_tx_rows_err(msg: "Unpinned AsyncDb query forbidden inside active transaction; use tx_all/tx_one/tx_maybe_one(tx, ...)"), raw_query_write: fn(_sql: Text, _params: Array(Std.Sql.SqlParam)) => empty_tx_rows_err(msg: "Unpinned AsyncDb writing query forbidden inside active transaction; use tx_all_writing(tx, ...)"), raw_execute: fn(_sql: Text, _params: Array(Std.Sql.SqlParam)) => RawAsyncCount { err_code: 7, message: "Unpinned AsyncDb execute forbidden inside active transaction; use tx_execute(tx, ...)", changes: 0 }, raw_begin_write_tx: fn() => RawAsyncTxBegin { err_code: 7, message: "Nested AsyncDb transaction checkout forbidden (1 pinned connection per tx)", conn_id: 0, tx_id: 0 }, raw_begin_read_tx: fn() => RawAsyncTxBegin { err_code: 7, message: "Nested AsyncDb transaction checkout forbidden (1 pinned connection per tx)", conn_id: 0, tx_id: 0 }, raw_commit_tx: fn(conn_id: Int, tx_id: Int) => AsyncDb.raw_commit_tx(conn_id: conn_id, tx_id: tx_id).await, raw_commit_read_tx: fn(conn_id: Int, tx_id: Int) => AsyncDb.raw_commit_read_tx(conn_id: conn_id, tx_id: tx_id).await, raw_rollback_tx: fn(conn_id: Int, tx_id: Int) => AsyncDb.raw_rollback_tx(conn_id: conn_id, tx_id: tx_id).await, raw_tx_query_read: fn(conn_id: Int, tx_id: Int, sql: Text, fragments: Array(Text), params: Array(Std.Sql.SqlParam)) => AsyncDb.raw_tx_query_read(conn_id: conn_id, tx_id: tx_id, sql: sql, fragments: fragments, params: params).await, raw_tx_query_write: fn(conn_id: Int, tx_id: Int, sql: Text, params: Array(Std.Sql.SqlParam)) => AsyncDb.raw_tx_query_write(conn_id: conn_id, tx_id: tx_id, sql: sql, params: params).await, raw_tx_execute: fn(conn_id: Int, tx_id: Int, sql: Text, params: Array(Std.Sql.SqlParam)) => AsyncDb.raw_tx_execute(conn_id: conn_id, tx_id: tx_id, sql: sql, params: params).await, raw_open_stream: fn(_sql: Text, _fragments: Array(Text), _params: Array(Std.Sql.SqlParam), _max_rows: Int, _max_bytes: Int, _idle_timeout_ms: Int) => RawAsyncCursor { err_code: 7, message: "Unpinned AsyncDb stream forbidden inside active transaction", cursor_id: 0 }, raw_stream_next: fn(cursor_id: Int) => AsyncDb.raw_stream_next(cursor_id: cursor_id).await, raw_stream_close: fn(cursor_id: Int) => AsyncDb.raw_stream_close(cursor_id: cursor_id).await, raw_migrate: fn(_migrations: Array(Std.Sql.Migration)) => RawAsyncStatus { err_code: 7, message: "AsyncDb migrations forbidden inside active transaction", detail_int: 0 } } }
 
 -- Runs `body` on 1 pinned physical connection with explicit 3-way commit outcome:
 --   - `CommitOutcome.Committed(a)` on confirmed COMMIT
 --   - `CommitOutcome.RolledBack(e)` on application `Fail(e)` (with ROLLBACK)
 --   - `CommitOutcome.CommitUnknown` if the socket/connection drops mid-COMMIT
+-- Uses `_ctx.acquireRelease` so cancellation during `BEGIN` or `body` ALWAYS
+-- rolls back and releases the pinned connection on an uninterruptible scope.
 pub fn transaction(
   body: fn(AsyncTx(AsyncTxScope)) -> Outcome(a, e) fails Std.Sql.SqlError uses { AsyncDb, Write, Async, ..u },
 ) -> CommitOutcome(a, e)
@@ -537,43 +572,50 @@ pub fn transaction(
   uses { AsyncDb, Write, Async, ..u }
 = with_scope(
   fn(s) => {
-    let began = AsyncDb.raw_begin_write_tx().await
-    if began.err_code != 0 {
-      fail map_sql_error(code: began.err_code, message: began.message, detail_int: 0)
-    }
-    let cid = began.conn_id
-    let tid = began.tx_id
     let finalized = Ref.new(false)
-    Scope.on_exit(
-      s,
-      fn() => {
-        if !Ref.get(finalized) {
+    let raw_out = invoke_pool_acq(
+      scope: s,
+      acq_fn: fn() => AsyncDb.raw_begin_write_tx().await,
+      rel_fn: fn(began) => {
+        if began.err_code == 0 && !Ref.get(finalized) {
           Ref.set(finalized, true)
-          AsyncDb.raw_rollback_tx(conn_id: cid, tx_id: tid).await
+          AsyncDb.raw_rollback_tx(conn_id: began.conn_id, tx_id: began.tx_id).await
         } else {
           ()
         }
       },
-    )
-    let tx: AsyncTx(AsyncTxScope) = AsyncTxInner { conn_id: cid, tx_id: tid, read_only: false }
-    let res = with_layer(PinnedTxGuard, fn() => body(tx).await?)
-    match res {
-      Ok(val) => {
-        Ref.set(finalized, true)
-        let c = AsyncDb.raw_commit_tx(conn_id: cid, tx_id: tid).await
-        if c.status == 0 {
-          CommitOutcome.Committed(val)
-        } else if c.status == 2 {
-          CommitOutcome.CommitUnknown
-        } else {
-          fail map_sql_error(code: c.err_code, message: c.message, detail_int: 0)
+      use_fn: fn(began) => {
+        if began.err_code != 0 {
+          fail map_sql_error(code: began.err_code, message: began.message, detail_int: 0)
+        }
+        let cid = began.conn_id
+        let tid = began.tx_id
+        let tx: AsyncTx(AsyncTxScope) = AsyncTxInner { conn_id: cid, tx_id: tid, read_only: false }
+        let res = with_layer(PinnedTxGuard, fn() => body(tx).await?)
+        match res {
+          Ok(val) => {
+            Ref.set(finalized, true)
+            let c = AsyncDb.raw_commit_tx(conn_id: cid, tx_id: tid).await
+            if c.status == 0 {
+              CommitOutcome.Committed(val)
+            } else if c.status == 2 {
+              CommitOutcome.CommitUnknown
+            } else {
+              fail map_sql_error(code: c.err_code, message: c.message, detail_int: 0)
+            }
+          },
+          Fail(app_err) => {
+            Ref.set(finalized, true)
+            AsyncDb.raw_rollback_tx(conn_id: cid, tx_id: tid).await
+            CommitOutcome.RolledBack(app_err)
+          },
         }
       },
-      Fail(app_err) => {
-        Ref.set(finalized, true)
-        AsyncDb.raw_rollback_tx(conn_id: cid, tx_id: tid).await
-        CommitOutcome.RolledBack(app_err)
-      },
+    ).await?
+    match raw_out {
+      CommitOutcome.Committed(v) => CommitOutcome.Committed(v),
+      CommitOutcome.RolledBack(err) => CommitOutcome.RolledBack(err),
+      CommitOutcome.CommitUnknown => CommitOutcome.CommitUnknown,
     }
   },
 ).await
@@ -586,43 +628,50 @@ pub fn read_transaction(
   uses { AsyncDb, Async, ..u }
 = with_scope(
   fn(s) => {
-    let began = AsyncDb.raw_begin_read_tx().await
-    if began.err_code != 0 {
-      fail map_sql_error(code: began.err_code, message: began.message, detail_int: 0)
-    }
-    let cid = began.conn_id
-    let tid = began.tx_id
     let finalized = Ref.new(false)
-    Scope.on_exit(
-      s,
-      fn() => {
-        if !Ref.get(finalized) {
+    let raw_out = invoke_pool_acq(
+      scope: s,
+      acq_fn: fn() => AsyncDb.raw_begin_read_tx().await,
+      rel_fn: fn(began) => {
+        if began.err_code == 0 && !Ref.get(finalized) {
           Ref.set(finalized, true)
-          AsyncDb.raw_rollback_tx(conn_id: cid, tx_id: tid).await
+          AsyncDb.raw_rollback_tx(conn_id: began.conn_id, tx_id: began.tx_id).await
         } else {
           ()
         }
       },
-    )
-    let tx: AsyncTx(AsyncTxScope) = AsyncTxInner { conn_id: cid, tx_id: tid, read_only: true }
-    let res = with_layer(PinnedTxGuard, fn() => body(tx).await?)
-    match res {
-      Ok(val) => {
-        Ref.set(finalized, true)
-        let c = AsyncDb.raw_commit_read_tx(conn_id: cid, tx_id: tid).await
-        if c.status == 0 {
-          CommitOutcome.Committed(val)
-        } else if c.status == 2 {
-          CommitOutcome.CommitUnknown
-        } else {
-          fail map_sql_error(code: c.err_code, message: c.message, detail_int: 0)
+      use_fn: fn(began) => {
+        if began.err_code != 0 {
+          fail map_sql_error(code: began.err_code, message: began.message, detail_int: 0)
+        }
+        let cid = began.conn_id
+        let tid = began.tx_id
+        let tx: AsyncTx(AsyncTxScope) = AsyncTxInner { conn_id: cid, tx_id: tid, read_only: true }
+        let res = with_layer(PinnedTxGuard, fn() => body(tx).await?)
+        match res {
+          Ok(val) => {
+            Ref.set(finalized, true)
+            let c = AsyncDb.raw_commit_read_tx(conn_id: cid, tx_id: tid).await
+            if c.status == 0 {
+              CommitOutcome.Committed(val)
+            } else if c.status == 2 {
+              CommitOutcome.CommitUnknown
+            } else {
+              fail map_sql_error(code: c.err_code, message: c.message, detail_int: 0)
+            }
+          },
+          Fail(app_err) => {
+            Ref.set(finalized, true)
+            AsyncDb.raw_rollback_tx(conn_id: cid, tx_id: tid).await
+            CommitOutcome.RolledBack(app_err)
+          },
         }
       },
-      Fail(app_err) => {
-        Ref.set(finalized, true)
-        AsyncDb.raw_rollback_tx(conn_id: cid, tx_id: tid).await
-        CommitOutcome.RolledBack(app_err)
-      },
+    ).await?
+    match raw_out {
+      CommitOutcome.Committed(v) => CommitOutcome.Committed(v),
+      CommitOutcome.RolledBack(err) => CommitOutcome.RolledBack(err),
+      CommitOutcome.CommitUnknown => CommitOutcome.CommitUnknown,
     }
   },
 ).await

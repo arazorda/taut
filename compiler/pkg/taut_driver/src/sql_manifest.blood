@@ -15,6 +15,12 @@ pub struct SqlManifestVariant {
     pub branch_bits: str,
 }
 
+pub struct SqlRowColumn {
+    pub name: str,
+    pub ty: str,
+    pub nullable: bool,
+}
+
 pub struct SqlManifestQuery {
     pub module_name: str,
     pub fn_name: str,
@@ -24,6 +30,7 @@ pub struct SqlManifestQuery {
     pub sql: str,
     pub param_count: u64,
     pub row_schema: Option<str>,
+    pub row_columns: Vec<SqlRowColumn>,
     pub has_when: bool,
     pub truncated: bool,
     pub variants: Vec<SqlManifestVariant>,
@@ -718,6 +725,7 @@ fn build_manifest_query_record(
         sql: rep_sql,
         param_count: rep_params,
         row_schema: rs_out,
+        row_columns: Vec.new(),
         has_when: frag.has_when,
         truncated: frag.truncated,
         variants: vars,
@@ -1110,6 +1118,21 @@ fn sql_query_lt(a: view SqlManifestQuery, b: view SqlManifestQuery) -> bool {
 }
 
 @inline(never)
+fn clone_sql_row_cols(cols: view Vec<SqlRowColumn>) -> Vec<SqlRowColumn> {
+    let out: Vec<SqlRowColumn> = Vec.with_capacity(cols.len())
+    let i: u64 = 0u64
+    while i < cols.len() {
+        out.push(SqlRowColumn {
+            name: cols[i].name.clone(),
+            ty: cols[i].ty.clone(),
+            nullable: cols[i].nullable,
+        })
+        i = i + 1u64
+    }
+    out
+}
+
+@inline(never)
 fn clone_sql_query_rec(q: view SqlManifestQuery) -> SqlManifestQuery {
     let vs: Vec<SqlManifestVariant> = Vec.with_capacity(q.variants.len())
     let i: u64 = 0u64
@@ -1134,9 +1157,247 @@ fn clone_sql_query_rec(q: view SqlManifestQuery) -> SqlManifestQuery {
         sql: q.sql.clone(),
         param_count: q.param_count,
         row_schema: rs,
+        row_columns: clone_sql_row_cols(q.row_columns),
         has_when: q.has_when,
         truncated: q.truncated,
         variants: vs,
+    }
+}
+
+struct SqlCatalogStruct {
+    mod_name: str,
+    name: str,
+    full_name: str,
+    columns: Vec<SqlRowColumn>,
+}
+
+struct SqlCatalogDomain {
+    mod_name: str,
+    name: str,
+    full_name: str,
+    base_ty: str,
+}
+
+struct SqlSchemaCatalog {
+    structs: Vec<SqlCatalogStruct>,
+    domains: Vec<SqlCatalogDomain>,
+}
+
+fn sql_schema_catalog_empty() -> SqlSchemaCatalog {
+    SqlSchemaCatalog {
+        structs: Vec.new(),
+        domains: Vec.new(),
+    }
+}
+
+fn last_dot_segment(s: view str) -> str {
+    let last_dot: i64 = -1i64
+    let i: u64 = 0u64
+    while i < s.len() {
+        if s.byte(i) == 46u8 { last_dot = i.to_i64() }
+        i = i + 1u64
+    }
+    if last_dot < 0i64 { return s.to_owned() }
+    let d: u64 = last_dot.to_u64() + 1u64
+    let tail: view str = s[d..s.len()]
+    tail.to_owned()
+}
+
+fn normalize_scalar_type_name(raw: view str) -> str {
+    let leaf: str = last_dot_segment(raw)
+    if leaf == "Int" { return "Int" }
+    if leaf == "Int32" { return "Int32" }
+    if leaf == "BigInt" { return "BigInt" }
+    if leaf == "Float64" { return "Float64" }
+    if leaf == "Decimal" { return "Decimal" }
+    if leaf == "Text" || leaf == "StaticText" { return "Text" }
+    if leaf == "Bool" { return "Bool" }
+    if leaf == "Bytes" { return "Bytes" }
+    raw.to_owned()
+}
+
+fn extract_raw_type_str(ast: view taut_syntax.Ast, tid: u32) -> (str, bool) {
+    if tid == taut_syntax.NO_ID || tid.to_u64() >= ast.types.len() {
+        return ("Any", false)
+    }
+    match ast.types[tid.to_u64()].kind {
+        taut_syntax.TypeKind.Named { path, args } => {
+            let pname: str = taut_syntax.Ast.path_str(ast, path)
+            let is_opt: bool = (pname == "Option" || pname.ends_with(".Option")) && args.len == 1u32
+            if is_opt {
+                let ta: view taut_syntax.TypeArg = ast.type_args[args.start.to_u64()]
+                if !ta.is_int && ta.ty != taut_syntax.NO_ID {
+                    let (inner_ty, _) = extract_raw_type_str(ast, ta.ty)
+                    return (inner_ty, true)
+                }
+                return ("Any", true)
+            }
+            (normalize_scalar_type_name(pname), false)
+        },
+        taut_syntax.TypeKind.Var { name } => (ast.idents[name.to_u64()].name.clone(), false),
+        _ => ("Any", false),
+    }
+}
+
+@inline(never)
+fn collect_module_schemas(ast: view taut_syntax.Ast, mut cat: SqlSchemaCatalog) {
+    let mod_name: str = taut_syntax.Ast.path_str(ast, ast.header.name)
+    let di: u64 = 0u64
+    while di < ast.decls.len() {
+        match ast.decls[di] {
+            taut_syntax.TopDecl.Struct(sd) => {
+                let sname: str = ast.idents[sd.name.to_u64()].name.clone()
+                let cols: Vec<SqlRowColumn> = Vec.with_capacity(sd.fields.len.to_u64())
+                let fi: u32 = 0u32
+                while fi < sd.fields.len {
+                    let fd: view taut_syntax.FieldDecl = ast.field_decls[(sd.fields.start + fi).to_u64()]
+                    let fname: str = ast.idents[fd.name.to_u64()].name.clone()
+                    let (fty, fnull) = extract_raw_type_str(ast, fd.ty)
+                    cols.push(SqlRowColumn { name: fname, ty: fty, nullable: fnull })
+                    fi = fi + 1u32
+                }
+                let full_n: str = if mod_name.len() > 0u64 { "${mod_name}.${sname}" } else { sname.clone() }
+                cat.structs.push(SqlCatalogStruct {
+                    mod_name: mod_name.clone(),
+                    name: sname,
+                    full_name: full_n,
+                    columns: cols,
+                })
+            },
+            taut_syntax.TopDecl.Domain(dd) => {
+                let dname: str = ast.idents[dd.name.to_u64()].name.clone()
+                let (bty, _) = extract_raw_type_str(ast, dd.base_type)
+                let full_n: str = if mod_name.len() > 0u64 { "${mod_name}.${dname}" } else { dname.clone() }
+                cat.domains.push(SqlCatalogDomain {
+                    mod_name: mod_name.clone(),
+                    name: dname,
+                    full_name: full_n,
+                    base_ty: bty,
+                })
+            },
+            _ => {},
+        }
+        di = di + 1u64
+    }
+}
+
+fn resolve_domain_type_str(cat: view SqlSchemaCatalog, mod_name: view str, ty_name: view str) -> str {
+    let cur: str = ty_name.to_owned()
+    let depth: u32 = 0u32
+    while depth < 8u32 {
+        let matched: bool = false
+        // Prefer same-module or exact full_name domain match first.
+        let i: u64 = 0u64
+        while i < cat.domains.len() {
+            let d: view SqlCatalogDomain = cat.domains[i]
+            if (d.mod_name == mod_name && d.name == cur) || d.full_name == cur {
+                cur = d.base_ty.clone()
+                matched = true
+                break
+            }
+            i = i + 1u64
+        }
+        if !matched {
+            let j: u64 = 0u64
+            while j < cat.domains.len() {
+                let d: view SqlCatalogDomain = cat.domains[j]
+                if d.name == cur || d.full_name.ends_with(".${cur}") {
+                    cur = d.base_ty.clone()
+                    matched = true
+                    break
+                }
+                j = j + 1u64
+            }
+        }
+        if !matched { break }
+        depth = depth + 1u32
+    }
+    normalize_scalar_type_name(cur)
+}
+
+@inline(never)
+fn lookup_struct_columns(
+    cat: view SqlSchemaCatalog,
+    query_mod: view str,
+    schema_label: view str,
+) -> Vec<SqlRowColumn> {
+    let target: str = if schema_label.ends_with(".schema") && schema_label.len() > 7u64 {
+        let stem: view str = schema_label[0u64..(schema_label.len() - 7u64)]
+        stem.to_owned()
+    } else {
+        schema_label.to_owned()
+    }
+    let found_idx: i64 = -1i64
+    // 1. Exact same-module match
+    let i: u64 = 0u64
+    while i < cat.structs.len() {
+        let st: view SqlCatalogStruct = cat.structs[i]
+        if st.mod_name == query_mod && st.name == target {
+            found_idx = i.to_i64()
+            break
+        }
+        i = i + 1u64
+    }
+    // 2. Exact full_name match
+    if found_idx < 0i64 {
+        let j: u64 = 0u64
+        while j < cat.structs.len() {
+            if cat.structs[j].full_name == target {
+                found_idx = j.to_i64()
+                break
+            }
+            j = j + 1u64
+        }
+    }
+    // 3. Qualified suffix or unique unqualified struct name across project
+    if found_idx < 0i64 {
+        let k: u64 = 0u64
+        while k < cat.structs.len() {
+            let st: view SqlCatalogStruct = cat.structs[k]
+            if st.name == target || st.full_name.ends_with(".${target}") {
+                found_idx = k.to_i64()
+                break
+            }
+            k = k + 1u64
+        }
+    }
+    if found_idx < 0i64 {
+        return Vec.new()
+    }
+    let st: view SqlCatalogStruct = cat.structs[found_idx.to_u64()]
+    let out: Vec<SqlRowColumn> = Vec.with_capacity(st.columns.len())
+    let ci: u64 = 0u64
+    while ci < st.columns.len() {
+        let col: view SqlRowColumn = st.columns[ci]
+        let resolved_ty: str = resolve_domain_type_str(cat, st.mod_name, col.ty)
+        out.push(SqlRowColumn {
+            name: col.name.clone(),
+            ty: resolved_ty,
+            nullable: col.nullable,
+        })
+        ci = ci + 1u64
+    }
+    out
+}
+
+@inline(never)
+fn populate_query_row_columns(mut qs: Vec<SqlManifestQuery>, cat: view SqlSchemaCatalog) {
+    let i: u64 = 0u64
+    while i < qs.len() {
+        let rs_copy: Option<str> = match qs[i].row_schema {
+            .Some(s) => .Some(s.clone()),
+            .None => .None,
+        }
+        match rs_copy {
+            .Some(rs) => {
+                let cols: Vec<SqlRowColumn> = lookup_struct_columns(cat, qs[i].module_name, rs)
+                if cols.len() > 0u64 {
+                    qs[i].row_columns = cols
+                }
+            },
+            .None => {},
+        }
+        i = i + 1u64
     }
 }
 
@@ -1162,6 +1423,7 @@ pub fn extract_project_sql_manifest(
     contents: view Vec<str>,
 ) -> SqlManifestReport {
     let queries: Vec<SqlManifestQuery> = Vec.new()
+    let catalog: SqlSchemaCatalog = sql_schema_catalog_empty()
     let i: u64 = 0u64
     while i < rel_paths.len() && i < contents.len() {
         let ast_opt: Option<taut_syntax.Ast> = try {
@@ -1170,11 +1432,15 @@ pub fn extract_project_sql_manifest(
             taut_syntax.SyntaxDiag { .. } => Option.None,
         }
         match ast_opt {
-            Option.Some(ast) => extract_module_sql_queries(ast, rel_paths[i], mut queries),
+            Option.Some(ast) => {
+                collect_module_schemas(ast, mut catalog)
+                extract_module_sql_queries(ast, rel_paths[i], mut queries)
+            },
             Option.None => {},
         }
         i = i + 1u64
     }
+    populate_query_row_columns(mut queries, catalog)
     sort_sql_manifest_queries(mut queries)
     SqlManifestReport {
         schema_version: SQL_MANIFEST_SCHEMA_VERSION,
@@ -1213,6 +1479,23 @@ pub fn format_sql_manifest_json(rep: view SqlManifestReport) -> str {
         match q.row_schema {
             .Some(rs) => taut_audit.push_json_str(mut out, rs),
             .None => out.push_str("null"),
+        }
+        if q.row_columns.len() > 0u64 {
+            out.push_str(",\n      \"row_columns\": [")
+            let ci: u64 = 0u64
+            while ci < q.row_columns.len() {
+                let col: view SqlRowColumn = q.row_columns[ci]
+                if ci > 0u64 { out.push_str(",") }
+                out.push_str("\n        { \"name\": ")
+                taut_audit.push_json_str(mut out, col.name)
+                out.push_str(", \"type\": ")
+                taut_audit.push_json_str(mut out, col.ty)
+                out.push_str(", \"nullable\": ")
+                out.push_str(if col.nullable { "true" } else { "false" })
+                out.push_str(" }")
+                ci = ci + 1u64
+            }
+            out.push_str("\n      ]")
         }
         out.push_str(",\n      \"has_when\": ")
         out.push_str(if q.has_when { "true" } else { "false" })
