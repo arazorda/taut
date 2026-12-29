@@ -193,7 +193,7 @@ function main(): void {
     const bmCheck = runCmd(process.execPath, [BUILD_MANIFEST_SCRIPT, "--check"]);
     check(bmCheck.status === 0, `§1 build_manifest.ts --check failed on ${engine}: ${bmCheck.stdout}\n${bmCheck.stderr}`);
 
-    // Verify every file in `std/manifest.json` (14 Core/*.tt + 41 Std/**/*.tt + 50 runtime/* = 105 files)
+    // Verify every file in `std/manifest.json` (14 Core/*.tt + 44 Std/**/*.tt + 50 runtime/* = 108 files)
     const manifest = JSON.parse(manifestBytes.toString("utf8")) as {
       format_version: number;
       taut_spec_version: string;
@@ -201,7 +201,7 @@ function main(): void {
       runtime_units?: Array<{ id: string; path: string; specifier: string; is_sim: boolean; deps: string[]; exports: string[] }>;
     };
     check(manifest.format_version === 1, `§1 unexpected manifest format_version: ${manifest.format_version}`);
-    check(manifest.files.length === 105, `§1 expected 105 files in manifest.json, got ${manifest.files.length}`);
+    check(manifest.files.length === 108, `§1 expected 108 files in manifest.json, got ${manifest.files.length}`);
     check(
       Array.isArray(manifest.runtime_units) && manifest.runtime_units.length === 25,
       `§1 expected 25 runtime_units in manifest.json, got ${manifest.runtime_units?.length}`,
@@ -276,7 +276,7 @@ function main(): void {
       check(fbytes.byteLength === entry.bytes, `§1 byte length mismatch for ${entry.path}`);
       check(sha256Hex(fbytes) === entry.sha256, `§1 sha256 mismatch for ${entry.path}`);
     }
-    console.log(`  [§1] spec --json registry (122 builtins incl. Scope.on_exit/on_exit_cause & WrapInt32) & 105-file pinned std_sha256 (${engine}): OK`);
+    console.log(`  [§1] spec --json registry (122 builtins incl. Scope.on_exit/on_exit_cause & WrapInt32) & 108-file pinned std_sha256 (${engine}): OK`);
 
     // -------------------------------------------------------------------------
     // §2. LSP dot-completion wired directly to `taut_core.intrinsics`

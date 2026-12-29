@@ -148,7 +148,7 @@ pub export app FullstackApp {
 
 ## 5. Thin JS Host Entrypoints (`server.mjs` & `dist/client.mjs`)
 What is **Taut**: domain logic, state machine, HTTP contract/handlers, view HTML/DOM compilation, and client app wiring.
-What is **JS host glue**: wiring `createTautHttpServer` + `createSsrResponse` on the server (since `serve_modules` handles API/SSE/static/SPA, not `.tt` SSR page routes yet) and mounting the compiled `App.Client` app in the browser from `dist/client.mjs` (served alongside the compiled `.mjs` artifacts under `staticDir: "./dist"`).
+What is **JS host glue**: wiring `createTautHttpServer` + `createSsrResponse` on the server for streaming and mounting the compiled `App.Client` app in the browser from `dist/client.mjs` (served alongside the compiled `.mjs` artifacts under `staticDir: "./dist"`).
 
 ```js
 // server.mjs (Node 24+ or Bun 1.4+)

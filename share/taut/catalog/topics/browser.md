@@ -1,6 +1,6 @@
 # Browser Routing, Forms, Storage & Sync
 
-Taut splits pure Z3-proved state (`Std.Ui.*` / `taut-local`, `realm shared`) from JS host units (`_taut_router.mjs`, `_taut_storage.mjs`). Browser `history`/`location`, `localStorage`, and `clipboard` have **no `.tt` wrappers yet** (`NOT SHIPPED` in `.tt` — wire JS host units or `foreign npm`). Materialize via `[build] runtime_units = ["router", "storage"]`.
+In `realm client`, `Std.Router.current_path` reads path, query and fragment. Use `push` or `replace` with a same-origin path starting with `/`. `back` and `forward` request traversal. Listen for `popstate`.
 
 ## Routing: `Std.Ui.Router` (Taut) + `_taut_router.mjs` (JS Host)
 - **Pure Taut (`Std.Ui.Router`, L3):** `UrlPath { path, query, hash }`, `url_path`, `simple_url`, `RouteCodec(r) { parse, print }`, `NavState(r) { displayed, requested, gen }` (`initial`, `request_nav`, `settle_nav`, `cancel_nav`, `is_unsettled`, `displayed_route`).
@@ -17,7 +17,9 @@ Taut splits pure Z3-proved state (`Std.Ui.*` / `taut-local`, `realm shared`) fro
 - **`Std.Ui.Storage` (L3):** Explicit `DurabilityTier = BestEffort | Persistent | Evicted` (honest about Safari 7-day ITP eviction), `VersionedEnvelope(a)` + `migrate_check`, and `LocalState(a, op)` outbox (`initial_state`, `enqueue`, `ack`, `ack_through`, `mark_durability`, `update_snapshot`, `outbox_len`).
 - **JS Host (`_taut_storage.mjs`):** `createVersionedStore({ dbName, schemaVersion, migrate, driver: "auto"|"indexeddb"|"memory" })` -> `loadSnapshot`, `saveSnapshot`, `enqueueOutbox`, `listOutbox`, `ackOutbox`, `durabilityTier`, `exportJson`, `clear`, `close`. No `.tt` `localStorage` wrapper yet.
 
+`Std.Storage.local_get/set/remove` use localStorage. Async `indexed_get/set/remove` use a separate IndexedDB database named `taut:text:<db>`. Missing keys return `Ok(None)`. Denied access or quota errors return `Fail`.
+
 ## Offline Sync, Multi-Tab, Overlays & Clipboard
 - `tautc add taut-local`: `Local.Outbox`, `Local.Sync`, `Local.Tabs` (bfcache-safe `navigator.locks` dedup releasing on `pagehide`).
 - `tautc add taut-ui-kit`: 2026 Baseline `<dialog closedby="any">`, `popover`, `commandfor`, `Tabs`, `Menu`, `Toast` (`0 B` React).
-- **Clipboard:** `NOT SHIPPED (1.0.0)` — see `tautc docs ffi` / `recipes/ffi.md`.
+- `Std.Clipboard.read_text` and `write_text` require a secure context and may need user activation. Handle `Fail` for denied access.

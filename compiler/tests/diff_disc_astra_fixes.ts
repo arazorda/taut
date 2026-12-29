@@ -745,7 +745,7 @@ import Core.Array
 
     // =========================================================================
     // §7. Opus 5.6 High fixes: query default `.`, 0-module reject, check --stdin,
-    //     Std.Clipboard NOT SHIPPED hint, and Never-call cascade suppression
+    //     Std.Resumability NOT SHIPPED hint, and Never-call cascade suppression
     // =========================================================================
     {
       const opProj = mkTmp("taut_opus_cli_");
@@ -782,18 +782,18 @@ import Core.Array
       check(stdinOk.status === 0, `§7c check --stdin valid module exits 0 (rc=${stdinOk.status}, err=${stdinOk.stderr})`);
 
       const stdinBad = spawnSync(bin, [...stdExtraArgs, "check", "--stdin", "--json"], {
-        input: "module StdinBad\nlevel L1\nrealm shared\nimport Std.Clipboard\npub fn copy(s: Text) -> Text = s\n",
+        input: "module StdinBad\nlevel L1\nrealm shared\nimport Std.Resumability\npub fn copy(s: Text) -> Text = s\n",
         encoding: "utf8",
         env: shareEnv,
       });
-      check(stdinBad.status !== 0, `§7c/7d check --stdin with Std.Clipboard fails nonzero`);
+      check(stdinBad.status !== 0, `§7c/7d check --stdin with Std.Resumability fails nonzero`);
       const sbJ = JSON.parse((stdinBad.stdout ?? "").trim());
       check(
         sbJ.ok === false &&
           sbJ.diagnostics?.some((d: { help?: string; docs?: string }) =>
-            String(d.help).includes("NOT SHIPPED (1.0.0)") && d.docs === "tautc docs host.clipboard",
+            String(d.help).includes("NOT SHIPPED (1.0.0)") && d.docs === "tautc docs ssr.compiler_resumability",
           ),
-        `§7d import Std.Clipboard emits NOT SHIPPED (1.0.0) + tautc docs host.clipboard: ${stdinBad.stdout}`,
+        `§7d import Std.Resumability emits NOT SHIPPED (1.0.0) + tautc docs ssr.compiler_resumability: ${stdinBad.stdout}`,
       );
 
       // 7e. `Cannot call value of non-function type 'Never'` cascade suppression

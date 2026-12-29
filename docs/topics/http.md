@@ -43,7 +43,7 @@ pub remote fn create_item(user: Api.UserPrincipal, input: Api.CreateItem) -> Api
 - **Hand-Written JS SSE Convention (`__tautSseRoutes`):** Not emitted by `tautc`; `_taut_http_server.mjs` (`serveModules`) ALSO mounts optional hand-written `export const __tautSseRoutes = [...]` from JS modules (setting `sse: true, isStream: true`).
 
 ## Server Runner (`Std.HttpServer` / `_taut_http_server.mjs`)
-- **Pure Taut:** `Std.HttpServer.serve_modules(base_dir, route_modules, opts)` mounts compiled HTTP/SSE routes with `realpath` containment, static files, SPA fallback, `/healthz`, fail-closed bearer `/metrics`, OTLP flush, and graceful drain. (Does not mount `.tt` SSR page routes yet — call `<view>Ssr` from JS host glue with `createSsrResponse`.)
+- `Std.HttpServer.serve_modules` mounts HTTP/SSE with path containment, static files, SPA fallback, health, protected metrics and graceful drain. Export `taut_get_routes() -> Array(Std.HttpServer.GetRoute)` for public GET pages or text downloads with custom headers. See `tautc docs recipe.ssr`.
 - **JS Host:** `serveModules`, `createTautHttpServer`, `createHttpHandler`, `createSseResponse`, `serveHttp`, `parseMultipartStream`.
 
 ## Outbound HTTP (`Std.HttpClient`, `realm server`)

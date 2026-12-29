@@ -562,7 +562,7 @@ async function runSuite(): Promise<void> {
               res?.ok === true &&
                 res?.mode === "lookup" &&
                 res?.entry?.id === "host.clipboard" &&
-                res?.entry?.status === "not-shipped" &&
+                res?.entry?.status === "shipped" &&
                 typeof res?.example_content === "string" &&
                 res.example_content.length > 50,
               `§6 entry with example mismatch: ${JSON.stringify(res)}`,

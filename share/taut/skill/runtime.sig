@@ -311,6 +311,8 @@
 [compiler] pool (_taut_pool.mjs) :: pool_make
 [compiler] pool (_taut_pool.mjs) :: pool_stats
 [compiler] pool (_taut_pool.mjs) :: pool_with_resource
+[host] router (_taut_router.mjs) :: function browserNavigate(action: "push" | "replace" | "back" | "forward", path: string): boolean
+[host] router (_taut_router.mjs) :: function browserPath(): string
 [host] router (_taut_router.mjs) :: function createRouter(opts?: RouterOptions): TautRouter
 [host] rpc (_taut_rpc.mjs) :: TautDefect
 [host] rpc (_taut_rpc.mjs) :: TautFail
@@ -567,7 +569,13 @@
 [host] ssr (_taut_ssr.mjs) :: function renderPageStream(options: RenderPageStreamOptions): Promise<RenderPageStreamResult>
 [host] ssr (_taut_ssr.mjs) :: function renderToString<S = unknown>(input: DirectBytesEmitter<S> | unknown, state?: S): string
 [host] ssr (_taut_ssr.mjs) :: function wrapResumableRegion(mountId: string, innerHtml: string, rec: Omit<SsrRegionRecord, "mountId"> & { readonly mountId?: string }, tag?: string): string
+[host] storage (_taut_storage.mjs) :: function clipboardReadText(): Promise<{ ok: boolean; value: string }>
+[host] storage (_taut_storage.mjs) :: function clipboardWriteText(value: string): Promise<boolean>
 [host] storage (_taut_storage.mjs) :: function createVersionedStore<Snap = unknown, Op = unknown>(opts?: VersionedStoreOptions<Snap, Op>): VersionedStore<Snap, Op>
+[host] storage (_taut_storage.mjs) :: function indexedRead(db: string, key: string): Promise<StorageReadResult>
+[host] storage (_taut_storage.mjs) :: function indexedWrite(db: string, key: string, value: string, remove: boolean): Promise<boolean>
+[host] storage (_taut_storage.mjs) :: function localRead(key: string): StorageReadResult
+[host] storage (_taut_storage.mjs) :: function localWrite(key: string, value: string, remove: boolean): boolean
 [compiler] stream (_taut_stream.mjs) :: const CHAN_ERR_CLOSED: 3
 [compiler] stream (_taut_stream.mjs) :: const CHAN_ERR_FULL: 2
 [compiler] stream (_taut_stream.mjs) :: const CHAN_ERR_INVALID_CAPACITY: 1

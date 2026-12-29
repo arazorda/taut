@@ -1,6 +1,6 @@
 # Recipe: FFI & Browser `navigator.clipboard` Adapter
 
-`host.clipboard` is **NOT SHIPPED (1.0.0)**. Wrap browser APIs or npm libraries in a thin `realm client` (or `realm server`) module using `foreign npm`, keeping business logic in pure `L3` modules behind a `cap` so tests use a deterministic `Sim` layer.
+For plain text in a secure context, import `Std.Clipboard` in `realm client` and call `Clipboard.write_text(value: text).await` or `Clipboard.read_text().await`. Both return an Outcome. Use the following custom adapter when you need a simulated capability.
 
 ## 1. Thin Browser Host Glue (`src/App/clipboard_host.mjs` — JS)
 ```js

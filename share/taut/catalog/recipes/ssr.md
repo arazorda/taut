@@ -7,7 +7,7 @@ runtime_units = ["ssr", "dom", "hydrate"]
 ```
 
 ## 1. Server Streaming Shell + Deferred Hole (`server_ssr.mjs` — JS Host Glue)
-Compiled Taut views (`<view>Ssr`, `__tautSsrMeta`) emit Direct-Bytes HTML strings; `_taut_ssr.mjs` orchestrates streaming, bot buffering, and CSP hashes. (`Std.HttpServer.serve_modules` mounts HTTP/SSE + static/SPA routes only — call `<view>Ssr` from JS host glue.)
+Compiled Taut views (`<view>Ssr`, `__tautSsrMeta`) emit Direct-Bytes HTML strings; `_taut_ssr.mjs` orchestrates streaming, bot buffering, and CSP hashes.
 
 ```js
 import { createSsrResponse } from "./dist/_taut_ssr.mjs";
@@ -90,3 +90,51 @@ resumeRegions(document, {
   loadRegion: (moduleRef) => import(moduleRef),
 });
 ```
+
+## Public GET routes from a server module
+
+Pass the compiled module name to `Std.HttpServer.serve_modules` in `route_modules`.
+The server calls its optional `taut_get_routes()` export once at startup. Handler
+and view names refer to exports in that same module. Use these routes only for
+public data. They support GET and implicit HEAD, with no auth or request body.
+
+```taut
+module Pages
+level L1
+realm server
+import Std.HttpServer
+
+pub export fn taut_get_routes() -> Array(Std.HttpServer.GetRoute)
+= [
+  Std.HttpServer.GetRoute.Page { path: "/about", handler: "title", view_name: "about" },
+  Std.HttpServer.GetRoute.Raw { path: "/report.csv", handler: "download" },
+]
+
+pub export fn title(req: Std.HttpServer.PageRequest) -> Text = req.path
+
+pub view about(heading: Text) -> View(Never) content { Flow, Phrasing } = {
+  p() { text(heading) }
+}
+
+pub export fn download(_req: Std.HttpServer.PageRequest) -> Std.HttpServer.TextResponse
+= Std.HttpServer.TextResponse {
+  status: 200,
+  headers: [
+    Std.HttpServer.Field { name: "Content-Type", value: "text/csv; charset=utf-8" },
+    Std.HttpServer.Field { name: "Content-Disposition", value: "attachment; filename=report.csv" },
+  ],
+  body: "name,count\nBooks,3\n",
+}
+```
+
+`PageRequest` contains the URL path, decoded path `params` and repeated `query`
+fields. A page handler returns the single input for a compiled public view.
+The server sends its escaped HTML fragment directly. Add a streaming document
+shell or client boot code separately if needed.
+
+Raw handlers return UTF-8 text. Use status 200–599 and an empty body for
+204, 205 or 304. Header names must be unique HTTP tokens. Values allow visible
+ASCII, spaces and tabs. CR/LF and transport headers such as `Content-Length`
+are rejected. Validate user data for the intended format before writing it.
+An invalid response produces an opaque 500. Existing `remote fn` clients
+continue to use their typed JSON protocol.

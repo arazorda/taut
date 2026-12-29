@@ -295,6 +295,8 @@ Std.CircuitBreaker.on_failure :: pub fn on_failure(_ state: State, cfg: Config, 
 Std.CircuitBreaker.on_success :: pub fn on_success(_ state: State, cfg: Config, token: ProbeToken) -> State
 Std.CircuitBreaker.remaining_cooldown_ms :: pub fn remaining_cooldown_ms(_ state: State, cfg: Config, now_ms: Int) -> Int
 Std.CircuitBreaker.valid_state :: pub fn valid_state(_ state: State, cfg: Config) -> Bool
+Std.Clipboard.read_text :: pub fn read_text() -> Outcome(Text, Text) uses { Host, Async }
+Std.Clipboard.write_text :: pub fn write_text(value: Text) -> Outcome(Unit, Text) uses { Host, Async, Write, NonIdempotent }
 Std.Clock.Clock :: pub cap Clock in realm shared
 Std.Clock.SimClock :: pub layer SimClock provides { Clock } = provide { Clock: { now: fn() => Core.Time.instant_from_ms(epoch_ms: Services.sim_clock_now()), monotonic: fn() => Core.Time.mono_from_ms(monotonic_ms: Services.sim_clock_monoton...
 Std.Clock.elapsed_since :: pub fn elapsed_since(start: Core.Time.MonoTime) -> Core.Time.Duration uses { Clock }
@@ -431,13 +433,17 @@ Std.HttpClient.traced_get :: pub fn traced_get(url: Text, config: ClientConfig) 
 Std.HttpClient.traced_request :: pub fn traced_request(req: ClientRequest) -> Outcome(ClientResponse, ClientError) uses { OutboundHttp, Std.Trace.Trace, Async, Write, NonIdempotent }
 Std.HttpClient.validate_url :: pub fn validate_url(url: Text, allow_private_ips: Bool, allowed_hosts: Array(Text)) -> Outcome(Text, ClientError)
 Std.HttpServer.CsrfVerdict :: pub type CsrfVerdict = | Allowed | RejectedOriginMismatch | RejectedOriginNull | RejectedMissingOrigin | RejectedNoAllowedOrigin
+Std.HttpServer.Field :: pub struct Field { name: Text, value: Text, }
+Std.HttpServer.GetRoute :: pub type GetRoute = | Raw { path: Text, handler: Text } | Page { path: Text, handler: Text, view_name: Text }
 Std.HttpServer.MultipartLimits :: pub struct MultipartLimits { max_file_bytes: Int, max_files: Int, max_field_bytes: Int, }
+Std.HttpServer.PageRequest :: pub struct PageRequest { path: Text, params: Array(Field), query: Array(Field), }
 Std.HttpServer.RunningServer :: pub struct RunningServer { handle_id: Int, port: Int, url: Text, }
 Std.HttpServer.ServeOptions :: pub struct ServeOptions { hostname: Text, port: Int, allowed_origin: Text, max_body_bytes: Int, keep_alive_ms: Int, static_dir: Core.Option.Option(Text), spa_fallback: Core.Option.Option(Text), health_path: Core.Optio...
 Std.HttpServer.ServerConfig :: pub struct ServerConfig { hostname: Text, port: Int, allowed_origin: Text, max_body_bytes: Int, keep_alive_ms: Int, }
 Std.HttpServer.ServerError :: pub type ServerError = | NotFound | MethodNotAllowed { allow: Text } | PayloadTooLarge | UnsupportedMediaType | UnprocessableEntity(Text) | ForbiddenCsrf(CsrfVerdict) | Unauthorized | InternalDefect { trace_id: Text }
 Std.HttpServer.SseFrame :: pub type SseFrame = | Meta { instance_id: Text } | Event { id: Text, data: Text } | KeepAlive | StreamError(Text) | StreamDefect { trace_id: Text }
 Std.HttpServer.StatusCode :: pub domain StatusCode = Int in 100..=599
+Std.HttpServer.TextResponse :: pub struct TextResponse { status: Int, headers: Array(Field), body: Text, }
 Std.HttpServer.check_csrf :: pub fn check_csrf(method: Text, has_cookie: Bool, origin: Core.Option.Option(Text), sec_fetch_site: Core.Option.Option(Text), allowed_origin: Text) -> CsrfVerdict
 Std.HttpServer.close :: pub fn close(srv: RunningServer) -> Unit uses { Host, Async }
 Std.HttpServer.close_server :: pub fn close_server(srv: RunningServer) -> Unit uses { Host, Async }
@@ -560,6 +566,11 @@ Std.RateLimiter.readmit_after_retry :: pub fn readmit_after_retry(_ state: State
 Std.RateLimiter.remaining_burst :: pub fn remaining_burst(_ state: State, cfg: Config, now_ms: Int) -> Int
 Std.RateLimiter.try_acquire :: pub fn try_acquire(_ state: State, cfg: Config, now_ms: Int, cost: Int) -> (State, LimitDecision)
 Std.RateLimiter.valid_state :: pub fn valid_state(_ state: State, cfg: Config) -> Bool
+Std.Router.back :: pub fn back() -> Outcome(Unit, Text) uses { Host, Write, NonIdempotent }
+Std.Router.current_path :: pub fn current_path() -> Outcome(Text, Text) uses { Host }
+Std.Router.forward :: pub fn forward() -> Outcome(Unit, Text) uses { Host, Write, NonIdempotent }
+Std.Router.push :: pub fn push(path: Text) -> Outcome(Unit, Text) uses { Host, Write, NonIdempotent }
+Std.Router.replace :: pub fn replace(path: Text) -> Outcome(Unit, Text) uses { Host, Write, NonIdempotent }
 Std.Schedule.BoundedDelay :: pub struct BoundedDelay { delay_ms: Int, }
 Std.Schedule.ExpConfig :: pub struct ExpConfig { base_ms: Int, cap_ms: Int, jitter: JitterMode, }
 Std.Schedule.JitterMode :: pub type JitterMode = | None | Equal | Full
@@ -690,6 +701,12 @@ Std.SqlAsync.tx_maybe_one :: pub fn tx_maybe_one(tx: AsyncTx(r), q: AsyncSql(Std
 Std.SqlAsync.tx_one :: pub fn tx_one(tx: AsyncTx(r), q: AsyncSql(Std.Sql.SqlRead), row: Schema(a, rd, re)) -> a fails Std.Sql.SqlError uses { AsyncDb, Async }
 Std.SqlAsync.when :: pub fn when(cond: Bool, piece: AsyncSql(m)) -> AsyncSql(m)
 Std.SqlAsync.write :: pub fn write(sql: StaticText, params: Array(Std.Sql.SqlParam)) -> AsyncSql(Std.Sql.SqlWrite)
+Std.Storage.indexed_get :: pub fn indexed_get(db: Text, key: Text) -> Outcome(Core.Option.Option(Text), Text) uses { Host, Async }
+Std.Storage.indexed_remove :: pub fn indexed_remove(db: Text, key: Text) -> Outcome(Unit, Text) uses { Host, Async, Write }
+Std.Storage.indexed_set :: pub fn indexed_set(db: Text, key: Text, value: Text) -> Outcome(Unit, Text) uses { Host, Async, Write }
+Std.Storage.local_get :: pub fn local_get(key: Text) -> Outcome(Core.Option.Option(Text), Text) uses { Host }
+Std.Storage.local_remove :: pub fn local_remove(key: Text) -> Outcome(Unit, Text) uses { Host, Write }
+Std.Storage.local_set :: pub fn local_set(key: Text, value: Text) -> Outcome(Unit, Text) uses { Host, Write }
 Std.Stream.FeedEvent :: pub type FeedEvent(s, c) = | Snapshot(s) | Change(c)
 Std.Stream.Stream :: pub struct Stream(a) { id: Int, dpor_key: Text, scope: Scope, }
 Std.Stream.StreamError :: pub error StreamError = | InvalidArgument | Closed

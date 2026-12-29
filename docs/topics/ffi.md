@@ -35,7 +35,7 @@ foreign fn ClipboardRt.write_text_raw(
 - **Validating untrusted foreign returns:** Return primitive/JSON strings or `Outcome`-encoded structs from JS glue and decode via `Json.decode_string(raw, MySchema)` or a Taut parser into a `domain` / `opaque` type.
 - **Secrets across FFI:** Unwrap `Secret(Text)` ONLY at the audited call site with `Secret.expose(tok)` — never return secrets into logs or client realms.
 
-## 3. Browser `navigator.clipboard` Recipe (Clipboard is `NOT SHIPPED (1.0.0)`)
+## 3. Custom clipboard adapter (for built-in access use `Std.Clipboard`)
 `clipboard_host.mjs` (thin, hostile-browser-safe host glue):
 ```js
 export async function write_text_raw(value) {

@@ -40,7 +40,7 @@ runtime_units = ["ssr", "dom", "hydrate", "router", "http_server"]
 - Keep `--link-runtime` safe: explicitly requested host units remain importable at `./dist/_taut_<unit>.mjs`.
 
 ## Thin Host Entrypoints (`server.mjs` & `client.mjs`)
-- **`server.mjs`:** `Std.HttpServer.serve_modules` mounts compiled HTTP/SSE routes + static/SPA files (not `.tt` SSR page routes yet). To serve SSR pages alongside `/api/*`, wire `createTautHttpServer` (`_taut_http_server.mjs`), `createSsrResponse` (`_taut_ssr.mjs`), `__tautHttpRoutes`/`__tautAuthVerifiers` (`App.Server.mjs`), and `<view>Ssr` (`App.View.mjs`).
+- For public pages use `Std.HttpServer.serve_modules` with `taut_get_routes()` in a server module. The fullstack template uses `createTautHttpServer` and `createSsrResponse` for streaming and document assembly.
 - **`client.mjs`:** Hydrate SSR HTML in-place via `hydrateDirect(rootEl, controller, pageBlock)` (`_taut_hydrate.mjs`) — preserves exact SSR DOM node identity and pre-hydration `<input>`/`<textarea>` edits with clean zero-duplication fallback on mismatch (or `mountDirect` / `mount<App>` on empty roots). Wire `createRouter` (`_taut_router.mjs`) as needed.
 
 ## Build, Verify & Ship Loop

@@ -7,7 +7,7 @@
  *
  * Verifies:
  *   §1. Reproducibility & anti-drift:
- *       - `std/build_manifest.ts --check` (105 files, 25 runtime_units, pinned SHA-256)
+ *       - `std/build_manifest.ts --check` (108 files, 25 runtime_units, pinned SHA-256)
  *       - `docs/build_catalog.ts --check` (catalog/skill/CAPABILITIES.md + pinned `PINNED_CATALOG_SHA256`)
  *   §2. Byte / token budgets:
  *       - `share/taut/skill/SKILL.md <= 8,192 B` (8 KiB)
@@ -22,7 +22,7 @@
  *       - Runs in an empty temp dir outside the checkout:
  *         * `tautc --help`, `tautc doctor --json`, `tautc spec --json`
  *         * `tautc docs`, `tautc docs "offline sync"`, `tautc docs "server rendered HTML"`,
- *           `tautc docs clipboard` (`NOT SHIPPED`), `tautc docs hydration` (`SHIPPED`),
+ *           `tautc docs clipboard` (`SHIPPED`), `tautc docs hydration` (`SHIPPED`),
  *           `tautc docs Core.Array.filter Core.Array.find_index`, `tautc docs fullstack --example`
  *         * `tautc init my-fs --template fullstack` -> `fmt --check` -> `check` ->
  *           `verify --ci` -> `test` -> `build --js` (checking `_taut_artifacts.json`,
@@ -41,6 +41,7 @@
  *       - `diff_disc_wire_diag.ts`
  *       - `diff_disc_lsp.ts`
  *       - `diff_gap_022_hydrate.ts`
+ *       - `diff_platform_hosts.ts`
  *   §5. Zero zombie `z3` and zero orphan test Chromium processes.
  */
 
@@ -84,7 +85,7 @@ const MAX_AGENTS_BYTES = 2800;
 const MAX_DOCS_ROOT_BYTES = 2000;
 const MAX_SKILL_BYTES = 8192;
 const MAX_CAPABILITIES_BYTES = 4200;
-const EXPECTED_STD_FILES = 105;
+const EXPECTED_STD_FILES = 108;
 const EXPECTED_RUNTIME_UNITS = 25;
 
 let passed = 0;
@@ -362,10 +363,17 @@ function main(): void {
 
       const dClip = runCmd(symTautc, ["docs", "clipboard"], { cwd: emptyCwd, env: isoEnv });
       check(
-        dClip.status === 0 && dClip.stdout.includes("NOT SHIPPED"),
-        `§3c docs clipboard must report NOT SHIPPED:\n${dClip.stdout}`,
+        dClip.status === 0 && dClip.stdout.includes("Std.Clipboard") && !dClip.stdout.includes("NOT SHIPPED"),
+        `§3c docs clipboard must report Std.Clipboard:\n${dClip.stdout}`,
       );
 
+      for (const [alias, expected] of [
+        ["window.history", "Std.Router"], ["indexeddb", "Std.Storage"],
+        ["ssr page", "Std.HttpServer.GetRoute"], ["csv download", "Std.HttpServer.TextResponse"],
+      ]) {
+        const item = runCmd(symTautc, ["docs", alias], { cwd: emptyCwd, env: isoEnv });
+        check(item.status === 0 && item.stdout.includes(expected), "docs " + alias + " missing " + expected);
+      }
       const dHyd = runCmd(symTautc, ["docs", "hydration"], { cwd: emptyCwd, env: isoEnv });
       check(
         dHyd.status === 0 && dHyd.stdout.includes("hydrateDirect") && !dHyd.stdout.includes("NOT SHIPPED"),
@@ -570,6 +578,7 @@ function main(): void {
         "diff_disc_lsp.ts",
         "diff_disc_astra_fixes.ts",
         "diff_gap_022_hydrate.ts",
+        "diff_platform_hosts.ts",
       ];
       for (const s of suites) {
         const script = join(THIS_DIR, s);
