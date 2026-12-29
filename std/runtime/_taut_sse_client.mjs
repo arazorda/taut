@@ -582,6 +582,9 @@ export function subscribeSse({
   }
 
   return {
+    get url() {
+      return url;
+    },
     get key() {
       return key;
     },

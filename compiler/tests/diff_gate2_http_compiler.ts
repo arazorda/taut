@@ -459,9 +459,14 @@ pub remote fn stream_room(scope: Scope(r), id: Api.PollId) -> Stream(r, Api.Room
     }
     check(gotInvalidResp, "client stub rejects out-of-domain response with TautDefect(InvalidResponse)");
 
-    // SSE client stub URL interpolation
-    const sseSub = apiMod.stream_room(42, { baseUrl: "http://taut.local" });
+    // SSE client stub URL interpolation (verified against real pinned sidecar _taut_sse_client.mjs)
+    const sseSub = apiMod.stream_room(42, {
+      baseUrl: "http://taut.local",
+      fetch: async () => new Response("", { status: 404 }),
+    });
     check(sseSub.url === "http://taut.local/api/rooms/42/events", "SSE client stub interpolates path param");
+    check(sseSub.sourceId === "http://taut.local/api/rooms/42/events", "SSE client stub sets sourceId");
+    sseSub.close();
 
     // =========================================================================
     // 4. All Negative SPEC v3.4 §C Rules

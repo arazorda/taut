@@ -97,6 +97,7 @@ export interface SseSubscriptionState {
 }
 
 export interface SseSubscription {
+  readonly url: string;
   readonly key: string;
   readonly sourceId: string;
   readonly epoch: number;
