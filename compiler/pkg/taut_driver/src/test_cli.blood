@@ -4,13 +4,35 @@ namespace taut_driver
 // Uses authoritative `StdSnapshot` (with `std/runtime/` disk fallback) so `taut_driver`
 // never links redundant embedded `emit_{sim,ui,rpc}_runtime_js` literals.
 
-fn read_sidecar_rt_disk_opt(rel: view str) -> Option<str> needs { std.sys.Fs } {
+fn read_sidecar_rt_disk_opt(rel: view str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    match std.sys.Env.var("TAUT_STD_DIR") {
+        Option.Some(env_dir) => {
+            if env_dir.len() > 0u64 {
+                let got: Option<str> = try { Option.Some(std.sys.Fs.read_text("${env_dir}/${rel}")?) } catch { _ => Option.None }
+                match got {
+                    Option.Some(s) => if s.len() > 0u64 { return Option.Some(s) },
+                    Option.None => {},
+                }
+            }
+        },
+        Option.None => {},
+    }
+    match discover_std_dir() {
+        Option.Some(sd) => {
+            let got: Option<str> = try { Option.Some(std.sys.Fs.read_text("${sd}/${rel}")?) } catch { _ => Option.None }
+            match got {
+                Option.Some(s) => if s.len() > 0u64 { return Option.Some(s) },
+                Option.None => {},
+            }
+        },
+        Option.None => {},
+    }
     let cands: [str; 4] = ["std/${rel}", "../std/${rel}", "../../std/${rel}", "../../../std/${rel}"]
     let i: u64 = 0u64
     while i < 4u64 {
         let got: Option<str> = try { Option.Some(std.sys.Fs.read_text(cands[i])?) } catch { _ => Option.None }
         match got {
-            Option.Some(s) => return Option.Some(s),
+            Option.Some(s) => if s.len() > 0u64 { return Option.Some(s) },
             Option.None => {},
         }
         i = i + 1u64
@@ -22,31 +44,68 @@ fn read_sidecar_rt_disk_opt(rel: view str) -> Option<str> needs { std.sys.Fs } {
 fn resolve_sidecar_rt_str(
     rt_file: view str,
     snap_opt: view Option<taut_core.StdSnapshot>,
-) -> str needs { std.sys.Fs } {
+) -> str needs { std.sys.Fs, std.sys.Env } {
     let rel: str = "runtime/${rt_file}"
     match snap_opt {
         Option.Some(snap) => {
             match taut_core.StdSnapshot.get_text(snap, rel) {
-                Option.Some(txt) => return txt,
+                Option.Some(txt) => if txt.len() > 0u64 { return txt },
                 Option.None => {},
             }
         },
         Option.None => {},
     }
     match read_sidecar_rt_disk_opt(rel) {
-        Option.Some(txt) => txt,
-        Option.None => "",
+        Option.Some(txt) => if txt.len() > 0u64 { return txt },
+        Option.None => {},
     }
+    if rt_file == "_taut_sim.mjs" { return taut_js.emit_sim_runtime_js() }
+    if rt_file == "_taut_dom.mjs" { return taut_js.emit_dom_runtime_js() }
+    if rt_file == "_taut_ui.mjs" { return taut_js.emit_ui_runtime_js() }
+    if rt_file == "_taut_async.mjs" { return taut_js.emit_async_runtime_js() }
+    if rt_file == "_taut_rpc.mjs" { return taut_js.emit_rpc_runtime_js() }
+    ""
 }
 
 fn write_optional_sidecar_rt(
     out_dir: view str,
     rt_file: view str,
     snap_opt: view Option<taut_core.StdSnapshot>,
-) needs { std.sys.Fs } fails { std.sys.IoError } {
+) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
     let txt: str = resolve_sidecar_rt_str(rt_file, snap_opt)
     if txt.len() > 0u64 {
         std.sys.Fs.write_atomic("${out_dir}/${rt_file}", std.bytes.of_str(txt).view_of())?
+    }
+}
+
+fn ensure_fallback_core_sidecars(
+    res: view taut_js.JsBuildResult,
+    out_dir: view str,
+    snap_opt: view Option<taut_core.StdSnapshot>,
+) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let core_rts: [str; 4] = ["_taut_dom.mjs", "_taut_ui.mjs", "_taut_async.mjs", "_taut_rpc.mjs"]
+    let ri: u64 = 0u64
+    while ri < 4u64 {
+        let rt_name: view str = core_rts[ri]
+        let needed: bool = false
+        let fi: u64 = 0u64
+        while fi < res.files.len() {
+            if bytes_has_rt_specifier(res.files[fi].js.view_of(), rt_name)
+                || bytes_has_rt_specifier(res.files[fi].internal_js.view_of(), rt_name)
+            {
+                needed = true
+                break
+            }
+            fi = fi + 1u64
+        }
+        if needed {
+            let p: str = "${out_dir}/${rt_name}"
+            let ex: bool = try { std.sys.Fs.exists(p)? } catch { std.sys.IoError { .. } => false }
+            if !ex {
+                write_optional_sidecar_rt(out_dir, rt_name, snap_opt)?
+            }
+        }
+        ri = ri + 1u64
     }
 }
 
@@ -61,7 +120,7 @@ pub fn write_emitted_js_bundle(
     emit_pkg_json: bool,
     manifest_pkg_name: view str,
     std_snap_opt: view Option<taut_core.StdSnapshot>,
-) needs { std.sys.Fs } fails { std.sys.IoError } {
+) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
     write_emitted_js_bundle_ex(res, out_dir, runtime_check_specs, emit_sourcemap, emit_pkg_json, manifest_pkg_name, std_snap_opt, false)?
 }
 
@@ -76,7 +135,7 @@ pub fn write_emitted_js_bundle_ex(
     manifest_pkg_name: view str,
     std_snap_opt: view Option<taut_core.StdSnapshot>,
     link_runtime: bool,
-) needs { std.sys.Fs } fails { std.sys.IoError } {
+) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all("${out_dir}/_internal")?
     let rt_mask: u64 = taut_cache.files_rt_mask(res.files)
     let tmp_stamp: std.Map<str, str> = std.Map.new()
@@ -85,6 +144,7 @@ pub fn write_emitted_js_bundle_ex(
         lf
     } else {
         let _ = taut_cache.sync_runtimes_from_mask(out_dir, rt_mask, runtime_check_specs, true, std_snap_opt, mut tmp_stamp)?
+        ensure_fallback_core_sidecars(res, out_dir, std_snap_opt)?
         ""
     }
     let fi: u64 = 0u64

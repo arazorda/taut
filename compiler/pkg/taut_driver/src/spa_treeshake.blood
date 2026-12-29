@@ -275,12 +275,7 @@ fn ts_is_prunable_rt_import(stmt: view str) -> bool {
     if stmt.contains("* as ") { return false }
     stmt.contains("/_runtime.mjs\"")
         || stmt.contains("/_runtime.mjs'")
-        || stmt.contains("/_taut_ui.mjs\"")
-        || stmt.contains("/_taut_ui.mjs'")
-        || stmt.contains("/_taut_dom.mjs\"")
-        || stmt.contains("/_taut_dom.mjs'")
-        || stmt.contains("/_taut_http.mjs\"")
-        || stmt.contains("/_taut_http.mjs'")
+        || stmt.contains("/_taut_")
         || stmt.contains("/_internal/")
 }
 
@@ -355,7 +350,10 @@ pub fn spa_prune_module_imports(raw_bytes: [u8], keep_newlines: bool) -> std.byt
             imp_starts.push(ls)
             imp_ends.push(se)
             imp_is_star.push(false)
-        } else if stmt.contains("import * as _M$") {
+        } else if stmt.contains("import * as _M$")
+            || (stmt.contains("import * as ")
+                && (stmt.contains("/_taut_") || stmt.contains("/_runtime.mjs") || stmt.contains("/_internal/")))
+        {
             imp_starts.push(ls)
             imp_ends.push(se)
             imp_is_star.push(true)
@@ -679,6 +677,98 @@ fn ts_strip_dead_decode_json_methods(txt: view str) -> str {
 }
 
 @inline(never)
+fn ts_shorten_sc_dec_params(src: view str) -> str {
+    if !src.contains("(raw, depth, budget, path, redacted, errs)") {
+        return src.to_owned()
+    }
+    let b: [u8] = src
+    let n: u64 = b.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    let in_sq: bool = false
+    let in_dq: bool = false
+    let esc: bool = false
+    let prev_dot: bool = false
+    while i < n {
+        let c: u8 = b[i]
+        if esc { out.push_byte(c); esc = false; i = i + 1u64; continue }
+        if in_sq {
+            out.push_byte(c); if c == 92u8 { esc = true } else if c == 39u8 { in_sq = false }
+            i = i + 1u64; continue
+        }
+        if in_dq {
+            out.push_byte(c); if c == 92u8 { esc = true } else if c == 34u8 { in_dq = false }
+            i = i + 1u64; continue
+        }
+        if c == 39u8 { in_sq = true; prev_dot = false; out.push_byte(c); i = i + 1u64; continue }
+        if c == 34u8 { in_dq = true; prev_dot = false; out.push_byte(c); i = i + 1u64; continue }
+        if ts_is_ident_start(c) {
+            let s: u64 = i
+            i = i + 1u64
+            while i < n && ts_is_ident_char(b[i]) { i = i + 1u64 }
+            let tok: view str = src[s..i]
+            let j: u64 = i
+            while j < n && (b[j] == 32u8 || b[j] == 9u8) { j = j + 1u64 }
+            let is_obj_key: bool = j < n && b[j] == 58u8
+            if !prev_dot && !is_obj_key {
+                if tok == "raw" { out.push_byte(114u8) }
+                else if tok == "depth" { out.push_byte(100u8) }
+                else if tok == "budget" { out.push_byte(98u8) }
+                else if tok == "path" { out.push_byte(112u8) }
+                else if tok == "redacted" { out.push_byte(115u8) }
+                else if tok == "errs" { out.push_byte(101u8) }
+                else { out.push_str(tok) }
+            } else {
+                out.push_str(tok)
+            }
+            prev_dot = false
+            continue
+        }
+        if c == 46u8 { prev_dot = true }
+        else if !ts_is_ws(c) { prev_dot = false }
+        out.push_byte(c)
+        i = i + 1u64
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch { _ => src.to_owned() }
+}
+
+@inline(never)
+fn ts_try_wrap_sc_desc(src: view str) -> Option<str> {
+    let sc_needle: view str = "_tautSchema: \""
+    let dec_needle: view str = "try{v="
+    let dec_end_needle: view str = "(r,p.length,b,p,!1,e)"
+    let enc_needle: view str = "_encode(v,pt){return "
+    let enc_end_needle: view str = "(v,_scMkPath(pt))}"
+    let eq_opt: Option<u64> = try { Option.Some(src.find(" = Object.freeze({")?) } catch { std.NotFound { .. } => Option.None }
+    let sc_opt: Option<u64> = try { Option.Some(src.find(sc_needle)?) } catch { std.NotFound { .. } => Option.None }
+    let dec_opt: Option<u64> = try { Option.Some(src.find(dec_needle)?) } catch { std.NotFound { .. } => Option.None }
+    let dec_e_opt: Option<u64> = try { Option.Some(src.find(dec_end_needle)?) } catch { std.NotFound { .. } => Option.None }
+    let enc_opt: Option<u64> = try { Option.Some(src.find(enc_needle)?) } catch { std.NotFound { .. } => Option.None }
+    let enc_e_opt: Option<u64> = try { Option.Some(src.find(enc_end_needle)?) } catch { std.NotFound { .. } => Option.None }
+    match (eq_opt, sc_opt, dec_opt, dec_e_opt, enc_opt, enc_e_opt) {
+        (Option.Some(eq_p), Option.Some(sc_p), Option.Some(dec_p), Option.Some(dec_ep), Option.Some(enc_p), Option.Some(enc_ep)) => {
+            if !src.contains("_mode: \"wire\"") { return Option.None }
+            let sc_rest: view str = src[(sc_p + sc_needle.len())..src.len()]
+            let q_opt: Option<u64> = try { Option.Some(sc_rest.find("\"")?) } catch { std.NotFound { .. } => Option.None }
+            match q_opt {
+                Option.Some(qp) => {
+                    let sc_name: view str = sc_rest[0u64..qp]
+                    let dec_s: u64 = dec_p + dec_needle.len()
+                    let enc_s: u64 = enc_p + enc_needle.len()
+                    if dec_ep <= dec_s || enc_ep <= enc_s { return Option.None }
+                    let dec_fn: view str = src[dec_s..dec_ep]
+                    let enc_fn: view str = src[enc_s..enc_ep]
+                    let lhs: view str = src[0u64..eq_p]
+                    Option.Some("${lhs} = _scWrap(\"${sc_name}\", ${dec_fn}, ${enc_fn});\n")
+                },
+                Option.None => Option.None,
+            }
+        },
+        _ => Option.None,
+    }
+}
+
+@inline(never)
 fn ts_compact_sc_desc(txt: view str) -> str {
     let s: str = ts_strip_dead_decode_json_methods(txt)
     let out: str = ts_replace_all(s, "_decode(raw, budget, path) {\n    const _b = _scMkBudget(budget);\n    const _p = _scMkPath(path);\n    const _errs = [];\n    let _v = undefined;\n    try {\n      _v = ", "_decode(r,bg,pt){let b=_scMkBudget(bg),p=_scMkPath(pt),e=[],v;try{v=")
@@ -812,15 +902,21 @@ fn ts_parse_internal_module(mod_name: view str, raw: view str) -> ParsedInternal
         } else if dnm == "_scIsJNum" {
             "function _scIsJNum(r){return !1}\n"
         } else if dnm == "_scDecInt" {
-            "function _scDecInt(r,mn,mx,l,p,s,e){if(_scIsJNum(r))return _scPushErr(e,\"Taut.Boundary.InvalidNumber\",\"Expected exact integer lexeme for \"+l,p,s);if(typeof r!=\"number\")return _scPushErr(e,\"Taut.Boundary.TypeMismatch\",\"Expected \"+l,p,s);if(!Number.isSafeInteger(r))return _scPushErr(e,\"Taut.Boundary.InvalidNumber\",\"Expected safe integer for \"+l,p,s);let v=r===0?0:r;if(v<mn||v>mx)return _scPushErr(e,\"Taut.Boundary.RangeError\",l+\" out of range\",p,s);return v}\n"
+            "function _scDecInt(r,mn,mx,l,p,s,e){if(typeof r!=\"number\")return _scPushErr(e,\"Taut.Boundary.TypeMismatch\",\"Expected \"+l,p,s);if(!Number.isSafeInteger(r))return _scPushErr(e,\"Taut.Boundary.InvalidNumber\",\"Expected safe integer for \"+l,p,s);let v=r===0?0:r;if(v<mn||v>mx)return _scPushErr(e,\"Taut.Boundary.RangeError\",l+\" out of range\",p,s);return v}\n"
         } else if dnm == "_scDecText" {
-            "function _scDecText(r,b,p,s,e){if(typeof r!=\"string\")return _scPushErr(e,\"Taut.Boundary.TypeMismatch\",\"Expected Text\",p,s);if(r.length>16777216)return _scPushErr(e,\"Taut.Boundary.StringLimitExceeded\",\"String exceeds 2^24 UTF-16 code unit limit\",p,s);if((b.bytes+=r.length*2)>33554432)return _scPushErr(e,\"Taut.Boundary.ByteLimitExceeded\",\"Payload exceeds 32 MiB byte limit\",p,s);if(!r.isWellFormed())return _scPushErr(e,\"Taut.Boundary.InvalidUtf16\",\"String contains lone UTF-16 surrogate\",p,s);return r}\n"
+            "function _scDecText(r,b,p,s,e){if(typeof r!=\"string\")return _scPushErr(e,\"Taut.Boundary.TypeMismatch\",\"Expected Text\",p,s);if(r.length>(1<<24))return _scPushErr(e,\"Taut.Boundary.StringLimitExceeded\",\"String exceeds 2^24 UTF-16 code unit limit\",p,s);if((b.bytes+=r.length*2)>(1<<25))return _scPushErr(e,\"Taut.Boundary.ByteLimitExceeded\",\"Payload exceeds 32 MiB byte limit\",p,s);if(!r.isWellFormed())return _scPushErr(e,\"Taut.Boundary.InvalidUtf16\",\"String contains lone UTF-16 surrogate\",p,s);return r}\n"
         } else if dnm == "_scEncInt" {
             "function _scEncInt(v,p){if(typeof v!=\"number\"||!Number.isSafeInteger(v))throw _scEncFail(\"Taut.Boundary.InvalidNumber\",\"Expected safe integer for Int encoding\",p);return v===0?0:v}\n"
         } else if dnm == "_scEncText" {
             "function _scEncText(v,p){if(typeof v!=\"string\"||!v.isWellFormed())throw _scEncFail(\"Taut.Boundary.TypeMismatch\",\"Expected well-formed string for Text encoding\",p);return v}\n"
+        } else if dnm == "_wCaps" {
+            "function _wCaps(p,l){if(p?.withCaps){let r=p.withCaps(l);if(r&&r!==p&&Object.isExtensible(r))for(let k of[\"tel\",\"sim\"])p[k]!==void 0&&r[k]===void 0&&(r[k]=p[k]);return r}return Object.freeze({...p,caps:Object.freeze({...p?.caps,...l})})}\n"
+        } else if dnm == "_opCtx" {
+            "function _opCtx(i,c,p){let a=i?.caps,b=c?.caps,o={},h=0,H=Object.hasOwn;if(a)for(let k in a)(!b||!H(b,k))&&(o[k]=a[k],h=1);if(p)for(let k of p){let g=a&&H(a,k);(g||b&&H(b,k))&&(o[k]=g?a[k]:void 0,h=1)}return!h&&c?c:_wCaps(c||i,o)}\n"
         } else if dnm == "_scCheckPlainObj" {
             "function _scCheckPlainObj(r,l,d,b,p,s,e,ac,ap){let B=\"Taut.Boundary.\";if(d>=32)return _scPushErr(e,B+\"DepthLimitExceeded\",\"Maximum nesting depth (32) exceeded\",p,s),!1;if(++b.nodes>250000)return _scPushErr(e,B+\"NodeLimitExceeded\",\"Maximum node count (250000) exceeded\",p,s),!1;if(!r||typeof r!=\"object\")return _scPushErr(e,B+\"TypeMismatch\",\"Expected object for \"+l,p,s),!1;let pr=Object.getPrototypeOf(r);if(pr!==Object.prototype&&pr!==null)return _scPushErr(e,B+\"TypeMismatch\",\"Expected plain object for \"+l,p,s),!1;for(let[k,ok]of[[\"__proto__\",0],[\"constructor\",ac],[\"prototype\",ap]])if(!ok&&Object.hasOwn(r,k))return _scPushErr(e,B+\"PrototypePollution\",\"Forbidden own '\"+k+\"' property\",p,s),!1;return !0}\n"
+        } else if dnm.starts_with("_scDec$") && orig_s.contains("(raw, depth, budget, path, redacted, errs)") {
+            ts_shorten_sc_dec_params(orig_s)
         } else if dnm.starts_with("_scDesc$") && orig_s.contains("_decodeJson(rawJson, budget, path) {") {
             ts_compact_sc_desc(orig_s)
         } else if orig_s.contains("_decodeJson(rawJson, budget, path) {") {
@@ -835,6 +931,36 @@ fn ts_parse_internal_module(mod_name: view str, raw: view str) -> ParsedInternal
             decls[di_s].text = nb
         }
         di_s = di_s + 1u64
+    }
+
+    // Factor repeated `_scDesc$` wire wrappers into one shared `_scWrap(n, d, c)` helper when >= 2 exist
+    let wrap_idxs: Vec<u64> = Vec.new()
+    let wrap_texts: Vec<str> = Vec.new()
+    let wi: u64 = 0u64
+    while wi < decls.len() {
+        if decls[wi].name.starts_with("_scDesc$") {
+            let cur_s: str = try { decls[wi].text.to_str()? } catch { std.Malformed { .. } => "" }
+            match ts_try_wrap_sc_desc(cur_s) {
+                Option.Some(wt) => {
+                    wrap_idxs.push(wi)
+                    wrap_texts.push(wt)
+                },
+                Option.None => {},
+            }
+        }
+        wi = wi + 1u64
+    }
+    if wrap_idxs.len() >= 2u64 {
+        let wj: u64 = 0u64
+        while wj < wrap_idxs.len() {
+            let tidx: u64 = wrap_idxs[wj]
+            decls[tidx].text = ts_bytes_of(wrap_texts[wj])
+            wj = wj + 1u64
+        }
+        let w_idx: u64 = decls.len()
+        let w_code: str = "function _scWrap(n,d,c){return Object.freeze({_tautSchema:n,_mode:\"wire\",_decode(r,g,t){let b=_scMkBudget(g),p=_scMkPath(t),e=[],v;try{v=d(r,p.length,b,p,!1,e)}catch{_scPushErr(e,\"Taut.Boundary.TypeMismatch\",\"Hostile or unreadable input value\",p,!1);return _scFail(e)}return e.length?_scFail(e):_scOk(v)},_encode(v,t){return c(v,_scMkPath(t))}})}\n"
+        ts_map_u64_set(mut name_to_idx, "_scWrap", w_idx)
+        decls.push(RtDeclItem { name: "_scWrap", text: ts_bytes_of(w_code) })
     }
 
     ParsedInternalMod {
@@ -1117,6 +1243,20 @@ pub fn spa_treeshake_internal_graph(
     let results: Vec<std.bytes.Bytes> = Vec.with_capacity(n)
     let oi: u64 = 0u64
     while oi < n {
+        let has_live_decl: bool = false
+        let lci: u64 = 0u64
+        while lci < mods[oi].decls.len() {
+            if live_decls[oi][lci] {
+                has_live_decl = true
+                break
+            }
+            lci = lci + 1u64
+        }
+        if !has_live_decl && mods[oi].side_effects.len() == 0u64 {
+            results.push(std.bytes.Bytes.new())
+            oi = oi + 1u64
+            continue
+        }
         let out = std.bytes.Bytes.new()
         let hi: u64 = 0u64
         while hi < mods[oi].header_imports.len() {
@@ -2231,12 +2371,94 @@ fn ts_merge_consecutive_lets(s: view str) -> str {
     cur
 }
 
+@inline(never)
+fn ts_strip_dead_unused_bindings(src: view str) -> str {
+    if !src.contains("const _unused") { return src.to_owned() }
+    let b: [u8] = src
+    let n: u64 = b.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let pos: u64 = 0u64
+    let needle: view str = "const _unused"
+    while pos < n {
+        let rem: view str = src[pos..n]
+        let h_opt: Option<u64> = try { Option.Some(rem.find(needle)?) } catch { std.NotFound { .. } => Option.None }
+        match h_opt {
+            Option.Some(rel) => {
+                let abs_p: u64 = pos + rel
+                let j: u64 = abs_p + needle.len()
+                while j < n && b[j] >= 48u8 && b[j] <= 57u8 { j = j + 1u64 }
+                if j < n && b[j] == 61u8 {
+                    let rhs_s: u64 = j + 1u64
+                    let k: u64 = rhs_s
+                    if k < n && ts_is_ident_start(b[k]) {
+                        k = k + 1u64
+                        while k < n && ts_is_ident_char(b[k]) { k = k + 1u64 }
+                        if k < n && b[k] == 59u8 {
+                            out.push_str(src[pos..abs_p])
+                            pos = k + 1u64
+                            continue
+                        }
+                    }
+                }
+                out.push_str(src[pos..(abs_p + needle.len())])
+                pos = abs_p + needle.len()
+            },
+            Option.None => {
+                out.push_str(rem)
+                break
+            },
+        }
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch { _ => src.to_owned() }
+}
+
+@inline(never)
+pub fn spa_strip_semi_before_rbrace(raw_bytes: [u8]) -> std.bytes.Bytes {
+    let raw: str = ts_slice_to_str(raw_bytes)
+    if !raw.contains(";}") { return ts_bytes_of_slice(raw_bytes) }
+    let b: [u8] = raw
+    let n: u64 = b.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    let in_sq: bool = false
+    let in_dq: bool = false
+    let in_tpl: bool = false
+    let esc: bool = false
+    while i < n {
+        let c: u8 = b[i]
+        if esc { out.push_byte(c); esc = false; i = i + 1u64; continue }
+        if in_sq {
+            out.push_byte(c); if c == 92u8 { esc = true } else if c == 39u8 { in_sq = false }
+            i = i + 1u64; continue
+        }
+        if in_dq {
+            out.push_byte(c); if c == 92u8 { esc = true } else if c == 34u8 { in_dq = false }
+            i = i + 1u64; continue
+        }
+        if in_tpl {
+            out.push_byte(c); if c == 92u8 { esc = true } else if c == 96u8 { in_tpl = false }
+            i = i + 1u64; continue
+        }
+        if c == 39u8 { in_sq = true; out.push_byte(c); i = i + 1u64; continue }
+        if c == 34u8 { in_dq = true; out.push_byte(c); i = i + 1u64; continue }
+        if c == 96u8 { in_tpl = true; out.push_byte(c); i = i + 1u64; continue }
+        if c == 59u8 && i + 1u64 < n && b[i + 1u64] == 125u8 {
+            i = i + 1u64
+            continue
+        }
+        out.push_byte(c)
+        i = i + 1u64
+    }
+    out
+}
+
 /// Replaces repeated verbose boundary guard strings/checks with tiny local helpers
 /// in `--spa --opt --no-sourcemap` (100% identical runtime checks & error payloads).
 @inline(never)
 pub fn spa_compact_boundary_checks(raw_bytes: [u8]) -> std.bytes.Bytes {
     let raw: str = ts_slice_to_str(raw_bytes)
     let s: str = ts_merge_consecutive_lets(raw)
+    s = ts_strip_dead_unused_bindings(s)
     s = ts_replace_all(s, "return undefined;", "return;")
     s = ts_replace_all(s, "=undefined;", ";")
     s = ts_replace_all(s, "===undefined", "===void 0")
@@ -2252,10 +2474,21 @@ pub fn spa_compact_boundary_checks(raw_bytes: [u8]) -> std.bytes.Bytes {
     s = ts_replace_all(s, ",true)", ",!0)")
     s = ts_replace_all(s, "return false;", "return !1;")
     s = ts_replace_all(s, "return true;", "return !0;")
+    s = ts_replace_all(s, "if(_lv&&_lv._tautFail)return _lv;", "if(_lv?._tautFail)return _lv;")
+    s = ts_replace_all(s, "if(val===null||typeof val!==\"object\")", "if(!val||typeof val!=\"object\")")
+    s = ts_replace_all(s, "typeof _ctx!==\"undefined\"", "typeof _ctx!=\"undefined\"")
+    s = ts_replace_all(s, "typeof _iv===\"function\"", "typeof _iv==\"function\"")
     s = ts_replace_all(s, "const _ffOut=", "return ")
     s = ts_replace_all(s, ";return _ffOut;}", ";}")
     s = ts_replace_all(s, "const _st=Object.freeze(new ", "return Object.freeze(new ")
     s = ts_replace_all(s, ";return _st;}", ";}")
+    s = ts_replace_all(s, "{const ", "{let ")
+    s = ts_replace_all(s, ";const ", ";let ")
+    s = ts_replace_all(s, "\nconst ", "\nlet ")
+    s = ts_replace_all(s, "let _ks=Object.keys(raw);for(let _ki=0;_ki<_ks.length;_ki++){let _ek=_ks[_ki];", "for(let _ek of Object.keys(raw)){")
+    s = ts_replace_all(s, "let _ks=Object.keys(r);for(let _ki=0;_ki<_ks.length;_ki++){let _ek=_ks[_ki];", "for(let _ek of Object.keys(r)){")
+    s = ts_replace_all(s, ">250000)", ">25e4)")
+    s = ts_replace_all(s, ">1000000)", ">1e6)")
     s = ts_replace_all(s, "typeof ", "typeof ")
     s = ts_replace_all(s, "const _t0=", "let _t0=")
     s = ts_replace_all(s, "const _t1=", "let _t1=")
@@ -2298,6 +2531,10 @@ pub fn spa_compact_boundary_checks(raw_bytes: [u8]) -> std.bytes.Bytes {
     if ts_count_occ(s, "\"Hostile or unreadable input value\"") >= 2u64 {
         s = ts_replace_all(s, "\"Hostile or unreadable input value\"", "_$$U")
         helpers.push_str("const _$$U=\"Hostile or unreadable input value\";")
+    }
+    if ts_count_occ(s, "\"Maximum nesting depth (32) exceeded\"") >= 2u64 {
+        s = ts_replace_all(s, "\"Maximum nesting depth (32) exceeded\"", "_$$D")
+        helpers.push_str("const _$$D=\"Maximum nesting depth (32) exceeded\";")
     }
     if ts_count_occ(s, "(_ctx?.withCaps?_ctx.withCaps(_lv):_$$Z({caps:_$$Z({..._ctx?.caps,..._lv})}))") >= 2u64 {
         s = ts_replace_all(s, "(_ctx?.withCaps?_ctx.withCaps(_lv):_$$Z({caps:_$$Z({..._ctx?.caps,..._lv})}))", "(_$$W(_ctx,_lv))")
@@ -2525,6 +2762,9 @@ fn ts_is_mangleable_internal_ident(tok: view str) -> bool {
         || tok.starts_with("_dom_elNS")
         || tok.starts_with("_dom_bind")
         || tok.starts_with("_ffi$")
+        || tok == "_wCaps"
+        || tok == "_opCtx"
+        || tok == "_scWrap"
 }
 
 @inline(never)

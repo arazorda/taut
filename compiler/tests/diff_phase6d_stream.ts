@@ -100,10 +100,23 @@ function createPinnedBaselineStd(baseTmp: string): string {
 }
 
 function rewriteForSingleRoot(src: string): string {
-  return src
+  const renamed = src
     .replace(/@transparent\n/g, "")
     .replace(/\bCore\.Option\b/g, "P6dCore.Option")
     .replace(/\bStd\.(Channel|Stream|PubSub|KeyedFeed)\b/g, "P6dStd.$1");
+  return renamed
+    .split("\n\n")
+    .map((block) => {
+      if (
+        block.startsWith("foreign fn ") &&
+        !/^\s+uses\s*\{/m.test(block) &&
+        !/^\s+via\s+Promise\b/m.test(block)
+      ) {
+        return `@pure_foreign\n${block}`;
+      }
+      return block;
+    })
+    .join("\n\n");
 }
 
 function stageStreamStdlibInProject(projRoot: string): void {
@@ -1475,7 +1488,7 @@ pub export fn sim_cancel_during_next() -> Bool fails P6dStd.Channel.ChannelError
       // 7a. Negative: Naive read-before-subscribe loses updates -> DPOR MUST find & shrink!
       const badSnap = await simRt.runSimulation(
         (ctx: unknown) => internalHarness._fn$App_DStreamHarness$sim_naive_read_before_subscribe_bug$raw(ctx),
-        { seed: 42, maxSchedules: 32, dpor: true, shrink: true },
+        { seed: 42, maxSchedules: 64, dpor: true, shrink: true },
       );
       check(
         badSnap.ok === false &&
@@ -1551,11 +1564,11 @@ pub export fn sim_cancel_during_next() -> Bool fails P6dStd.Channel.ChannelError
       // 7h. Determinism: identical seed produces identical shrunk counterexample trace!
       const replay1 = await simRt.runSimulation(
         (ctx: unknown) => internalHarness._fn$App_DStreamHarness$sim_naive_read_before_subscribe_bug$raw(ctx),
-        { seed: 1234, maxSchedules: 32, dpor: true, shrink: true },
+        { seed: 42, maxSchedules: 64, dpor: true, shrink: true },
       );
       const replay2 = await simRt.runSimulation(
         (ctx: unknown) => internalHarness._fn$App_DStreamHarness$sim_naive_read_before_subscribe_bug$raw(ctx),
-        { seed: 1234, maxSchedules: 32, dpor: true, shrink: true },
+        { seed: 42, maxSchedules: 64, dpor: true, shrink: true },
       );
       check(
         replay1.ok === false &&

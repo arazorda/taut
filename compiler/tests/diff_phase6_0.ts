@@ -1063,6 +1063,7 @@ pub fn exercise_async() -> Int uses { Async, Write } = {
   let tval = with_scope(fn(sc) => {
     Scope.on_abort(sc, fn() => ())
     Scope.on_exit(sc, fn() => ())
+    Scope.on_exit_cause(sc, fn(_c) => ())
     let _ = Scope.sleep(1).await
     let _ = Scope.timeout(100, fn() => Scope.step_read("tm", fn() => 1).await).await
     let t = Scope.spawn(sc, fn() => Scope.step_read("k", fn() => 5).await)
