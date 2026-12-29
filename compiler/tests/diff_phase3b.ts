@@ -20,8 +20,8 @@ import { gzipSync } from "node:zlib";
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const CHECKOUT_UI_DIR = resolve(__dirname, "phase3b_cores/checkout_ui");
 const SHADCN_DIR = resolve(__dirname, "phase3b_cores/shadcn_wrappers");
-const MAX_UI_GZ_BYTES = 4736; // 4.625 KiB (Commit 136)
-const MAX_RPC_GZ_BYTES = 1536; // 1.5 KiB
+const MAX_UI_GZ_BYTES = 5632; // 5.5 KiB (Gate 0 P0-3 6-step/keyedList + P0-6 HTML5/SVG registry; native _taut_dom.mjs has separate <= 3.5 KiB cap)
+const MAX_RPC_GZ_BYTES = 4096; // 4.0 KiB (Gate 0 P0-7a bounded lexeme-preserving JSON parser)
 
 interface CmdResult {
   status: number | null;

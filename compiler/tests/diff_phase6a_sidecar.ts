@@ -193,14 +193,14 @@ function main(): void {
     const bmCheck = runCmd(process.execPath, [BUILD_MANIFEST_SCRIPT, "--check"]);
     check(bmCheck.status === 0, `§1 build_manifest.ts --check failed on ${engine}: ${bmCheck.stdout}\n${bmCheck.stderr}`);
 
-    // Verify every file in `std/manifest.json` (13 Core/*.tt + 12 Std/*.tt + 10 runtime/* = 35 files)
+    // Verify every file in `std/manifest.json` (13 Core/*.tt + 17 Std/**/*.tt + 10 runtime/* = 40 files)
     const manifest = JSON.parse(manifestBytes.toString("utf8")) as {
       format_version: number;
       taut_spec_version: string;
       files: Array<{ path: string; sha256: string; bytes: number }>;
     };
     check(manifest.format_version === 1, `§1 unexpected manifest format_version: ${manifest.format_version}`);
-    check(manifest.files.length === 35, `§1 expected 35 files in manifest.json (13 Core + 12 Std + 10 runtime), got ${manifest.files.length}`);
+    check(manifest.files.length === 40, `§1 expected 40 files in manifest.json (13 Core + 17 Std + 10 runtime), got ${manifest.files.length}`);
     const expectedRuntimePaths = [
       "runtime/_taut_async.mjs",
       "runtime/_taut_rpc.d.ts",
@@ -217,7 +217,7 @@ function main(): void {
     for (const rp of expectedRuntimePaths) {
       check(manifestPathSet.has(rp), `§1 manifest.json missing externalized runtime '${rp}'`);
     }
-    for (const sp of ["Core/Map.tt", "Core/Set.tt", "Core/Time.tt", "Core/Bytes.tt", "Std/Sql.tt", "Std/Stream.tt", "Std/Clock.tt", "Std/Trace.tt"]) {
+    for (const sp of ["Core/Map.tt", "Core/Set.tt", "Core/Time.tt", "Core/Bytes.tt", "Std/Sql.tt", "Std/Stream.tt", "Std/Clock.tt", "Std/Trace.tt", "Std/Host/Client.tt", "Std/Host/Server.tt", "Std/Ui/OpKey.tt", "Std/Ui/Pending.tt", "Std/Ui/Resource.tt"]) {
       check(manifestPathSet.has(sp), `§1 manifest.json missing std module '${sp}'`);
     }
     let prevPath = "";
@@ -231,7 +231,7 @@ function main(): void {
       check(fbytes.byteLength === entry.bytes, `§1 byte length mismatch for ${entry.path}`);
       check(sha256Hex(fbytes) === entry.sha256, `§1 sha256 mismatch for ${entry.path}`);
     }
-    console.log(`  [§1] spec --json registry (112 builtins incl. Scope.on_exit) & 35-file pinned std_sha256 (${engine}): OK`);
+    console.log(`  [§1] spec --json registry (112 builtins incl. Scope.on_exit) & 40-file pinned std_sha256 (${engine}): OK`);
 
     // -------------------------------------------------------------------------
     // §2. LSP dot-completion wired directly to `taut_core.intrinsics`
