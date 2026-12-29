@@ -2737,8 +2737,8 @@ fn check_builtin_call(
         return Option.Some(tj_res)
     }
 
-    // --- Layer.merge / Layer.compose (Phase 6A v3.4 §A.1) ---
-    if q == "Layer" && (fn_name == "merge" || fn_name == "compose") {
+    // --- Layer.merge / Layer.compose / Layer.decorate (Phase 6A v3.4 §A.1 + RFC-0002 Stage 1a) ---
+    if q == "Layer" && (fn_name == "merge" || fn_name == "compose" || fn_name == "decorate") {
         if !ctx.in_layer_body {
             // Standalone `Layer.merge`/`Layer.compose` is also valid inside `with_layer(...)` (handled via resolve_layer_expr_meta).
             match resolve_layer_expr_meta(mut ctx, ctx.cur_expr_id, sp) {
@@ -5431,8 +5431,154 @@ pub struct ResolvedLayerMeta {
     pub provides_raw: Vec<str>,
     pub provides_qnames: Vec<str>,
     pub provides_defs: Vec<DefId>,
+    pub provides_scope_regs: Vec<u32>,
     pub uses_names: Vec<str>,
     pub fails_defs: Vec<DefId>,
+    pub args_saw_async: bool,
+}
+
+fn max_region_in_set(pool: TypePool, rs: RegionSetId) -> u32 {
+    if rs.raw == 0u32 { return 0u32 }
+    let sl: [u32] = pool.region_sets[rs.raw.to_u64()].view_of()
+    let mx: u32 = 0u32
+    let i: u64 = 0u64
+    while i < sl.len() {
+        if sl[i] > mx { mx = sl[i] }
+        i = i + 1u64
+    }
+    mx
+}
+
+fn check_param_layer_call(
+    mut ctx: CheckCtx,
+    lidx_u32: u32,
+    args: taut_syntax.SliceRange,
+    sp: taut_syntax.NodeSpan,
+) -> ResolvedLayerMeta {
+    let lidx: u64 = lidx_u32.to_u64()
+    let lname: str = ctx.env.layers[lidx].name.clone()
+    let sc_idx: i32 = ctx.env.layers[lidx].scope_param_idx
+    let total_n: u64 = ctx.env.layers[lidx].param_names.len()
+    let pnames: Vec<str> = Vec.with_capacity(total_n)
+    let ptys: Vec<TypeId> = Vec.with_capacity(total_n)
+    let pi0: u64 = 0u64
+    while pi0 < total_n {
+        pnames.push(ctx.env.layers[lidx].param_names[pi0].clone())
+        ptys.push(ctx.env.layers[lidx].param_types[pi0])
+        pi0 = pi0 + 1u64
+    }
+    let val_n: u64 = if sc_idx >= 0i32 && total_n > 0u64 { total_n - 1u64 } else { total_n }
+    let explicit_scope_passed: bool = sc_idx >= 0i32 && args.len.to_u64() == total_n
+    let ok_arity: bool = if sc_idx >= 0i32 {
+        args.len.to_u64() == total_n || (val_n > 0u64 && args.len.to_u64() == val_n)
+    } else {
+        total_n > 0u64 && args.len.to_u64() == total_n
+    }
+    let meta: ResolvedLayerMeta = layer_meta_from_info(ctx, lidx_u32, "")
+    if !ok_arity {
+        if sc_idx >= 0i32 && val_n > 0u64 {
+            ctx.diag("ArityMismatch", sp, "Layer '${lname}' expects ${val_n} argument(s) (or ${total_n} with explicit Scope(r)), got ${args.len}")
+        } else {
+            ctx.diag("ArityMismatch", sp, "Layer '${lname}' expects ${total_n} argument(s), got ${args.len}")
+        }
+        return meta
+    }
+    let exp_slots: Vec<u64> = Vec.with_capacity(args.len.to_u64())
+    let si0: u64 = 0u64
+    while si0 < total_n {
+        if explicit_scope_passed || si0.to_i32() != sc_idx {
+            exp_slots.push(si0)
+        }
+        si0 = si0 + 1u64
+    }
+    let bound: Vec<bool> = Vec.with_capacity(exp_slots.len())
+    let bi0: u64 = 0u64
+    while bi0 < exp_slots.len() { bound.push(false); bi0 = bi0 + 1u64 }
+    let bound_scope_reg: u32 = 0u32
+    let max_arg_reg: u32 = 0u32
+    let saw_async: bool = false
+    let prev_rsa: bool = ctx.retry_saw_async
+    let ai: u32 = 0u32
+    while ai < args.len {
+        let a: view taut_syntax.CallArg = ctx.ast.call_args[(args.start + ai).to_u64()]
+        let slot_pos: i64 = -1i64
+        if a.kind == 1u8 && a.label != taut_syntax.NO_ID {
+            let lbl: view str = ctx.ast.idents[a.label.to_u64()].name
+            let k: u64 = 0u64
+            while k < exp_slots.len() {
+                if pnames[exp_slots[k]] == lbl { slot_pos = k.to_i64(); break }
+                k = k + 1u64
+            }
+            if slot_pos < 0i64 {
+                ctx.diag("UnknownArg", a.span, "Unknown argument label '${lbl}' for layer '${lname}'")
+            } else if bound[slot_pos.to_u64()] {
+                ctx.diag("DuplicateArg", a.span, "Duplicate argument '${lbl}' for layer '${lname}'")
+                slot_pos = -1i64
+            }
+        } else {
+            let k: u64 = 0u64
+            while k < bound.len() {
+                if !bound[k] { slot_pos = k.to_i64(); break }
+                k = k + 1u64
+            }
+        }
+        let exp_ty: TypeId = if slot_pos >= 0i64 {
+            bound[slot_pos.to_u64()] = true
+            ptys[exp_slots[slot_pos.to_u64()]]
+        } else {
+            TypeId { raw: NO_TYPE }
+        }
+        ctx.retry_saw_async = false
+        ctx.last_expr_async = false
+        let got_ty: TypeId = check_expr(mut ctx, a.value, exp_ty)
+        if ctx.retry_saw_async || ctx.last_expr_async { saw_async = true }
+        if slot_pos >= 0i64 {
+            let orig_slot: u64 = exp_slots[slot_pos.to_u64()]
+            if explicit_scope_passed && orig_slot.to_i32() == sc_idx {
+                match ctx.env.pool.kind(got_ty) {
+                    TypeKind.Scope { reg } => {
+                        bound_scope_reg = reg
+                        let _ = ctx.scoped_cap_regions.insert(reg)
+                    },
+                    TypeKind.ErrorTy | TypeKind.Never => {},
+                    _ => {
+                        let gs: str = format_type(ctx.env.pool, ctx.env.interner, got_ty)
+                        ctx.diag("TypeMismatch", a.span, "Scoped layer '${lname}' expects Scope(r) for '${pnames[orig_slot]}', got '${gs}'")
+                    },
+                }
+            } else {
+                let _ = ctx.check_assign(exp_ty, got_ty, a.span, "layer argument")
+                let r1: RegionSetId = collect_ty_regions(mut ctx.env.pool, got_ty)
+                let r2: RegionSetId = collect_nominal_captured_regions(mut ctx.env.pool, got_ty)
+                let r3: RegionSetId = ctx.collect_fn_uses_cap_regions(got_ty)
+                let ar: u32 = max_region_in_set(ctx.env.pool, ctx.env.pool.union_regions(ctx.env.pool.union_regions(r1, r2), r3))
+                if ar > max_arg_reg { max_arg_reg = ar }
+            }
+        }
+        ai = ai + 1u32
+    }
+    ctx.retry_saw_async = prev_rsa || saw_async
+    let mi_chk: u64 = 0u64
+    while mi_chk < bound.len() {
+        if !bound[mi_chk] {
+            ctx.diag("MissingArg", sp, "Missing required argument '${pnames[exp_slots[mi_chk]]}' for layer '${lname}'")
+        }
+        mi_chk = mi_chk + 1u64
+    }
+    if explicit_scope_passed {
+        meta.is_scoped = false
+    }
+    let eff_reg: u32 = if bound_scope_reg > max_arg_reg { bound_scope_reg } else { max_arg_reg }
+    if eff_reg > 0u32 {
+        let _ = ctx.scoped_cap_regions.insert(eff_reg)
+        let ri_p: u64 = 0u64
+        while ri_p < meta.provides_scope_regs.len() {
+            meta.provides_scope_regs[ri_p] = eff_reg
+            ri_p = ri_p + 1u64
+        }
+    }
+    meta.args_saw_async = saw_async
+    meta
 }
 
 fn push_unique_str(mut xs: Vec<str>, s: view str) {
@@ -5468,6 +5614,15 @@ pub fn resolve_layer_expr_meta(
             lsegs.push(ctx.ast.idents[name.to_u64()].name.clone())
             let lk: SymbolLookup = resolve_symbol_path(ctx.env, ctx.mod_idx, lsegs)
             if lk.found && !lk.is_private && lk.kind == DECL_KIND_LAYER {
+                let linfo_v: view LayerInfo = ctx.env.layers[lk.idx.to_u64()]
+                let val_n: u64 = if linfo_v.scope_param_idx >= 0i32 && linfo_v.param_names.len() > 0u64 {
+                    linfo_v.param_names.len() - 1u64
+                } else {
+                    linfo_v.param_names.len()
+                }
+                if val_n > 0u64 {
+                    ctx.diag("ArityMismatch", sp, "Parameterized layer '${linfo_v.name}' requires ${val_n} argument(s)")
+                }
                 return Option.Some(layer_meta_from_info(ctx, lk.idx, ""))
             }
             Option.None
@@ -5476,6 +5631,15 @@ pub fn resolve_layer_expr_meta(
             let lsegs: Vec<str> = path_to_segs(ctx.ast, path)
             let lk: SymbolLookup = resolve_symbol_path(ctx.env, ctx.mod_idx, lsegs)
             if lk.found && !lk.is_private && lk.kind == DECL_KIND_LAYER {
+                let linfo_v: view LayerInfo = ctx.env.layers[lk.idx.to_u64()]
+                let val_n: u64 = if linfo_v.scope_param_idx >= 0i32 && linfo_v.param_names.len() > 0u64 {
+                    linfo_v.param_names.len() - 1u64
+                } else {
+                    linfo_v.param_names.len()
+                }
+                if val_n > 0u64 {
+                    ctx.diag("ArityMismatch", sp, "Parameterized layer '${linfo_v.name}' requires ${val_n} argument(s)")
+                }
                 let l_prefix: str = if lsegs.len() > 1u64 {
                     let lp_b = std.bytes.Bytes.new()
                     let lsi: u64 = 0u64
@@ -5493,7 +5657,23 @@ pub fn resolve_layer_expr_meta(
             Option.None
         },
         taut_syntax.ExprKind.Call { callee, args, .. } => {
-            match ctx.ast.exprs[unwrap_paren_expr(ctx.ast, callee).to_u64()].kind {
+            let c_unw: u32 = unwrap_paren_expr(ctx.ast, callee)
+            match ctx.ast.exprs[c_unw.to_u64()].kind {
+                taut_syntax.ExprKind.Var { name: cn } => {
+                    let csegs: Vec<str> = Vec.with_capacity(1u64)
+                    csegs.push(ctx.ast.idents[cn.to_u64()].name.clone())
+                    let clk: SymbolLookup = resolve_symbol_path(ctx.env, ctx.mod_idx, csegs)
+                    if clk.found && !clk.is_private && clk.kind == DECL_KIND_LAYER {
+                        return Option.Some(check_param_layer_call(mut ctx, clk.idx, args, sp))
+                    }
+                },
+                taut_syntax.ExprKind.PathExpr { path: cp } => {
+                    let csegs: Vec<str> = path_to_segs(ctx.ast, cp)
+                    let clk: SymbolLookup = resolve_symbol_path(ctx.env, ctx.mod_idx, csegs)
+                    if clk.found && !clk.is_private && clk.kind == DECL_KIND_LAYER {
+                        return Option.Some(check_param_layer_call(mut ctx, clk.idx, args, sp))
+                    }
+                },
                 taut_syntax.ExprKind.Field { target, field } => {
                     let fnm: view str = ctx.ast.idents[field.to_u64()].name
                     let is_layer_ns: bool = match ctx.ast.exprs[unwrap_paren_expr(ctx.ast, target).to_u64()].kind {
@@ -5501,14 +5681,14 @@ pub fn resolve_layer_expr_meta(
                         taut_syntax.ExprKind.PathExpr { path: vp } => taut_syntax.Ast.path_str(ctx.ast, vp) == "Layer",
                         _ => false,
                     }
-                    if is_layer_ns && (fnm == "merge" || fnm == "compose") {
+                    if is_layer_ns && (fnm == "merge" || fnm == "compose" || fnm == "decorate") {
                         if args.len != 2u32 {
                             ctx.diag("ArityMismatch", sp, "Layer.${fnm} expects 2 layer arguments, got ${args.len}")
                             return Option.None
                         }
                         let a0: view taut_syntax.CallArg = ctx.ast.call_args[args.start.to_u64()]
                         let a1: view taut_syntax.CallArg = ctx.ast.call_args[(args.start + 1u32).to_u64()]
-                        let (e0, e1): (u32, u32) = if fnm == "compose" && a0.kind == 1u8 && a1.kind == 1u8 {
+                        let (e0, e1): (u32, u32) = if (fnm == "compose" || fnm == "decorate") && a0.kind == 1u8 && a1.kind == 1u8 {
                             let l0: view str = ctx.ast.idents[a0.label.to_u64()].name
                             let l1: view str = ctx.ast.idents[a1.label.to_u64()].name
                             if l0 == "over" && l1 == "base" { (a1.value, a0.value) } else { (a0.value, a1.value) }
@@ -5531,47 +5711,91 @@ pub fn resolve_layer_expr_meta(
                                 return Option.None
                             },
                         }
-                        // Check for overlapping providers -> `DuplicateLayerProvider`!
-                        let i1: u64 = 0u64
-                        while i1 < m1.provides_qnames.len() {
-                            let q1: view str = m1.provides_qnames[i1]
-                            let i2: u64 = 0u64
-                            while i2 < m2.provides_qnames.len() {
-                                if m2.provides_qnames[i2] == q1 {
-                                    ctx.diag("DuplicateLayerProvider", sp, "Duplicate capability provider '${q1}' in Layer.${fnm}")
-                                }
-                                i2 = i2 + 1u64
-                            }
-                            i1 = i1 + 1u64
-                        }
                         let prov_raw: Vec<str> = Vec.new()
                         let prov_q: Vec<str> = Vec.new()
                         let prov_d: Vec<DefId> = Vec.new()
-                        let k: u64 = 0u64
-                        while k < m1.provides_qnames.len() {
-                            prov_raw.push(m1.provides_raw[k].clone())
-                            prov_q.push(m1.provides_qnames[k].clone())
-                            prov_d.push(m1.provides_defs[k])
-                            k = k + 1u64
-                        }
-                        k = 0u64
-                        while k < m2.provides_qnames.len() {
-                            prov_raw.push(m2.provides_raw[k].clone())
-                            prov_q.push(m2.provides_qnames[k].clone())
-                            prov_d.push(m2.provides_defs[k])
-                            k = k + 1u64
+                        let prov_regs: Vec<u32> = Vec.new()
+                        if fnm == "decorate" {
+                            if m2.provides_qnames.len() == 0u64 {
+                                ctx.diag("InvalidLayerDecoration", sp, "Layer.decorate 'over' must provide at least one capability from 'base'")
+                            }
+                            let k: u64 = 0u64
+                            while k < m1.provides_qnames.len() {
+                                prov_raw.push(m1.provides_raw[k].clone())
+                                prov_q.push(m1.provides_qnames[k].clone())
+                                prov_d.push(m1.provides_defs[k])
+                                prov_regs.push(if k < m1.provides_scope_regs.len() { m1.provides_scope_regs[k] } else { 0u32 })
+                                k = k + 1u64
+                            }
+                            let i2: u64 = 0u64
+                            while i2 < m2.provides_qnames.len() {
+                                let q2: view str = m2.provides_qnames[i2]
+                                if is_propagating_cap_env(ctx.env, q2, ctx.mod_idx)
+                                    || q2 == "Host" || q2 == "Write" || q2 == "NonIdempotent" || q2 == "Async"
+                                {
+                                    ctx.diag("InvalidLayerCapability", sp, "Layer.decorate cannot decorate propagating capability '${q2}'")
+                                }
+                                let found_in_base: bool = false
+                                let i1: u64 = 0u64
+                                while i1 < prov_q.len() {
+                                    if prov_q[i1] == q2 {
+                                        found_in_base = true
+                                        let r2: u32 = if i2 < m2.provides_scope_regs.len() { m2.provides_scope_regs[i2] } else { 0u32 }
+                                        if r2 > prov_regs[i1] { prov_regs[i1] = r2 }
+                                        break
+                                    }
+                                    i1 = i1 + 1u64
+                                }
+                                if !found_in_base {
+                                    ctx.diag("InvalidLayerDecoration", sp, "Layer.decorate 'over' provides '${q2}' which is not provided by 'base' (use Layer.compose or Layer.merge for additional capabilities)")
+                                }
+                                i2 = i2 + 1u64
+                            }
+                        } else {
+                            // Check for overlapping providers -> `DuplicateLayerProvider`!
+                            let i1: u64 = 0u64
+                            while i1 < m1.provides_qnames.len() {
+                                let q1: view str = m1.provides_qnames[i1]
+                                let i2: u64 = 0u64
+                                while i2 < m2.provides_qnames.len() {
+                                    if m2.provides_qnames[i2] == q1 {
+                                        ctx.diag("DuplicateLayerProvider", sp, "Duplicate capability provider '${q1}' in Layer.${fnm}")
+                                    }
+                                    i2 = i2 + 1u64
+                                }
+                                i1 = i1 + 1u64
+                            }
+                            let k: u64 = 0u64
+                            while k < m1.provides_qnames.len() {
+                                prov_raw.push(m1.provides_raw[k].clone())
+                                prov_q.push(m1.provides_qnames[k].clone())
+                                prov_d.push(m1.provides_defs[k])
+                                prov_regs.push(if k < m1.provides_scope_regs.len() { m1.provides_scope_regs[k] } else { 0u32 })
+                                k = k + 1u64
+                            }
+                            k = 0u64
+                            while k < m2.provides_qnames.len() {
+                                prov_raw.push(m2.provides_raw[k].clone())
+                                prov_q.push(m2.provides_qnames[k].clone())
+                                prov_d.push(m2.provides_defs[k])
+                                prov_regs.push(if k < m2.provides_scope_regs.len() { m2.provides_scope_regs[k] } else { 0u32 })
+                                k = k + 1u64
+                            }
                         }
                         let uses_out: Vec<str> = Vec.new()
-                        k = 0u64
-                        while k < m1.uses_names.len() {
-                            push_unique_str(mut uses_out, m1.uses_names[k])
-                            k = k + 1u64
+                        let ku: u64 = 0u64
+                        while ku < m1.uses_names.len() {
+                            push_unique_str(mut uses_out, m1.uses_names[ku])
+                            ku = ku + 1u64
                         }
-                        k = 0u64
-                        while k < m2.uses_names.len() {
-                            let u2: view str = m2.uses_names[k]
+                        ku = 0u64
+                        while ku < m2.uses_names.len() {
+                            let u2: view str = m2.uses_names[ku]
                             let discharged: bool = false
-                            if fnm == "compose" {
+                            if (fnm == "compose" || fnm == "decorate")
+                                && !is_propagating_cap_env(ctx.env, u2, ctx.mod_idx)
+                                && u2 != "Host" && u2 != "Write" && u2 != "NonIdempotent" && u2 != "Async"
+                            {
                                 let p1i: u64 = 0u64
                                 while p1i < m1.provides_qnames.len() {
                                     if m1.provides_qnames[p1i] == u2 {
@@ -5584,20 +5808,22 @@ pub fn resolve_layer_expr_meta(
                             if !discharged {
                                 push_unique_str(mut uses_out, u2)
                             }
-                            k = k + 1u64
+                            ku = ku + 1u64
                         }
                         let fails_out: Vec<DefId> = Vec.new()
-                        k = 0u64
-                        while k < m1.fails_defs.len() { push_unique_def(mut fails_out, m1.fails_defs[k]); k = k + 1u64 }
-                        k = 0u64
-                        while k < m2.fails_defs.len() { push_unique_def(mut fails_out, m2.fails_defs[k]); k = k + 1u64 }
+                        let kf: u64 = 0u64
+                        while kf < m1.fails_defs.len() { push_unique_def(mut fails_out, m1.fails_defs[kf]); kf = kf + 1u64 }
+                        kf = 0u64
+                        while kf < m2.fails_defs.len() { push_unique_def(mut fails_out, m2.fails_defs[kf]); kf = kf + 1u64 }
                         return Option.Some(ResolvedLayerMeta {
                             is_scoped: m1.is_scoped || m2.is_scoped,
                             provides_raw: prov_raw,
                             provides_qnames: prov_q,
                             provides_defs: prov_d,
+                            provides_scope_regs: prov_regs,
                             uses_names: uses_out,
                             fails_defs: fails_out,
+                            args_saw_async: m1.args_saw_async || m2.args_saw_async,
                         })
                     }
                 },
@@ -5646,13 +5872,18 @@ fn layer_meta_from_info(ctx: CheckCtx, lidx_u32: u32, _l_prefix: view str) -> Re
         fdefs.push(ctx.env.layers[lidx].fails_defs[fi])
         fi = fi + 1u64
     }
+    let prov_regs: Vec<u32> = Vec.with_capacity(prov_q.len())
+    let pri: u64 = 0u64
+    while pri < prov_q.len() { prov_regs.push(0u32); pri = pri + 1u64 }
     ResolvedLayerMeta {
         is_scoped: ctx.env.layers[lidx].is_scoped,
         provides_raw: prov_raw,
         provides_qnames: prov_q,
         provides_defs: prov_d,
+        provides_scope_regs: prov_regs,
         uses_names: reqs,
         fails_defs: fdefs,
+        args_saw_async: false,
     }
 }
 
@@ -5769,13 +6000,19 @@ fn check_with_layer_impl(
         if !ctx.has_capability(p_q) {
             ctx.current_uses.push(p_q.to_owned())
         }
+        let p_reg: u32 = if pvi < lmeta.provides_scope_regs.len() { lmeta.provides_scope_regs[pvi] } else { 0u32 }
         match bound_reg_opt {
             Option.Some(reg_id) => {
-                ctx.cap_region_map.insert(p_q.to_owned(), reg_id)
+                let eff_r: u32 = if p_reg > reg_id { p_reg } else { reg_id }
+                ctx.cap_region_map.insert(p_q.to_owned(), eff_r)
             },
             Option.None => {
-                // Inner unscoped layer shadowing clears any outer scoped region binding (§A.3.5).
-                let _ = ctx.cap_region_map.remove(p_q)
+                if p_reg != 0u32 {
+                    ctx.cap_region_map.insert(p_q.to_owned(), p_reg)
+                } else {
+                    // Inner unscoped layer shadowing clears any outer scoped region binding (§A.3.5).
+                    let _ = ctx.cap_region_map.remove(p_q)
+                }
             },
         }
         pvi = pvi + 1u64
@@ -5938,7 +6175,7 @@ fn check_with_layer_impl(
                 Option.None => {},
             }
         }
-        let wl_is_async: bool = lam_aw_wl || cb_lam_aw_wl || cb_body_aw_wl
+        let wl_is_async: bool = lam_aw_wl || cb_lam_aw_wl || cb_body_aw_wl || lmeta.args_saw_async
         let lri: u64 = 0u64
         while lri < lmeta.uses_names.len() {
             if lmeta.uses_names[lri] == "Async" { wl_is_async = true; break }
@@ -5980,7 +6217,7 @@ fn check_with_layer_impl(
                     Option.None => {},
                 }
             }
-            let wl_is_async: bool = lam_aw_wl || cb_body_aw_wl
+            let wl_is_async: bool = lam_aw_wl || cb_body_aw_wl || lmeta.args_saw_async
             let lri: u64 = 0u64
             while lri < lmeta.uses_names.len() {
                 if lmeta.uses_names[lri] == "Async" { wl_is_async = true; break }

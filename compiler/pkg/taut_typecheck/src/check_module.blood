@@ -2401,7 +2401,552 @@ pub fn check_files_reuse_asts(
         mi = mi + 1u64
     }
     env.propagate_row_spec_reachability()
+    populate_cross_mod_sym_graph(mut env, parsed_asts.view_of(), path_to_ast)
     (TypecheckResult { env, reports }, parsed_asts, path_to_ast)
+}
+
+@inline(never)
+fn sym_graph_extract_field_segs(ast: taut_syntax.Ast, expr_id: u32, mut out: Vec<str>) -> bool {
+    let unw: u32 = unwrap_paren_expr(ast, expr_id)
+    if unw == taut_syntax.NO_ID || unw.to_u64() >= ast.exprs.len() { return false }
+    match ast.exprs[unw.to_u64()].kind {
+        taut_syntax.ExprKind.Var { name } => {
+            out.push(ast.idents[name.to_u64()].name.clone())
+            true
+        },
+        taut_syntax.ExprKind.PathExpr { path } => {
+            let p = ast.paths[path.to_u64()]
+            let i: u32 = 0u32
+            while i < p.segs.len {
+                out.push(ast.idents[(p.segs.start + i).to_u64()].name.clone())
+                i = i + 1u32
+            }
+            true
+        },
+        taut_syntax.ExprKind.Field { target, field } => {
+            if !sym_graph_extract_field_segs(ast, target, mut out) { return false }
+            out.push(ast.idents[field.to_u64()].name.clone())
+            true
+        },
+        _ => false,
+    }
+}
+
+@inline(never)
+fn sym_graph_record_ref(env: TypeEnv, mod_idx: u32, segs: Vec<str>, mut refs: std.Set<str>) {
+    if segs.len() == 0u64 { return }
+    let lk: SymbolLookup = resolve_symbol_path(env, mod_idx, segs)
+    if !lk.found { return }
+    if lk.kind == DECL_KIND_FN && lk.idx.to_u64() < env.fns.len() {
+        let f: view FnInfo = env.fns[lk.idx.to_u64()]
+        if f.mod_idx.to_u64() < env.modules.len() {
+            let _ = refs.insert("fn:${env.modules[f.mod_idx.to_u64()].name}.${f.name}")
+        }
+    } else if lk.kind == DECL_KIND_LAYER && lk.idx.to_u64() < env.layers.len() {
+        let l: view LayerInfo = env.layers[lk.idx.to_u64()]
+        if l.mod_idx.to_u64() < env.modules.len() {
+            let _ = refs.insert("layer:${env.modules[l.mod_idx.to_u64()].name}.${l.name}")
+        }
+    } else if lk.kind == DECL_KIND_LET && lk.idx.to_u64() < env.lets.len() {
+        let lt: view LetInfo = env.lets[lk.idx.to_u64()]
+        if lt.mod_idx.to_u64() < env.modules.len() {
+            let _ = refs.insert("let:${env.modules[lt.mod_idx.to_u64()].name}.${lt.name}")
+        }
+    }
+}
+
+@inline(never)
+fn sym_graph_canon_pat(ast: taut_syntax.Ast, pat_id: u32, mut out: std.bytes.Bytes) {
+    if pat_id == taut_syntax.NO_ID || pat_id.to_u64() >= ast.pats.len() {
+        out.push_byte(95u8)
+        return
+    }
+    match ast.pats[pat_id.to_u64()].kind {
+        taut_syntax.PatKind.Wildcard => out.push_byte(95u8),
+        taut_syntax.PatKind.Var { name } => { out.push_str("V:"); out.push_str(ast.idents[name.to_u64()].name) },
+        taut_syntax.PatKind.BoolLit { val } => out.push_str(if val { "B:1" } else { "B:0" }),
+        taut_syntax.PatKind.IntLit { raw, neg } => { out.push_str(if neg { "I:-" } else { "I:" }); out.push_str(raw) },
+        taut_syntax.PatKind.DecLit { raw, neg } => { out.push_str(if neg { "D:-" } else { "D:" }); out.push_str(raw) },
+        taut_syntax.PatKind.StrLit { val } => { out.push_str("S:"); out.push_str(val) },
+        taut_syntax.PatKind.Or { alts } => {
+            out.push_str("O(")
+            let i: u32 = 0u32
+            while i < alts.len {
+                if i > 0u32 { out.push_byte(124u8) }
+                sym_graph_canon_pat(ast, ast.id_pool[(alts.start + i).to_u64()], mut out)
+                i = i + 1u32
+            }
+            out.push_byte(41u8)
+        },
+        taut_syntax.PatKind.Tuple { elems } => {
+            out.push_byte(40u8)
+            let i: u32 = 0u32
+            while i < elems.len {
+                if i > 0u32 { out.push_byte(44u8) }
+                sym_graph_canon_pat(ast, ast.id_pool[(elems.start + i).to_u64()], mut out)
+                i = i + 1u32
+            }
+            out.push_byte(41u8)
+        },
+        taut_syntax.PatKind.Record { fields, has_rest } => {
+            out.push_byte(123u8)
+            let i: u32 = 0u32
+            while i < fields.len {
+                if i > 0u32 { out.push_byte(44u8) }
+                let fp = ast.field_pats[(fields.start + i).to_u64()]
+                out.push_str(ast.idents[fp.name.to_u64()].name)
+                out.push_byte(58u8)
+                sym_graph_canon_pat(ast, fp.pat, mut out)
+                i = i + 1u32
+            }
+            if has_rest { out.push_str(",..") }
+            out.push_byte(125u8)
+        },
+        taut_syntax.PatKind.Ctor { path, args, fields, is_record, has_rest } => {
+            out.push_str(taut_syntax.Ast.path_str(ast, path))
+            if is_record {
+                out.push_byte(123u8)
+                let i: u32 = 0u32
+                while i < fields.len {
+                    if i > 0u32 { out.push_byte(44u8) }
+                    let fp = ast.field_pats[(fields.start + i).to_u64()]
+                    out.push_str(ast.idents[fp.name.to_u64()].name)
+                    out.push_byte(58u8)
+                    sym_graph_canon_pat(ast, fp.pat, mut out)
+                    i = i + 1u32
+                }
+                if has_rest { out.push_str(",..") }
+                out.push_byte(125u8)
+            } else if args.len > 0u32 {
+                out.push_byte(40u8)
+                let i: u32 = 0u32
+                while i < args.len {
+                    if i > 0u32 { out.push_byte(44u8) }
+                    sym_graph_canon_pat(ast, ast.id_pool[(args.start + i).to_u64()], mut out)
+                    i = i + 1u32
+                }
+                out.push_byte(41u8)
+            }
+        },
+    }
+}
+
+priv enum SymWalkTask {
+    Emit(str),
+    Visit(u32),
+}
+
+@inline(never)
+fn sym_graph_walk_expr(
+    env: TypeEnv,
+    mod_idx: u32,
+    ast: taut_syntax.Ast,
+    root_id: u32,
+    mut out: std.bytes.Bytes,
+    mut refs: std.Set<str>,
+) {
+    if root_id == taut_syntax.NO_ID || root_id.to_u64() >= ast.exprs.len() { return }
+    let stack: Vec<SymWalkTask> = Vec.new()
+    stack.push(SymWalkTask.Visit(root_id))
+    while stack.len() > 0u64 {
+        let task = try { stack.pop()? } catch { std.NotFound { .. } => break }
+        match task {
+            SymWalkTask.Emit(s) => out.push_str(s),
+            SymWalkTask.Visit(raw_id) => {
+                if raw_id == taut_syntax.NO_ID || raw_id.to_u64() >= ast.exprs.len() { continue }
+                let id: u32 = unwrap_paren_expr(ast, raw_id)
+                if id == taut_syntax.NO_ID || id.to_u64() >= ast.exprs.len() { continue }
+                match ast.exprs[id.to_u64()].kind {
+                    taut_syntax.ExprKind.IntLit { raw } => out.push_str("I(${raw})"),
+                    taut_syntax.ExprKind.DecLit { raw } => out.push_str("D(${raw})"),
+                    taut_syntax.ExprKind.FloatLit { raw } => out.push_str("F(${raw})"),
+                    taut_syntax.ExprKind.BoolLit { val } => out.push_str(if val { "B(1)" } else { "B(0)" }),
+                    taut_syntax.ExprKind.StrLit { val } => out.push_str("S(${val.len()}:${val})"),
+                    taut_syntax.ExprKind.MultilineStrLit { val, .. } => out.push_str("S(${val.len()}:${val})"),
+                    taut_syntax.ExprKind.UnitLit => out.push_str("U"),
+                    taut_syntax.ExprKind.Unreachable => out.push_str("X"),
+                    taut_syntax.ExprKind.Var { name } => {
+                        let nm: view str = ast.idents[name.to_u64()].name
+                        out.push_str("V(${nm})")
+                        let sv: Vec<str> = Vec.with_capacity(1u64)
+                        sv.push(nm.to_owned())
+                        sym_graph_record_ref(env, mod_idx, sv, mut refs)
+                    },
+                    taut_syntax.ExprKind.PathExpr { path } => {
+                        let ps: str = taut_syntax.Ast.path_str(ast, path)
+                        out.push_str("P(${ps})")
+                        sym_graph_record_ref(env, mod_idx, path_to_segs(ast, path), mut refs)
+                    },
+                    taut_syntax.ExprKind.Field { target, field } => {
+                        let fnm: view str = ast.idents[field.to_u64()].name
+                        let fsegs: Vec<str> = Vec.new()
+                        if sym_graph_extract_field_segs(ast, id, mut fsegs) {
+                            sym_graph_record_ref(env, mod_idx, fsegs, mut refs)
+                        }
+                        out.push_str("Fd(")
+                        stack.push(SymWalkTask.Emit(".${fnm})"))
+                        stack.push(SymWalkTask.Visit(target))
+                    },
+                    taut_syntax.ExprKind.Unary { op, operand } => {
+                        out.push_str(match op { taut_syntax.UnOp.Neg => "Un(-,", taut_syntax.UnOp.Not => "Un(!," })
+                        stack.push(SymWalkTask.Emit(")"))
+                        stack.push(SymWalkTask.Visit(operand))
+                    },
+                    taut_syntax.ExprKind.Binary { op, left, right } => {
+                        out.push_str("Bin(${taut_syntax.BinOp.as_str(op)},")
+                        stack.push(SymWalkTask.Emit(")"))
+                        stack.push(SymWalkTask.Visit(right))
+                        stack.push(SymWalkTask.Emit(","))
+                        stack.push(SymWalkTask.Visit(left))
+                    },
+                    taut_syntax.ExprKind.Pipe { left, right } => {
+                        out.push_str("Pipe(")
+                        stack.push(SymWalkTask.Emit(")"))
+                        stack.push(SymWalkTask.Visit(right))
+                        stack.push(SymWalkTask.Emit(","))
+                        stack.push(SymWalkTask.Visit(left))
+                    },
+                    taut_syntax.ExprKind.TupleIndex { target, index } => {
+                        out.push_str("Ti(")
+                        stack.push(SymWalkTask.Emit(".${index})"))
+                        stack.push(SymWalkTask.Visit(target))
+                    },
+                    taut_syntax.ExprKind.Index { target, index } => {
+                        out.push_str("Ix(")
+                        stack.push(SymWalkTask.Emit(")"))
+                        stack.push(SymWalkTask.Visit(index))
+                        stack.push(SymWalkTask.Emit(","))
+                        stack.push(SymWalkTask.Visit(target))
+                    },
+                    taut_syntax.ExprKind.Tuple { elems } => {
+                        out.push_str("T(")
+                        stack.push(SymWalkTask.Emit(")"))
+                        let i: u32 = elems.len
+                        while i > 0u32 {
+                            i = i - 1u32
+                            stack.push(SymWalkTask.Visit(ast.id_pool[(elems.start + i).to_u64()]))
+                            if i > 0u32 { stack.push(SymWalkTask.Emit(",")) }
+                        }
+                    },
+                    taut_syntax.ExprKind.Array { elems } => {
+                        out.push_str("A[")
+                        stack.push(SymWalkTask.Emit("]"))
+                        let i: u32 = elems.len
+                        while i > 0u32 {
+                            i = i - 1u32
+                            stack.push(SymWalkTask.Visit(ast.id_pool[(elems.start + i).to_u64()]))
+                            if i > 0u32 { stack.push(SymWalkTask.Emit(",")) }
+                        }
+                    },
+                    taut_syntax.ExprKind.StructLit { path, spread, fields } => {
+                        out.push_str("St(${taut_syntax.Ast.path_str(ast, path)}){")
+                        stack.push(SymWalkTask.Emit("}"))
+                        let i: u32 = fields.len
+                        while i > 0u32 {
+                            i = i - 1u32
+                            let f = ast.field_inits[(fields.start + i).to_u64()]
+                            stack.push(SymWalkTask.Visit(f.value))
+                            stack.push(SymWalkTask.Emit("${ast.idents[f.name.to_u64()].name}:"))
+                            if i > 0u32 { stack.push(SymWalkTask.Emit(",")) }
+                        }
+                        if spread != taut_syntax.NO_ID {
+                            stack.push(SymWalkTask.Emit(","))
+                            stack.push(SymWalkTask.Visit(spread))
+                            stack.push(SymWalkTask.Emit(".."))
+                        }
+                    },
+                    taut_syntax.ExprKind.RecordLit { spread, fields } => {
+                        out.push_str("Rc{")
+                        stack.push(SymWalkTask.Emit("}"))
+                        let i: u32 = fields.len
+                        while i > 0u32 {
+                            i = i - 1u32
+                            let f = ast.field_inits[(fields.start + i).to_u64()]
+                            stack.push(SymWalkTask.Visit(f.value))
+                            stack.push(SymWalkTask.Emit("${ast.idents[f.name.to_u64()].name}:"))
+                            if i > 0u32 { stack.push(SymWalkTask.Emit(",")) }
+                        }
+                        if spread != taut_syntax.NO_ID {
+                            stack.push(SymWalkTask.Emit(","))
+                            stack.push(SymWalkTask.Visit(spread))
+                            stack.push(SymWalkTask.Emit(".."))
+                        }
+                    },
+                    taut_syntax.ExprKind.Call { callee, args, trailing_block } => {
+                        out.push_str("C(")
+                        if trailing_block != taut_syntax.NO_ID {
+                            stack.push(SymWalkTask.Emit("}"))
+                            stack.push(SymWalkTask.Visit(trailing_block))
+                            stack.push(SymWalkTask.Emit("{"))
+                        }
+                        stack.push(SymWalkTask.Emit(")"))
+                        let i: u32 = args.len
+                        while i > 0u32 {
+                            i = i - 1u32
+                            let a = ast.call_args[(args.start + i).to_u64()]
+                            stack.push(SymWalkTask.Visit(a.value))
+                            if a.kind == 1u8 && a.label != taut_syntax.NO_ID {
+                                stack.push(SymWalkTask.Emit("${ast.idents[a.label.to_u64()].name}:"))
+                            }
+                            if i > 0u32 { stack.push(SymWalkTask.Emit(",")) }
+                        }
+                        stack.push(SymWalkTask.Emit(")("))
+                        stack.push(SymWalkTask.Visit(callee))
+                    },
+                    taut_syntax.ExprKind.Block { stmts, tail, .. } => {
+                        out.push_str("Bk{")
+                        stack.push(SymWalkTask.Emit("}"))
+                        if tail != taut_syntax.NO_ID {
+                            stack.push(SymWalkTask.Visit(tail))
+                            if stmts.len > 0u32 { stack.push(SymWalkTask.Emit(";")) }
+                        }
+                        let i: u32 = stmts.len
+                        while i > 0u32 {
+                            i = i - 1u32
+                            let st = ast.stmts[(stmts.start + i).to_u64()]
+                            match st.kind {
+                                taut_syntax.StmtKind.Let { pat, value, .. } => {
+                                    let pb = std.bytes.Bytes.new()
+                                    sym_graph_canon_pat(ast, pat, mut pb)
+                                    let ps = try { std.bytes.Bytes.into_str(move pb)? } catch { std.Malformed { .. } => "_" }
+                                    stack.push(SymWalkTask.Visit(value))
+                                    stack.push(SymWalkTask.Emit("let ${ps}="))
+                                },
+                                taut_syntax.StmtKind.Expr { expr } => {
+                                    stack.push(SymWalkTask.Visit(expr))
+                                    stack.push(SymWalkTask.Emit("do "))
+                                },
+                            }
+                            if i > 0u32 { stack.push(SymWalkTask.Emit(";")) }
+                        }
+                    },
+                    taut_syntax.ExprKind.If { cond, then_blk, else_expr } => {
+                        out.push_str("If(")
+                        stack.push(SymWalkTask.Emit(")"))
+                        stack.push(SymWalkTask.Visit(else_expr))
+                        stack.push(SymWalkTask.Emit(","))
+                        stack.push(SymWalkTask.Visit(then_blk))
+                        stack.push(SymWalkTask.Emit(","))
+                        stack.push(SymWalkTask.Visit(cond))
+                    },
+                    taut_syntax.ExprKind.Match { scrutinee, arms } => {
+                        out.push_str("M(")
+                        stack.push(SymWalkTask.Emit("}"))
+                        let i: u32 = arms.len
+                        while i > 0u32 {
+                            i = i - 1u32
+                            let arm = ast.match_arms[(arms.start + i).to_u64()]
+                            let pb = std.bytes.Bytes.new()
+                            sym_graph_canon_pat(ast, arm.pat, mut pb)
+                            let ps = try { std.bytes.Bytes.into_str(move pb)? } catch { std.Malformed { .. } => "_" }
+                            stack.push(SymWalkTask.Visit(arm.body))
+                            stack.push(SymWalkTask.Emit("${ps}=>"))
+                            if i > 0u32 { stack.push(SymWalkTask.Emit(",")) }
+                        }
+                        stack.push(SymWalkTask.Emit("){"))
+                        stack.push(SymWalkTask.Visit(scrutinee))
+                    },
+                    taut_syntax.ExprKind.TryCatch { body, arms } => {
+                        out.push_str("TC(")
+                        stack.push(SymWalkTask.Emit("}"))
+                        let i: u32 = arms.len
+                        while i > 0u32 {
+                            i = i - 1u32
+                            let arm = ast.match_arms[(arms.start + i).to_u64()]
+                            let pb = std.bytes.Bytes.new()
+                            sym_graph_canon_pat(ast, arm.pat, mut pb)
+                            let ps = try { std.bytes.Bytes.into_str(move pb)? } catch { std.Malformed { .. } => "_" }
+                            stack.push(SymWalkTask.Visit(arm.body))
+                            stack.push(SymWalkTask.Emit("${ps}=>"))
+                            if i > 0u32 { stack.push(SymWalkTask.Emit(",")) }
+                        }
+                        stack.push(SymWalkTask.Emit("){"))
+                        stack.push(SymWalkTask.Visit(body))
+                    },
+                    taut_syntax.ExprKind.Lambda { params, body, .. } => {
+                        out.push_str("L(")
+                        let i: u32 = 0u32
+                        while i < params.len {
+                            if i > 0u32 { out.push_byte(44u8) }
+                            out.push_str(ast.idents[ast.lambda_params[(params.start + i).to_u64()].name.to_u64()].name)
+                            i = i + 1u32
+                        }
+                        out.push_str(")=>")
+                        stack.push(SymWalkTask.Visit(body))
+                    },
+                    taut_syntax.ExprKind.For { pat, iter, key, body } => {
+                        let pb = std.bytes.Bytes.new()
+                        sym_graph_canon_pat(ast, pat, mut pb)
+                        let ps = try { std.bytes.Bytes.into_str(move pb)? } catch { std.Malformed { .. } => "_" }
+                        out.push_str("For(${ps},")
+                        stack.push(SymWalkTask.Emit(")"))
+                        stack.push(SymWalkTask.Visit(body))
+                        stack.push(SymWalkTask.Emit(","))
+                        stack.push(SymWalkTask.Visit(key))
+                        stack.push(SymWalkTask.Emit(","))
+                        stack.push(SymWalkTask.Visit(iter))
+                    },
+                    taut_syntax.ExprKind.Await { target } => {
+                        out.push_str("Aw(")
+                        stack.push(SymWalkTask.Emit(")"))
+                        stack.push(SymWalkTask.Visit(target))
+                    },
+                    taut_syntax.ExprKind.TryProp { target } => {
+                        out.push_str("Tp(")
+                        stack.push(SymWalkTask.Emit(")"))
+                        stack.push(SymWalkTask.Visit(target))
+                    },
+                    taut_syntax.ExprKind.Fail { error } => {
+                        out.push_str("Fl(")
+                        stack.push(SymWalkTask.Emit(")"))
+                        stack.push(SymWalkTask.Visit(error))
+                    },
+                    taut_syntax.ExprKind.Assume { id: aid, body } => {
+                        out.push_str("As(${aid},")
+                        stack.push(SymWalkTask.Emit(")"))
+                        stack.push(SymWalkTask.Visit(body))
+                    },
+                    _ => out.push_str("E"),
+                }
+            },
+        }
+    }
+}
+
+@inline(never)
+fn sym_graph_set_to_sorted_vec(s: std.Set<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(s.len())
+    for item in s.items_view() {
+        out.push(item.clone())
+    }
+    let n: u64 = out.len()
+    let i: u64 = 0u64
+    while i < n {
+        let j: u64 = i + 1u64
+        while j < n {
+            if out[j] < out[i] {
+                let tmp: str = out[i].clone()
+                out[i] = out[j].clone()
+                out[j] = tmp
+            }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+@inline(never)
+fn sym_graph_sha256(move b: std.bytes.Bytes) -> str {
+    let txt: str = try { std.bytes.Bytes.into_str(move b)? } catch { std.Malformed { .. } => "" }
+    try { taut_base.sha256_hex(txt)? } catch { std.Malformed { .. } => "" }
+}
+
+@inline(never)
+fn populate_cross_mod_sym_graph(
+    mut env: TypeEnv,
+    parsed_asts: [taut_syntax.Ast],
+    path_to_ast: std.Map<str, u64>,
+) {
+    let mi: u64 = 0u64
+    while mi < env.modules.len() {
+        if env.modules[mi].is_std {
+            mi = mi + 1u64
+            continue
+        }
+        let mpath: str = env.modules[mi].path.clone()
+        let mname: str = env.modules[mi].name.clone()
+        let ast_idx: u64 = match path_to_ast.get_view(mpath) {
+            Option.Some(v) => v,
+            Option.None => { mi = mi + 1u64; continue },
+        }
+        if ast_idx >= parsed_asts.len() {
+            mi = mi + 1u64
+            continue
+        }
+        let ast: taut_syntax.Ast = parsed_asts[ast_idx].clone()
+        let di: u64 = 0u64
+        while di < ast.decls.len() {
+            match ast.decls[di] {
+                taut_syntax.TopDecl.Fn(fd) => {
+                    let fname: view str = ast.idents[fd.name.to_u64()].name
+                    let key: str = "fn:${mname}.${fname}"
+                    let b = std.bytes.Bytes.new()
+                    let refs: std.Set<str> = std.Set.new()
+                    sym_graph_walk_expr(env, mi.to_u32(), ast, fd.body, mut b, mut refs)
+                    let ri: u32 = 0u32
+                    while ri < fd.req_clauses.len {
+                        b.push_str("|req:")
+                        sym_graph_walk_expr(env, mi.to_u32(), ast, ast.id_pool[(fd.req_clauses.start + ri).to_u64()], mut b, mut refs)
+                        ri = ri + 1u32
+                    }
+                    let ei: u32 = 0u32
+                    while ei < fd.ens_clauses.len {
+                        b.push_str("|ens:")
+                        sym_graph_walk_expr(env, mi.to_u32(), ast, ast.id_pool[(fd.ens_clauses.start + ei).to_u64()], mut b, mut refs)
+                        ei = ei + 1u32
+                    }
+                    env.lock_sym_body.insert(key.clone(), sym_graph_sha256(move b))
+                    env.lock_sym_refs.insert(key, sym_graph_set_to_sorted_vec(refs))
+                },
+                taut_syntax.TopDecl.Layer(ld) => {
+                    let lname: view str = ast.idents[ld.name.to_u64()].name
+                    let key: str = "layer:${mname}.${lname}"
+                    let b = std.bytes.Bytes.new()
+                    let refs: std.Set<str> = std.Set.new()
+                    b.push_str(if ld.has_scope_param { "sc:1|" } else { "sc:0|" })
+                    let lpi: u32 = 0u32
+                    while lpi < ld.params.len {
+                        let fp = ast.fn_params[(ld.params.start + lpi).to_u64()]
+                        b.push_str("p:${ast.idents[fp.name.to_u64()].name}|")
+                        lpi = lpi + 1u32
+                    }
+                    if ld.has_body_expr && ld.body_expr != taut_syntax.NO_ID {
+                        sym_graph_walk_expr(env, mi.to_u32(), ast, ld.body_expr, mut b, mut refs)
+                    } else {
+                        let bi: u32 = 0u32
+                        while bi < ld.bindings.len {
+                            let lb = ast.layer_bindings[(ld.bindings.start + bi).to_u64()]
+                            b.push_str(ast.idents[lb.cap.to_u64()].name)
+                            b.push_byte(58u8)
+                            sym_graph_walk_expr(env, mi.to_u32(), ast, lb.value, mut b, mut refs)
+                            bi = bi + 1u32
+                        }
+                    }
+                    env.lock_sym_body.insert(key.clone(), sym_graph_sha256(move b))
+                    env.lock_sym_refs.insert(key, sym_graph_set_to_sorted_vec(refs))
+                },
+                taut_syntax.TopDecl.Let(lt) => {
+                    let ltname: view str = ast.idents[lt.name.to_u64()].name
+                    let key: str = "let:${mname}.${ltname}"
+                    let b = std.bytes.Bytes.new()
+                    let refs: std.Set<str> = std.Set.new()
+                    sym_graph_walk_expr(env, mi.to_u32(), ast, lt.value, mut b, mut refs)
+                    env.lock_sym_body.insert(key.clone(), sym_graph_sha256(move b))
+                    env.lock_sym_refs.insert(key, sym_graph_set_to_sorted_vec(refs))
+                },
+                taut_syntax.TopDecl.ForeignFn(ff) => {
+                    let tnm: str = taut_syntax.Ast.path_str(ast, ff.target)
+                    let key: str = "fn:${mname}.${tnm}"
+                    let b = std.bytes.Bytes.new()
+                    let refs: std.Set<str> = std.Set.new()
+                    b.push_str("ffn:${tnm}")
+                    let ci: u32 = 0u32
+                    while ci < ff.clauses.len {
+                        let fc = ast.foreign_clauses[(ff.clauses.start + ci).to_u64()]
+                        b.push_str("|${ast.idents[fc.name.to_u64()].name}=")
+                        sym_graph_walk_expr(env, mi.to_u32(), ast, fc.value, mut b, mut refs)
+                        ci = ci + 1u32
+                    }
+                    env.lock_sym_body.insert(key.clone(), sym_graph_sha256(move b))
+                    env.lock_sym_refs.insert(key, sym_graph_set_to_sorted_vec(refs))
+                },
+                _ => {},
+            }
+            di = di + 1u64
+        }
+        mi = mi + 1u64
+    }
 }
 
 /// Checks in-memory `(rel_path, source)` files (pure; used by unit tests and `__diff-typecheck --stdin`).
@@ -2807,14 +3352,44 @@ fn check_layer_decl(mut ctx: CheckCtx, ld: taut_syntax.LayerDecl) {
     ctx.cur_layer_uses = luses_copy
     ctx.cur_layer_scope_reg = 0u32
 
-    if ld.has_scope_param && ld.scope_param_name != taut_syntax.NO_ID {
+    let lname_chk: view str = ctx.ast.idents[ld.name.to_u64()].name
+    let linfo_idx_i: i64 = match ctx.env.modules[ctx.mod_idx.to_u64()].name_to_idx.get_view_str(lname_chk) {
+        Option.Some(v) => v.to_i64(),
+        Option.None => -1i64,
+    }
+    let pushed_layer_scope: bool = ld.params.len > 0u32 || (ld.has_scope_param && ld.scope_param_name != taut_syntax.NO_ID)
+    if pushed_layer_scope {
         ctx.push_scope()
-        let sc_reg: u32 = ctx.alloc_region()
-        ctx.current_scope_reg = sc_reg
-        ctx.cur_layer_scope_reg = sc_reg
-        let sc_ty: TypeId = ctx.env.pool.mk_scope(sc_reg)
-        let sc_nm: view str = ctx.ast.idents[ld.scope_param_name.to_u64()].name
-        ctx.bind_local(sc_nm, sc_ty, ctx.ast.idents[ld.scope_param_name.to_u64()].span)
+        let sc_reg: u32 = if ld.has_scope_param { ctx.alloc_region() } else { 0u32 }
+        if sc_reg != 0u32 {
+            ctx.current_scope_reg = sc_reg
+            ctx.cur_layer_scope_reg = sc_reg
+        }
+        if ld.params.len > 0u32 {
+            let lpi: u32 = 0u32
+            while lpi < ld.params.len {
+                let fp_l: view taut_syntax.FnParam = ctx.ast.fn_params[(ld.params.start + lpi).to_u64()]
+                let pnm_l: view str = ctx.ast.idents[fp_l.name.to_u64()].name
+                let pty_l: TypeId = if linfo_idx_i >= 0i64 {
+                    let li_v: view LayerInfo = ctx.env.layers[linfo_idx_i.to_u64()]
+                    if lpi.to_i32() == li_v.scope_param_idx && sc_reg != 0u32 {
+                        ctx.env.pool.mk_scope(sc_reg)
+                    } else if lpi.to_u64() < li_v.param_types.len() {
+                        li_v.param_types[lpi.to_u64()]
+                    } else {
+                        TY_ERROR
+                    }
+                } else {
+                    TY_ERROR
+                }
+                ctx.bind_local(pnm_l, pty_l, fp_l.span)
+                lpi = lpi + 1u32
+            }
+        } else if ld.has_scope_param && ld.scope_param_name != taut_syntax.NO_ID {
+            let sc_ty: TypeId = ctx.env.pool.mk_scope(sc_reg)
+            let sc_nm: view str = ctx.ast.idents[ld.scope_param_name.to_u64()].name
+            ctx.bind_local(sc_nm, sc_ty, ctx.ast.idents[ld.scope_param_name.to_u64()].span)
+        }
     }
 
     if ld.has_body_expr && ld.body_expr != taut_syntax.NO_ID {
@@ -2928,7 +3503,7 @@ fn check_layer_decl(mut ctx: CheckCtx, ld: taut_syntax.LayerDecl) {
         }
     }
 
-    if ld.has_scope_param && ld.scope_param_name != taut_syntax.NO_ID {
+    if pushed_layer_scope {
         ctx.pop_scope()
     }
     ctx.current_scope_reg = prev_sc_reg

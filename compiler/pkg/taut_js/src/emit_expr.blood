@@ -640,7 +640,7 @@ fn layer_arg_uses_async_env(env: taut_typecheck.TypeEnv, mod_idx: u32, ast: taut
         taut_syntax.ExprKind.Call { callee, args, .. } => {
             match field_chain_parts(ast, unwrap_paren_expr(ast, callee)) {
                 .Some((pre, fnm)) => {
-                    if pre == "Layer" && (fnm == "merge" || fnm == "compose") && args.len == 2u32 {
+                    if pre == "Layer" && (fnm == "merge" || fnm == "compose" || fnm == "decorate") && args.len == 2u32 {
                         let a0 = ast.call_args[args.start.to_u64()].value
                         let a1 = ast.call_args[(args.start + 1u32).to_u64()].value
                         return layer_arg_uses_async_env(env, mod_idx, ast, a0)
@@ -648,6 +648,15 @@ fn layer_arg_uses_async_env(env: taut_typecheck.TypeEnv, mod_idx: u32, ast: taut
                     }
                 }
                 .None => {}
+            }
+            // Parameterized layer call: check target layer async-ness AND any async arg expressions!
+            if layer_arg_uses_async_env(env, mod_idx, ast, callee) { return true }
+            let ai: u32 = 0u32
+            while ai < args.len {
+                if expr_init_uses_async_env(env, mod_idx, ast, ast.call_args[(args.start + ai).to_u64()].value) {
+                    return true
+                }
+                ai = ai + 1u32
             }
             return false
         }
@@ -698,16 +707,21 @@ pub fn is_layer_combinator_or_ref_js(env: taut_typecheck.TypeEnv, mod_idx: u32, 
         }
         taut_syntax.ExprKind.Call { callee, args, .. } => {
             match field_chain_parts(ast, unwrap_paren_expr(ast, callee)) {
-                .Some((pre, fnm)) => pre == "Layer" && (fnm == "merge" || fnm == "compose") && args.len == 2u32,
-                .None => false,
+                .Some((pre, fnm)) => {
+                    if pre == "Layer" && (fnm == "merge" || fnm == "compose" || fnm == "decorate") && args.len == 2u32 {
+                        return true
+                    }
+                }
+                .None => {}
             }
+            is_layer_combinator_or_ref_js(env, mod_idx, ast, callee)
         }
         _ => false,
     }
 }
 
 @inline(never)
-fn resolve_layer_sym_and_scoped(ctx: JsEmitCtx, layer_expr: u32) -> (str, bool, bool) {
+fn resolve_layer_ref_full(ctx: JsEmitCtx, layer_expr: u32) -> (str, bool, bool, i64) {
     let le = unwrap_paren_expr(ctx.ast, layer_expr)
     match ctx.ast.exprs[le.to_u64()].kind {
         taut_syntax.ExprKind.Var { name: ln } => {
@@ -717,7 +731,8 @@ fn resolve_layer_sym_and_scoped(ctx: JsEmitCtx, layer_expr: u32) -> (str, bool, 
             let lk = taut_typecheck.resolve_symbol_path(ctx.type_env, ctx.mod_idx, segs)
             let is_sc = lk.found && lk.kind == taut_typecheck.DECL_KIND_LAYER && ctx.type_env.layers[lk.idx.to_u64()].is_scoped
             let is_as = lk.found && lk.kind == taut_typecheck.DECL_KIND_LAYER && layer_info_is_async_js(ctx.type_env, ctx.mod_idx, ctx.ast, ctx.type_env.layers[lk.idx.to_u64()])
-            (layer_fn_sym(ctx.mod_name, lnm), is_sc, is_as)
+            let lidx_out: i64 = if lk.found && lk.kind == taut_typecheck.DECL_KIND_LAYER { lk.idx.to_i64() } else { -1i64 }
+            (layer_fn_sym(ctx.mod_name, lnm), is_sc, is_as, lidx_out)
         }
         taut_syntax.ExprKind.PathExpr { path: lp } => {
             let (lpre, llast) = path_parts(ctx.ast, lp)
@@ -728,6 +743,7 @@ fn resolve_layer_sym_and_scoped(ctx: JsEmitCtx, layer_expr: u32) -> (str, bool, 
             let lk = taut_typecheck.resolve_symbol_path(ctx.type_env, ctx.mod_idx, segs)
             let is_sc = lk.found && lk.kind == taut_typecheck.DECL_KIND_LAYER && ctx.type_env.layers[lk.idx.to_u64()].is_scoped
             let is_as = lk.found && lk.kind == taut_typecheck.DECL_KIND_LAYER && layer_info_is_async_js(ctx.type_env, ctx.mod_idx, ctx.ast, ctx.type_env.layers[lk.idx.to_u64()])
+            let lidx_out: i64 = if lk.found && lk.kind == taut_typecheck.DECL_KIND_LAYER { lk.idx.to_i64() } else { -1i64 }
             let sym = if lpre.is_empty() {
                 layer_fn_sym(ctx.mod_name, llast)
             } else {
@@ -743,10 +759,16 @@ fn resolve_layer_sym_and_scoped(ctx: JsEmitCtx, layer_expr: u32) -> (str, bool, 
                     .None => "_M$$${mangle_mod_prefix(lpre)}.${layer_fn_sym(lpre, llast)}",
                 }
             }
-            (sym, is_sc, is_as)
+            (sym, is_sc, is_as, lidx_out)
         }
-        _ => ("", false, false),
+        _ => ("", false, false, -1i64),
     }
+}
+
+@inline(never)
+fn resolve_layer_sym_and_scoped(ctx: JsEmitCtx, layer_expr: u32) -> (str, bool, bool) {
+    let (sym, is_sc, is_as, _) = resolve_layer_ref_full(ctx, layer_expr)
+    (sym, is_sc, is_as)
 }
 
 @inline(never)
@@ -762,10 +784,10 @@ pub fn emit_layer_expr_js_str(
         taut_syntax.ExprKind.Call { callee, args, .. } => {
             match field_chain_parts(ctx.ast, unwrap_paren_expr(ctx.ast, callee)) {
                 .Some((pre, fnm)) => {
-                    if pre == "Layer" && (fnm == "merge" || fnm == "compose") && args.len == 2u32 {
+                    if pre == "Layer" && (fnm == "merge" || fnm == "compose" || fnm == "decorate") && args.len == 2u32 {
                         let a0 = ctx.ast.call_args[args.start.to_u64()]
                         let a1 = ctx.ast.call_args[(args.start + 1u32).to_u64()]
-                        let (e0, e1): (u32, u32) = if fnm == "compose" && a0.kind == 1u8 && a1.kind == 1u8 {
+                        let (e0, e1): (u32, u32) = if (fnm == "compose" || fnm == "decorate") && a0.kind == 1u8 && a1.kind == 1u8 {
                             let l0: view str = ctx.ast.idents[a0.label.to_u64()].name
                             let l1: view str = ctx.ast.idents[a1.label.to_u64()].name
                             if l0 == "over" && l1 == "base" { (a1.value, a0.value) } else { (a0.value, a1.value) }
@@ -775,22 +797,124 @@ pub fn emit_layer_expr_js_str(
                         let t1 = ctx.fresh_tmp()
                         let t2 = ctx.fresh_tmp()
                         let v1 = emit_layer_expr_js_str(mut ctx, e0, ctx_var, scope_var, allow_await)
-                        if fnm == "compose" {
+                        if fnm == "compose" || fnm == "decorate" {
                             ensure_layer_ctx_helpers(mut ctx)
                             let c1 = ctx.fresh_tmp()
                             let v2 = emit_layer_expr_js_str(mut ctx, e1, c1, scope_var, allow_await)
                             let aw_pre = if allow_await { "await (async () => {" } else { "(() => {" }
-                            let aw_suf = if allow_await { "})()" } else { "})()" }
+                            let aw_suf = "})()"
                             return "${aw_pre} const ${t1} = ${v1}; if (${t1} && ${t1}._tautFail) return ${t1}; const ${c1} = _wCaps(${ctx_var}, ${t1}); const ${t2} = ${v2}; if (${t2} && ${t2}._tautFail) return ${t2}; return Object.freeze({ ...${t1}, ...${t2} }); ${aw_suf}"
                         } else {
                             let v2 = emit_layer_expr_js_str(mut ctx, e1, ctx_var, scope_var, allow_await)
                             let aw_pre = if allow_await { "await (async () => {" } else { "(() => {" }
-                            let aw_suf = if allow_await { "})()" } else { "})()" }
+                            let aw_suf = "})()"
                             return "${aw_pre} const ${t1} = ${v1}; if (${t1} && ${t1}._tautFail) return ${t1}; const ${t2} = ${v2}; if (${t2} && ${t2}._tautFail) return ${t2}; return Object.freeze({ ...${t1}, ...${t2} }); ${aw_suf}"
                         }
                     }
                 }
                 .None => {}
+            }
+            // Parameterized layer call: `LiveLog(Info)` / `FileDb(scope, "a.db")` / `FileDb("a.db")`
+            let (lsym_c, _is_sc_c, is_as_c, lidx_c) = resolve_layer_ref_full(ctx, callee)
+            if lsym_c.len() > 0u64 && lidx_c >= 0i64 {
+                let linfo_u: u64 = lidx_c.to_u64()
+                let total_n: u64 = ctx.type_env.layers[linfo_u].param_names.len()
+                let sc_idx: i32 = ctx.type_env.layers[linfo_u].scope_param_idx
+                let pnames: Vec<str> = Vec.with_capacity(total_n)
+                let pni: u64 = 0u64
+                while pni < total_n {
+                    pnames.push(ctx.type_env.layers[linfo_u].param_names[pni].clone())
+                    pni = pni + 1u64
+                }
+                let explicit_scope_passed: bool = sc_idx >= 0i32 && args.len.to_u64() == total_n
+                let exp_slots: Vec<u64> = Vec.with_capacity(args.len.to_u64())
+                let si0: u64 = 0u64
+                while si0 < total_n {
+                    if explicit_scope_passed || si0.to_i32() != sc_idx {
+                        exp_slots.push(si0)
+                    }
+                    si0 = si0 + 1u64
+                }
+                let slot_vals: Vec<str> = Vec.with_capacity(total_n)
+                let bound_e: Vec<bool> = Vec.with_capacity(exp_slots.len())
+                let k0: u64 = 0u64
+                while k0 < total_n { slot_vals.push("undefined"); k0 = k0 + 1u64 }
+                k0 = 0u64
+                while k0 < exp_slots.len() { bound_e.push(false); k0 = k0 + 1u64 }
+                if !explicit_scope_passed && sc_idx >= 0i32 && sc_idx.to_u64() < total_n && scope_var.len() > 0u64 {
+                    slot_vals[sc_idx.to_u64()] = scope_var.to_owned()
+                }
+                let arg_slots: Vec<i64> = Vec.with_capacity(args.len.to_u64())
+                let out_of_order: bool = false
+                let prev_slot: i64 = -1i64
+                let ai: u32 = 0u32
+                while ai < args.len {
+                    let a = ctx.ast.call_args[(args.start + ai).to_u64()]
+                    let sp_idx: i64 = -1i64
+                    if a.kind == 1u8 && a.label != taut_syntax.NO_ID {
+                        let lbl: view str = ctx.ast.idents[a.label.to_u64()].name
+                        let ki: u64 = 0u64
+                        while ki < exp_slots.len() {
+                            if pnames[exp_slots[ki]] == lbl { sp_idx = ki.to_i64(); break }
+                            ki = ki + 1u64
+                        }
+                    } else {
+                        let ki: u64 = 0u64
+                        while ki < bound_e.len() {
+                            if !bound_e[ki] { sp_idx = ki.to_i64(); break }
+                            ki = ki + 1u64
+                        }
+                    }
+                    if sp_idx >= 0i64 {
+                        bound_e[sp_idx.to_u64()] = true
+                        let orig_slot: i64 = exp_slots[sp_idx.to_u64()].to_i64()
+                        if orig_slot < prev_slot { out_of_order = true }
+                        prev_slot = orig_slot
+                        arg_slots.push(orig_slot)
+                    } else {
+                        arg_slots.push(-1i64)
+                    }
+                    ai = ai + 1u32
+                }
+                let saved_p_lay = std.mem.replace(mut ctx.pending_stmts, std.bytes.Bytes.new())
+                let prev_async_lay = ctx.in_async_fn
+                ctx.in_async_fn = allow_await
+                ai = 0u32
+                while ai < args.len {
+                    let a = ctx.ast.call_args[(args.start + ai).to_u64()]
+                    let aval_js: str = capture_expr_js(mut ctx, a.value)
+                    let target_slot: i64 = arg_slots[ai.to_u64()]
+                    if target_slot >= 0i64 && target_slot.to_u64() < total_n {
+                        if out_of_order {
+                            let tmp_a: str = ctx.fresh_tmp()
+                            jw5(mut ctx.pending_stmts, "const ", tmp_a, " = ", aval_js, ";\n")
+                            slot_vals[target_slot.to_u64()] = tmp_a
+                        } else {
+                            slot_vals[target_slot.to_u64()] = aval_js
+                        }
+                    }
+                    ai = ai + 1u32
+                }
+                ctx.in_async_fn = prev_async_lay
+                let arg_pend = std.mem.replace(mut ctx.pending_stmts, saved_p_lay)
+                let aw_c: view str = if allow_await && is_as_c { "await " } else { "" }
+                let call_b = std.bytes.Bytes.new()
+                jw3(mut call_b, aw_c, lsym_c, "(")
+                call_b.push_str(ctx_var)
+                let sj: u64 = 0u64
+                while sj < total_n {
+                    call_b.push_str(", ")
+                    call_b.push_str(slot_vals[sj])
+                    sj = sj + 1u64
+                }
+                call_b.push_byte(41u8)
+                let call_s: str = try { std.bytes.Bytes.into_str(move call_b)? } catch { _ => "{}" }
+                if arg_pend.len() > 0u64 {
+                    let pend_s: str = try { std.bytes.Bytes.into_str(move arg_pend)? } catch { _ => "" }
+                    let aw_pre = if allow_await { "await (async () => {" } else { "(() => {" }
+                    return "${aw_pre} ${pend_s} return ${call_s}; })()"
+                }
+                return call_s
             }
         }
         _ => {}
@@ -1058,11 +1182,14 @@ fn expr_uses_async_env_inner(env: taut_typecheck.TypeEnv, mod_idx: u32, ast: tau
             }
             match field_chain_parts(ast, unwrap_paren_expr(ast, callee)) {
                 .Some((pre, fnm)) => {
-                    if pre == "Layer" && (fnm == "merge" || fnm == "compose") && args.len == 2u32 {
+                    if pre == "Layer" && (fnm == "merge" || fnm == "compose" || fnm == "decorate") && args.len == 2u32 {
                         if layer_arg_uses_async_env(env, mod_idx, ast, expr_id) { return true }
                     }
                 }
                 .None => {}
+            }
+            if is_layer_combinator_or_ref_js(env, mod_idx, ast, callee) && layer_arg_uses_async_env(env, mod_idx, ast, expr_id) {
+                return true
             }
             if expr_uses_async_env_inner(env, mod_idx, ast, callee, descend_lambdas) { return true }
             if trailing_block != taut_syntax.NO_ID && expr_uses_async_env_inner(env, mod_idx, ast, trailing_block, descend_lambdas) { return true }

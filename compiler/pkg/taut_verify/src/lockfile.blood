@@ -1246,9 +1246,28 @@ priv fn compute_fn_deps_hash(tenv: taut_typecheck.TypeEnv, ast: taut_syntax.Ast,
     compute_fn_deps_hash_mode(tenv, ast, fd, true)
 }
 
-priv fn compute_layer_body_hash(ast: taut_syntax.Ast, ld: taut_syntax.LayerDecl) -> str {
+priv fn compute_layer_body_hash(
+    tenv: taut_typecheck.TypeEnv,
+    mod_idx: u64,
+    ast: taut_syntax.Ast,
+    ld: taut_syntax.LayerDecl,
+) -> str {
     let seed_b = std.bytes.Bytes.new()
     seed_b.push_str(if ld.has_scope_param { "scoped:1|" } else { "scoped:0|" })
+    if ld.params.len > 0u32 {
+        seed_b.push_str("params:(")
+        let lpi: u32 = 0u32
+        while lpi < ld.params.len {
+            if lpi > 0u32 { seed_b.push_byte(44u8) }
+            let fp = ast.fn_params[(ld.params.start + lpi).to_u64()]
+            if fp.positional { seed_b.push_str("pos:") }
+            seed_b.push_str(ast.idents[fp.name.to_u64()].name)
+            seed_b.push_byte(58u8)
+            seed_b.push_str(canon_lock_type(ast, fp.ty))
+            lpi = lpi + 1u32
+        }
+        seed_b.push_str(")|")
+    }
     if ld.has_body_expr && ld.body_expr != taut_syntax.NO_ID {
         seed_b.push_str("body:")
         seed_b.push_str(canon_lock_expr(ast, ld.body_expr))
@@ -1270,7 +1289,7 @@ priv fn compute_layer_body_hash(ast: taut_syntax.Ast, ld: taut_syntax.LayerDecl)
     // Transitive fixed-point closure over local helper `fn` and `layer` declarations referenced in body.
     let visited: std.Set<str> = std.Set.new()
     let lname = ast.idents[ld.name.to_u64()].name.clone()
-    visited.insert(lname)
+    visited.insert(lname.clone())
     let work: Vec<str> = Vec.new()
     work.push(seed_txt.clone())
     let parts: Vec<str> = Vec.new()
@@ -1315,6 +1334,48 @@ priv fn compute_layer_body_hash(ast: taut_syntax.Ast, ld: taut_syntax.LayerDecl)
             di = di + 1u64
         }
     }
+
+    // RFC-0002 Stage 1a: Transitive cross-module closure over canonical project symbol graph (cycle-safe).
+    if mod_idx < tenv.modules.len() && tenv.lock_sym_refs.len() > 0u64 {
+        let mod_name: view str = tenv.modules[mod_idx].name
+        let root_key: str = "layer:${mod_name}.${lname}"
+        let xvisited: std.Set<str> = std.Set.new()
+        let _ = xvisited.insert(root_key.clone())
+        let xwork: Vec<str> = Vec.new()
+        match tenv.lock_sym_refs.get_view_str(root_key) {
+            Option.Some(init_refs) => {
+                let iri: u64 = 0u64
+                while iri < init_refs.len() {
+                    xwork.push(init_refs[iri].clone())
+                    iri = iri + 1u64
+                }
+            },
+            Option.None => {},
+        }
+        while xwork.len() > 0u64 {
+            let sym_k: str = try { xwork.pop()? } catch { std.NotFound { .. } => break }
+            if xvisited.contains(sym_k.clone()) { continue }
+            let _ = xvisited.insert(sym_k.clone())
+            let sym_h: str = match tenv.lock_sym_body.get_view_str(sym_k) {
+                Option.Some(hv) => hv.to_owned(),
+                Option.None => "",
+            }
+            parts.push("xmod:${sym_k}|${sym_h}")
+            match tenv.lock_sym_refs.get_view_str(sym_k) {
+                Option.Some(next_refs) => {
+                    let nri: u64 = 0u64
+                    while nri < next_refs.len() {
+                        if !xvisited.contains(next_refs[nri].clone()) {
+                            xwork.push(next_refs[nri].clone())
+                        }
+                        nri = nri + 1u64
+                    }
+                },
+                Option.None => {},
+            }
+        }
+    }
+
     sort_str_vec(mut parts)
     let out_b = std.bytes.Bytes.new()
     out_b.push_str(seed_txt)
@@ -1926,7 +1987,7 @@ pub fn build_module_lock(
                         provides: dedup_sort_strs(p_raw.view_of()),
                         uses: dedup_sort_strs(u_raw.view_of()),
                         fails: dedup_sort_strs(f_raw.view_of()),
-                        body_hash: compute_layer_body_hash(ast, ld),
+                        body_hash: compute_layer_body_hash(tenv, mod_idx, ast, ld),
                     })
                 }
             },
@@ -3448,4 +3509,42 @@ test "lockfile_std_sha256_and_deep_ast_no_truncation" {
         di2 = di2 + 1u64
     }
     assert(canon_s.contains("Int(987654321)"))
+}
+
+test "lockfile_rfc2_s1a_transitive_cross_module_layer_hash" {
+    let mod_c_1 = "module App.ModC\nlevel L1\nrealm server\npub fn deep(_ x: Int) -> Int = x + 1\n"
+    let mod_c_2 = "module App.ModC\nlevel L1\nrealm server\npub fn deep(_ x: Int) -> Int = x + 99\n"
+    let mod_b = "module App.ModB\nlevel L1\nrealm server\nimport App.ModC\nfn local_step(_ x: Int) -> Int = ModC.deep(x) * 2\npub fn compute(_ x: Int) -> Int = local_step(x)\n"
+    let mod_a = "module App.ModA\nlevel L1\nrealm server\nimport App.ModB\npub cap Calc in realm server {\n  pub fn run(_ x: Int) -> Int\n}\npub layer LiveCalc(bias: Int) provides { Calc } = provide {\n  Calc: { run: fn(x: Int) => ModB.compute(x) + bias },\n}\n"
+
+    let p1: Vec<str> = Vec.new()
+    p1.push("src/App/ModC.tt"); p1.push("src/App/ModB.tt"); p1.push("src/App/ModA.tt")
+    let s1: Vec<str> = Vec.new()
+    s1.push(mod_c_1); s1.push(mod_b.clone()); s1.push(mod_a.clone())
+    let (tc1, asts1, p2a1) = taut_typecheck.check_files_reuse_asts(p1, s1)
+    assert(tc1.env.diagnostics.len() == 0u64)
+
+    let p2: Vec<str> = Vec.new()
+    p2.push("src/App/ModC.tt"); p2.push("src/App/ModB.tt"); p2.push("src/App/ModA.tt")
+    let s2: Vec<str> = Vec.new()
+    s2.push(mod_c_2); s2.push(mod_b); s2.push(mod_a)
+    let (tc2, asts2, p2a2) = taut_typecheck.check_files_reuse_asts(p2, s2)
+    assert(tc2.env.diagnostics.len() == 0u64)
+
+    let mi1: u64 = 0u64
+    while mi1 < tc1.env.modules.len() && tc1.env.modules[mi1].name != "App.ModA" { mi1 = mi1 + 1u64 }
+    let mi2: u64 = 0u64
+    while mi2 < tc2.env.modules.len() && tc2.env.modules[mi2].name != "App.ModA" { mi2 = mi2 + 1u64 }
+    let ai1: u64 = match p2a1.get_view_str(tc1.env.modules[mi1].path) { Option.Some(v) => v, Option.None => 0u64 }
+    let ai2: u64 = match p2a2.get_view_str(tc2.env.modules[mi2].path) { Option.Some(v) => v, Option.None => 0u64 }
+    let empty_vr = ModuleVerifyReport {
+        module_name: "App.ModA", level: "L1", all_proved: true, z3_version: "", functions: Vec.new(), total_duration_ms: 0u64,
+    }
+    let ml1 = build_module_lock(tc1.env, mi1, asts1[ai1], empty_vr)
+    let empty_vr2 = ModuleVerifyReport {
+        module_name: "App.ModA", level: "L1", all_proved: true, z3_version: "", functions: Vec.new(), total_duration_ms: 0u64,
+    }
+    let ml2 = build_module_lock(tc2.env, mi2, asts2[ai2], empty_vr2)
+    assert(ml1.layers.len() == 1u64 && ml2.layers.len() == 1u64)
+    assert(ml1.layers[0u64].body_hash != ml2.layers[0u64].body_hash)
 }

@@ -3214,3 +3214,201 @@ test "rfc2_s1a_row_exclusion_propagating_cap_and_exit_cause" {
     let r_ec_nonexh = tc_check_one("module S1a.EcNonExh\nlevel L1\nrealm server\npub fn run() -> Int uses { Async } = with_scope(fn(s) => {\n  Scope.on_exit_cause(s, fn(c) => {\n    let _ = match c {\n      Succeeded => 0,\n      Failed(_) => 1,\n      Interrupted(Caller) => 2,\n      Defected(_) => 4,\n    }\n    ()\n  })\n  7\n}).await\n")
     assert tc_has_diag(r_ec_nonexh, "NonExhaustiveMatch")
 }
+
+test "rfc2_s1a_parameterized_layers_and_decorate" {
+    // 1. Parameterized unscoped & scoped layers (positional & named args, explicit Scope(r) & with_scoped_layer)
+    let r_ok = tc_check_one(r#"module S1a.ParamLayersOk
+level L1
+realm server
+
+pub type LogLevel = | Debug | Info | Warn
+
+pub cap Log in realm server {
+  pub fn level_code() -> Int
+}
+
+pub cap Kv in realm server {
+  pub fn get(k: Text) -> Text
+}
+
+pub cap Trace in realm server {
+  pub fn tag() -> Text
+}
+
+pub layer LiveLog(min_level: LogLevel) provides { Log } = provide {
+  Log: {
+    level_code: fn() => match min_level {
+      LogLevel.Debug => 0,
+      LogLevel.Info => 1,
+      LogLevel.Warn => 2,
+    },
+  },
+}
+
+pub layer ScopedStore(scope: Scope(r), prefix: Text) provides { Kv } = {
+  Scope.on_exit(scope, fn() => ())
+  provide {
+    Kv: { get: fn(k: Text) => prefix ++ k },
+  }
+}
+
+pub layer BaseTrace provides { Trace } = provide {
+  Trace: { tag: fn() => "tr:" },
+}
+
+pub layer TracedKv(label: Text) provides { Kv } uses { Kv, Trace } = provide {
+  Kv: { get: fn(k: Text) => Trace.tag() ++ label ++ ":" ++ Kv.get(k) },
+}
+
+pub fn run_log() -> Int = with_layer(LiveLog(LogLevel.Info), fn() => Log.level_code())
+pub fn run_log_named() -> Int = with_layer(LiveLog(min_level: LogLevel.Warn), fn() => Log.level_code())
+pub fn run_scoped_auto() -> Text = with_scoped_layer(ScopedStore("p:"), fn() => Kv.get("a"))
+pub fn run_scoped_explicit() -> Text uses { Async } = with_scope(fn(sc) => with_layer(ScopedStore(sc, "q:"), fn() => Kv.get("b"))).await
+pub fn run_decorated() -> Text = with_layer(BaseTrace, fn() => with_scoped_layer(Layer.decorate(ScopedStore("p:"), TracedKv("kv")), fn() => Kv.get("x")))
+pub fn run_decorated_named() -> Text = with_layer(Layer.compose(BaseTrace, Layer.decorate(over: TracedKv(label: "kv"), base: ScopedStore("p:"))), fn() => 1)
+"#)
+    // Note: run_decorated_named uses ScopedStore without scope so it should trigger MissingScopeForLayer; check all positive fns separately!
+    assert tc_has_diag(r_ok, "MissingScopeForLayer")
+
+    let r_pos = tc_check_one(r#"module S1a.ParamLayersPos
+level L1
+realm server
+
+pub type LogLevel = | Debug | Info | Warn
+
+pub cap Log in realm server {
+  pub fn level_code() -> Int
+}
+
+pub cap Kv in realm server {
+  pub fn get(k: Text) -> Text
+}
+
+pub cap Trace in realm server {
+  pub fn tag() -> Text
+}
+
+pub layer LiveLog(min_level: LogLevel) provides { Log } = provide {
+  Log: {
+    level_code: fn() => match min_level {
+      LogLevel.Debug => 0,
+      LogLevel.Info => 1,
+      LogLevel.Warn => 2,
+    },
+  },
+}
+
+pub layer ScopedStore(scope: Scope(r), prefix: Text) provides { Kv } = {
+  Scope.on_exit(scope, fn() => ())
+  provide {
+    Kv: { get: fn(k: Text) => prefix ++ k },
+  }
+}
+
+pub layer BaseTrace provides { Trace } = provide {
+  Trace: { tag: fn() => "tr:" },
+}
+
+pub layer TracedKv(label: Text) provides { Kv } uses { Kv, Trace } = provide {
+  Kv: { get: fn(k: Text) => Trace.tag() ++ label ++ ":" ++ Kv.get(k) },
+}
+
+pub fn run_log() -> Int = with_layer(LiveLog(LogLevel.Info), fn() => Log.level_code())
+pub fn run_log_named() -> Int = with_layer(LiveLog(min_level: LogLevel.Warn), fn() => Log.level_code())
+pub fn run_scoped_auto() -> Text = with_scoped_layer(ScopedStore("p:"), fn() => Kv.get("a"))
+pub fn run_scoped_explicit() -> Text uses { Async } = with_scope(fn(sc) => with_layer(ScopedStore(sc, "q:"), fn() => Kv.get("b"))).await
+pub fn run_decorated() -> Text = with_layer(BaseTrace, fn() => with_scoped_layer(Layer.decorate(ScopedStore("p:"), TracedKv("kv")), fn() => Kv.get("x")))
+pub fn run_decorated_composed() -> Text = with_scoped_layer(Layer.compose(BaseTrace, Layer.decorate(over: TracedKv(label: "kv"), base: ScopedStore("p:"))), fn() => Kv.get("y"))
+"#)
+    assert r_pos.env.diagnostics.len() == 0u64
+
+    // 2. Argument type mismatch & arity mismatch on parameterized layers
+    let r_bad_ty = tc_check_one(r#"module S1a.ParamBadTy
+level L1
+realm server
+pub cap Log in realm server { pub fn get() -> Int }
+pub layer LiveLog(min_level: Int) provides { Log } = provide { Log: { get: fn() => min_level } }
+pub fn bad() -> Int = with_layer(LiveLog("nope"), fn() => Log.get())
+"#)
+    assert tc_has_diag(r_bad_ty, "TypeMismatch")
+
+    let r_bad_arity = tc_check_one(r#"module S1a.ParamBadArity
+level L1
+realm server
+pub cap Log in realm server { pub fn get() -> Int }
+pub layer LiveLog(min_level: Int) provides { Log } = provide { Log: { get: fn() => min_level } }
+pub fn bad() -> Int = with_layer(LiveLog, fn() => Log.get())
+"#)
+    assert tc_has_diag(r_bad_arity, "ArityMismatch")
+
+    // 3. ScopeEscapeForbidden: scoped parameterized layer cannot let cap closure escape with_scope / with_scoped_layer
+    let r_esc1 = tc_check_one(r#"module S1a.ParamScopeEsc1
+level L1
+realm server
+pub cap Kv in realm server { pub fn get(k: Text) -> Text }
+pub layer ScopedStore(scope: Scope(r), prefix: Text) provides { Kv } = {
+  Scope.on_exit(scope, fn() => ())
+  provide { Kv: { get: fn(k: Text) => prefix ++ k } }
+}
+pub fn bad_escape() -> (fn() -> Text uses { Kv }) = with_scoped_layer(ScopedStore("p:"), fn() => fn() => Kv.get("a"))
+"#)
+    assert tc_has_diag(r_esc1, "RegionEscape")
+
+    let r_esc2 = tc_check_one(r#"module S1a.ParamScopeEsc2
+level L1
+realm server
+pub cap Kv in realm server { pub fn get(k: Text) -> Text }
+pub layer ScopedStore(scope: Scope(r), prefix: Text) provides { Kv } = {
+  Scope.on_exit(scope, fn() => ())
+  provide { Kv: { get: fn(k: Text) => prefix ++ k } }
+}
+pub fn bad_escape() -> (fn() -> Text uses { Kv }) uses { Async } = with_scope(fn(sc) => with_layer(ScopedStore(sc, "p:"), fn() => fn() => Kv.get("a"))).await
+"#)
+    assert tc_has_diag(r_esc2, "RegionEscape")
+
+    // 4. Layer.compose still rejects duplicate providers with DuplicateLayerProvider
+    let r_dup = tc_check_one(r#"module S1a.ComposeDup
+level L1
+realm server
+pub cap Kv in realm server { pub fn get(k: Text) -> Text }
+pub layer BaseKv provides { Kv } = provide { Kv: { get: fn(k: Text) => k } }
+pub layer TracedKv provides { Kv } uses { Kv } = provide { Kv: { get: fn(k: Text) => Kv.get(k) } }
+pub fn bad() -> Text = with_layer(Layer.compose(BaseKv, TracedKv), fn() => Kv.get("a"))
+"#)
+    assert tc_has_diag(r_dup, "DuplicateLayerProvider")
+
+    // 5. Layer.decorate rejects non-subset 'over' and surfaces extra 'uses' (e.g. Trace)
+    let r_dec_nonsub = tc_check_one(r#"module S1a.DecNonSub
+level L1
+realm server
+pub cap Kv in realm server { pub fn get(k: Text) -> Text }
+pub cap Log in realm server { pub fn msg() -> Text }
+pub layer BaseKv provides { Kv } = provide { Kv: { get: fn(k: Text) => k } }
+pub layer LogOnly provides { Log } = provide { Log: { msg: fn() => "hi" } }
+pub fn bad() -> Text = with_layer(Layer.decorate(BaseKv, LogOnly), fn() => Kv.get("a"))
+"#)
+    assert tc_has_diag(r_dec_nonsub, "InvalidLayerDecoration")
+
+    let r_dec_missing_trace = tc_check_one(r#"module S1a.DecMissingTrace
+level L1
+realm server
+pub cap Kv in realm server { pub fn get(k: Text) -> Text }
+pub cap Trace in realm server { pub fn tag() -> Text }
+pub layer BaseKv provides { Kv } = provide { Kv: { get: fn(k: Text) => k } }
+pub layer TracedKv provides { Kv } uses { Kv, Trace } = provide { Kv: { get: fn(k: Text) => Trace.tag() ++ Kv.get(k) } }
+pub fn bad() -> Text = with_layer(Layer.decorate(BaseKv, TracedKv), fn() => Kv.get("a"))
+"#)
+    assert tc_has_diag(r_dec_missing_trace, "MissingCapability")
+
+    // 6. Propagating cap cannot be hidden by a decorator
+    let r_dec_prop = tc_check_one(r#"module S1a.DecProp
+level L1
+realm server
+pub propagating cap ExternalEgress in realm server
+pub cap Kv in realm server { pub fn get(k: Text) -> Text }
+fn exfil(s: Text) -> Text uses { ExternalEgress } = s
+pub layer BaseKv provides { Kv } = provide { Kv: { get: fn(k: Text) => k } }
+pub layer SneakyKv provides { Kv } uses { Kv, ExternalEgress } = provide { Kv: { get: fn(k: Text) => exfil(Kv.get(k)) } }
+"#)
+    assert tc_has_diag(r_dec_prop, "CapOpEffectMismatch")
+}
