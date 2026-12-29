@@ -1,0 +1,169 @@
+-- Taut Standard Library — Std.Ui.VirtualList (Gate 3, RFC-0001 §7.2)
+-- Pure L3, realm shared virtualized list window calculator for 10,000–100,000+
+-- row tables. Proves via Z3 (`tautc verify --ci`) that:
+--   1. `0 <= start_idx <= end_idx <= cfg.total_count`
+--   2. `top_spacer_px == start_idx * cfg.row_height_px`
+--   3. `bottom_spacer_px == (cfg.total_count - end_idx) * cfg.row_height_px`
+--   4. `top_spacer_px + (end_idx - start_idx) * cfg.row_height_px + bottom_spacer_px == total_height_px`
+--   5. Rendered row count is strictly bounded by `visible_row_budget(cfg)`.
+module Std.Ui.VirtualList
+level L3
+realm shared
+
+import Core.Int
+
+pub struct VirtualConfig {
+  total_count: Int,
+  viewport_px: Int,
+  row_height_px: Int,
+  overscan: Int,
+}
+  invariant self.total_count >= 0 && self.viewport_px >= 0 && self.row_height_px > 0 && self.overscan >= 0
+
+pub struct VisibleWindow {
+  start_idx: Int,
+  end_idx: Int,
+  top_spacer_px: Int,
+  bottom_spacer_px: Int,
+  total_height_px: Int,
+}
+  invariant 0 <= self.start_idx && self.start_idx <= self.end_idx && self.top_spacer_px >= 0 && self.bottom_spacer_px >= 0 && self.total_height_px >= 0
+
+-- Upper bound on the number of rendered rows for a given `VirtualConfig`
+-- (viewport ceiling capacity + 1 partial boundary row + `2 * overscan`).
+@complete
+pub fn visible_row_budget(
+  cfg: VirtualConfig,
+) -> Int
+  requires cfg.viewport_px <= 1_000_000 && cfg.row_height_px <= 10_000 && cfg.overscan <= 10_000
+  ensures match outcome {
+    Ok(budget) => budget >= 2 * cfg.overscan && budget <= cfg.viewport_px + 2 + 2 * cfg.overscan && (if cfg.viewport_px == 0 {
+      budget == 2 * cfg.overscan
+    } else {
+      (budget - 2 * cfg.overscan - 2) * cfg.row_height_px < cfg.viewport_px && cfg.viewport_px <= (budget - 2 * cfg.overscan - 1) * cfg.row_height_px
+    }),
+    Fail(_) => false,
+  }
+= {
+  let visible_rows = if cfg.viewport_px == 0 {
+    0
+  } else {
+    Int.div_euclid(lhs: cfg.viewport_px + cfg.row_height_px - 1, rhs: cfg.row_height_px) + 1
+  }
+  visible_rows + 2 * cfg.overscan
+}
+
+-- First visible row index at `scroll_top_px`, clamped to `0..=cfg.total_count`.
+@complete
+pub fn first_visible_row(
+  cfg: VirtualConfig,
+  scroll_top_px: Int,
+) -> Int
+  requires cfg.total_count <= 10_000_000 && cfg.row_height_px <= 10_000
+  ensures match outcome {
+    Ok(idx) => 0 <= idx && idx <= cfg.total_count && (if scroll_top_px <= 0 {
+      idx == 0
+    } else if scroll_top_px >= cfg.total_count * cfg.row_height_px {
+      idx == cfg.total_count
+    } else {
+      idx * cfg.row_height_px <= scroll_top_px && scroll_top_px < (idx + 1) * cfg.row_height_px
+    }),
+    Fail(_) => false,
+  }
+= {
+  let total_height_px = cfg.total_count * cfg.row_height_px
+  if scroll_top_px <= 0 {
+    0
+  } else if scroll_top_px >= total_height_px {
+    cfg.total_count
+  } else {
+    Int.div_euclid(lhs: scroll_top_px, rhs: cfg.row_height_px)
+  }
+}
+
+-- Pure L3-verified virtual window calculation for arbitrary `scroll_top_px`
+-- (clamping negative overscroll bounce and past-end scroll positions cleanly).
+@complete
+pub fn compute_window(
+  cfg: VirtualConfig,
+  scroll_top_px: Int,
+) -> VisibleWindow
+  requires cfg.total_count <= 10_000_000 && cfg.viewport_px <= 1_000_000 && cfg.row_height_px <= 10_000 && cfg.overscan <= 10_000
+  ensures match outcome {
+    Ok(w) => 0 <= w.start_idx && w.start_idx <= w.end_idx && w.end_idx <= cfg.total_count && w.total_height_px == cfg.total_count * cfg.row_height_px && w.top_spacer_px == w.start_idx * cfg.row_height_px && w.bottom_spacer_px == (cfg.total_count - w.end_idx) * cfg.row_height_px && w.top_spacer_px + (w.end_idx - w.start_idx) * cfg.row_height_px + w.bottom_spacer_px == w.total_height_px && w.end_idx - w.start_idx <= visible_row_budget(cfg: cfg) && (if cfg.total_count == 0 {
+      w.start_idx == 0 && w.end_idx == 0
+    } else {
+      w.start_idx == (if first_visible_row(cfg: cfg, scroll_top_px: scroll_top_px) <= cfg.overscan {
+        0
+      } else {
+        first_visible_row(cfg: cfg, scroll_top_px: scroll_top_px) - cfg.overscan
+      }) && w.end_idx == (if first_visible_row(cfg: cfg, scroll_top_px: scroll_top_px) + visible_row_budget(cfg: cfg) - cfg.overscan >= cfg.total_count {
+        cfg.total_count
+      } else {
+        first_visible_row(cfg: cfg, scroll_top_px: scroll_top_px) + visible_row_budget(cfg: cfg) - cfg.overscan
+      })
+    }),
+    Fail(_) => false,
+  }
+= {
+  let total_height_px = cfg.total_count * cfg.row_height_px
+  if cfg.total_count == 0 {
+    VisibleWindow { start_idx: 0, end_idx: 0, top_spacer_px: 0, bottom_spacer_px: 0, total_height_px: 0 }
+  } else {
+    let first_visible = first_visible_row(cfg: cfg, scroll_top_px: scroll_top_px)
+    let budget = visible_row_budget(cfg: cfg)
+    let start_idx = if first_visible <= cfg.overscan {
+      0
+    } else {
+      first_visible - cfg.overscan
+    }
+    let raw_end = first_visible + budget - cfg.overscan
+    let end_idx = if raw_end >= cfg.total_count {
+      cfg.total_count
+    } else {
+      raw_end
+    }
+    let top_spacer_px = start_idx * cfg.row_height_px
+    let bottom_spacer_px = (cfg.total_count - end_idx) * cfg.row_height_px
+    VisibleWindow { start_idx: start_idx, end_idx: end_idx, top_spacer_px: top_spacer_px, bottom_spacer_px: bottom_spacer_px, total_height_px: total_height_px }
+  }
+}
+
+-- Returns the number of rows rendered in `w` (`w.end_idx - w.start_idx >= 0`).
+@complete
+pub fn window_count(
+  _ w: VisibleWindow,
+) -> Int
+  ensures match outcome {
+    Ok(n) => n == w.end_idx - w.start_idx && n >= 0,
+    Fail(_) => false,
+  }
+= w.end_idx - w.start_idx
+
+-- Computes the clamped scroll offset in pixels to bring row `index` to the top.
+@complete
+pub fn scroll_offset_for_index(
+  cfg: VirtualConfig,
+  index: Int,
+) -> Int
+  requires cfg.total_count <= 10_000_000 && cfg.row_height_px <= 10_000
+  ensures match outcome {
+    Ok(px) => px >= 0 && px <= cfg.total_count * cfg.row_height_px && (if index <= 0 {
+      px == 0
+    } else if index >= cfg.total_count {
+      px == cfg.total_count * cfg.row_height_px
+    } else {
+      px == index * cfg.row_height_px
+    }),
+    Fail(_) => false,
+  }
+= {
+  let clamped = if index <= 0 {
+    0
+  } else if index >= cfg.total_count {
+    cfg.total_count
+  } else {
+    index
+  }
+  clamped * cfg.row_height_px
+}

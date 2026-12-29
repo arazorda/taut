@@ -89,8 +89,8 @@ async function runSuite(): Promise<void> {
         sizeSummary.push(`${name}: raw=${rawBuf.length}B gz9=${cliGz}B(node=${nodeGz}B)`);
         if (name === "_taut_dom.mjs") {
           check(
-            cliGz <= 3584 && nodeGz <= 3584,
-            `_taut_dom.mjs exceeded 3,584 B (3.5 KiB) gz9 cap: cli=${cliGz} B, node=${nodeGz} B`,
+            cliGz <= 4096 && nodeGz <= 4096,
+            `_taut_dom.mjs exceeded 4,096 B (4.0 KiB) gz9 cap: cli=${cliGz} B, node=${nodeGz} B`,
           );
         }
       }

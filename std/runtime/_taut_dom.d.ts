@@ -13,6 +13,8 @@ export interface UrlLike {
 export interface DomBlock<S = unknown> {
   readonly el?: Node;
   readonly nodes?: readonly Node[];
+  _item?: S;
+  _idx?: number;
   create?(rootEl: Element, dispatch: (msg: never) => void): void;
   patch?(state: S, index?: number): void;
   destroy?(): void;
@@ -121,6 +123,12 @@ export declare function patchKeyed<T, B extends BlockReturn<T> = BlockReturn<T>>
   createRow: (item: T, index: number) => B,
   patchRow?: (block: B, item: T, index: number) => void,
 ): void;
+export declare function patchKeyedSelect<T, B extends BlockReturn<T> = BlockReturn<T>>(
+  stateMap: Map<string, B>,
+  prevSelKey: unknown,
+  nextSelKey: unknown,
+  patchRow?: (block: B, item: T, index: number) => void,
+): number;
 export declare function patchCond<B extends BlockReturn<unknown> = BlockReturn<unknown>>(
   parent: Element,
   anchor: Node | null | undefined,
