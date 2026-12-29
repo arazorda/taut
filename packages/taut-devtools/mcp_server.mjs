@@ -14,6 +14,9 @@
  *   - `taut_query_cost`:         `tautc query <target> --cost --json <project>`
  *   - `taut_verify_summary`:     `tautc verify --ci --json <project>`
  *   - `taut_audit_diff`:         `tautc audit --diff <base> --separated --filmstrip --json <head>`
+ *   - `taut_discover`:           `tautc docs [-s <query>] [--kind ..] [--realm ..] [--target ..] [--limit ..] --json`
+ *   - `taut_docs`:               `tautc docs <id> [--example] --json`
+ *   - `taut_query`:              `tautc query [--emitted] <pattern> --json <project>`
  */
 
 import { spawn } from "node:child_process";
@@ -30,6 +33,9 @@ export const SERVER_INFO = Object.freeze({
   name: "taut-devtools-mcp",
   version: "0.1.0",
 });
+
+export const SERVER_INSTRUCTIONS =
+  "Before writing custom helpers, adding npm dependencies, or assuming a Taut capability is missing, call `taut_discover` (runs `tautc docs`) or `taut_docs` (runs `tautc docs <id>`) to search Taut's offline stdlib, official packages, runtime units, and recipes — both work with no project directory. Use `taut_query` (with `emitted: true` to inspect `<view>Ssr`, `<view>Block`, `__tautSsrMeta`, `__tautHttpRoutes`) to inspect project declarations, and use `taut_audit_*`, `taut_verify_summary`, and `taut_query_cost` for formal verification and cost audits.";
 
 export const JSONRPC_ERR = Object.freeze({
   PARSE_ERROR: -32700,
@@ -137,6 +143,83 @@ export const TOOLS = Object.freeze([
         },
       },
       required: ["base", "head"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "taut_discover",
+    description:
+      "Read-only capability discovery backed by `tautc docs --json` (works with NO project directory). Omit `query` to get the compact capability map, or pass `query` and optional filters (`kind`, `realm`, `target`, `limit`) to search stdlib, official packages, runtime units, CLI commands, and recipes.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        query: {
+          type: "string",
+          description: "Optional task-intent or keyword search query (omit for capability map).",
+        },
+        kind: {
+          type: "string",
+          description: "Optional kind filter (e.g. 'fn', 'module', 'intrinsic', 'package', 'runtime', 'topic', 'recipe').",
+        },
+        realm: {
+          type: "string",
+          description: "Optional realm filter ('shared', 'server', 'client').",
+        },
+        target: {
+          type: "string",
+          description: "Optional target filter ('js', 'c', 'wasm').",
+        },
+        limit: {
+          type: "integer",
+          minimum: 1,
+          maximum: 50,
+          description: "Optional maximum number of matches to return.",
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "taut_docs",
+    description:
+      "Read-only exact documentation lookup backed by `tautc docs <id> [--example] --json` (works with NO project directory). Returns typed signatures, topic guides, runtime exports, or NOT SHIPPED guidance.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        id: {
+          type: "string",
+          description: "Exact topic, symbol, module, package, or runtime unit ID (e.g. 'ssr', 'Core.Array.find_index', 'router', 'taut-local').",
+        },
+        example: {
+          type: "boolean",
+          description: "Optional: pass `--example` to include runnable usage example.",
+        },
+      },
+      required: ["id"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "taut_query",
+    description:
+      "Read-only project declaration and emitted JS host-symbol search backed by `tautc query [--emitted] <pattern> --json <project>`.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        pattern: {
+          type: "string",
+          description: "Case-insensitive substring pattern to match against project declarations or emitted JS symbols.",
+        },
+        project: {
+          type: "string",
+          description: "Optional path to the Taut project directory (defaults to server working directory).",
+        },
+        emitted: {
+          type: "boolean",
+          description: "Optional: pass `--emitted` to inspect emitted JS host symbols (`<view>Ssr`, `<view>Block`, `__tautSsrMeta`, `__tautHttpRoutes`).",
+        },
+      },
+      required: ["pattern"],
       additionalProperties: false,
     },
   },
@@ -326,6 +409,27 @@ function assertNonEmptyString(val, name) {
   return val.trim();
 }
 
+function assertOptionalString(val, name) {
+  if (val === undefined) return undefined;
+  if (typeof val !== "string") {
+    const err = new Error(`Invalid params: '${name}' must be a string`);
+    err.code = JSONRPC_ERR.INVALID_PARAMS;
+    throw err;
+  }
+  const t = val.trim();
+  return t.length > 0 ? t : undefined;
+}
+
+function assertOptionalPositiveInt(val, name) {
+  if (val === undefined) return undefined;
+  if (typeof val !== "number" || !Number.isInteger(val) || val < 1) {
+    const err = new Error(`Invalid params: '${name}' must be a positive integer`);
+    err.code = JSONRPC_ERR.INVALID_PARAMS;
+    throw err;
+  }
+  return val;
+}
+
 export function createMcpServer(options = {}) {
   const bin = resolveTautcBin(options.bin);
   const cwd = options.cwd || process.cwd();
@@ -446,6 +550,95 @@ export function createMcpServer(options = {}) {
         );
       }
 
+      case "taut_discover": {
+        const query = assertOptionalString(args.query, "query");
+        const kind = assertOptionalString(args.kind, "kind");
+        const realm = assertOptionalString(args.realm, "realm");
+        const target = assertOptionalString(args.target, "target");
+        const limit = assertOptionalPositiveInt(args.limit, "limit");
+        const cliArgs = ["docs"];
+        if (query !== undefined) cliArgs.push("-s", query);
+        if (kind !== undefined) cliArgs.push("--kind", kind);
+        if (realm !== undefined) cliArgs.push("--realm", realm);
+        if (target !== undefined) cliArgs.push("--target", target);
+        if (limit !== undefined) cliArgs.push("--limit", String(limit));
+        cliArgs.push("--json");
+        const res = await runTautc(bin, cliArgs, { cwd, timeoutMs, activeChildren });
+        const parsed = parseTautcJson(res.stdout);
+        if (!parsed.ok) {
+          return makeToolResult(
+            {
+              ok: res.exitCode === 0,
+              exitCode: res.exitCode,
+              output: res.stdout.trim(),
+              error: res.exitCode === 0 ? undefined : parsed.error,
+              stderr: res.stderr.trim(),
+            },
+            res.exitCode !== 0,
+          );
+        }
+        return makeToolResult(
+          { ...parsed.value, exitCode: res.exitCode },
+          res.exitCode !== 0 && parsed.value?.ok !== true,
+        );
+      }
+
+      case "taut_docs": {
+        const id = assertNonEmptyString(args.id, "id");
+        if (args.example !== undefined && typeof args.example !== "boolean") {
+          const err = new Error("Invalid params: 'example' must be a boolean");
+          err.code = JSONRPC_ERR.INVALID_PARAMS;
+          throw err;
+        }
+        const cliArgs = ["docs", id];
+        if (args.example === true) cliArgs.push("--example");
+        cliArgs.push("--json");
+        const res = await runTautc(bin, cliArgs, { cwd, timeoutMs, activeChildren });
+        const parsed = parseTautcJson(res.stdout);
+        if (!parsed.ok) {
+          return makeToolResult(
+            {
+              ok: res.exitCode === 0,
+              exitCode: res.exitCode,
+              output: res.stdout.trim(),
+              error: res.exitCode === 0 ? undefined : parsed.error,
+              stderr: res.stderr.trim(),
+            },
+            res.exitCode !== 0,
+          );
+        }
+        return makeToolResult(
+          { ...parsed.value, exitCode: res.exitCode },
+          res.exitCode !== 0 && parsed.value?.ok !== true,
+        );
+      }
+
+      case "taut_query": {
+        const pattern = assertNonEmptyString(args.pattern, "pattern");
+        const projectOpt = assertOptionalString(args.project, "project");
+        if (args.emitted !== undefined && typeof args.emitted !== "boolean") {
+          const err = new Error("Invalid params: 'emitted' must be a boolean");
+          err.code = JSONRPC_ERR.INVALID_PARAMS;
+          throw err;
+        }
+        const project = projectOpt !== undefined ? resolveProjectPath(projectOpt, cwd) : cwd;
+        const cliArgs = ["query"];
+        if (args.emitted === true) cliArgs.push("--emitted");
+        cliArgs.push(pattern, "--json", project);
+        const res = await runTautc(bin, cliArgs, { cwd, timeoutMs, activeChildren });
+        const parsed = parseTautcJson(res.stdout);
+        if (!parsed.ok) {
+          return makeToolResult(
+            { ok: false, exitCode: res.exitCode, error: parsed.error, stderr: res.stderr.trim() },
+            true,
+          );
+        }
+        return makeToolResult(
+          { ...parsed.value, exitCode: res.exitCode },
+          res.exitCode !== 0 && parsed.value?.ok !== true,
+        );
+      }
+
       default: {
         const err = new Error(`Unknown tool: '${name}'`);
         err.code = JSONRPC_ERR.METHOD_NOT_FOUND;
@@ -502,6 +695,7 @@ export function createMcpServer(options = {}) {
               tools: { listChanged: false },
             },
             serverInfo: SERVER_INFO,
+            instructions: SERVER_INSTRUCTIONS,
           },
         };
       }

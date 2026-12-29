@@ -71,6 +71,210 @@ fn format_path_slice(ast: taut_syntax.Ast, r: taut_syntax.SliceRange) -> Vec<str
     out
 }
 
+fn sig_is_ident_ch(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8
+}
+
+fn sig_is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+fn sig_kw_at(src: view str, pos: u64, lim: u64, kw: view str) -> bool {
+    let klen: u64 = kw.len()
+    if pos + klen > lim { return false }
+    if pos > 0u64 && sig_is_ident_ch(src.byte(pos - 1u64)) { return false }
+    if src[pos..(pos + klen)] != kw { return false }
+    if pos + klen < lim && sig_is_ident_ch(src.byte(pos + klen)) { return false }
+    true
+}
+
+fn sig_collapse_ws(raw: view str) -> str {
+    let b: [u8] = raw
+    let n: u64 = b.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    let in_str: bool = false
+    let esc: bool = false
+    let pending_sp: bool = false
+    let wrote_any: bool = false
+    while i < n {
+        let ch: u8 = b[i]
+        if in_str {
+            if pending_sp && wrote_any { out.push_byte(32u8) }
+            pending_sp = false
+            out.push_byte(ch)
+            wrote_any = true
+            if esc { esc = false }
+            else if ch == 92u8 { esc = true }
+            else if ch == 34u8 { in_str = false }
+            i = i + 1u64
+            continue
+        }
+        if ch == 34u8 {
+            if pending_sp && wrote_any { out.push_byte(32u8) }
+            pending_sp = false
+            out.push_byte(ch)
+            wrote_any = true
+            in_str = true
+            i = i + 1u64
+            continue
+        }
+        if sig_is_ws(ch) {
+            pending_sp = true
+            i = i + 1u64
+            continue
+        }
+        if pending_sp && wrote_any {
+            // Avoid inserting space right after `(` or right before `)` / `,`
+            let cur_len: u64 = out.len()
+            let prev_b: u8 = if cur_len > 0u64 { out.view_of()[cur_len - 1u64] } else { 0u8 }
+            if prev_b != 40u8 && ch != 41u8 && ch != 44u8 {
+                out.push_byte(32u8)
+            }
+        }
+        pending_sp = false
+        // Strip trailing comma right before `)` in multiline parameter lists
+        if ch == 41u8 && out.len() > 0u64 {
+            let v: [u8] = out.view_of()
+            if v[v.len() - 1u64] == 44u8 {
+                let trim_buf = std.bytes.Bytes.with_capacity(v.len())
+                trim_buf.push_bytes(v[0u64..(v.len() - 1u64)])
+                out = trim_buf
+            }
+        }
+        out.push_byte(ch)
+        wrote_any = true
+        i = i + 1u64
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => raw.to_owned() }
+}
+
+/// Extracts a complete declaration signature spanning multiple lines up to `{`, `=`, or
+/// contract keywords (`requires`/`ensures`/`decreases`/`invariant`/`unspecified`), cleanly
+/// preserving `fails { ... }` and `uses { ... }` clauses and collapsing whitespace to single spaces.
+@inline(never)
+fn extract_decl_signature(src: view str, span: taut_syntax.NodeSpan, kind: view str) -> str {
+    let b: [u8] = src
+    let slen: u64 = b.len()
+    let start: u64 = span.start.to_u64()
+    if start >= slen {
+        // Fallback to 1-based line start
+        let cur: u32 = 1u32
+        start = 0u64
+        while cur < span.line && start < slen {
+            if b[start] == 10u8 { cur = cur + 1u32 }
+            start = start + 1u64
+        }
+    }
+    let lim: u64 = span.end.to_u64()
+    if lim <= start || lim > slen {
+        lim = slen
+    }
+    let allow_top_eq: bool = kind == "domain" || kind == "opaque"
+    let raw_buf = std.bytes.Bytes.with_capacity(128u64)
+    let i: u64 = start
+    let paren: i32 = 0i32
+    let brack: i32 = 0i32
+    let brace: i32 = 0i32
+    let expect_clause_brace: bool = false
+    while i < lim {
+        let ch: u8 = b[i]
+        // Skip line comment `-- ...`
+        if ch == 45u8 && i + 1u64 < lim && b[i + 1u64] == 45u8 {
+            while i < lim && b[i] != 10u8 { i = i + 1u64 }
+            raw_buf.push_byte(32u8)
+            continue
+        }
+        // Skip block comment `/* ... */`
+        if ch == 47u8 && i + 1u64 < lim && b[i + 1u64] == 42u8 {
+            i = i + 2u64
+            while i + 1u64 < lim && !(b[i] == 42u8 && b[i + 1u64] == 47u8) { i = i + 1u64 }
+            i = if i + 2u64 <= lim { i + 2u64 } else { lim }
+            raw_buf.push_byte(32u8)
+            continue
+        }
+        // String literal `"..."`
+        if ch == 34u8 {
+            let s0: u64 = i
+            i = i + 1u64
+            while i < lim {
+                if b[i] == 92u8 { i = if i + 2u64 <= lim { i + 2u64 } else { lim }; continue }
+                if b[i] == 34u8 { i = i + 1u64; break }
+                i = i + 1u64
+            }
+            raw_buf.push_bytes(b[s0..i])
+            expect_clause_brace = false
+            continue
+        }
+        if paren == 0i32 && brack == 0i32 && brace == 0i32 {
+            // Stop at top-level contract/body keywords
+            if sig_kw_at(src, i, lim, "requires")
+                || sig_kw_at(src, i, lim, "ensures")
+                || sig_kw_at(src, i, lim, "decreases")
+                || sig_kw_at(src, i, lim, "invariant")
+                || sig_kw_at(src, i, lim, "unspecified")
+            {
+                break
+            }
+            // Allow `fails { ... }`, `uses { ... }`, `content { ... }`, and `status { ... }` clauses inside signatures
+            if sig_kw_at(src, i, lim, "fails") {
+                raw_buf.push_str("fails")
+                i = i + 5u64
+                expect_clause_brace = true
+                continue
+            }
+            if sig_kw_at(src, i, lim, "uses") {
+                raw_buf.push_str("uses")
+                i = i + 4u64
+                expect_clause_brace = true
+                continue
+            }
+            if sig_kw_at(src, i, lim, "content") {
+                raw_buf.push_str("content")
+                i = i + 7u64
+                expect_clause_brace = true
+                continue
+            }
+            if sig_kw_at(src, i, lim, "status") {
+                raw_buf.push_str("status")
+                i = i + 6u64
+                expect_clause_brace = true
+                continue
+            }
+            // Stop at top-level `=` (except `==`, `!=`, `<=`, `>=`, `=>`, or domain/opaque RHS)
+            if ch == 61u8 && !allow_top_eq {
+                let prev_op: bool = i > start && (b[i - 1u64] == 61u8 || b[i - 1u64] == 33u8 || b[i - 1u64] == 60u8 || b[i - 1u64] == 62u8)
+                let next_op: bool = i + 1u64 < lim && (b[i + 1u64] == 61u8 || b[i + 1u64] == 62u8)
+                if !prev_op && !next_op {
+                    break
+                }
+            }
+            // Stop at top-level `{` unless it belongs to `fails { ... }` / `uses { ... }`
+            if ch == 123u8 {
+                if expect_clause_brace {
+                    expect_clause_brace = false
+                    brace = brace + 1i32
+                    raw_buf.push_byte(ch)
+                    i = i + 1u64
+                    continue
+                }
+                break
+            }
+        }
+        if ch == 40u8 { paren = paren + 1i32; expect_clause_brace = false }
+        else if ch == 41u8 { if paren > 0i32 { paren = paren - 1i32 }; expect_clause_brace = false }
+        else if ch == 91u8 { brack = brack + 1i32; expect_clause_brace = false }
+        else if ch == 93u8 { if brack > 0i32 { brack = brack - 1i32 }; expect_clause_brace = false }
+        else if ch == 123u8 { brace = brace + 1i32; expect_clause_brace = false }
+        else if ch == 125u8 { if brace > 0i32 { brace = brace - 1i32 }; expect_clause_brace = false }
+        else if !sig_is_ws(ch) { expect_clause_brace = false }
+        raw_buf.push_byte(ch)
+        i = i + 1u64
+    }
+    let raw_s: str = try { std.bytes.Bytes.into_str(move raw_buf)? } catch { std.Malformed { .. } => return extract_source_line(src, span.line) }
+    sig_collapse_ws(raw_s)
+}
+
 fn extract_source_line(src: view str, line_1based: u32) -> str {
     let b: [u8] = src
     let cur: u32 = 1u32
@@ -181,13 +385,33 @@ pub fn query_project_in_src(
                             line: fd.span.line,
                             is_pub: fd.is_pub,
                             is_export: fd.is_export,
-                            signature: extract_source_line(src, fd.span.line),
+                            signature: extract_decl_signature(src, fd.span, "fn"),
                             fails: format_path_slice(ast, fd.fails),
                             uses: format_path_slice(ast, fd.uses),
                             realm: realm_s.clone(),
                             level: level_s.clone(),
                             req_clauses: format_expr_clauses(src, ast, fd.req_clauses),
                             ens_clauses: format_expr_clauses(src, ast, fd.ens_clauses),
+                            invariants: Vec.new(),
+                        })
+                    },
+                    taut_syntax.TopDecl.View(vd) => {
+                        matches.push(QueryMatch {
+                            kind: "view",
+                            module_name: mname.clone(),
+                            name: nm,
+                            qualified: qual,
+                            file: rel.to_owned(),
+                            line: vd.span.line,
+                            is_pub: vd.is_pub,
+                            is_export: false,
+                            signature: extract_decl_signature(src, vd.span, "view"),
+                            fails: Vec.new(),
+                            uses: Vec.new(),
+                            realm: realm_s.clone(),
+                            level: level_s.clone(),
+                            req_clauses: Vec.new(),
+                            ens_clauses: Vec.new(),
                             invariants: Vec.new(),
                         })
                     },
@@ -201,7 +425,7 @@ pub fn query_project_in_src(
                             line: dd.span.line,
                             is_pub: dd.is_pub,
                             is_export: false,
-                            signature: extract_source_line(src, dd.span.line),
+                            signature: extract_decl_signature(src, dd.span, "domain"),
                             fails: Vec.new(),
                             uses: Vec.new(),
                             realm: realm_s.clone(),
@@ -221,7 +445,7 @@ pub fn query_project_in_src(
                             line: od.span.line,
                             is_pub: od.is_pub,
                             is_export: false,
-                            signature: extract_source_line(src, od.span.line),
+                            signature: extract_decl_signature(src, od.span, "opaque"),
                             fails: Vec.new(),
                             uses: Vec.new(),
                             realm: realm_s.clone(),
@@ -241,7 +465,7 @@ pub fn query_project_in_src(
                             line: sd.span.line,
                             is_pub: sd.is_pub,
                             is_export: false,
-                            signature: extract_source_line(src, sd.span.line),
+                            signature: extract_decl_signature(src, sd.span, "struct"),
                             fails: Vec.new(),
                             uses: Vec.new(),
                             realm: realm_s.clone(),
@@ -261,7 +485,7 @@ pub fn query_project_in_src(
                             line: ad.span.line,
                             is_pub: ad.is_pub,
                             is_export: false,
-                            signature: extract_source_line(src, ad.span.line),
+                            signature: extract_decl_signature(src, ad.span, "adt"),
                             fails: Vec.new(),
                             uses: Vec.new(),
                             realm: realm_s.clone(),
@@ -281,7 +505,7 @@ pub fn query_project_in_src(
                             line: ed.span.line,
                             is_pub: ed.is_pub,
                             is_export: false,
-                            signature: extract_source_line(src, ed.span.line),
+                            signature: extract_decl_signature(src, ed.span, "error"),
                             fails: Vec.new(),
                             uses: Vec.new(),
                             realm: realm_s.clone(),
@@ -301,7 +525,7 @@ pub fn query_project_in_src(
                             line: cd.span.line,
                             is_pub: cd.is_pub,
                             is_export: false,
-                            signature: extract_source_line(src, cd.span.line),
+                            signature: extract_decl_signature(src, cd.span, "cap"),
                             fails: Vec.new(),
                             uses: Vec.new(),
                             realm: realm_s.clone(),
@@ -321,7 +545,7 @@ pub fn query_project_in_src(
                             line: ld.span.line,
                             is_pub: ld.is_pub,
                             is_export: false,
-                            signature: extract_source_line(src, ld.span.line),
+                            signature: extract_decl_signature(src, ld.span, "let"),
                             fails: Vec.new(),
                             uses: Vec.new(),
                             realm: realm_s.clone(),
@@ -341,9 +565,69 @@ pub fn query_project_in_src(
                             line: ff.span.line,
                             is_pub: ff.is_pub,
                             is_export: false,
-                            signature: extract_source_line(src, ff.span.line),
+                            signature: extract_decl_signature(src, ff.span, "foreign_fn"),
                             fails: format_path_slice(ast, ff.fails),
                             uses: format_path_slice(ast, ff.uses),
+                            realm: realm_s.clone(),
+                            level: level_s.clone(),
+                            req_clauses: Vec.new(),
+                            ens_clauses: Vec.new(),
+                            invariants: Vec.new(),
+                        })
+                    },
+                    taut_syntax.TopDecl.Machine(md) => {
+                        matches.push(QueryMatch {
+                            kind: "machine",
+                            module_name: mname.clone(),
+                            name: nm,
+                            qualified: qual,
+                            file: rel.to_owned(),
+                            line: md.span.line,
+                            is_pub: md.is_pub,
+                            is_export: md.is_export,
+                            signature: extract_decl_signature(src, md.span, "machine"),
+                            fails: Vec.new(),
+                            uses: Vec.new(),
+                            realm: realm_s.clone(),
+                            level: level_s.clone(),
+                            req_clauses: Vec.new(),
+                            ens_clauses: Vec.new(),
+                            invariants: Vec.new(),
+                        })
+                    },
+                    taut_syntax.TopDecl.App(apd) => {
+                        matches.push(QueryMatch {
+                            kind: "app",
+                            module_name: mname.clone(),
+                            name: nm,
+                            qualified: qual,
+                            file: rel.to_owned(),
+                            line: apd.span.line,
+                            is_pub: apd.is_pub,
+                            is_export: apd.is_export,
+                            signature: extract_decl_signature(src, apd.span, "app"),
+                            fails: Vec.new(),
+                            uses: Vec.new(),
+                            realm: realm_s.clone(),
+                            level: level_s.clone(),
+                            req_clauses: Vec.new(),
+                            ens_clauses: Vec.new(),
+                            invariants: Vec.new(),
+                        })
+                    },
+                    taut_syntax.TopDecl.Widget(wd) => {
+                        matches.push(QueryMatch {
+                            kind: "widget",
+                            module_name: mname.clone(),
+                            name: nm,
+                            qualified: qual,
+                            file: rel.to_owned(),
+                            line: wd.span.line,
+                            is_pub: wd.is_pub,
+                            is_export: wd.is_export,
+                            signature: extract_decl_signature(src, wd.span, "widget"),
+                            fails: Vec.new(),
+                            uses: Vec.new(),
                             realm: realm_s.clone(),
                             level: level_s.clone(),
                             req_clauses: Vec.new(),
@@ -424,8 +708,615 @@ pub fn dump_query_json(res: QueryResult) -> str {
         out.push_str("}}")
         i = i + 1u64
     }
-    out.push_str("]}")
+    out.push_str("]")
+    if res.matches.len() == 0u64 {
+        out.push_str(",\"hint\":")
+        push_json_s(mut out, "No project matches. Search stdlib/packages with: tautc docs -s \"${res.pattern}\"")
+    }
+    out.push_str("}")
     try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "{\"ok\":false,\"matches\":[]}" }
+}
+
+/// Formats standard `tautc query` results for human output, including a helpful stdlib/package
+/// discovery hint when 0 project declarations match.
+pub fn format_query_human(res: view QueryResult) -> str {
+    let out = std.bytes.Bytes.new()
+    if res.matches.len() == 0u64 {
+        out.push_str("No project matches. Search stdlib/packages with: tautc docs -s \"${res.pattern}\"\n")
+        return try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "" }
+    }
+    let mi: u64 = 0u64
+    while mi < res.matches.len() {
+        let m: view QueryMatch = res.matches[mi]
+        out.push_str("${m.file}:${m.line}: ${m.kind} ${m.qualified} — ${m.signature}\n")
+        mi = mi + 1u64
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "" }
+}
+
+// ============================================================================
+// P1 Core Surfaces — `tautc query --emitted` (Artifacts & AST-Predicted JS Host Symbols)
+// ============================================================================
+
+pub struct EmittedSymbolMatch {
+    pub module_name: str,
+    pub symbol: str,
+    pub file: str,
+    pub dts: str,
+    pub kind: str,
+    pub source: str,
+    pub docs_topic: str,
+}
+
+fn classify_emitted_symbol(sym: view str) -> (str, str) {
+    if sym == "__tautSsrMeta" { return ("ssr_meta", "ssr") }
+    if sym.len() > 3u64 && sym.ends_with("Ssr") { return ("view_ssr", "ssr") }
+    if sym.len() > 5u64 && sym.ends_with("Block") { return ("view_block", "browser") }
+    if sym == "__tautHttpRoutes" { return ("http_routes", "http") }
+    if sym == "__tautAuthVerifiers" { return ("auth_verifiers", "http") }
+    if sym == "__tautRemoteHandlers" { return ("remote_handlers", "http") }
+    if sym.ends_with("_handler") || sym.ends_with("_route") || sym.ends_with("_endpoint") {
+        return ("remote_fn", "http")
+    }
+    if sym.starts_with("mount") || (sym.starts_with("create") && sym.ends_with("Controller")) {
+        return ("app_host", "browser")
+    }
+    if sym.starts_with("register") {
+        return ("widget_host", "browser")
+    }
+    ("export", "")
+}
+
+fn json_skip_ws_q(b: [u8], pos: u64) -> u64 {
+    let i: u64 = pos
+    while i < b.len() && (b[i] == 32u8 || b[i] == 9u8 || b[i] == 10u8 || b[i] == 13u8) {
+        i = i + 1u64
+    }
+    i
+}
+
+fn json_read_str_q(s: view str, mut pos: u64) -> Option<str> {
+    let b: [u8] = s
+    let n: u64 = b.len()
+    pos = json_skip_ws_q(b, pos)
+    if pos >= n || b[pos] != 34u8 { return Option.None }
+    pos = pos + 1u64
+    let out = std.bytes.Bytes.new()
+    while pos < n {
+        let ch: u8 = b[pos]
+        if ch == 34u8 {
+            pos = pos + 1u64
+            let res: str = try { std.bytes.Bytes.into_str(move out)? } catch { _ => return Option.None }
+            return Option.Some(res)
+        }
+        if ch == 92u8 {
+            if pos + 1u64 >= n { return Option.None }
+            let nc: u8 = b[pos + 1u64]
+            if nc == 34u8 { out.push_byte(34u8) }
+            else if nc == 92u8 { out.push_byte(92u8) }
+            else if nc == 110u8 { out.push_byte(10u8) }
+            else if nc == 114u8 { out.push_byte(13u8) }
+            else if nc == 116u8 { out.push_byte(9u8) }
+            else { out.push_byte(nc) }
+            pos = pos + 2u64
+        } else {
+            out.push_byte(ch)
+            pos = pos + 1u64
+        }
+    }
+    Option.None
+}
+
+fn json_skip_value_q(s: view str, mut pos: u64) -> u64 {
+    let b: [u8] = s
+    let n: u64 = b.len()
+    pos = json_skip_ws_q(b, pos)
+    if pos >= n { return n }
+    let ch: u8 = b[pos]
+    if ch == 34u8 {
+        let _ = json_read_str_q(s, mut pos)
+        return pos
+    }
+    if ch == 123u8 || ch == 91u8 {
+        let depth: i32 = 0i32
+        while pos < n {
+            let c: u8 = b[pos]
+            if c == 34u8 {
+                let _ = json_read_str_q(s, mut pos)
+                continue
+            }
+            if c == 123u8 || c == 91u8 { depth = depth + 1i32 }
+            else if c == 125u8 || c == 93u8 {
+                depth = depth - 1i32
+                pos = pos + 1u64
+                if depth == 0i32 { return pos }
+                continue
+            }
+            pos = pos + 1u64
+        }
+        return pos
+    }
+    while pos < n && b[pos] != 44u8 && b[pos] != 125u8 && b[pos] != 93u8 && !sig_is_ws(b[pos]) {
+        pos = pos + 1u64
+    }
+    pos
+}
+
+fn json_read_str_array_q(s: view str, mut pos: u64) -> Vec<str> {
+    let b: [u8] = s
+    let n: u64 = b.len()
+    let out: Vec<str> = Vec.new()
+    pos = json_skip_ws_q(b, pos)
+    if pos >= n || b[pos] != 91u8 { return out }
+    pos = pos + 1u64
+    while pos < n {
+        pos = json_skip_ws_q(b, pos)
+        if pos >= n || b[pos] == 93u8 {
+            if pos < n { pos = pos + 1u64 }
+            break
+        }
+        match json_read_str_q(s, mut pos) {
+            .Some(item) => out.push(item),
+            .None => { pos = json_skip_value_q(s, mut pos) },
+        }
+        pos = json_skip_ws_q(b, pos)
+        if pos < n && b[pos] == 44u8 { pos = pos + 1u64 }
+    }
+    out
+}
+
+fn match_emitted_pattern(mod_name: view str, sym: view str, pattern: view str) -> bool {
+    if pattern.len() == 0u64 || pattern == "*" { return true }
+    let qual: str = "${mod_name}.${sym}"
+    contains_ci(sym, pattern) || contains_ci(mod_name, pattern) || contains_ci(qual, pattern)
+}
+
+@inline(never)
+fn parse_artifacts_json_matches(raw: view str, pattern: view str) -> Option<Vec<EmittedSymbolMatch>> {
+    let b: [u8] = raw
+    let n: u64 = b.len()
+    let pos: u64 = json_skip_ws_q(b, 0u64)
+    if pos >= n || b[pos] != 123u8 { return Option.None }
+    pos = pos + 1u64
+    let matches: Vec<EmittedSymbolMatch> = Vec.new()
+    let saw_modules: bool = false
+    while pos < n {
+        pos = json_skip_ws_q(b, pos)
+        if pos >= n || b[pos] == 125u8 { break }
+        let top_key: str = match json_read_str_q(raw, mut pos) {
+            .Some(k) => k,
+            .None => return Option.None,
+        }
+        pos = json_skip_ws_q(b, pos)
+        if pos >= n || b[pos] != 58u8 { return Option.None }
+        pos = json_skip_ws_q(b, pos + 1u64)
+        if top_key == "modules" && pos < n && b[pos] == 123u8 {
+            saw_modules = true
+            pos = pos + 1u64
+            while pos < n {
+                pos = json_skip_ws_q(b, pos)
+                if pos >= n || b[pos] == 125u8 {
+                    if pos < n { pos = pos + 1u64 }
+                    break
+                }
+                let mname: str = match json_read_str_q(raw, mut pos) {
+                    .Some(k) => k,
+                    .None => break,
+                }
+                pos = json_skip_ws_q(b, pos)
+                if pos >= n || b[pos] != 58u8 { break }
+                pos = json_skip_ws_q(b, pos + 1u64)
+                let mfile: str = ""
+                let mdts: str = ""
+                let mexps: Vec<str> = Vec.new()
+                if pos < n && b[pos] == 123u8 {
+                    pos = pos + 1u64
+                    while pos < n {
+                        pos = json_skip_ws_q(b, pos)
+                        if pos >= n || b[pos] == 125u8 {
+                            if pos < n { pos = pos + 1u64 }
+                            break
+                        }
+                        let fk: str = match json_read_str_q(raw, mut pos) {
+                            .Some(k) => k,
+                            .None => break,
+                        }
+                        pos = json_skip_ws_q(b, pos)
+                        if pos >= n || b[pos] != 58u8 { break }
+                        pos = json_skip_ws_q(b, pos + 1u64)
+                        if fk == "file" {
+                            match json_read_str_q(raw, mut pos) { .Some(v) => { mfile = v }, .None => {} }
+                        } else if fk == "dts" {
+                            match json_read_str_q(raw, mut pos) { .Some(v) => { mdts = v }, .None => {} }
+                        } else if fk == "exports" {
+                            mexps = json_read_str_array_q(raw, mut pos)
+                        } else {
+                            pos = json_skip_value_q(raw, mut pos)
+                        }
+                        pos = json_skip_ws_q(b, pos)
+                        if pos < n && b[pos] == 44u8 { pos = pos + 1u64 }
+                    }
+                } else {
+                    pos = json_skip_value_q(raw, mut pos)
+                }
+                let ei: u64 = 0u64
+                while ei < mexps.len() {
+                    let sym: view str = mexps[ei]
+                    if match_emitted_pattern(mname, sym, pattern) {
+                        let (k, topic) = classify_emitted_symbol(sym)
+                        matches.push(EmittedSymbolMatch {
+                            module_name: mname.clone(),
+                            symbol: sym.to_owned(),
+                            file: mfile.clone(),
+                            dts: mdts.clone(),
+                            kind: k,
+                            source: "artifacts",
+                            docs_topic: topic,
+                        })
+                    }
+                    ei = ei + 1u64
+                }
+                pos = json_skip_ws_q(b, pos)
+                if pos < n && b[pos] == 44u8 { pos = pos + 1u64 }
+            }
+        } else if top_key == "runtime" && pos < n && b[pos] == 123u8 {
+            pos = pos + 1u64
+            while pos < n {
+                pos = json_skip_ws_q(b, pos)
+                if pos >= n || b[pos] == 125u8 {
+                    if pos < n { pos = pos + 1u64 }
+                    break
+                }
+                let uid: str = match json_read_str_q(raw, mut pos) {
+                    .Some(k) => k,
+                    .None => break,
+                }
+                pos = json_skip_ws_q(b, pos)
+                if pos >= n || b[pos] != 58u8 { break }
+                pos = json_skip_ws_q(b, pos + 1u64)
+                let rfile: str = ""
+                let rdts: str = ""
+                if pos < n && b[pos] == 123u8 {
+                    pos = pos + 1u64
+                    while pos < n {
+                        pos = json_skip_ws_q(b, pos)
+                        if pos >= n || b[pos] == 125u8 {
+                            if pos < n { pos = pos + 1u64 }
+                            break
+                        }
+                        let rk: str = match json_read_str_q(raw, mut pos) {
+                            .Some(k) => k,
+                            .None => break,
+                        }
+                        pos = json_skip_ws_q(b, pos)
+                        if pos >= n || b[pos] != 58u8 { break }
+                        pos = json_skip_ws_q(b, pos + 1u64)
+                        if rk == "file" {
+                            match json_read_str_q(raw, mut pos) { .Some(v) => { rfile = v }, .None => {} }
+                        } else if rk == "dts" {
+                            match json_read_str_q(raw, mut pos) { .Some(v) => { rdts = v }, .None => {} }
+                        } else {
+                            pos = json_skip_value_q(raw, mut pos)
+                        }
+                        pos = json_skip_ws_q(b, pos)
+                        if pos < n && b[pos] == 44u8 { pos = pos + 1u64 }
+                    }
+                } else {
+                    pos = json_skip_value_q(raw, mut pos)
+                }
+                if match_emitted_pattern("runtime.${uid}", rfile, pattern) || contains_ci(uid, pattern) {
+                    let topic: str = if uid == "ssr" || uid == "hydrate" {
+                        "ssr"
+                    } else if uid == "router" || uid == "storage" || uid == "dom" || uid == "ui" {
+                        "browser"
+                    } else if uid == "http_server" || uid == "http" || uid == "sse_client" {
+                        "http"
+                    } else {
+                        ""
+                    }
+                    matches.push(EmittedSymbolMatch {
+                        module_name: "runtime.${uid}",
+                        symbol: rfile.clone(),
+                        file: rfile,
+                        dts: rdts,
+                        kind: "runtime_unit",
+                        source: "artifacts",
+                        docs_topic: topic,
+                    })
+                }
+                pos = json_skip_ws_q(b, pos)
+                if pos < n && b[pos] == 44u8 { pos = pos + 1u64 }
+            }
+        } else {
+            pos = json_skip_value_q(raw, mut pos)
+        }
+        pos = json_skip_ws_q(b, pos)
+        if pos < n && b[pos] == 44u8 { pos = pos + 1u64 }
+    }
+    if !saw_modules { return Option.None }
+    Option.Some(matches)
+}
+
+fn read_toml_build_str_key(project_dir: view str, want_key: view str, default_val: view str) -> str needs { std.sys.Fs } {
+    let raw: str = try { std.sys.Fs.read_text("${project_dir}/taut.toml")? } catch { _ => return default_val.to_owned() }
+    let in_build: bool = false
+    let pos: u64 = 0u64
+    let n: u64 = raw.len()
+    while pos <= n {
+        let end: u64 = pos
+        while end < n && raw.byte(end) != 10u8 { end = end + 1u64 }
+        let line: view str = raw[pos..end]
+        let lo: u64 = 0u64
+        while lo < line.len() && sig_is_ws(line.byte(lo)) { lo = lo + 1u64 }
+        let hi: u64 = line.len()
+        while hi > lo && sig_is_ws(line.byte(hi - 1u64)) { hi = hi - 1u64 }
+        let t: view str = line[lo..hi]
+        if t.len() > 0u64 && t.byte(0u64) != 35u8 {
+            if t.byte(0u64) == 91u8 && t.byte(t.len() - 1u64) == 93u8 {
+                let sec: view str = t[1u64..(t.len() - 1u64)]
+                in_build = sec == "build"
+            } else if in_build {
+                let eq: u64 = 0u64
+                while eq < t.len() && t.byte(eq) != 61u8 { eq = eq + 1u64 }
+                if eq < t.len() {
+                    let k_end: u64 = eq
+                    while k_end > 0u64 && sig_is_ws(t.byte(k_end - 1u64)) { k_end = k_end - 1u64 }
+                    if t[0u64..k_end] == want_key {
+                        let v_s: u64 = eq + 1u64
+                        while v_s < t.len() && sig_is_ws(t.byte(v_s)) { v_s = v_s + 1u64 }
+                        if v_s < t.len() && t.byte(v_s) == 34u8 {
+                            let q_e: u64 = v_s + 1u64
+                            while q_e < t.len() && t.byte(q_e) != 34u8 { q_e = q_e + 1u64 }
+                            if q_e < t.len() && q_e > v_s + 1u64 {
+                                let res_v: view str = t[(v_s + 1u64)..q_e]
+                                return res_v.to_owned()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if end >= n { break }
+        pos = end + 1u64
+    }
+    default_val.to_owned()
+}
+
+fn push_pred_emitted(
+    mut matches: Vec<EmittedSymbolMatch>,
+    mname: view str,
+    sym: view str,
+    kind: view str,
+    topic: view str,
+    pattern: view str,
+) {
+    if match_emitted_pattern(mname, sym, pattern) {
+        matches.push(EmittedSymbolMatch {
+            module_name: mname.to_owned(),
+            symbol: sym.to_owned(),
+            file: "${mname}.mjs",
+            dts: "${mname}.d.ts",
+            kind: kind.to_owned(),
+            source: "ast_predicted",
+            docs_topic: topic.to_owned(),
+        })
+    }
+}
+
+fn format_emitted_symbols_output(
+    pattern: view str,
+    source: view str,
+    matches: view Vec<EmittedSymbolMatch>,
+    json_mode: bool,
+) -> str {
+    let out = std.bytes.Bytes.new()
+    if json_mode {
+        out.push_str("{\"ok\":true,\"pattern\":")
+        push_json_s(mut out, pattern)
+        out.push_str(",\"source\":")
+        push_json_s(mut out, source)
+        out.push_str(",\"matches\":[")
+        let i: u64 = 0u64
+        while i < matches.len() {
+            if i > 0u64 { out.push_byte(44u8) }
+            let m: view EmittedSymbolMatch = matches[i]
+            out.push_str("{\"module\":")
+            push_json_s(mut out, m.module_name)
+            out.push_str(",\"symbol\":")
+            push_json_s(mut out, m.symbol)
+            out.push_str(",\"file\":")
+            push_json_s(mut out, m.file)
+            out.push_str(",\"dts\":")
+            push_json_s(mut out, m.dts)
+            out.push_str(",\"kind\":")
+            push_json_s(mut out, m.kind)
+            out.push_str(",\"source\":")
+            push_json_s(mut out, m.source)
+            out.push_str(",\"docs_topic\":")
+            push_json_s(mut out, m.docs_topic)
+            out.push_byte(125u8)
+            i = i + 1u64
+        }
+        out.push_str("]")
+        if matches.len() == 0u64 {
+            out.push_str(",\"hint\":")
+            push_json_s(mut out, "No project matches. Search stdlib/packages with: tautc docs -s \"${pattern}\"")
+        }
+        out.push_str("}")
+    } else {
+        if matches.len() == 0u64 {
+            out.push_str("No project matches. Search stdlib/packages with: tautc docs -s \"${pattern}\"\n")
+        } else {
+            let i: u64 = 0u64
+            while i < matches.len() {
+                let m: view EmittedSymbolMatch = matches[i]
+                out.push_str("${m.file}: ${m.symbol} (${m.kind}, ${m.module_name}, ${m.source})")
+                if m.docs_topic.len() > 0u64 {
+                    out.push_str(" [docs: tautc docs ${m.docs_topic}]")
+                }
+                out.push_byte(10u8)
+                i = i + 1u64
+            }
+        }
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "{\"ok\":false,\"matches\":[]}" }
+}
+
+/// Inspects compiled `dist/_taut_artifacts.json` (or scans project AST for `pub view` /
+/// `pub remote fn` / `pub export fn` / `pub app` / `pub machine` / `pub widget` / `auth`
+/// to predict exact emitted JS symbol names like `<view>Ssr`, `<view>Block`, `__tautSsrMeta`,
+/// `__tautHttpRoutes`, `__tautAuthVerifiers` even before `tautc build`).
+@inline(never)
+pub fn query_emitted_symbols(
+    project_dir: view str,
+    pattern: view str,
+    json_mode: bool,
+) -> (bool, str) needs { std.sys.Fs } {
+    let eff_src: str = read_toml_build_str_key(project_dir, "src_dir", "src")
+    let eff_out: str = read_toml_build_str_key(project_dir, "out_dir", "dist")
+    query_emitted_symbols_in_src(project_dir, eff_src, eff_out, pattern, json_mode)
+}
+
+@inline(never)
+pub fn query_emitted_symbols_in_src(
+    project_dir: view str,
+    src_dir: view str,
+    out_dir: view str,
+    pattern: view str,
+    json_mode: bool,
+) -> (bool, str) needs { std.sys.Fs } {
+    let art_path: str = if out_dir.starts_with("/") {
+        "${out_dir}/_taut_artifacts.json"
+    } else {
+        "${project_dir}/${out_dir}/_taut_artifacts.json"
+    }
+    let art_raw: str = try { std.sys.Fs.read_text(art_path)? } catch { _ => "" }
+    if art_raw.len() > 0u64 {
+        match parse_artifacts_json_matches(art_raw, pattern) {
+            .Some(art_matches) => {
+                return (true, format_emitted_symbols_output(pattern, "artifacts", art_matches, json_mode))
+            },
+            .None => {},
+        }
+    }
+    let collected: Vec<str> = try {
+        taut_core.collect_tt_files_in_src(project_dir, src_dir)?
+    } catch {
+        std.sys.IoError { .. } => {
+            if json_mode {
+                return (false, "{\"ok\":false,\"error\":\"failed to collect .tt files\",\"matches\":[]}")
+            }
+            return (false, "error: failed to collect .tt files\n")
+        },
+    }
+    taut_core.sort_strs(mut collected)
+    let matches: Vec<EmittedSymbolMatch> = Vec.new()
+    let i: u64 = 0u64
+    while i < collected.len() {
+        let rel: view str = collected[i]
+        let src: str = try {
+            std.sys.Fs.read_text("${project_dir}/${rel}")?
+        } catch {
+            _ => {
+                i = i + 1u64
+                continue
+            },
+        }
+        let ast: taut_syntax.Ast = try {
+            taut_syntax.parse_module(src, false)?
+        } catch {
+            taut_syntax.SyntaxDiag { .. } => {
+                i = i + 1u64
+                continue
+            },
+        }
+        let mname: str = taut_syntax.Ast.path_str(ast, ast.header.name)
+        let has_pub_view: bool = false
+        let has_remote: bool = false
+        let has_http_route: bool = false
+        let has_auth: bool = false
+        let di: u64 = 0u64
+        while di < ast.decls.len() {
+            let d: view taut_syntax.TopDecl = ast.decls[di]
+            match d {
+                taut_syntax.TopDecl.View(vd) => {
+                    if vd.is_pub {
+                        let vname: view str = ast.idents[vd.name.to_u64()].name
+                        has_pub_view = true
+                        push_pred_emitted(mut matches, mname, vname, "view", "browser", pattern)
+                        push_pred_emitted(mut matches, mname, "${vname}Ssr", "view_ssr", "ssr", pattern)
+                        push_pred_emitted(mut matches, mname, "${vname}Block", "view_block", "browser", pattern)
+                    }
+                },
+                taut_syntax.TopDecl.Fn(fd) => {
+                    let fname: view str = ast.idents[fd.name.to_u64()].name
+                    if fd.remote_meta != taut_syntax.NO_ID {
+                        has_remote = true
+                        let fn_has_http: bool = false
+                        if fd.remote_meta.to_u64() < ast.remote_metas.len() {
+                            if ast.remote_metas[fd.remote_meta.to_u64()].has_http {
+                                fn_has_http = true
+                                has_http_route = true
+                            }
+                        }
+                        if fd.is_pub {
+                            push_pred_emitted(mut matches, mname, fname, "remote_fn", "http", pattern)
+                            push_pred_emitted(mut matches, mname, "${fname}_endpoint", "remote_fn", "http", pattern)
+                            push_pred_emitted(mut matches, mname, "${fname}_handler", "remote_fn", "http", pattern)
+                            if fn_has_http {
+                                push_pred_emitted(mut matches, mname, "${fname}_route", "remote_fn", "http", pattern)
+                            }
+                        }
+                    } else if fd.is_export {
+                        push_pred_emitted(mut matches, mname, fname, "export_fn", "", pattern)
+                    } else if fd.is_pub {
+                        push_pred_emitted(mut matches, mname, fname, "pub_fn", "", pattern)
+                    }
+                },
+                taut_syntax.TopDecl.Auth(_) => {
+                    has_auth = true
+                },
+                taut_syntax.TopDecl.Machine(md) => {
+                    if md.is_pub {
+                        let mn: view str = ast.idents[md.name.to_u64()].name
+                        push_pred_emitted(mut matches, mname, mn, "machine", "browser", pattern)
+                        push_pred_emitted(mut matches, mname, "create${mn}", "machine", "browser", pattern)
+                    }
+                },
+                taut_syntax.TopDecl.App(apd) => {
+                    if apd.is_pub {
+                        let an: view str = ast.idents[apd.name.to_u64()].name
+                        push_pred_emitted(mut matches, mname, an, "app_host", "browser", pattern)
+                        push_pred_emitted(mut matches, mname, "create${an}Controller", "app_host", "browser", pattern)
+                        push_pred_emitted(mut matches, mname, "mount${an}", "app_host", "browser", pattern)
+                    }
+                },
+                taut_syntax.TopDecl.Widget(wd) => {
+                    if wd.is_pub {
+                        let wn: view str = ast.idents[wd.name.to_u64()].name
+                        push_pred_emitted(mut matches, mname, wn, "widget_host", "browser", pattern)
+                        push_pred_emitted(mut matches, mname, "register${wn}", "widget_host", "browser", pattern)
+                    }
+                },
+                _ => {},
+            }
+            di = di + 1u64
+        }
+        if has_pub_view {
+            push_pred_emitted(mut matches, mname, "__tautSsrMeta", "ssr_meta", "ssr", pattern)
+        }
+        if has_remote {
+            push_pred_emitted(mut matches, mname, "__tautRemoteHandlers", "remote_handlers", "http", pattern)
+        }
+        if has_http_route {
+            push_pred_emitted(mut matches, mname, "__tautHttpRoutes", "http_routes", "http", pattern)
+        }
+        if has_auth {
+            push_pred_emitted(mut matches, mname, "__tautAuthVerifiers", "auth_verifiers", "http", pattern)
+        }
+        i = i + 1u64
+    }
+    (true, format_emitted_symbols_output(pattern, "ast_predicted", matches, json_mode))
 }
 
 pub fn run_query_lowered_in_src(
@@ -2424,4 +3315,48 @@ pub fn format_cost_human(rep: view CostReport) -> str {
         }
     }
     try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "" }
+}
+
+test "p1 query multiline signature extraction, zero-match hint, and artifacts parsing" {
+    let src: str = "module Demo\nlevel L1\nrealm shared\n\npub fn compute_total(\n    subtotal: Int,\n    tax_bps: Int,\n) -> Int\n    fails { BadInput }\n    requires subtotal >= 0\n= {\n    subtotal + tax_bps\n}\n\npub domain PosInt = Int in 1..=100\n"
+    let ast: taut_syntax.Ast = try { taut_syntax.parse_module(src, false)? } catch { _ => { assert false; return } }
+    assert ast.decls.len() == 2u64
+    match ast.decls[0u64] {
+        taut_syntax.TopDecl.Fn(fd) => {
+            let sig: str = extract_decl_signature(src, fd.span, "fn")
+            assert sig.contains("compute_total(subtotal: Int, tax_bps: Int) -> Int")
+            assert sig.contains("fails { BadInput }")
+            assert !sig.contains("requires")
+            assert !sig.contains("\n")
+        },
+        _ => assert false,
+    }
+    match ast.decls[1u64] {
+        taut_syntax.TopDecl.Domain(dd) => {
+            let sig: str = extract_decl_signature(src, dd.span, "domain")
+            assert sig == "pub domain PosInt = Int in 1..=100"
+        },
+        _ => assert false,
+    }
+
+    let empty_res = QueryResult {
+        ok: true,
+        pattern: "find_index",
+        matches: Vec.new(),
+        diagnostics: Vec.new(),
+    }
+    let h: str = format_query_human(empty_res)
+    assert h.contains("No project matches. Search stdlib/packages with: tautc docs -s \"find_index\"")
+    let j: str = dump_query_json(empty_res)
+    assert j.contains("tautc docs -s \\\"find_index\\\"")
+
+    let art_json: str = "{\n  \"format_version\": 1,\n  \"modules\": {\n    \"App.View\": {\n      \"file\": \"App.View.mjs\",\n      \"dts\": \"App.View.d.ts\",\n      \"exports\": [\"hero\", \"heroSsr\", \"heroBlock\", \"__tautSsrMeta\"]\n    }\n  },\n  \"runtime\": {\n    \"router\": {\n      \"file\": \"_taut_router.mjs\",\n      \"dts\": \"_taut_router.d.ts\"\n    }\n  }\n}\n"
+    match parse_artifacts_json_matches(art_json, "Ssr") {
+        .Some(ms) => {
+            assert ms.len() == 2u64
+            assert ms[0u64].symbol == "heroSsr" && ms[0u64].kind == "view_ssr"
+            assert ms[1u64].symbol == "__tautSsrMeta" && ms[1u64].kind == "ssr_meta"
+        },
+        .None => assert false,
+    }
 }

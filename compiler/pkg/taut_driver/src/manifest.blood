@@ -31,6 +31,7 @@ pub struct TautManifest {
     pub rlimit: u64,
     pub z3_only: bool,
     pub runtime: str,
+    pub runtime_units: Vec<str>,
     pub dependencies: Vec<ManifestDep>,
 }
 
@@ -52,6 +53,7 @@ pub fn TautManifest.defaults() -> TautManifest {
         rlimit: 0u64,
         z3_only: false,
         runtime: "bun",
+        runtime_units: Vec.new(),
         dependencies: Vec.new(),
     }
 }
@@ -164,6 +166,134 @@ fn parse_toml_bool(val: view str) -> Option<bool> {
     if val == "true" { .Some(true) }
     else if val == "false" { .Some(false) }
     else { .None }
+}
+
+pub fn is_sim_runtime_unit_id(uid: view str) -> bool {
+    uid == "sim" || uid == "sim_e2e"
+}
+
+pub fn is_valid_prod_runtime_unit_id(uid: view str) -> bool {
+    uid == "core"
+        || uid == "async"
+        || uid == "batch"
+        || uid == "bytes"
+        || uid == "cache"
+        || uid == "coord"
+        || uid == "dom"
+        || uid == "http"
+        || uid == "http_client"
+        || uid == "http_server"
+        || uid == "hydrate"
+        || uid == "outbox"
+        || uid == "pool"
+        || uid == "router"
+        || uid == "rpc"
+        || uid == "server"
+        || uid == "services"
+        || uid == "sql"
+        || uid == "sse_client"
+        || uid == "ssr"
+        || uid == "storage"
+        || uid == "stream"
+        || uid == "ui"
+}
+
+fn toml_array_has_closing_bracket(val: view str) -> bool {
+    let in_str: bool = false
+    let esc: bool = false
+    let depth: i32 = 0i32
+    let i: u64 = 0u64
+    let n: u64 = val.len()
+    while i < n {
+        let b: u8 = val.byte(i)
+        if in_str {
+            if esc { esc = false }
+            else if b == 92u8 { esc = true }
+            else if b == 34u8 { in_str = false }
+        } else {
+            if b == 34u8 { in_str = true }
+            else if b == 91u8 { depth = depth + 1i32 }
+            else if b == 93u8 {
+                depth = depth - 1i32
+                if depth == 0i32 { return true }
+            }
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+struct StrArrayParseResult {
+    ok: bool,
+    err_msg: str,
+    items: Vec<str>,
+}
+
+@inline(never)
+fn parse_toml_string_array(val: view str) -> StrArrayParseResult {
+    if val.len() < 2u64 || val.byte(0u64) != 91u8 || val.byte(val.len() - 1u64) != 93u8 {
+        return StrArrayParseResult {
+            ok: false,
+            err_msg: "expected array of strings like [\"router\", \"ssr\", \"hydrate\"]",
+            items: Vec.new(),
+        }
+    }
+    let inner: view str = trim_ws(val[1u64..(val.len() - 1u64)])
+    let items: Vec<str> = Vec.new()
+    if inner.len() == 0u64 {
+        return StrArrayParseResult { ok: true, err_msg: "", items }
+    }
+    let pos: u64 = 0u64
+    let n: u64 = inner.len()
+    while pos < n {
+        let seg_start: u64 = pos
+        let in_str: bool = false
+        let esc: bool = false
+        while pos < n {
+            let b: u8 = inner.byte(pos)
+            if in_str {
+                if esc { esc = false }
+                else if b == 92u8 { esc = true }
+                else if b == 34u8 { in_str = false }
+            } else {
+                if b == 34u8 { in_str = true }
+                else if b == 44u8 { break }
+            }
+            pos = pos + 1u64
+        }
+        if in_str {
+            return StrArrayParseResult {
+                ok: false,
+                err_msg: "unterminated string literal in array",
+                items: Vec.new(),
+            }
+        }
+        let seg: view str = trim_ws(inner[seg_start..pos])
+        let hit_comma: bool = pos < n && inner.byte(pos) == 44u8
+        if hit_comma { pos = pos + 1u64 }
+        if seg.len() == 0u64 {
+            return StrArrayParseResult {
+                ok: false,
+                err_msg: "unexpected empty element in array",
+                items: Vec.new(),
+            }
+        }
+        match parse_toml_string(seg) {
+            .Some(s) => items.push(s),
+            .None => {
+                return StrArrayParseResult {
+                    ok: false,
+                    err_msg: "expected string element in array, got '${seg}'",
+                    items: Vec.new(),
+                }
+            },
+        }
+        // Allow optional trailing comma before closing bracket
+        if hit_comma && trim_ws(inner[pos..n]).len() == 0u64 {
+            break
+        }
+    }
+    StrArrayParseResult { ok: true, err_msg: "", items }
 }
 
 @inline(never)
@@ -596,6 +726,34 @@ fn manifest_apply_kv(
                 .None => return .Some("expected boolean for build.${key}"),
             }
         }
+        if key == "runtime_units" || key == "host_runtime" {
+            let ar = parse_toml_string_array(val)
+            if !ar.ok {
+                return .Some("build.${key}: ${ar.err_msg}")
+            }
+            let dedup: std.Set<str> = std.Set.new()
+            let units: Vec<str> = Vec.with_capacity(ar.items.len())
+            let ui: u64 = 0u64
+            while ui < ar.items.len() {
+                let u: view str = trim_ws(ar.items[ui])
+                if u.len() == 0u64 {
+                    return .Some("build.${key}: runtime unit name must be non-empty")
+                }
+                if is_sim_runtime_unit_id(u) {
+                    return .Some("build.${key}: runtime unit '${u}' is simulation-only and cannot be materialized in production builds")
+                }
+                if !is_valid_prod_runtime_unit_id(u) {
+                    return .Some("build.${key}: unknown runtime unit '${u}' (valid units: core, async, batch, bytes, cache, coord, dom, http, http_client, http_server, hydrate, outbox, pool, router, rpc, server, services, sql, sse_client, ssr, storage, stream, ui)")
+                }
+                if !ts_set_has(dedup, u) {
+                    ts_set_add(mut dedup, u)
+                    units.push(u.to_owned())
+                }
+                ui = ui + 1u64
+            }
+            m.runtime_units = units
+            return .None
+        }
         return .Some("unknown key '${key}' in [build]")
     }
     if section == "verify" {
@@ -733,39 +891,76 @@ pub fn parse_taut_manifest(src: view str) -> ManifestLoadResult {
                 if ts_set_has(seen_keys, key) {
                     return manifest_err(line_num, "duplicate key '${key}' in [${section}]")
                 }
+                if section == "build" && ((key == "runtime_units" && ts_set_has(seen_keys, "host_runtime")) || (key == "host_runtime" && ts_set_has(seen_keys, "runtime_units"))) {
+                    return manifest_err(line_num, "cannot specify both 'runtime_units' and 'host_runtime' in [build]")
+                }
                 ts_set_add(mut seen_keys, key)
+                let val_owned: str = val.to_owned()
+                let kv_line: u32 = line_num
+                if val.len() > 0u64 && val.byte(0u64) == 91u8 && !toml_array_has_closing_bracket(val) {
+                    let acc = std.bytes.Bytes.new()
+                    acc.push_str(val)
+                    let closed: bool = false
+                    while end < n {
+                        pos = end + 1u64
+                        line_num = line_num + 1u32
+                        end = pos
+                        while end < n && src.byte(end) != 10u8 {
+                            end = end + 1u64
+                        }
+                        let cont_raw: view str = src[pos..end]
+                        let cont_nc: view str = match strip_toml_comment(cont_raw) {
+                            .Some(v) => v,
+                            .None => return manifest_err(line_num, "unterminated string literal"),
+                        }
+                        let cont_line: view str = trim_ws(cont_nc)
+                        if cont_line.len() > 0u64 {
+                            acc.push_byte(32u8)
+                            acc.push_str(cont_line)
+                            let cur_s: str = try { acc.to_str()? } catch { _ => "" }
+                            if toml_array_has_closing_bracket(cur_s) {
+                                val_owned = cur_s
+                                closed = true
+                                break
+                            }
+                        }
+                    }
+                    if !closed {
+                        return manifest_err(kv_line, "unterminated array literal for '${key}'")
+                    }
+                }
                 if section == "dependencies" {
                     if ts_set_has(seen_dep_names, key) {
-                        return manifest_err(line_num, "duplicate dependency '${key}'")
+                        return manifest_err(kv_line, "duplicate dependency '${key}'")
                     }
                     ts_set_add(mut seen_dep_names, key)
-                    let dr = parse_dep_inline_table(val)
+                    let dr = parse_dep_inline_table(val_owned)
                     if !dr.ok {
-                        return manifest_err(line_num, "dependencies.${key}: ${dr.err_msg}")
+                        return manifest_err(kv_line, "dependencies.${key}: ${dr.err_msg}")
                     }
                     m.dependencies.push(ManifestDep {
                         name: key.to_owned(),
                         path: dr.path,
                         version: dr.version,
-                        line: line_num,
+                        line: kv_line,
                     })
                 } else if section == "dependencies_sub" {
                     if key == "path" || key == "version" {
-                        match parse_toml_string(val) {
+                        match parse_toml_string(val_owned) {
                             .Some(s) => {
                                 if trim_ws(s).len() == 0u64 {
-                                    return manifest_err(line_num, "dependencies.${active_dep_sub}.${key} must be non-empty")
+                                    return manifest_err(kv_line, "dependencies.${active_dep_sub}.${key} must be non-empty")
                                 }
                                 if key == "path" { active_dep_path = s } else { active_dep_ver = s }
                             },
-                            .None => return manifest_err(line_num, "expected string for dependencies.${active_dep_sub}.${key}"),
+                            .None => return manifest_err(kv_line, "expected string for dependencies.${active_dep_sub}.${key}"),
                         }
                     } else {
-                        return manifest_err(line_num, "unknown key '${key}' in [dependencies.${active_dep_sub}] (expected 'path' or 'version')")
+                        return manifest_err(kv_line, "unknown key '${key}' in [dependencies.${active_dep_sub}] (expected 'path' or 'version')")
                     }
                 } else {
-                    match manifest_apply_kv(mut m, section, key, val, line_num) {
-                        .Some(em) => return manifest_err(line_num, em),
+                    match manifest_apply_kv(mut m, section, key, val_owned, kv_line) {
+                        .Some(em) => return manifest_err(kv_line, em),
                         .None => {},
                     }
                 }
@@ -1253,4 +1448,31 @@ test "manifest rejects bad section, key, type, runtime, quote" {
     assert dot_ext.ok && dot_ext.manifest.cache_dir == "/tmp/separate-taut-cache"
     let norm_m = parse_taut_manifest("[build]\nsrc_dir = \"./lib/\"\n")
     assert norm_m.ok && norm_m.manifest.src_dir == "lib"
+}
+
+test "manifest [build] runtime_units and host_runtime alias" {
+    let single = parse_taut_manifest("[package]\nname = \"app\"\n[build]\nout_dir = \"dist\"\nruntime_units = [\"router\", \"storage\", \"ssr\", \"hydrate\"]\n")
+    assert single.ok
+    assert single.manifest.runtime_units.len() == 4u64
+    assert single.manifest.runtime_units[0u64] == "router"
+    assert single.manifest.runtime_units[1u64] == "storage"
+    assert single.manifest.runtime_units[2u64] == "ssr"
+    assert single.manifest.runtime_units[3u64] == "hydrate"
+
+    let alias_ml = parse_taut_manifest("[build]\nhost_runtime = [\n  \"router\", # routing\n  \"ssr\",\n  \"router\",\n]\n")
+    assert alias_ml.ok
+    assert alias_ml.manifest.runtime_units.len() == 2u64
+    assert alias_ml.manifest.runtime_units[0u64] == "router"
+    assert alias_ml.manifest.runtime_units[1u64] == "ssr"
+
+    let empty_ru = parse_taut_manifest("[build]\nruntime_units = []\n")
+    assert empty_ru.ok && empty_ru.manifest.runtime_units.len() == 0u64
+
+    // Reject simulation-only, unknown, conflicting alias, non-string, unterminated
+    assert !parse_taut_manifest("[build]\nruntime_units = [\"sim\"]\n").ok
+    assert !parse_taut_manifest("[build]\nruntime_units = [\"sim_e2e\"]\n").ok
+    assert !parse_taut_manifest("[build]\nruntime_units = [\"nonexistent\"]\n").ok
+    assert !parse_taut_manifest("[build]\nruntime_units = [\"router\"]\nhost_runtime = [\"ssr\"]\n").ok
+    assert !parse_taut_manifest("[build]\nruntime_units = [123]\n").ok
+    assert !parse_taut_manifest("[build]\nruntime_units = [\"router\"\n").ok
 }
