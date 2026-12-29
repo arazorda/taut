@@ -86,8 +86,8 @@ pub fn render_taut_agents_block() -> str {
 |---|---|
 | `Array.map(xs, fn(x) => ...)` | `xs.map(x => ...)` |
 | `Array.find_index(xs, pred)` | `xs.findIndex(pred)` |
-| `Array.fold(xs, init, fn(a, x) => ...)` | `xs.reduce(...)` |
-| `Text.len(s)` / `a ++ b` | `s.length` / `a + b` |
+| `Array.fold(xs, init: 0, step: fn(a, x) => ...)` | `xs.reduce(...)` |
+| `Text.utf16_len(s)` / `Text.scalar_count(s)` / `a ++ b` | `s.length` / `a + b` |
 | `match opt { Some(v) => ..., None => ... }` | `if (x !== null)` / `x?.y` |
 | `fails Err` + `try { f()? } catch { ... }` | `throw new Error(...)` |
 | `pub domain Amt = Int in 0..=1_000` | runtime `if (n < 0)` |
@@ -105,7 +105,7 @@ pub fn render_taut_agents_block() -> str {
 - `browser`: `Std.Ui.Router`, `Form`, `Storage` & JS host adapters
 - `http`: `pub remote fn`, `Std.HttpServer`, SSE, `Std.HttpClient`
 - `fullstack`: layered `Domain/Machine/Api/Server/View/Client` slice
-- `packages`: 21 official packages & `tautc add <pkg>` vendoring
+- `packages`: 19 official packages + 2 tools & `tautc add <pkg>` vendoring
 - `testing`: `test`, `simulate`, `SimClock`/`SimRandom`/`SimPg`
 - `audit`: `--interactions`, `--filmstrip`, `--separated`, `query`
 - `ffi`: `foreign npm`, boundary validation, browser host recipes
@@ -133,38 +133,88 @@ fn find_substr_index(hay: view str, needle: view str, start_at: u64) -> Option<u
     Option.None
 }
 
-/// Merges `block` into an existing `AGENTS.md`:
-/// - If `<!-- taut:begin -->` and `<!-- taut:end -->` exist in order, replaces ONLY that marked span.
-/// - Otherwise preserves all existing user text and appends `block`.
+/// Counts occurrences of `needle` in `hay` and returns `(count, first_index)`.
 @inline(never)
-pub fn merge_agents_md(existing: view str, block: view str) -> str {
+fn count_substr_occurrences(hay: view str, needle: view str) -> (u64, u64) {
+    let count: u64 = 0u64
+    let first: u64 = 0u64
+    let pos: u64 = 0u64
+    let nlen: u64 = needle.len()
+    if nlen == 0u64 { return (0u64, 0u64) }
+    while pos + nlen <= hay.len() {
+        match find_substr_index(hay, needle, pos) {
+            Option.Some(idx) => {
+                if count == 0u64 { first = idx }
+                count = count + 1u64
+                pos = idx + nlen
+            },
+            Option.None => break,
+        }
+    }
+    (count, first)
+}
+
+/// Strictly validates `<!-- taut:begin -->` / `<!-- taut:end -->` markers in `existing`
+/// and merges `block` into `existing`.
+/// Returns `(ok, merged_or_empty, err_msg)`:
+/// - `begin_count == 0 && end_count == 0`: preserves all existing user text and appends `block`.
+/// - `begin_count == 1 && end_count == 1 && begin_idx + begin.len() <= end_idx`: replaces ONLY that span.
+/// - Any unmatched, reversed, or duplicate markers fail closed (`ok == false`) with an actionable error!
+@inline(never)
+pub fn validate_and_merge_agents_md(existing: view str, block: view str) -> (bool, str, str) {
+    let (b_cnt, b_idx) = count_substr_occurrences(existing, TAUT_AGENTS_BEGIN_MARKER)
+    let (e_cnt, e_idx) = count_substr_occurrences(existing, TAUT_AGENTS_END_MARKER)
+    if b_cnt == 0u64 && e_cnt == 0u64 {
+        if existing.len() == 0u64 {
+            return (true, block.to_owned(), "")
+        }
+        let out = std.bytes.Bytes.with_capacity(existing.len() + block.len() + 4u64)
+        out.push_str(existing)
+        if existing.byte(existing.len() - 1u64) != 10u8 {
+            out.push_byte(10u8)
+        }
+        out.push_byte(10u8)
+        out.push_str(block)
+        let res: str = try { std.bytes.Bytes.into_str(move out)? } catch { _ => block.to_owned() }
+        return (true, res, "")
+    }
+    if b_cnt > 1u64 || e_cnt > 1u64 {
+        return (false, "", "multiple '${TAUT_AGENTS_BEGIN_MARKER}' or '${TAUT_AGENTS_END_MARKER}' markers found (expected at most one balanced pair)")
+    }
+    if b_cnt == 1u64 && e_cnt == 0u64 {
+        return (false, "", "unmatched '${TAUT_AGENTS_BEGIN_MARKER}' marker without closing '${TAUT_AGENTS_END_MARKER}'")
+    }
+    if b_cnt == 0u64 && e_cnt == 1u64 {
+        return (false, "", "unmatched '${TAUT_AGENTS_END_MARKER}' marker without opening '${TAUT_AGENTS_BEGIN_MARKER}'")
+    }
+    if e_idx < b_idx + TAUT_AGENTS_BEGIN_MARKER.len() {
+        return (false, "", "'${TAUT_AGENTS_END_MARKER}' appears before '${TAUT_AGENTS_BEGIN_MARKER}'")
+    }
     let block_trim: view str = if block.len() > 0u64 && block.byte(block.len() - 1u64) == 10u8 {
         block[0u64..(block.len() - 1u64)]
     } else {
         block
     }
-    match find_substr_index(existing, TAUT_AGENTS_BEGIN_MARKER, 0u64) {
-        Option.Some(b_idx) => {
-            match find_substr_index(existing, TAUT_AGENTS_END_MARKER, b_idx + TAUT_AGENTS_BEGIN_MARKER.len()) {
-                Option.Some(e_idx) => {
-                    let after_start: u64 = e_idx + TAUT_AGENTS_END_MARKER.len()
-                    let out = std.bytes.Bytes.with_capacity(existing.len() + block.len())
-                    out.push_str(existing[0u64..b_idx])
-                    out.push_str(block_trim)
-                    out.push_str(existing[after_start..existing.len()])
-                    if out.len() > 0u64 && out.view_of()[out.len() - 1u64] != 10u8 {
-                        out.push_byte(10u8)
-                    }
-                    return try { std.bytes.Bytes.into_str(move out)? } catch { _ => block.to_owned() }
-                },
-                Option.None => {},
-            }
-        },
-        Option.None => {},
+    let after_start: u64 = e_idx + TAUT_AGENTS_END_MARKER.len()
+    let out = std.bytes.Bytes.with_capacity(existing.len() + block.len())
+    out.push_str(existing[0u64..b_idx])
+    out.push_str(block_trim)
+    out.push_str(existing[after_start..existing.len()])
+    if out.len() > 0u64 && out.view_of()[out.len() - 1u64] != 10u8 {
+        out.push_byte(10u8)
     }
-    if existing.len() == 0u64 {
-        return block.to_owned()
-    }
+    let res: str = try { std.bytes.Bytes.into_str(move out)? } catch { _ => block.to_owned() }
+    (true, res, "")
+}
+
+/// Merges `block` into an existing `AGENTS.md`:
+/// - If `<!-- taut:begin -->` and `<!-- taut:end -->` exist in a single valid pair, replaces ONLY that span.
+/// - Otherwise preserves all existing user text and appends `block`.
+@inline(never)
+pub fn merge_agents_md(existing: view str, block: view str) -> str {
+    let (ok, merged, _err) = validate_and_merge_agents_md(existing, block)
+    if ok { return merged }
+    if existing.len() == 0u64 { return block.to_owned() }
     let out = std.bytes.Bytes.with_capacity(existing.len() + block.len() + 4u64)
     out.push_str(existing)
     if existing.byte(existing.len() - 1u64) != 10u8 {
@@ -407,12 +457,12 @@ fn template_fullstack_client_tt(prefix: view str) -> str {
 
 @inline(never)
 fn template_fullstack_server_mjs(prefix: view str) -> str {
-    "// Fullstack SSR + RPC server entrypoint (run after `tautc build --js`)\nimport { createSsrResponse } from \"./dist/_taut_ssr.mjs\";\nimport { app_viewSsr } from \"./dist/${prefix}.View.mjs\";\nimport { save_count_handler } from \"./dist/${prefix}.Server.mjs\";\n\nexport async function handleRequest(request) {\n  const url = new URL(request.url);\n  if (url.pathname === \"/api/save\" && request.method === \"POST\") {\n    const body = await request.json();\n    const res = await save_count_handler({ fn: \"save_count\", args: body });\n    return Response.json(res, { status: res.status ?? 200 });\n  }\n  const initialState = 0;\n  return createSsrResponse({\n    request,\n    resolveShell() {\n      return {\n        kind: \"ok\",\n        title: \"${prefix}\",\n        bodyHtml: '<div id=\"app\">' + app_viewSsr(initialState) + '</div>',\n        clientScriptSrc: \"./client.mjs\",\n        initialState,\n      };\n    },\n  });\n}\n"
+    "// Fullstack SSR + RPC server entrypoint (run after `tautc build --js`)\nimport { createSsrResponse } from \"./dist/_taut_ssr.mjs\";\nimport { app_viewSsr } from \"./dist/${prefix}.View.mjs\";\nimport { __tautRemoteHandlers } from \"./dist/${prefix}.Server.mjs\";\n\nexport async function handleRequest(request) {\n  const url = new URL(request.url);\n  if (url.pathname.startsWith(\"/_taut/rpc/\") && request.method === \"POST\") {\n    let body;\n    try {\n      body = await request.json();\n    } catch {\n      return Response.json({ ok: false, status: 400, error: \"InvalidJson\" }, { status: 400 });\n    }\n    const fnName = typeof body?.fn === \"string\"\n      ? body.fn\n      : url.pathname.slice(\"/_taut/rpc/\".length).replace(/\\//g, \".\");\n    const handler = __tautRemoteHandlers[fnName];\n    if (typeof handler !== \"function\") {\n      return Response.json({ ok: false, status: 404, error: \"UnknownRemoteFn\" }, { status: 404 });\n    }\n    const res = await handler(body);\n    return Response.json(res, { status: res.status ?? 200 });\n  }\n  const initialState = 0;\n  return createSsrResponse({\n    request,\n    resolveShell() {\n      return {\n        kind: \"ok\",\n        title: \"${prefix}\",\n        bodyHtml: '<div id=\"app\">' + app_viewSsr(initialState) + '</div>',\n        clientScriptSrc: \"./client.mjs\",\n        initialState,\n      };\n    },\n  });\n}\n"
 }
 
 @inline(never)
 fn template_fullstack_client_mjs(prefix: view str) -> str {
-    "// Fullstack client hydration + router entrypoint (served alongside `dist/`)\nimport { createRouter } from \"./dist/_taut_router.mjs\";\nimport { hydrateDirect } from \"./dist/_taut_hydrate.mjs\";\nimport { app_viewBlock } from \"./dist/${prefix}.View.mjs\";\nimport { createFullstackAppController, mountFullstackApp } from \"./dist/${prefix}.Client.mjs\";\n\nexport function bootClient(rootEl = document.getElementById(\"app\")) {\n  if (!rootEl) return null;\n  const router = createRouter({ mode: \"auto\" });\n  // Hydrate server-rendered markup in-place (preserving DOM node identity & pre-hydration edits),\n  // or mount cleanly when booting into an empty root.\n  const app = rootEl.childNodes.length > 0\n    ? hydrateDirect(rootEl, createFullstackAppController(), app_viewBlock)\n    : mountFullstackApp(rootEl);\n  return { app, router };\n}\n\nif (typeof document !== \"undefined\") {\n  bootClient();\n}\n"
+    "// Fullstack client hydration + router entrypoint (served alongside `dist/`)\nimport { createRouter } from \"./dist/_taut_router.mjs\";\nimport { hydrateDirect } from \"./dist/_taut_hydrate.mjs\";\nimport { hydrateFullstackApp, mountFullstackApp } from \"./dist/${prefix}.Client.mjs\";\n\nexport function bootClient(rootEl = document.getElementById(\"app\")) {\n  if (!rootEl) return null;\n  const router = createRouter({ mode: \"auto\" });\n  // Hydrate server-rendered markup in-place (preserving DOM node identity & pre-hydration edits),\n  // or mount cleanly when booting into an empty root.\n  const app = rootEl.childNodes.length > 0\n    ? hydrateFullstackApp(rootEl, { hydrateDirect })\n    : mountFullstackApp(rootEl);\n  return { app, router };\n}\n\nif (typeof document !== \"undefined\") {\n  bootClient();\n}\n"
 }
 
 @inline(never)
@@ -442,19 +492,66 @@ fn init_json_escape(s: view str) -> str {
 }
 
 @inline(never)
-fn write_agent_onboarding_files(target_dir: view str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+fn dir_has_entry(dir_path: view str, name: view str) -> bool needs { std.sys.Fs } {
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(dir_path.to_owned())?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if entries[i].name == name { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+@inline(never)
+fn path_is_regular_nofollow(path: view str) -> bool needs { std.sys.Fs } {
+    let fd_opt: Option<std.os.Fd> = try {
+        Option.Some(std.sys.Fs.open(path.to_owned(), std.sys.OpenHow.ReadNonBlockNoFollow)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    match fd_opt {
+        Option.None => false,
+        Option.Some(fd) => {
+            let is_reg: bool = try {
+                let st: std.sys.Stat = std.sys.Fs.stat_fd(fd)?
+                st.kind == std.sys.FileKind.File
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            let _ = try { std.sys.Fs.close(move fd)? } catch { std.sys.IoError { .. } => {} }
+            is_reg
+        },
+    }
+}
+
+@inline(never)
+fn write_agent_onboarding_files(target_dir: view str) -> (bool, Vec<str>, str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let written: Vec<str> = Vec.new()
     std.sys.Fs.make_dir_all(target_dir.to_owned())?
     let agents_path: str = "${target_dir}/AGENTS.md"
     let block: str = render_taut_agents_block()
-    let new_agents: str = if std.sys.Fs.exists(agents_path.clone())? {
+    let agents_present: bool = std.sys.Fs.exists(agents_path.clone())? || dir_has_entry(target_dir, "AGENTS.md")
+    let new_agents: str = if agents_present {
+        if !path_is_regular_nofollow(agents_path) {
+            return (false, written, "tautc init: refused to modify '${agents_path}': path is a symlink or non-regular file (update the target directly to preserve the symlink)")
+        }
         let existing: str = try {
             std.sys.Fs.read_text(agents_path.clone())?
         } catch {
-            std.Malformed { .. } => "",
+            std.Malformed { .. } => {
+                return (false, written, "tautc init: refused to modify '${agents_path}': file is not valid UTF-8 (re-encode as UTF-8 before running 'tautc init --agents')")
+            },
             std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
         }
-        merge_agents_md(existing, block)
+        let (ok, merged, err_msg) = validate_and_merge_agents_md(existing, block)
+        if !ok {
+            return (false, written, "tautc init: refused to modify '${agents_path}': ${err_msg}")
+        }
+        merged
     } else {
         block
     }
@@ -462,11 +559,12 @@ fn write_agent_onboarding_files(target_dir: view str) -> Vec<str> needs { std.sy
     written.push("AGENTS.md")
 
     let claude_path: str = "${target_dir}/CLAUDE.md"
-    if !std.sys.Fs.exists(claude_path.clone())? {
+    let claude_present: bool = std.sys.Fs.exists(claude_path.clone())? || dir_has_entry(target_dir, "CLAUDE.md")
+    if !claude_present {
         std.sys.Fs.write_atomic(claude_path, std.bytes.of_str("@AGENTS.md\n").view_of())?
         written.push("CLAUDE.md")
     }
-    written
+    (true, written, "")
 }
 
 fn push_json_str_arr(mut jb: std.bytes.Bytes, xs: view Vec<str>) {
@@ -533,7 +631,17 @@ pub fn run_init_cli(args: Vec<str>) -> u8 needs { std.sys.Host } fails { std.sys
             std.sys.Stdio.eprintln("tautc init: '--agents' and '--no-agent-files' cannot be combined")
             return 2u8
         }
-        let agent_files: Vec<str> = write_agent_onboarding_files(target_dir)?
+        let (ag_ok, agent_files, ag_err) = write_agent_onboarding_files(target_dir)?
+        if !ag_ok {
+            if emit_json {
+                let jb = std.bytes.Bytes.new()
+                jb.push_str("{\"ok\":false,\"mode\":\"agents\",\"dir\":\"${init_json_escape(target_dir)}\",\"error\":\"${init_json_escape(ag_err)}\"}\n")
+                let js_out: str = try { std.bytes.Bytes.into_str(move jb)? } catch { _ => "{\"ok\":false}\n" }
+                std.sys.Stdio.write_out(js_out)?
+            }
+            std.sys.Stdio.eprintln(ag_err)
+            return 1u8
+        }
         let next_steps: Vec<str> = Vec.new()
         next_steps.push("tautc docs")
         next_steps.push("tautc check")
@@ -657,7 +765,18 @@ pub fn run_init_cli(args: Vec<str>) -> u8 needs { std.sys.Host } fails { std.sys
     let agent_files: Vec<str> = if no_agent_files {
         Vec.new()
     } else {
-        write_agent_onboarding_files(target_dir)?
+        let (ag_ok, afs, ag_err) = write_agent_onboarding_files(target_dir)?
+        if !ag_ok {
+            if emit_json {
+                let jb = std.bytes.Bytes.new()
+                jb.push_str("{\"ok\":false,\"dir\":\"${init_json_escape(target_dir)}\",\"error\":\"${init_json_escape(ag_err)}\"}\n")
+                let js_out: str = try { std.bytes.Bytes.into_str(move jb)? } catch { _ => "{\"ok\":false}\n" }
+                std.sys.Stdio.write_out(js_out)?
+            }
+            std.sys.Stdio.eprintln(ag_err)
+            return 1u8
+        }
+        afs
     }
 
     let next_steps: Vec<str> = Vec.new()
@@ -760,10 +879,12 @@ test "init validates package names and parses all 5 templates" {
     let fs_srv_js: str = template_fullstack_server_mjs("Demo")
     let fs_cli_js: str = template_fullstack_client_mjs("Demo")
     assert fs_srv_js.contains("./dist/_taut_ssr.mjs")
+    assert fs_srv_js.contains("/_taut/rpc/")
+    assert fs_srv_js.contains("__tautRemoteHandlers")
     assert fs_cli_js.contains("./dist/_taut_router.mjs")
     assert fs_cli_js.contains("./dist/_taut_hydrate.mjs")
     assert fs_cli_js.contains("mountFullstackApp")
-    assert fs_cli_js.contains("hydrateDirect(")
+    assert fs_cli_js.contains("hydrateFullstackApp(")
     assert !fs_srv_js.contains("../std/")
     assert !fs_cli_js.contains("../std/")
 
@@ -796,6 +917,22 @@ test "init AGENTS.md budget, marker merge, CLAUDE.md preservation, and --agents 
     let merged2: str = merge_agents_md(existing_plain, block)
     assert merged2.contains("# Team Rules")
     assert merged2.contains(TAUT_AGENTS_BEGIN_MARKER)
+
+    // P1-4: strict marker validation refuses unmatched, reversed, and duplicate markers
+    let (ok_unclosed, _, _) = validate_and_merge_agents_md("intro\n<!-- taut:begin -->\nKeep notes\n", block)
+    assert !ok_unclosed
+    let (ok_stray_end, _, _) = validate_and_merge_agents_md("intro\n<!-- taut:end -->\nKeep notes\n", block)
+    assert !ok_stray_end
+    let (ok_rev, _, _) = validate_and_merge_agents_md("<!-- taut:end -->\nmid\n<!-- taut:begin -->\n", block)
+    assert !ok_rev
+    let (ok_dup, _, _) = validate_and_merge_agents_md("<!-- taut:begin -->\na\n<!-- taut:end -->\n<!-- taut:begin -->\n", block)
+    assert !ok_dup
+
+    // Opus P1-3: generated AGENTS.md uses valid Taut snippets
+    assert block.contains("Text.utf16_len(s)")
+    assert !block.contains("Text.len(")
+    assert block.contains("Array.fold(xs, init: 0, step:")
+    assert block.contains("19 official packages + 2 tools")
 
     // Live filesystem checks for --agents and --no-agent-files
     provide { std.sys.Host } {

@@ -29,8 +29,15 @@ export interface HydrateCursor {
   enter(el: Element): HydrateCursor;
 }
 
-export interface HydratableDomBlock<S = unknown, UM = unknown> extends DomBlock<S> {
-  hydrate?(rootEl: Element, dispatch: (msg: UM) => void, initialState: S, cursor: HydrateCursor): void;
+export interface HydratableDomBlock<S = unknown, UM = unknown> extends DomBlock<S, UM> {
+  hydrate?(
+    rootEl: Element | null | undefined,
+    dispatch: (msg: UM) => void,
+    initialState: S,
+    cursor?: HydrateCursor,
+    args?: readonly unknown[],
+  ): boolean | Node | readonly Node[] | void;
+  _seed?(initialState: S): void;
 }
 
 export interface HydrateBlockContext<S = unknown, UM = unknown, SM = unknown> {
@@ -46,7 +53,7 @@ export type HydrateBlockFactory<S = unknown, UM = unknown, SM = unknown> =
       dispatch: (msg: UM) => void,
       initialState: S,
       ctx: HydrateBlockContext<S, UM, SM>,
-    ) => HydratableDomBlock<S, UM> | BlockReturn<S>)
+    ) => HydratableDomBlock<S, UM> | BlockReturn<S, UM>)
   | HydratableDomBlock<S, UM>;
 
 export interface HydrateControllerLike<S = unknown, UM = unknown, SM = unknown>
@@ -120,7 +127,7 @@ export interface HydrateDirectOptions<S = unknown, UM = unknown> extends MovingM
 
 export interface HydratedDirectApp<S = unknown, UM = unknown, SM = unknown> {
   readonly rootEl: Element;
-  readonly block: HydratableDomBlock<S, UM> | BlockReturn<S> | null;
+  readonly block: HydratableDomBlock<S, UM> | BlockReturn<S, UM> | null;
   readonly reconciler: MovingModelReconciler<S, UM, SM>;
   readonly adoptedInPlace: boolean;
   readonly restoredInputs: readonly CapturedInputEdit[];

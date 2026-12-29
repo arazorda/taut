@@ -164,10 +164,12 @@ export function restorePreHydrationInputs(rootEl, captured) {
       target.value = rec.value;
     }
 
-    if (rec.wasFocused && doc && doc.activeElement !== target) {
-      try {
-        target.focus({ preventScroll: true });
-      } catch {}
+    if (rec.wasFocused) {
+      if (doc && doc.activeElement !== target) {
+        try {
+          target.focus({ preventScroll: true });
+        } catch {}
+      }
       if (rec.selectionStart != null && rec.selectionEnd != null) {
         setSelection(target, rec.selectionStart, rec.selectionEnd);
       }
@@ -508,6 +510,40 @@ export function hydrateDirect(rootEl, controller, blockFactory, opts = {}) {
     }
   };
 
+  const isIgnorableSibling = (n) => {
+    if (!n) return true;
+    if (n.nodeType === 8) return true;
+    if (n.nodeType === 3 && !n.data.trim()) return true;
+    return false;
+  };
+
+  const hasExtraUnownedChildren = (nodes) => {
+    const owned = new Set(nodes);
+    const curKids = rootEl.childNodes ? [...rootEl.childNodes] : [];
+    for (let i = 0; i < curKids.length; i++) {
+      const k = curKids[i];
+      if (owned.has(k) || isIgnorableSibling(k)) continue;
+      let wrapsOwned = false;
+      for (let j = 0; j < nodes.length; j++) {
+        if (k && typeof k.contains === "function" && k.contains(nodes[j])) {
+          wrapsOwned = true;
+          break;
+        }
+      }
+      if (!wrapsOwned) return true;
+    }
+    return false;
+  };
+
+  const isAdoptedNode = (n) => {
+    let cur = n;
+    while (cur) {
+      if (existingNodes.has(cur)) return true;
+      cur = cur.__tautSplitFrom || null;
+    }
+    return false;
+  };
+
   if (block && typeof block.hydrate === "function") {
     const hydRes = block.hydrate(rootEl, dispatchUi, initialState, cursor);
     if (hydRes === false) {
@@ -517,24 +553,43 @@ export function hydrateDirect(rootEl, controller, blockFactory, opts = {}) {
       const rNodes = blockNodes(hydRes);
       const nodes = rNodes.length > 0 ? rNodes : blockNodes(block);
       if (nodes.length > 0) {
-        const nonComment = nodes.filter((n) => n && n.nodeType !== 8);
-        if (nonComment.length > 0) {
-          adoptedInPlace =
-            existingNodes.size > 0 &&
-            nonComment.every((n) => existingNodes.has(n) && rootEl.contains(n));
+        if (hasExtraUnownedChildren(nodes)) {
+          block?.destroy?.();
+          fallbackCreate();
+          adoptedInPlace = false;
         } else {
-          const curKids = rootEl.childNodes ? [...rootEl.childNodes].filter((n) => n.nodeType !== 8) : [];
-          adoptedInPlace =
-            existingNodes.size > 0 &&
-            curKids.length > 0 &&
-            curKids.some((n) => existingNodes.has(n));
+          const nonComment = nodes.filter((n) => n && n.nodeType !== 8);
+          const nonEmpty = nonComment.filter((n) => !(n.nodeType === 3 && n.data === ""));
+          if (nonEmpty.length > 0) {
+            adoptedInPlace =
+              existingNodes.size > 0 &&
+              nonEmpty.every((n) => isAdoptedNode(n) && rootEl.contains(n));
+          } else if (nonComment.length > 0) {
+            adoptedInPlace =
+              existingNodes.size > 0 &&
+              nonComment.every((n) => isAdoptedNode(n) && rootEl.contains(n));
+          } else {
+            const curKids = rootEl.childNodes ? [...rootEl.childNodes].filter((n) => n.nodeType !== 8) : [];
+            adoptedInPlace =
+              existingNodes.size > 0 &&
+              curKids.length > 0 &&
+              curKids.every((n) => isAdoptedNode(n));
+          }
         }
       } else {
-        const curKids = rootEl.childNodes ? [...rootEl.childNodes] : [];
-        adoptedInPlace =
-          existingNodes.size > 0 &&
-          curKids.length > 0 &&
-          curKids.some((n) => existingNodes.has(n));
+        const curKids = rootEl.childNodes ? [...rootEl.childNodes].filter((n) => n.nodeType !== 8) : [];
+        const insertedNew = curKids.some((n) => !isAdoptedNode(n));
+        if (insertedNew && typeof block.create === "function") {
+          block?.destroy?.();
+          fallbackCreate();
+          adoptedInPlace = false;
+        } else {
+          adoptedInPlace =
+            !insertedNew &&
+            existingNodes.size > 0 &&
+            curKids.length > 0 &&
+            curKids.every((n) => isAdoptedNode(n));
+        }
       }
     }
   } else {
@@ -543,7 +598,8 @@ export function hydrateDirect(rootEl, controller, blockFactory, opts = {}) {
     const preAdopted =
       existingNodes.size > 0 &&
       preNonComment.length > 0 &&
-      preNonComment.every((n) => existingNodes.has(n) && rootEl.contains(n));
+      !hasExtraUnownedChildren(preNodes) &&
+      preNonComment.every((n) => isAdoptedNode(n) && rootEl.contains(n));
     if (preAdopted) {
       adoptedInPlace = true;
     } else {
@@ -552,9 +608,13 @@ export function hydrateDirect(rootEl, controller, blockFactory, opts = {}) {
     }
   }
 
-  // 5. Initial patch (optional skip if block.hydrate already bound clean SSR DOM)
-  if (opts.initialPatch !== false) {
+  // 5. Initial patch: ALWAYS run after fallback create; when adopted in-place with
+  //    `initialPatch: false`, seed the block's previous-state cache so subsequent
+  //    unrelated updates only patch actually-changed fields and preserve pre-boot edits!
+  if (!adoptedInPlace || opts.initialPatch !== false) {
     block?.patch?.(initialState);
+  } else if (typeof block?._seed === "function") {
+    block._seed(initialState);
   }
 
   // 6. Restore pre-hydration user input edits so user typing is NEVER wiped by hydration!
@@ -600,6 +660,10 @@ export function hydrateDirect(rootEl, controller, blockFactory, opts = {}) {
       else if (typeof controller.pause === "function") controller.pause();
     },
   };
+}
+
+if (typeof globalThis !== "undefined") {
+  globalThis.__tautHydrateDirect = hydrateDirect;
 }
 
 // =============================================================================

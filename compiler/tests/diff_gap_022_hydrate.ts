@@ -32,10 +32,10 @@
 
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { CdpBrowser, startTestServer } from "./helpers/browser_cdp.ts";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -401,6 +401,10 @@ pub view rich_view(s: RichState) -> View(RichMsg) content { Flow, Sectioning, He
       input(id: "draft-in", kind: "text", default_value: s.draft_name, data_reset_rev: s.draft_rev)
       label(html_for: "note-ta") { "Note" }
       textarea(id: "note-ta", rows: 2, value: s.note, on_input: RichMsg.SetNote)
+      select(id: "choice", aria_label: "Choice") {
+        option(value: "a", selected: s.active) { "A" }
+        option(value: "b", selected: !s.active) { "B" }
+      }
     }
     svg(id: "icon-svg", view_box: "0 0 24 24", width: 24, height: 24) {
       circle(id: "icon-dot", cx: 12, cy: 12, r: if s.active { 8 } else { 4 }, fill: "#2563eb")
@@ -409,6 +413,42 @@ pub view rich_view(s: RichState) -> View(RichMsg) content { Flow, Sectioning, He
     button(kind: Button, id: "btn-status", on_click: RichMsg.NextStatus) { "NextStatus" }
     button(kind: Button, id: "btn-toggle", on_click: RichMsg.ToggleActive) { "Toggle" }
     button(kind: Button, id: "btn-rev", on_click: RichMsg.ReverseItems) { "Reverse" }
+  }
+}
+`;
+
+// =============================================================================
+// 3. Adjacent Dynamic Text Roots Module (`Edge.App` — Astra P2-5)
+// =============================================================================
+const EDGE_APP_TT = `module Edge.App
+level L1
+realm client
+
+pub type M = | Click
+
+pub struct State {
+  first: Text,
+  second: Text,
+  flag: Bool,
+}
+
+pub view bare(s: State) -> View(M) content { Flow, Phrasing } = {
+  text(s.first)
+  text(s.second)
+}
+
+pub view choice(s: State) -> View(M) content { Flow, Phrasing } = {
+  if s.flag {
+    span(id: "a") { "yes" }
+  } else {
+    span(id: "b") { "no" }
+  }
+}
+
+pub view nested(s: State) -> View(M) content { Flow, Phrasing } = {
+  div() {
+    bare(s: s)
+    choice(s: s)
   }
 }
 `;
@@ -426,11 +466,13 @@ function buildTestPageHtml(): string {
   <div id="neg-nohyd"></div>
   <div id="neg-preadopt"></div>
   <div id="no-init-patch"></div>
+  <div id="astra-reg-host"></div>
 <script type="module">
 import * as ProbePub from "/proj-js/Probe.App.mjs";
 import * as ProbeInt from "/proj-js/_internal/Probe.App.mjs";
 import * as RichPub from "/proj-js/Rich.App.mjs";
 import * as RichInt from "/proj-js/_internal/Rich.App.mjs";
+import * as EdgePub from "/proj-js/Edge.App.mjs";
 import { hydrateDirect } from "/std-rt/_taut_hydrate.mjs";
 
 function makeCtrl(initState, stepFn) {
@@ -545,11 +587,11 @@ window.__runGap022 = async function () {
     const ssrDot = root.querySelector("#icon-dot");
     const ssrBtnInc = root.querySelector("#btn-inc");
 
-    // Simulate pre-hydration user edits on <input> and <textarea>!
-    ssrDraft.focus();
+    // Simulate pre-hydration user edits on <input> and <textarea> (Opus P2-9 selection preservation)!
     ssrDraft.value = "UserTypedDraft";
-    ssrDraft.setSelectionRange(4, 9);
-    ssrTa.value = "UserTypedTextarea";
+    ssrTa.value = "User note!!";
+    ssrTa.focus();
+    ssrTa.setSelectionRange(3, 5);
 
     const ctrl = makeCtrl(initState, (s, msg) => RichInt._fn$Rich_DApp$step_rich$raw(s, msg));
     const res = hydrateDirect(root, ctrl, RichPub.rich_viewBlock, { attachStream: false });
@@ -573,6 +615,8 @@ window.__runGap022 = async function () {
       dotNs: ssrDot.namespaceURI,
       draftValuePreserved: ssrDraft.value,
       taValuePreserved: ssrTa.value,
+      taSelStart: ssrTa.selectionStart,
+      taSelEnd: ssrTa.selectionEnd,
       titleText: ssrTitle.textContent,
       badgeText: ssrBadge.textContent,
       readyText: ssrReady.textContent,
@@ -793,6 +837,156 @@ window.__runGap022 = async function () {
     resPre.destroy();
   }
 
+  // =========================================================================
+  // TEST 5: Astra P1-1 / P1-3 / P2-5 / P2-6 & Opus P0-1 / P2-9 Regressions!
+  // =========================================================================
+  {
+    const host = document.getElementById("astra-reg-host");
+    const initState = ProbeInt._mk$Probe_DApp$State(1);
+    const probeHtml = ProbePub.probe_viewSsr(initState);
+
+    // 5a. First-class hydrateProbeApp (P1-1 / Opus P0-1)
+    parseSsrInto(probeHtml, host);
+    const m0 = host.querySelector("#m");
+    const b0 = host.querySelector("#b");
+    const hApp = ProbePub.hydrateProbeApp(host, { attachStream: false });
+    b0.click();
+    const afterAppClick1 = b0.textContent;
+    b0.click();
+    const afterAppClick2 = b0.textContent;
+    const appAdopted = hApp.adoptedInPlace;
+    const appSameMain = host.querySelector("#m") === m0;
+    const appSameBtn = host.querySelector("#b") === b0;
+    const appSnapCount = hApp.controller.getSnapshot().count;
+    hApp.unmount();
+    results.hydrateApp = {
+      appAdopted,
+      appSameMain,
+      appSameBtn,
+      afterAppClick1,
+      afterAppClick2,
+      appSnapCount,
+      remainingAfterUnmount: host.children.length,
+    };
+
+    // 5b. Probe partial / duplicate / stale static text / wrong static id / failedWithoutPatch
+    const probeVariants = {
+      extraRoot: probeHtml + probeHtml,
+      extraChild: probeHtml.replace("</main>", '<button id="b">old</button></main>'),
+      staleTitle: probeHtml.replace("Probe", "Stale"),
+      truncatedTitle: probeHtml.replace("Probe", ""),
+      wrongId: probeHtml.replace('id="b"', 'id="old"'),
+      failedWithoutPatch: "",
+    };
+    results.probeVariants = {};
+    for (const [k, mk] of Object.entries(probeVariants)) {
+      host.innerHTML = mk;
+      const c = makeCtrl(initState, (s, msg) => ProbeInt._fn$Probe_DApp$on_app_ui$raw(s, msg)[0]);
+      const h = hydrateDirect(host, c, ProbePub.probe_viewBlock, {
+        attachStream: false,
+        initialPatch: k !== "failedWithoutPatch",
+      });
+      const beforeClickHtml = host.innerHTML;
+      host.querySelector("#b")?.click();
+      results.probeVariants[k] = {
+        adopt: h.adoptedInPlace,
+        beforeClickHtml,
+        afterClickHtml: host.innerHTML,
+        mains: host.querySelectorAll("main").length,
+        btns: host.querySelectorAll("button").length,
+        h1: host.querySelector("h1")?.textContent,
+        btnId: host.querySelector("button")?.id,
+        btnText: host.querySelector("button")?.textContent,
+      };
+      h.destroy();
+      results.probeVariants[k].remaining = host.children.length;
+    }
+
+    // 5c. Custom duplicating hydrate -> adoptedInPlace must be false
+    host.innerHTML = probeHtml;
+    const cDup = makeCtrl(initState, (s, msg) => ProbeInt._fn$Probe_DApp$on_app_ui$raw(s, msg)[0]);
+    const hDup = hydrateDirect(host, cDup, () => ({
+      hydrate(r) { r.insertAdjacentHTML("beforeend", probeHtml); },
+    }), { attachStream: false });
+    results.customDupHydrate = { adopt: hDup.adoptedInPlace };
+    hDup.destroy();
+
+    // 5d. Keyed for mismatch (lessBefore [1,2,3]->[1,3], dropAll [1,2,3]->[]), <foreignObject>,
+    //     and noPatch (initialPatch: false preserving all 3 pre-boot edits + textarea selection across Inc!)
+    const richInit = RichInt._fn$Rich_DApp$init_rich$raw();
+    const richStep = (s, msg) => RichInt._fn$Rich_DApp$step_rich$raw(s, msg);
+    const richSsr = RichPub.rich_viewSsr(richInit);
+    results.richEdge = {};
+    for (const key of ["lessBefore", "dropAll", "foreignObject", "noPatch"]) {
+      let clientSt = richInit;
+      if (key === "lessBefore") clientSt = richStep(richInit, new RichInt._A$Rich_DApp$RichMsg$DropItem(2));
+      if (key === "dropAll") clientSt = { ...richInit, items: [] };
+      host.innerHTML = richSsr;
+      const dIn = host.querySelector("#draft-in");
+      const nTa = host.querySelector("#note-ta");
+      const ch = host.querySelector("#choice");
+      dIn.value = "Keep Draft";
+      nTa.value = "User note";
+      ch.value = "b";
+      nTa.focus();
+      nTa.setSelectionRange(1, 4);
+      if (key === "foreignObject") {
+        host.querySelector("svg").insertAdjacentHTML("beforeend", "<foreignObject><div>old</div></foreignObject>");
+      }
+      const c = makeCtrl(clientSt, richStep);
+      const h = hydrateDirect(host, c, RichPub.rich_viewBlock, {
+        attachStream: false,
+        initialPatch: key !== "noPatch",
+      });
+      const listNow = () => [...host.querySelectorAll("li")].map((x) => x.id);
+      const formNow = () => [
+        host.querySelector("#draft-in")?.value,
+        host.querySelector("#note-ta")?.value,
+        host.querySelector("#choice")?.value,
+        host.querySelector("#note-ta")?.selectionStart,
+        host.querySelector("#note-ta")?.selectionEnd,
+      ];
+      const initialList = listNow();
+      const formBeforeInc = formNow();
+      const foreignCount = host.querySelectorAll("foreignObject").length;
+      host.querySelector("#btn-inc")?.click();
+      const formAfterInc = formNow();
+      const countAfterInc = c.getSnapshot().state.count;
+      host.querySelector("#btn-rev")?.click();
+      const listAfterRev = listNow();
+      results.richEdge[key] = {
+        adopt: h.adoptedInPlace,
+        initialList,
+        listAfterRev,
+        foreignCount,
+        formBeforeInc,
+        formAfterInc,
+        countAfterInc,
+      };
+      h.destroy();
+    }
+
+    // 5e. Adjacent dynamic text roots (Edge.App: bare & nested, Astra P2-5)
+    results.adjText = [];
+    for (const name of ["bare", "nested"]) {
+      for (const [first, second, flag] of [["A", "B", true], ["", "B", true], ["A", "", true], ["  ", "  ", true]]) {
+        const st0 = { first, second, flag };
+        const raw = EdgePub[name + "Ssr"](st0);
+        host.innerHTML = raw;
+        const firstNode = host.firstChild;
+        const c = makeCtrl(st0, (s) => ({ first: "C", second: "D", flag: !s.flag }));
+        const h = hydrateDirect(host, c, EdgePub[name + "Block"], { attachStream: false });
+        const adopted = h.adoptedInPlace;
+        const identity = firstNode === host.firstChild;
+        const textBefore = host.textContent;
+        c.dispatch(0);
+        const textAfter = host.textContent;
+        h.destroy();
+        results.adjText.push({ name, first, second, adopted, identity, textBefore, textAfter, remaining: host.innerHTML });
+      }
+    }
+  }
+
   return results;
 };
 </script>
@@ -810,9 +1004,11 @@ async function main(): Promise<void> {
 
   mkdirSync(join(projDir, "src/Probe"), { recursive: true });
   mkdirSync(join(projDir, "src/Rich"), { recursive: true });
+  mkdirSync(join(projDir, "src/Edge"), { recursive: true });
   writeFileSync(join(projDir, "taut.toml"), `[package]\nname = "gap022_hydrate"\nversion = "0.1.0"\n`, "utf8");
   writeFileSync(join(projDir, "src/Probe/App.tt"), PROBE_APP_TT, "utf8");
   writeFileSync(join(projDir, "src/Rich/App.tt"), RICH_APP_TT, "utf8");
+  writeFileSync(join(projDir, "src/Edge/App.tt"), EDGE_APP_TT, "utf8");
 
   // 1. Compile with `tautc check` and `tautc build --js`
   const chk = runBin(bin, ["check"], projDir);
@@ -895,7 +1091,8 @@ async function main(): Promise<void> {
     check(id.sameSvg && id.sameDot, "rich: SVG and circle must be exact SSR nodes");
     check(id.svgNs === "http://www.w3.org/2000/svg" && id.dotNs === "http://www.w3.org/2000/svg", `rich: bad SVG NS ${id.svgNs}/${id.dotNs}`);
     check(id.draftValuePreserved === "UserTypedDraft", `rich: pre-hydration <input> typing lost: ${id.draftValuePreserved}`);
-    check(id.taValuePreserved === "UserTypedTextarea", `rich: pre-hydration <textarea> typing lost: ${id.taValuePreserved}`);
+    check(id.taValuePreserved === "User note!!", `rich: pre-hydration <textarea> typing lost: ${id.taValuePreserved}`);
+    check(id.taSelStart === 3 && id.taSelEnd === 5, `rich: focused <textarea> selection [3,5] lost: [${id.taSelStart},${id.taSelEnd}]`);
     check(id.titleText === "Count=10!", `rich: title text mismatch: ${JSON.stringify(id.titleText)}`);
     check(id.badgeText === "Live: #10", `rich: sub-view badge text mismatch: ${JSON.stringify(id.badgeText)}`);
     check(id.readyText === "Ready: Alpha & <Beta>", `rich: match arm text mismatch: ${JSON.stringify(id.readyText)}`);
@@ -938,6 +1135,356 @@ async function main(): Promise<void> {
     check(r.negNoHydrate.adoptedInPlace === false && r.negNoHydrate.mains === 1 && r.negNoHydrate.btns === 1 && r.negNoHydrate.oldBtnRemoved && r.negNoHydrate.btnTextAfterClick === "2", `negNoHydrate failed: ${JSON.stringify(r.negNoHydrate)}`);
     check(r.preAdopt.adoptedInPlace === true && r.preAdopt.sameSec && r.preAdopt.sameVal && r.preAdopt.secCount === 1 && r.preAdopt.valAfterDispatch === "8", `preAdopt failed: ${JSON.stringify(r.preAdopt)}`);
     console.log(`  [§4] Negative / fallback tests (empty, mismatch, truncated, non-hydrating, pre-adopt): OK`);
+
+    // Assert TEST 5: Astra P1-1, P1-3, P2-5, P2-6 & Opus P0-1, P2-9 regressions
+    check(
+      r.hydrateApp.appAdopted === true &&
+        r.hydrateApp.appSameMain === true &&
+        r.hydrateApp.appSameBtn === true &&
+        r.hydrateApp.afterAppClick1 === "2" &&
+        r.hydrateApp.afterAppClick2 === "3" &&
+        r.hydrateApp.appSnapCount === 3 &&
+        r.hydrateApp.remainingAfterUnmount === 0,
+      `hydrateProbeApp failed: ${JSON.stringify(r.hydrateApp)}`,
+    );
+
+    const pv = r.probeVariants;
+    check(pv.extraRoot.adopt === false && pv.extraRoot.mains === 1 && pv.extraRoot.remaining === 0, `extraRoot failed: ${JSON.stringify(pv.extraRoot)}`);
+    check(pv.extraChild.adopt === false && pv.extraChild.btns === 1 && pv.extraChild.btnText === "2", `extraChild failed: ${JSON.stringify(pv.extraChild)}`);
+    check(pv.staleTitle.adopt === false && pv.staleTitle.h1 === "Probe", `staleTitle failed: ${JSON.stringify(pv.staleTitle)}`);
+    check(pv.truncatedTitle.adopt === false && pv.truncatedTitle.h1 === "Probe", `truncatedTitle failed: ${JSON.stringify(pv.truncatedTitle)}`);
+    check(pv.wrongId.adopt === false && pv.wrongId.btnId === "b", `wrongId failed: ${JSON.stringify(pv.wrongId)}`);
+    check(
+      pv.failedWithoutPatch.adopt === false &&
+        pv.failedWithoutPatch.beforeClickHtml.includes(">1<") &&
+        pv.failedWithoutPatch.btnText === "2",
+      `failedWithoutPatch rendered blank or failed: ${JSON.stringify(pv.failedWithoutPatch)}`,
+    );
+    check(r.customDupHydrate.adopt === false, `customDupHydrate must report adopt=false: ${JSON.stringify(r.customDupHydrate)}`);
+
+    const re = r.richEdge;
+    check(
+      re.lessBefore.adopt === false &&
+        JSON.stringify(re.lessBefore.initialList) === JSON.stringify(["row-1", "row-3"]) &&
+        JSON.stringify(re.lessBefore.listAfterRev) === JSON.stringify(["row-3", "row-1"]),
+      `lessBefore keyed mismatch failed: ${JSON.stringify(re.lessBefore)}`,
+    );
+    check(
+      re.dropAll.adopt === false && re.dropAll.initialList.length === 0,
+      `dropAll keyed mismatch failed: ${JSON.stringify(re.dropAll)}`,
+    );
+    check(
+      re.foreignObject.adopt === false && re.foreignObject.foreignCount === 0,
+      `foreignObject SVG leftover failed: ${JSON.stringify(re.foreignObject)}`,
+    );
+    check(
+      re.noPatch.adopt === true &&
+        re.noPatch.countAfterInc === 11 &&
+        JSON.stringify(re.noPatch.formBeforeInc) === JSON.stringify(["Keep Draft", "User note", "b", 1, 4]) &&
+        JSON.stringify(re.noPatch.formAfterInc) === JSON.stringify(["Keep Draft", "User note", "b", 1, 4]),
+      `noPatch lost pre-boot edits or selection on unrelated Inc: ${JSON.stringify(re.noPatch)}`,
+    );
+
+    for (const a of r.adjText) {
+      check(
+        a.adopted === true && a.remaining === "",
+        `adjText ${a.name}(${JSON.stringify(a.first)},${JSON.stringify(a.second)}) failed: ${JSON.stringify(a)}`,
+      );
+      if (a.name === "nested" || a.first !== "") {
+        check(a.identity === true, `adjText ${a.name} lost firstChild identity: ${JSON.stringify(a)}`);
+      }
+      const expAfter = a.name === "nested" ? "CDno" : "CD";
+      check(a.textAfter === expAfter, `adjText ${a.name} post-dispatch mismatch: ${JSON.stringify(a)}`);
+    }
+    console.log(`  [§5] Astra P1-1/P1-3/P2-5/P2-6 & Opus P0-1/P2-9 browser regressions: OK`);
+
+    // =========================================================================
+    // §6. Fullstack Template E2E in Real Headless Chrome (ordinary & --link-runtime, P1-1 + P1-2)
+    // =========================================================================
+    {
+      const fsDir = join(root, "fsapp");
+      const initR = runBin(bin, ["init", fsDir, "--name", "fsapp", "--template", "fullstack"]);
+      check(initR.status === 0, `fullstack init failed:\n${initR.stdout}\n${initR.stderr}`);
+
+      // Verify Opus P1-3 AGENTS.md fixes
+      const agentsTxt = readFileSync(join(fsDir, "AGENTS.md"), "utf8");
+      check(
+        agentsTxt.includes("Text.utf16_len(s)") &&
+          !agentsTxt.includes("Text.len(") &&
+          agentsTxt.includes("Array.fold(xs, init: 0, step:") &&
+          agentsTxt.includes("19 official packages + 2 tools"),
+        `Generated AGENTS.md missing Opus P1-3 fixes:\n${agentsTxt}`,
+      );
+
+      const fsBld = runBin(bin, ["build", "--js", "--no-verified", fsDir, "--out", join(fsDir, "dist")]);
+      check(fsBld.status === 0, `fullstack build --js failed:\n${fsBld.stdout}\n${fsBld.stderr}`);
+      const fsLinked = runBin(bin, ["build", "--js", "--no-verified", "--link-runtime", fsDir, "--out", join(fsDir, "linked")]);
+      check(fsLinked.status === 0, `fullstack build --js --link-runtime failed:\n${fsLinked.stdout}\n${fsLinked.stderr}`);
+
+      // Ensure live updated `_taut_hydrate.mjs` is also used when running pre-pin
+      cpSync(join(STD_RT_DIR, "_taut_hydrate.mjs"), join(fsDir, "dist/_taut_hydrate.mjs"));
+      cpSync(join(STD_RT_DIR, "_taut_hydrate.d.ts"), join(fsDir, "dist/_taut_hydrate.d.ts"));
+      cpSync(join(STD_RT_DIR, "_taut_hydrate.d.ts"), join(fsDir, "dist/_taut_hydrate.d.mts"));
+      cpSync(join(STD_RT_DIR, "_taut_dom.d.ts"), join(fsDir, "dist/_taut_dom.d.ts"));
+      cpSync(join(STD_RT_DIR, "_taut_dom.d.ts"), join(fsDir, "dist/_taut_dom.d.mts"));
+
+      const srvMod = await import(pathToFileURL(join(fsDir, "server.mjs")).href);
+      // Direct RPC probe (P1-2)
+      const rpcRes = await srvMod.handleRequest(
+        new Request("http://taut.test/_taut/rpc/Fsapp.Api/save_count", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ fn: "Fsapp.Api.save_count", args: { count: 5 } }),
+        }),
+      );
+      const rpcBody = await rpcRes.json();
+      check(
+        rpcRes.status === 200 && rpcBody.ok === true && rpcBody.value?.count === 5 && rpcBody.value?.note === "saved",
+        `fullstack direct RPC failed: status=${rpcRes.status} body=${JSON.stringify(rpcBody)}`,
+      );
+      const badRpcRes = await srvMod.handleRequest(
+        new Request("http://taut.test/_taut/rpc/Fsapp.Api/missing", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ fn: "Fsapp.Api.missing", args: {} }),
+        }),
+      );
+      check(badRpcRes.status === 404, `fullstack unknown RPC expected 404, got ${badRpcRes.status}`);
+
+      // Real Headless Chrome E2E for BOTH ordinary `dist/` and `--link-runtime` `linked/`!
+      for (const mode of ["dist", "linked"] as const) {
+        const rpcCalls: Array<{ path: string; status: number; body: string }> = [];
+        const fsSrv = await startTestServer({}, async (req, res) => {
+          const url = new URL(req.url ?? "/", "http://127.0.0.1");
+          if (url.pathname === "/" || req.method === "POST") {
+            let bodyText = "";
+            if (req.method === "POST") {
+              bodyText = await new Promise<string>((ok) => {
+                const chunks: Buffer[] = [];
+                req.on("data", (c) => chunks.push(Buffer.from(c)));
+                req.on("end", () => ok(Buffer.concat(chunks).toString("utf8")));
+              });
+            }
+            const webReq = new Request(url.href, {
+              method: req.method,
+              headers: req.headers as Record<string, string>,
+              body: req.method === "POST" ? bodyText : undefined,
+            });
+            const webRes: Response = await srvMod.handleRequest(webReq);
+            let txt = await webRes.text();
+            if (req.method === "POST") {
+              rpcCalls.push({ path: url.pathname, status: webRes.status, body: txt });
+            } else {
+              txt = txt.replace(
+                '<script type="module"',
+                '<script>window.__ssrMain=document.querySelector("main")</script><script type="module"',
+              );
+            }
+            res.writeHead(webRes.status, {
+              "content-type": webRes.headers.get("content-type") || "text/html; charset=utf-8",
+              "cache-control": "no-store",
+            });
+            res.end(txt);
+            return true;
+          }
+          const rel = mode === "linked" && url.pathname.startsWith("/dist/")
+            ? url.pathname.replace(/^\/dist\//, "linked/")
+            : url.pathname.replace(/^\//, "");
+          const filePath = join(fsDir, rel);
+          if (existsSync(filePath)) {
+            res.writeHead(200, {
+              "content-type": filePath.endsWith(".html") ? "text/html; charset=utf-8" : "text/javascript; charset=utf-8",
+              "cache-control": "no-store",
+            });
+            res.end(readFileSync(filePath));
+            return true;
+          }
+          return false;
+        });
+
+        try {
+          browser.clearErrors();
+          await browser.navigate(`${fsSrv.url}/`);
+          const fsRes = await browser.evaluate<any>(`(async () => {
+            for (let i = 0; i < 80; i++) {
+              const p = document.querySelector("main p");
+              if (p && window.__ssrMain) break;
+              await new Promise(r => setTimeout(r, 25));
+            }
+            await new Promise(r => setTimeout(r, 150));
+            const startText = document.querySelector("main p")?.textContent;
+            const btns = [...document.querySelectorAll("button")];
+            const incBtn = btns.find(b => b.textContent.trim() === "+");
+            const saveBtn = btns.find(b => b.textContent.trim() === "Save");
+            incBtn?.click();
+            await new Promise(r => setTimeout(r, 50));
+            const afterIncText = document.querySelector("main p")?.textContent;
+            const sameMainAfterInc = document.querySelector("main") === window.__ssrMain;
+            saveBtn?.click();
+            await new Promise(r => setTimeout(r, 250));
+            const afterSaveText = document.querySelector("main p")?.textContent;
+            const sameMainAfterSave = document.querySelector("main") === window.__ssrMain;
+            return { startText, afterIncText, sameMainAfterInc, afterSaveText, sameMainAfterSave, btnCount: btns.length };
+          })()`);
+          check(
+            fsRes.startText === "Count: 0" &&
+              fsRes.afterIncText === "Count: 1" &&
+              fsRes.sameMainAfterInc === true &&
+              fsRes.afterSaveText === "Count: 1" &&
+              fsRes.sameMainAfterSave === true &&
+              fsRes.btnCount === 3,
+            `fullstack Chrome E2E (${mode}) failed: ${JSON.stringify(fsRes)}`,
+          );
+          check(
+            rpcCalls.length === 1 &&
+              rpcCalls[0].path === "/_taut/rpc/Fsapp.Api/save_count" &&
+              rpcCalls[0].status === 200 &&
+              rpcCalls[0].body.includes('"count":1'),
+            `fullstack Chrome Save RPC (${mode}) failed: ${JSON.stringify(rpcCalls)}`,
+          );
+          check(browser.getErrors().length === 0, `fullstack Chrome (${mode}) page errors: ${browser.getErrors().join(" | ")}`);
+        } finally {
+          await fsSrv.close();
+        }
+      }
+      console.log(`  [§6] Fullstack SSR hydrate + '+' + 'Save' RPC E2E (ordinary & --link-runtime): OK`);
+
+      // =========================================================================
+      // §7. Strict TypeScript check (`tsc --noEmit --strict --module NodeNext`) (P2-7)
+      // =========================================================================
+      const tscCandidates = [
+        resolve(REPO_ROOT, "node_modules/.bin/tsc"),
+        resolve(REPO_ROOT, "phase0/0a-kernel/node_modules/.bin/tsc"),
+        "/Users/givigelashvili/Library/pnpm/tsc",
+      ];
+      let tscBin = tscCandidates.find((c) => existsSync(c)) ?? "";
+      if (!tscBin) {
+        const w = spawnSync("which", ["tsc"], { encoding: "utf8" });
+        if (w.status === 0) tscBin = w.stdout.trim();
+      }
+      check(Boolean(tscBin), "tsc binary not found for P2-7 strict check");
+      if (tscBin) {
+        cpSync(join(STD_RT_DIR, "_taut_hydrate.d.ts"), join(outJs, "_taut_hydrate.d.mts"));
+        cpSync(join(STD_RT_DIR, "_taut_dom.d.ts"), join(outJs, "_taut_dom.d.mts"));
+        const tscDir = join(root, "tsc-strict");
+        mkdirSync(tscDir, { recursive: true });
+        writeFileSync(
+          join(tscDir, "probe_check.mts"),
+          `import { probe_viewBlock, hydrateProbeApp, hydrate, type State, type UiMsg } from ${JSON.stringify(join(outJs, "Probe.App.mjs"))};
+import { hydrateDirect, hydrateCursor, type HydrateControllerLike } from ${JSON.stringify(join(outJs, "_taut_hydrate.mjs"))};
+declare const controller: HydrateControllerLike<State, UiMsg>;
+declare const root: Element;
+const block = probe_viewBlock();
+hydrateDirect(root, controller, probe_viewBlock);
+const adopted: boolean = block.hydrate(root, controller.dispatch, controller.getSnapshot().state, hydrateCursor(root));
+const nodes: readonly Node[] = block.nodes;
+const first: Node | null = block.el;
+const app1 = hydrateProbeApp(root, { hydrateDirect });
+const app2 = hydrate(root);
+void [adopted, nodes, first, app1.adoptedInPlace, app2.controller];
+`,
+          "utf8",
+        );
+        writeFileSync(
+          join(tscDir, "fs_check.mts"),
+          `import { hydrateFullstackApp, mountFullstackApp, hydrate } from ${JSON.stringify(join(fsDir, "dist/Fsapp.Client.mjs"))};
+import { hydrateDirect } from ${JSON.stringify(join(fsDir, "dist/_taut_hydrate.mjs"))};
+declare const root: Element;
+const h1 = hydrateFullstackApp(root, { hydrateDirect });
+const h2 = hydrate(root);
+const m = mountFullstackApp(root);
+void [h1.adoptedInPlace, h2.controller, m.controller];
+`,
+          "utf8",
+        );
+        const tscR = spawnSync(
+          tscBin,
+          [
+            "--noEmit",
+            "--strict",
+            "--target",
+            "ES2022",
+            "--module",
+            "NodeNext",
+            "--moduleResolution",
+            "NodeNext",
+            "--skipLibCheck",
+            join(tscDir, "probe_check.mts"),
+            join(tscDir, "fs_check.mts"),
+          ],
+          { encoding: "utf8" },
+        );
+        check(
+          tscR.status === 0,
+          `P2-7 strict tsc check failed:\n${tscR.stdout}\n${tscR.stderr}`,
+        );
+        console.log(`  [§7] Strict tsc --noEmit --strict --module NodeNext on Probe + Fullstack: OK`);
+      }
+    }
+
+    // =========================================================================
+    // §8. `tautc init --agents` Safety (invalid UTF-8, unbalanced/reversed/dup markers, symlinks) (P1-4)
+    // =========================================================================
+    {
+      const agRoot = join(root, "agents_safety");
+      // 8a. Invalid UTF-8 (Windows-1252 0x96 en-dash)
+      const cpDir = join(agRoot, "cp1252");
+      mkdirSync(cpDir, { recursive: true });
+      const rawCp1252 = Buffer.from("Keep our team notes \x96 hello\n", "latin1");
+      writeFileSync(join(cpDir, "AGENTS.md"), rawCp1252);
+      for (let i = 0; i < 2; i++) {
+        const res = runBin(bin, ["init", cpDir, "--agents"]);
+        check(res.status !== 0, `init --agents cp1252 run ${i + 1} must fail closed, got status=${res.status}`);
+        check(Buffer.compare(readFileSync(join(cpDir, "AGENTS.md")), rawCp1252) === 0, `init --agents cp1252 modified file on run ${i + 1}`);
+      }
+
+      // 8b. Unmatched begin, unmatched end, reversed end-before-begin, duplicate begin
+      const badMarkerCases: Array<[string, string]> = [
+        ["unclosed", "intro\n<!-- taut:begin -->\nKeep our team notes\n"],
+        ["stray_end", "intro\n<!-- taut:end -->\nKeep our team notes\n"],
+        ["reversed", "intro\n<!-- taut:end -->\nmiddle\n<!-- taut:begin -->\nKeep our team notes\n"],
+        ["duplicate", "<!-- taut:begin -->\na\n<!-- taut:end -->\n<!-- taut:begin -->\nKeep our team notes\n"],
+      ];
+      for (const [label, body] of badMarkerCases) {
+        const d = join(agRoot, label);
+        mkdirSync(d, { recursive: true });
+        writeFileSync(join(d, "AGENTS.md"), body, "utf8");
+        for (let i = 0; i < 2; i++) {
+          const res = runBin(bin, ["init", d, "--agents"]);
+          check(res.status !== 0, `init --agents ${label} run ${i + 1} must fail closed, got status=${res.status}`);
+          check(readFileSync(join(d, "AGENTS.md"), "utf8") === body, `init --agents ${label} modified file on run ${i + 1}`);
+        }
+      }
+
+      // 8c. Symlinked AGENTS.md must NOT be replaced with a regular file!
+      const symDir = join(agRoot, "sym");
+      mkdirSync(symDir, { recursive: true });
+      const targetFile = join(agRoot, "shared_agents.md");
+      writeFileSync(targetFile, "# Shared team notes\n", "utf8");
+      symlinkSync(targetFile, join(symDir, "AGENTS.md"));
+      const symRes = runBin(bin, ["init", symDir, "--agents"]);
+      check(symRes.status !== 0, `init --agents on symlinked AGENTS.md must refuse, got status=${symRes.status}`);
+      check(lstatSync(join(symDir, "AGENTS.md")).isSymbolicLink(), "symlinked AGENTS.md was replaced by a regular file!");
+      check(readFileSync(targetFile, "utf8") === "# Shared team notes\n", "symlinked AGENTS.md target was modified!");
+
+      // 8d. Valid balanced markers update cleanly and preserve surrounding team notes idempotently
+      const okDir = join(agRoot, "complete");
+      mkdirSync(okDir, { recursive: true });
+      writeFileSync(join(okDir, "AGENTS.md"), "intro\n<!-- taut:begin -->\nold\n<!-- taut:end -->\nKeep our team notes\n", "utf8");
+      for (let i = 0; i < 2; i++) {
+        const res = runBin(bin, ["init", okDir, "--agents"]);
+        check(res.status === 0, `init --agents complete run ${i + 1} failed: ${res.stderr}`);
+        const after = readFileSync(join(okDir, "AGENTS.md"), "utf8");
+        check(
+          after.includes("intro") &&
+            after.includes("Keep our team notes") &&
+            !after.includes("\nold\n") &&
+            (after.match(/<!-- taut:begin -->/g)?.length ?? 0) === 1,
+          `init --agents complete run ${i + 1} corrupted markers`,
+        );
+      }
+      console.log(`  [§8] init --agents safety (invalid UTF-8, bad markers, symlink preservation): OK`);
+    }
 
     check(browser.getErrors().length === 0, `Browser console/page errors: ${browser.getErrors().join(" | ")}`);
   } finally {
