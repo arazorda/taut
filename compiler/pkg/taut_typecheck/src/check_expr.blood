@@ -589,75 +589,67 @@ fn check_fn_as_value(
     }
     if finfo.where_var_names.len() == 0u64 {
         let base_fv: TypeId = make_fn_type_from_info_in(mut ctx.env, finfo, ctx.mod_idx)
-        // 6B-FU2: If a named function taking `Std.Sql.Tx(...)` captures/returns its `tx` parameter
-        // (e.g., passed directly to `Sql.transaction(leaker)`), propagate the expected parameter's
-        // region onto the returned `Fn`'s return type so `RegionEscape` catches it statically.
+        // 6B-FU2 / P0-3: If a named function taking `Std.Sql.Tx(...)` or `Std.SqlAsync.AsyncTx(...)`
+        // captures/returns its `tx` parameter, propagate the expected parameter's region onto the
+        // returned `Fn`'s return type so `RegionEscape` catches it statically.
         let base_fv2: TypeId = {
             let exp_tx_rs: RegionSetId = RegionSetId { raw: 0u32 }
-            match lookup_any_std_sql_tx_def(ctx.env) {
-                Option.Some(tx_def) => {
-                    if expected.raw != NO_TYPE {
-                        match ctx.env.pool.kind(expected) {
-                            TypeKind.Fn { params: ep_tx, .. } => {
-                                let epi: u32 = 0u32
-                                while epi < ep_tx.len {
-                                    let ep_t: TypeId = ctx.env.pool.id_at(ep_tx, epi)
-                                    if ty_contains_opaque_def(ctx.env.pool, ctx.env.payloads, ep_t, tx_def, false) {
-                                        let pr1: RegionSetId = collect_ty_regions(mut ctx.env.pool, ep_t)
-                                        let pr2: RegionSetId = collect_nominal_captured_regions(mut ctx.env.pool, ep_t)
-                                        exp_tx_rs = ctx.env.pool.union_regions(exp_tx_rs, ctx.env.pool.union_regions(pr1, pr2))
-                                    }
-                                    epi = epi + 1u32
-                                }
-                            },
-                            _ => {},
-                        }
-                    }
-                    if ctx.active_tx_regions.len() > 0u64 {
-                        let f_has_tx_param: bool = false
-                        let pi_t: u64 = 0u64
-                        while pi_t < finfo.param_types.len() {
-                            if ty_contains_opaque_def(ctx.env.pool, ctx.env.payloads, finfo.param_types[pi_t], tx_def, false) {
-                                f_has_tx_param = true
-                                break
+            if expected.raw != NO_TYPE {
+                match ctx.env.pool.kind(expected) {
+                    TypeKind.Fn { params: ep_tx, .. } => {
+                        let epi: u32 = 0u32
+                        while epi < ep_tx.len {
+                            let ep_t: TypeId = ctx.env.pool.id_at(ep_tx, epi)
+                            if ty_contains_any_sql_tx_def(ctx.env, ep_t, false) {
+                                let pr1: RegionSetId = collect_ty_regions(mut ctx.env.pool, ep_t)
+                                let pr2: RegionSetId = collect_nominal_captured_regions(mut ctx.env.pool, ep_t)
+                                exp_tx_rs = ctx.env.pool.union_regions(exp_tx_rs, ctx.env.pool.union_regions(pr1, pr2))
                             }
-                            pi_t = pi_t + 1u64
+                            epi = epi + 1u32
                         }
-                        if f_has_tx_param {
-                            let top_tx_r: u32 = ctx.active_tx_regions[ctx.active_tx_regions.len() - 1u64]
-                            exp_tx_rs = ctx.env.pool.union_regions(exp_tx_rs, region_set_from_single(mut ctx.env.pool, top_tx_r))
-                        }
+                    },
+                    _ => {},
+                }
+            }
+            if ctx.active_tx_regions.len() > 0u64 {
+                let f_has_tx_param: bool = false
+                let pi_t: u64 = 0u64
+                while pi_t < finfo.param_types.len() {
+                    if !(ctx.env.pool.kind(finfo.param_types[pi_t]) is TypeKind.Fn { .. })
+                        && ty_contains_any_sql_tx_def(ctx.env, finfo.param_types[pi_t], false)
+                    {
+                        f_has_tx_param = true
+                        break
                     }
-                },
-                Option.None => {},
+                    pi_t = pi_t + 1u64
+                }
+                if f_has_tx_param {
+                    let top_tx_r: u32 = ctx.active_tx_regions[ctx.active_tx_regions.len() - 1u64]
+                    exp_tx_rs = ctx.env.pool.union_regions(exp_tx_rs, region_set_from_single(mut ctx.env.pool, top_tx_r))
+                }
             }
             let should_taint_ret: bool = if exp_tx_rs.raw != 0u32 {
                 if finfo.ret_captures_tx_param {
                     true
                 } else if !finfo.body_checked && finfo.mod_idx == ctx.mod_idx && finfo.body_expr != taut_syntax.NO_ID {
                     let has_tx_ref: bool = false
-                    match lookup_any_std_sql_tx_def(ctx.env) {
-                        Option.Some(tx_def2) => {
-                            let brefs: std.Set<str> = std.Set.new()
-                            collect_expr_refs(ctx.ast, finfo.body_expr, mut brefs)
-                            let pi_f: u64 = 0u64
-                            while pi_f < finfo.param_types.len() && pi_f < finfo.param_names.len() {
-                                if ty_contains_opaque_def(ctx.env.pool, ctx.env.payloads, finfo.param_types[pi_f], tx_def2, false) {
-                                    if brefs.contains(finfo.param_names[pi_f].clone()) {
-                                        match ctx.env.pool.kind(finfo.ret_type) {
-                                            TypeKind.Fn { .. } | TypeKind.Tuple { .. } | TypeKind.Struct { .. }
-                                            | TypeKind.Adt { .. } | TypeKind.Array { .. } | TypeKind.Record { .. }
-                                            | TypeKind.Opaque { .. } => {
-                                                has_tx_ref = true
-                                            },
-                                            _ => {},
-                                        }
-                                    }
+                    let brefs: std.Set<str> = std.Set.new()
+                    collect_expr_refs(ctx.ast, finfo.body_expr, mut brefs)
+                    let pi_f: u64 = 0u64
+                    while pi_f < finfo.param_types.len() && pi_f < finfo.param_names.len() {
+                        if ty_contains_any_sql_tx_def(ctx.env, finfo.param_types[pi_f], false) {
+                            if brefs.contains(finfo.param_names[pi_f].clone()) {
+                                match ctx.env.pool.kind(finfo.ret_type) {
+                                    TypeKind.Fn { .. } | TypeKind.Tuple { .. } | TypeKind.Struct { .. }
+                                    | TypeKind.Adt { .. } | TypeKind.Array { .. } | TypeKind.Record { .. }
+                                    | TypeKind.Opaque { .. } => {
+                                        has_tx_ref = true
+                                    },
+                                    _ => {},
                                 }
-                                pi_f = pi_f + 1u64
                             }
-                        },
-                        Option.None => {},
+                        }
+                        pi_f = pi_f + 1u64
                     }
                     has_tx_ref
                 } else {
@@ -6902,14 +6894,9 @@ fn check_lambda_expr(
                 prop_rs = ctx.env.pool.union_regions(prop_rs, ctx.env.pool.union_regions(ep_r1, ep_r2))
             }
             if ctx.active_tx_regions.len() > 0u64 {
-                match lookup_any_std_sql_tx_def(ctx.env) {
-                    Option.Some(tx_def_lp) => {
-                        if ty_contains_opaque_def(ctx.env.pool, ctx.env.payloads, resolved_lp, tx_def_lp, false) {
-                            let top_tx_r: u32 = ctx.active_tx_regions[ctx.active_tx_regions.len() - 1u64]
-                            prop_rs = ctx.env.pool.union_regions(prop_rs, region_set_from_single(mut ctx.env.pool, top_tx_r))
-                        }
-                    },
-                    Option.None => {},
+                if ty_contains_any_sql_tx_def(ctx.env, resolved_lp, false) {
+                    let top_tx_r: u32 = ctx.active_tx_regions[ctx.active_tx_regions.len() - 1u64]
+                    prop_rs = ctx.env.pool.union_regions(prop_rs, region_set_from_single(mut ctx.env.pool, top_tx_r))
                 }
             }
             if prop_rs.raw != 0u32 {

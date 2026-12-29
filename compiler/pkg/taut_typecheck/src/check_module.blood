@@ -116,6 +116,8 @@ pub struct CheckCtx {
     pub expr_expected_tys: Vec<TypeId>,
     pub try_err_tys: Vec<TypeId>,
     pub cap_region_map: std.Map<str, u32>,
+    pub cap_host_backed: std.Set<str>,
+    pub cap_host_free: std.Set<str>,
     pub scoped_cap_regions: std.Set<u32>,
     pub active_lam_cap_regions: RegionSetId,
     pub active_tx_regions: Vec<u32>,
@@ -349,14 +351,32 @@ pub fn CheckCtx.record_inferred_cap(mut ctx: CheckCtx, cap_name: view str, from_
         return
     }
     let q_cap: str = ctx.resolve_cap_qname(cap_name, from_mod_idx)
+    let seen_q: bool = false
     let i: u64 = 0u64
     while i < ctx.lam_inferred_uses.len() {
         if ctx.lam_inferred_uses[i] == q_cap {
-            return
+            seen_q = true
+            break
         }
         i = i + 1u64
     }
-    ctx.lam_inferred_uses.push(q_cap)
+    if !seen_q {
+        ctx.lam_inferred_uses.push(q_cap.clone())
+    }
+    if q_cap != "Host" && ctx.cap_host_backed.contains(q_cap) {
+        let seen_h: bool = false
+        let hi: u64 = 0u64
+        while hi < ctx.lam_inferred_uses.len() {
+            if ctx.lam_inferred_uses[hi] == "Host" {
+                seen_h = true
+                break
+            }
+            hi = hi + 1u64
+        }
+        if !seen_h {
+            ctx.lam_inferred_uses.push("Host")
+        }
+    }
 }
 
 pub fn CheckCtx.record_inferred_fail(mut ctx: CheckCtx, err_def: DefId) {
@@ -2315,6 +2335,8 @@ pub fn check_files_reuse_asts(
             expr_expected_tys: expr_expected_tys_init,
             try_err_tys: try_err_tys_init,
             cap_region_map: std.Map.new(),
+            cap_host_backed: std.Set.new(),
+            cap_host_free: std.Set.new(),
             scoped_cap_regions: std.Set.new(),
             active_lam_cap_regions: RegionSetId { raw: 0u32 },
             active_tx_regions: Vec.new(),
@@ -2435,7 +2457,113 @@ fn sym_graph_extract_field_segs(ast: taut_syntax.Ast, expr_id: u32, mut out: Vec
 @inline(never)
 fn sym_graph_record_ref(env: TypeEnv, mod_idx: u32, segs: Vec<str>, mut refs: std.Set<str>) {
     if segs.len() == 0u64 { return }
-    let lk: SymbolLookup = resolve_symbol_path(env, mod_idx, segs)
+    let lk: SymbolLookup = resolve_symbol_path(env, mod_idx, segs.clone())
+    if !lk.found && segs.len() >= 2u64 {
+        // Dotted `foreign fn` targets (e.g. `Adapter.value` or `Dep.Adapter.value`) are registered
+        // in their owning module under the dotted symbol name `"Adapter.value"`.
+        let joined_b = std.bytes.Bytes.new()
+        let ji: u64 = 0u64
+        while ji < segs.len() {
+            if ji > 0u64 { joined_b.push_byte(46u8) }
+            joined_b.push_str(segs[ji])
+            ji = ji + 1u64
+        }
+        let joined: str = try { std.bytes.Bytes.into_str(move joined_b)? } catch { std.Malformed { .. } => "" }
+        if joined.len() > 0u64 && mod_idx.to_u64() < env.modules.len() {
+            let m: view ModuleEnv = env.modules[mod_idx.to_u64()]
+            match m.name_to_kind.get_view_str(joined) {
+                Option.Some(kv) => {
+                    if kv == DECL_KIND_FN {
+                        match m.name_to_idx.get_view_str(joined) {
+                            Option.Some(iv) => {
+                                if iv.to_u64() < env.fns.len() {
+                                    let f: view FnInfo = env.fns[iv.to_u64()]
+                                    if f.mod_idx.to_u64() < env.modules.len() {
+                                        let _ = refs.insert("fn:${env.modules[f.mod_idx.to_u64()].name}.${f.name}")
+                                        return
+                                    }
+                                }
+                            },
+                            Option.None => {},
+                        }
+                    }
+                },
+                Option.None => {},
+            }
+        }
+        // Cross-module qualified foreign fn reference (`ModAlias.Adapter.value` or `A.B.Adapter.value`):
+        let split: u64 = 1u64
+        while split < segs.len() {
+            let mb = std.bytes.Bytes.new()
+            let mi_s: u64 = 0u64
+            while mi_s < split {
+                if mi_s > 0u64 { mb.push_byte(46u8) }
+                mb.push_str(segs[mi_s])
+                mi_s = mi_s + 1u64
+            }
+            let mod_pfx: str = try { std.bytes.Bytes.into_str(move mb)? } catch { std.Malformed { .. } => "" }
+            let sb = std.bytes.Bytes.new()
+            let si_s: u64 = split
+            while si_s < segs.len() {
+                if si_s > split { sb.push_byte(46u8) }
+                sb.push_str(segs[si_s])
+                si_s = si_s + 1u64
+            }
+            let tail_nm: str = try { std.bytes.Bytes.into_str(move sb)? } catch { std.Malformed { .. } => "" }
+            if mod_pfx.len() > 0u64 && tail_nm.len() > 0u64 {
+                let target_midx_opt: Option<u32> = match env.mod_name_to_idx.get_view_str(mod_pfx) {
+                    Option.Some(v) => Option.Some(v),
+                    Option.None => {
+                        let found_imp: Option<u32> = Option.None
+                        if mod_idx.to_u64() < env.modules.len() {
+                            let imps: view Vec<str> = env.modules[mod_idx.to_u64()].imports
+                            let sfx: str = ".${mod_pfx}"
+                            let ii: u64 = 0u64
+                            while ii < imps.len() {
+                                if imps[ii] == mod_pfx || imps[ii].ends_with(sfx) {
+                                    match env.mod_name_to_idx.get_view_str(imps[ii]) {
+                                        Option.Some(iv_m) => { found_imp = Option.Some(iv_m); break },
+                                        Option.None => {},
+                                    }
+                                }
+                                ii = ii + 1u64
+                            }
+                        }
+                        found_imp
+                    },
+                }
+                match target_midx_opt {
+                    Option.Some(tmidx) => {
+                        if tmidx.to_u64() < env.modules.len() {
+                            let tm: view ModuleEnv = env.modules[tmidx.to_u64()]
+                            match tm.name_to_kind.get_view_str(tail_nm) {
+                                Option.Some(kv2) => {
+                                    if kv2 == DECL_KIND_FN {
+                                        match tm.name_to_idx.get_view_str(tail_nm) {
+                                            Option.Some(iv2) => {
+                                                if iv2.to_u64() < env.fns.len() {
+                                                    let f2: view FnInfo = env.fns[iv2.to_u64()]
+                                                    if f2.mod_idx.to_u64() < env.modules.len() {
+                                                        let _ = refs.insert("fn:${env.modules[f2.mod_idx.to_u64()].name}.${f2.name}")
+                                                        return
+                                                    }
+                                                }
+                                            },
+                                            Option.None => {},
+                                        }
+                                    }
+                                },
+                                Option.None => {},
+                            }
+                        }
+                    },
+                    Option.None => {},
+                }
+            }
+            split = split + 1u64
+        }
+        return
+    }
     if !lk.found { return }
     if lk.kind == DECL_KIND_FN && lk.idx.to_u64() < env.fns.len() {
         let f: view FnInfo = env.fns[lk.idx.to_u64()]
@@ -2865,6 +2993,18 @@ fn populate_cross_mod_sym_graph(
             continue
         }
         let ast: taut_syntax.Ast = parsed_asts[ast_idx].clone()
+        let npm_pkgs: std.Map<str, str> = std.Map.new()
+        let np_i: u64 = 0u64
+        while np_i < ast.decls.len() {
+            match ast.decls[np_i] {
+                taut_syntax.TopDecl.ForeignNpm(fnm) => {
+                    let bind: str = ast.idents[fnm.binding.to_u64()].name.clone()
+                    npm_pkgs.insert(bind, fnm.pkg_name.clone())
+                },
+                _ => {},
+            }
+            np_i = np_i + 1u64
+        }
         let di: u64 = 0u64
         while di < ast.decls.len() {
             match ast.decls[di] {
@@ -2931,6 +3071,25 @@ fn populate_cross_mod_sym_graph(
                     let b = std.bytes.Bytes.new()
                     let refs: std.Set<str> = std.Set.new()
                     b.push_str("ffn:${tnm}")
+                    let fdot: i64 = -1i64
+                    let fk: u64 = 0u64
+                    while fk < tnm.len() {
+                        if tnm.byte(fk) == 46u8 { fdot = fk.to_i64(); break }
+                        fk = fk + 1u64
+                    }
+                    if fdot > 0i64 {
+                        let bprefix: view str = tnm[0u64..fdot.to_u64()]
+                        match npm_pkgs.get_view_str(bprefix) {
+                            Option.Some(pkg_v) => b.push_str("|pkg=${pkg_v}"),
+                            Option.None => {},
+                        }
+                    }
+                    let ai_ff: u32 = 0u32
+                    while ai_ff < ff.attrs.len {
+                        let attr_ff = ast.attrs[(ff.attrs.start + ai_ff).to_u64()]
+                        b.push_str("|@${ast.idents[attr_ff.name.to_u64()].name}")
+                        ai_ff = ai_ff + 1u32
+                    }
                     let ci: u32 = 0u32
                     while ci < ff.clauses.len {
                         let fc = ast.foreign_clauses[(ff.clauses.start + ci).to_u64()]
@@ -3727,7 +3886,6 @@ fn check_fn_decl(mut ctx: CheckCtx, f: taut_syntax.FnDecl) {
 
     ctx.push_scope()
     let fn_tx_param_regs: Vec<u32> = Vec.new()
-    let opt_tx_def_fn: Option<DefId> = lookup_any_std_sql_tx_def(ctx.env)
     let p_i: u64 = 0u64
     while p_i < finfo.param_names.len() {
         let pnm: view str = finfo.param_names[p_i]
@@ -3736,20 +3894,21 @@ fn check_fn_decl(mut ctx: CheckCtx, f: taut_syntax.FnDecl) {
             ctx.diag("VariableShadowingForbidden", f.span, "Parameter '${pnm}' shadows top-level declaration '${pnm}'")
         }
         let stamped_pt: TypeId = stamp_implicit_outer_sinks(mut ctx.env.pool, ctx.env.payloads, finfo.param_types[p_i])
-        // 6B-FU2: Stamp a fresh synthetic region onto explicitly-annotated `Std.Sql.Tx(...)` parameters
-        // of named functions so returning/escaping closures or values capturing `tx` are tracked!
-        match opt_tx_def_fn {
-            Option.Some(tx_def_p) => {
-                if ty_contains_opaque_def(ctx.env.pool, ctx.env.payloads, stamped_pt, tx_def_p, false) {
-                    let tx_pr: u32 = ctx.alloc_region()
-                    let _ = ctx.scoped_cap_regions.insert(tx_pr)
-                    ctx.active_tx_regions.push(tx_pr)
-                    fn_tx_param_regs.push(tx_pr)
-                    let tx_prs: RegionSetId = region_set_from_single(mut ctx.env.pool, tx_pr)
-                    stamped_pt = propagate_regions_into_ty(mut ctx.env.pool, stamped_pt, tx_prs)
-                }
-            },
-            Option.None => {},
+        // 6B-FU2 / P0-3: Stamp a fresh synthetic region onto explicitly-annotated `Std.Sql.Tx(...)`
+        // and `Std.SqlAsync.AsyncTx(...)` parameters of named functions so returning/escaping
+        // closures or values capturing `tx` are tracked! Skip inside `Std.Sql` / `Std.SqlAsync`
+        // themselves and skip callback (`Fn`) parameters that only consume a tx handle.
+        if ctx.mod_name != "Std.Sql"
+            && ctx.mod_name != "Std.SqlAsync"
+            && !(ctx.env.pool.kind(stamped_pt) is TypeKind.Fn { .. })
+            && ty_contains_any_sql_tx_def(ctx.env, stamped_pt, false)
+        {
+            let tx_pr: u32 = ctx.alloc_region()
+            let _ = ctx.scoped_cap_regions.insert(tx_pr)
+            ctx.active_tx_regions.push(tx_pr)
+            fn_tx_param_regs.push(tx_pr)
+            let tx_prs: RegionSetId = region_set_from_single(mut ctx.env.pool, tx_pr)
+            stamped_pt = propagate_regions_into_ty(mut ctx.env.pool, stamped_pt, tx_prs)
         }
         ctx.bind_local(pnm, stamped_pt, f.span)
         p_i = p_i + 1u64

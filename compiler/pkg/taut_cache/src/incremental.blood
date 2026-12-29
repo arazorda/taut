@@ -1822,34 +1822,140 @@ fn stamp_linked_rt_fname(stamp_map: view std.Map<str, str>) -> str {
     }
 }
 
+/// Rewrites ONLY leading ESM `import ... from "<rel_pfx><old_fname>"` specifiers when the
+/// linked runtime bundle filename changes on an incremental build, NEVER touching module body code
+/// or string literals (P0-7).
 @inline(never)
-fn replace_all_str(hay: view str, needle: view str, repl: view str) -> str {
-    if needle.len() == 0u64 { return hay.to_owned() }
-    let hb: [u8] = hay
-    let nb: [u8] = needle
-    let n: u64 = hb.len()
-    let m: u64 = nb.len()
-    if m > n { return hay.to_owned() }
-    let out = std.bytes.Bytes.with_capacity(n)
+fn rewrite_linked_rt_imports_only(
+    raw: view str,
+    old_fname: view str,
+    new_fname: view str,
+    is_internal: bool,
+) -> str {
+    if old_fname.len() == 0u64 || new_fname.len() == 0u64 || old_fname == new_fname {
+        return raw.to_owned()
+    }
+    let rel_pfx: view str = if is_internal { "../" } else { "./" }
+    let old_spec: str = "${rel_pfx}${old_fname}"
+    let new_spec: str = "${rel_pfx}${new_fname}"
+    let b: [u8] = raw
+    let n: u64 = b.len()
+    let out = std.bytes.Bytes.with_capacity(n + 32u64)
     let i: u64 = 0u64
     while i < n {
-        if i + m <= n {
-            let matched: bool = true
-            let j: u64 = 0u64
-            while j < m {
-                if hb[i + j] != nb[j] { matched = false; break }
-                j = j + 1u64
-            }
-            if matched {
-                out.push_str(repl)
-                i = i + m
+        while i < n && js_ws_ch(b[i]) {
+            out.push_byte(b[i])
+            i = i + 1u64
+        }
+        if i >= n { break }
+        if b[i] == 47u8 && i + 1u64 < n && b[i + 1u64] == 47u8 {
+            let s: u64 = i
+            while i < n && b[i] != 10u8 { i = i + 1u64 }
+            out.push_bytes(b[s..i])
+            continue
+        }
+        if b[i] == 47u8 && i + 1u64 < n && b[i + 1u64] == 42u8 {
+            let s: u64 = i
+            i = i + 2u64
+            while i + 1u64 < n && !(b[i] == 42u8 && b[i + 1u64] == 47u8) { i = i + 1u64 }
+            i = if i + 2u64 <= n { i + 2u64 } else { n }
+            out.push_bytes(b[s..i])
+            continue
+        }
+        if !starts_with_kw(raw, i, "import") {
+            out.push_bytes(b[i..n])
+            break
+        }
+        // Scan one ESM `import ... ;` statement respecting string literals.
+        let stmt_s: u64 = i
+        let k: u64 = i + 6u64
+        let found_spec: bool = false
+        let spec_s: u64 = 0u64
+        let spec_e: u64 = 0u64
+        let end_s: u64 = n
+        while k < n {
+            if b[k] == 34u8 || b[k] == 39u8 {
+                let q: u8 = b[k]
+                k = k + 1u64
+                while k < n && b[k] != q {
+                    if b[k] == 92u8 && k + 1u64 < n { k = k + 2u64 } else { k = k + 1u64 }
+                }
+                if k < n { k = k + 1u64 }
                 continue
             }
+            if starts_with_kw(raw, k, "from") {
+                let fk: u64 = k + 4u64
+                while fk < n && js_ws_ch(b[fk]) { fk = fk + 1u64 }
+                if fk < n && (b[fk] == 34u8 || b[fk] == 39u8) {
+                    let q: u8 = b[fk]
+                    let qs: u64 = fk + 1u64
+                    let qe: u64 = qs
+                    while qe < n && b[qe] != q {
+                        if b[qe] == 92u8 && qe + 1u64 < n { qe = qe + 2u64 } else { qe = qe + 1u64 }
+                    }
+                    if qe < n {
+                        if raw[qs..qe] == old_spec {
+                            found_spec = true
+                            spec_s = qs
+                            spec_e = qe
+                        }
+                        k = qe + 1u64
+                        continue
+                    }
+                }
+            }
+            if b[k] == 59u8 || b[k] == 10u8 {
+                end_s = k + 1u64
+                break
+            }
+            k = k + 1u64
         }
-        out.push_byte(hb[i])
-        i = i + 1u64
+        if found_spec {
+            out.push_bytes(b[stmt_s..spec_s])
+            out.push_str(new_spec)
+            out.push_bytes(b[spec_e..end_s])
+        } else {
+            out.push_bytes(b[stmt_s..end_s])
+        }
+        i = end_s
+        // If immediately followed by runtime destructuring glue `const { ... } = _rt_<N>;`
+        // emitted by `rewrite_module_rt_imports`, copy it verbatim so subsequent `import`
+        // statements in the header are still rewritten.
+        let ws_s: u64 = i
+        let g: u64 = i
+        while g < n && js_ws_ch(b[g]) { g = g + 1u64 }
+        if starts_with_kw(raw, g, "const") {
+            let gk: u64 = g + 5u64
+            while gk < n && js_ws_ch(b[gk]) { gk = gk + 1u64 }
+            if gk < n && b[gk] == 123u8 {
+                while gk < n && b[gk] != 125u8 { gk = gk + 1u64 }
+                if gk < n && b[gk] == 125u8 {
+                    gk = gk + 1u64
+                    while gk < n && js_ws_ch(b[gk]) { gk = gk + 1u64 }
+                    if gk < n && b[gk] == 61u8 {
+                        gk = gk + 1u64
+                        while gk < n && js_ws_ch(b[gk]) { gk = gk + 1u64 }
+                        if gk + 4u64 < n
+                            && b[gk] == 95u8 && b[gk + 1u64] == 114u8 && b[gk + 2u64] == 116u8 && b[gk + 3u64] == 95u8
+                        {
+                            gk = gk + 4u64
+                            let d_s: u64 = gk
+                            while gk < n && b[gk] >= 48u8 && b[gk] <= 57u8 { gk = gk + 1u64 }
+                            if gk > d_s {
+                                while gk < n && js_ws_ch(b[gk]) { gk = gk + 1u64 }
+                                if gk < n && b[gk] == 59u8 {
+                                    gk = gk + 1u64
+                                    out.push_bytes(b[ws_s..gk])
+                                    i = gk
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
-    try { std.bytes.Bytes.into_str(move out)? } catch { _ => hay.to_owned() }
+    try { std.bytes.Bytes.into_str(move out)? } catch { _ => raw.to_owned() }
 }
 
 pub fn emit_package_json_bytes(pkg_name: view str, mod_names: view Vec<str>) -> std.bytes.Bytes {
@@ -3795,8 +3901,8 @@ pub fn build_project_incremental_linked(
                             let int_p: str = "${out_dir}/_internal/${e.module_name}.mjs"
                             let old_pub: str = try { std.sys.Fs.read_text(pub_p)? } catch { _ => "" }
                             let old_int: str = try { std.sys.Fs.read_text(int_p)? } catch { _ => "" }
-                            let new_pub: str = replace_all_str(old_pub, prev_linked_fname, linked_fname)
-                            let new_int: str = replace_all_str(old_int, prev_linked_fname, linked_fname)
+                            let new_pub: str = rewrite_linked_rt_imports_only(old_pub, prev_linked_fname, linked_fname, false)
+                            let new_int: str = rewrite_linked_rt_imports_only(old_int, prev_linked_fname, linked_fname, true)
                             let new_pub_b: [u8] = new_pub
                             let new_int_b: [u8] = new_int
                             write_bytes_atomic(pub_p, new_pub_b)?
@@ -4083,4 +4189,23 @@ test "leading_imports_have_async handles multi-line import blocks" {
 
     let sync_lit: str = "import {\n  _TautTrap,\n} from \"./_taut_runtime.mjs\";\nexport function text() {\n  return \"import { x } from './_taut_async.mjs'\";\n}\n"
     assert !leading_imports_have_async(sync_lit)
+}
+
+test "p07 rewrite_linked_rt_imports_only preserves body string literals" {
+    let old_rt: view str = "_taut_rt.a64bcbc6097c.mjs"
+    let new_rt: view str = "_taut_rt.a62acf0e52a8.mjs"
+    let pub_js: str = "import { _u$$core as _rt_0 } from \"./_taut_rt.a64bcbc6097c.mjs\"; const { _TautTrap } = _rt_0;\nimport { _u$$bytes as _rt_1 } from \"./_taut_rt.a64bcbc6097c.mjs\"; const { bytes_len } = _rt_1;\nexport function a() { return \"_taut_rt.a64bcbc6097c.mjs\"; }\n"
+    let rw_pub: str = rewrite_linked_rt_imports_only(pub_js, old_rt, new_rt, false)
+    assert rw_pub.contains("import { _u$$core as _rt_0 } from \"./_taut_rt.a62acf0e52a8.mjs\"; const { _TautTrap } = _rt_0;")
+    assert rw_pub.contains("import { _u$$bytes as _rt_1 } from \"./_taut_rt.a62acf0e52a8.mjs\"; const { bytes_len } = _rt_1;")
+    assert rw_pub.contains("return \"_taut_rt.a64bcbc6097c.mjs\";")
+
+    let int_js: str = "import { _u$$core as _rt_0 } from \"../_taut_rt.a64bcbc6097c.mjs\"; const { _Fail } = _rt_0;\nexport function a() { return \"../_taut_rt.a64bcbc6097c.mjs\"; }\n"
+    let rw_int: str = rewrite_linked_rt_imports_only(int_js, old_rt, new_rt, true)
+    assert rw_int.contains("from \"../_taut_rt.a62acf0e52a8.mjs\"")
+    assert rw_int.contains("return \"../_taut_rt.a64bcbc6097c.mjs\";")
+
+    // Module with no imports at all must not be touched
+    let no_imp: str = "export function a() { return \"_taut_rt.a64bcbc6097c.mjs\"; }\n"
+    assert rewrite_linked_rt_imports_only(no_imp, old_rt, new_rt, true) == no_imp
 }

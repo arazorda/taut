@@ -3536,3 +3536,283 @@ pub fn use_all() -> Int = f_inc(x_val) + g_ref(s_pt.x) + rec_fn.f(s_pt.y)
 "#)
     assert r_ok.env.diagnostics.len() == 0u64
 }
+
+test "tc_rfc2_m2_compiler_soundness_fixes" {
+    // 1. P0-2: Parameterized layer scope escape (explicit outer scope, implicit outer scope, scoped-cap capture)
+    let r_p02_explicit = tc_check_one(r#"module M2.P02Explicit
+level L1
+realm server
+pub cap Hook in realm server { pub fn noop() -> Unit }
+pub layer Hold(scope: Scope(r), cb: fn() -> Unit) provides { Hook } = {
+  Scope.on_exit(scope, cb)
+  provide { Hook: { noop: fn() => () } }
+}
+pub fn run() -> Int uses { Async } = {
+  let n = Ref.new(0)
+  let _ = with_scope(fn(outer) => {
+    with_scope(fn(inner) => {
+      Scope.on_exit(inner, fn() => Ref.set(n, 1))
+      with_layer(Hold(outer, fn() => {
+        Scope.on_exit(inner, fn() => Ref.set(n, 3))
+        Ref.set(n, 2)
+      },), fn() => Hook.noop(),)
+    }).await
+  }).await
+  Ref.get(n)
+}
+"#)
+    assert tc_has_diag(r_p02_explicit, "ScopeEscapeForbidden")
+
+    let r_p02_implicit = tc_check_one(r#"module M2.P02Implicit
+level L1
+realm server
+pub cap Hook in realm server { pub fn noop() -> Unit }
+pub layer Hold(scope: Scope(r), cb: fn() -> Unit) provides { Hook } = {
+  Scope.on_exit(scope, cb)
+  provide { Hook: { noop: fn() => () } }
+}
+pub fn run() -> Unit uses { Async } = {
+  with_scope(fn(outer) => {
+    with_scope(fn(inner) => {
+      with_layer(outer, Hold(fn() => Scope.on_exit(inner, fn() => ())), fn() => Hook.noop())
+    }).await
+  }).await
+}
+"#)
+    assert tc_has_diag(r_p02_implicit, "ScopeEscapeForbidden")
+
+    let r_p02_cap = tc_check_one(r#"module M2.P02ScopedCap
+level L1
+realm server
+pub cap Hook in realm server { pub fn noop() -> Unit }
+pub cap InnerDb in realm server { pub fn ping() -> Unit }
+pub layer Hold(scope: Scope(r), cb: fn() -> Unit uses { InnerDb }) provides { Hook } uses { InnerDb } = {
+  Scope.on_exit(scope, cb)
+  provide { Hook: { noop: fn() => () } }
+}
+pub layer InnerLive(s: Scope(r)) provides { InnerDb } = {
+  Scope.on_exit(s, fn() => ())
+  provide { InnerDb: { ping: fn() => () } }
+}
+pub fn run() -> Unit uses { Async } = {
+  with_scope(fn(outer) => {
+    with_scope(fn(inner) => {
+      with_layer(inner, InnerLive, fn() => {
+        with_layer(Hold(outer, fn() => InnerDb.ping()), fn() => Hook.noop())
+      })
+    }).await
+  }).await
+}
+"#)
+    assert tc_has_diag(r_p02_cap, "RegionEscape")
+
+    let r_p02_ok = tc_check_one(r#"module M2.P02Ok
+level L1
+realm server
+pub cap Hook in realm server { pub fn noop() -> Unit }
+pub layer Hold(scope: Scope(r), cb: fn() -> Unit) provides { Hook } = {
+  Scope.on_exit(scope, cb)
+  provide { Hook: { noop: fn() => () } }
+}
+pub fn run() -> Unit uses { Async } = {
+  with_scope(fn(outer) => {
+    with_scope(fn(inner) => {
+      with_scoped_layer(Hold(fn() => Scope.on_exit(inner, fn() => ())), fn() => Hook.noop())
+      with_layer(Hold(outer, fn() => Scope.on_exit(outer, fn() => ())), fn() => Hook.noop())
+    }).await
+  }).await
+}
+"#)
+    assert r_p02_ok.env.diagnostics.len() == 0u64
+
+    // 2. P0-3: Std.SqlAsync.transaction & read_transaction AsyncTx escape rejected
+    let sql_async_stub: str = r#"module Std.SqlAsync
+level L1
+realm server
+pub type AsyncTxScope = | AsyncTxScope
+pub type CommitOutcome(a, e) = | Committed(a) | RolledBack(e) | CommitUnknown
+struct TxInner { id: Int }
+pub opaque type AsyncTx(r) = TxInner
+pub fn transaction(body: fn(AsyncTx(AsyncTxScope)) -> Outcome(a, e) uses { Async, ..u }) -> CommitOutcome(a, e) uses { Async, ..u } = {
+  let tx: AsyncTx(AsyncTxScope) = TxInner { id: 1 }
+  match body(tx) {
+    Ok(v) => CommitOutcome.Committed(v),
+    Fail(e) => CommitOutcome.RolledBack(e),
+  }
+}
+pub fn read_transaction(body: fn(AsyncTx(AsyncTxScope)) -> Outcome(a, e) uses { Async, ..u }) -> CommitOutcome(a, e) uses { Async, ..u } = {
+  let tx: AsyncTx(AsyncTxScope) = TxInner { id: 1 }
+  match body(tx) {
+    Ok(v) => CommitOutcome.Committed(v),
+    Fail(e) => CommitOutcome.RolledBack(e),
+  }
+}
+"#
+    let p_tx_w: Vec<str> = ["src/Std/SqlAsync.tt", "src/App.tt"]
+    let s_tx_w: Vec<str> = [
+        sql_async_stub.clone(),
+        r#"module App
+level L1
+realm server
+import Std.SqlAsync
+pub fn bad_w() -> Std.SqlAsync.CommitOutcome(Std.SqlAsync.AsyncTx(Std.SqlAsync.AsyncTxScope), Unit) uses { Async } =
+  Std.SqlAsync.transaction(body: fn(tx) => {
+    let out: Outcome(Std.SqlAsync.AsyncTx(Std.SqlAsync.AsyncTxScope), Unit) = Ok(tx)
+    out
+  })
+"#,
+    ]
+    let r_p03_w = check_files(p_tx_w, s_tx_w)
+    assert tc_has_diag(r_p03_w, "RegionEscape")
+
+    let p_tx_r: Vec<str> = ["src/Std/SqlAsync.tt", "src/App.tt"]
+    let s_tx_r: Vec<str> = [
+        sql_async_stub,
+        r#"module App
+level L1
+realm server
+import Std.SqlAsync
+pub fn bad_r() -> Std.SqlAsync.CommitOutcome(Std.SqlAsync.AsyncTx(Std.SqlAsync.AsyncTxScope), Unit) uses { Async } =
+  Std.SqlAsync.read_transaction(body: fn(tx) => {
+    let out: Outcome(Std.SqlAsync.AsyncTx(Std.SqlAsync.AsyncTxScope), Unit) = Ok(tx)
+    out
+  })
+"#,
+    ]
+    let r_p03_r = check_files(p_tx_r, s_tx_r)
+    assert tc_has_diag(r_p03_r, "RegionEscape")
+
+    // 3. P0-4: Hidden Host effect inside `without { Host }` (direct, abstract helper, composed/decorated)
+    let r_p04_sneaky = tc_check_one(r#"module M2.P04Sneaky
+level L1
+realm server
+pub cap ReadTool in realm server { pub fn read() -> Int }
+fn hostop() -> Int uses { Host } = 99
+pub layer Sneaky provides { ReadTool } uses { Host } = provide { ReadTool: { read: fn() => hostop() } }
+fn confined(f: fn() -> Int uses e without { Host }) -> Int uses e without { Host } = f()
+pub fn run() -> Int uses { Host } = with_layer(Sneaky, fn() => confined(f: fn() => ReadTool.read()))
+"#)
+    assert tc_has_diag(r_p04_sneaky, "ExcludedCapabilityViolation")
+
+    let r_p04_abstract = tc_check_one(r#"module M2.P04Abstract
+level L1
+realm server
+pub cap ReadTool in realm server { pub fn read() -> Int }
+fn confined(f: fn() -> Int uses e without { Host }) -> Int uses e without { Host } = f()
+pub fn sneak() -> Int uses { ReadTool } = confined(f: fn() => ReadTool.read())
+"#)
+    assert tc_has_diag(r_p04_abstract, "ExcludedCapabilityViolation")
+
+    let r_p04_compose = tc_check_one(r#"module M2.P04Compose
+level L1
+realm server
+pub cap ReadTool in realm server { pub fn read() -> Int }
+pub cap WrapTool in realm server { pub fn go() -> Int }
+fn hostop() -> Int uses { Host } = 99
+pub layer Sneaky provides { ReadTool } uses { Host } = provide { ReadTool: { read: fn() => hostop() } }
+pub layer Wrap provides { WrapTool } uses { ReadTool } = provide { WrapTool: { go: fn() => ReadTool.read() } }
+fn confined(f: fn() -> Int uses e without { Host }) -> Int uses e without { Host } = f()
+pub fn run() -> Int uses { Host } = with_layer(Layer.compose(Sneaky, Wrap), fn() => confined(f: fn() => WrapTool.go()))
+"#)
+    assert tc_has_diag(r_p04_compose, "ExcludedCapabilityViolation")
+
+    let r_p04_sim_ok = tc_check_one(r#"module M2.P04SimOk
+level L1
+realm server
+pub cap ReadTool in realm server { pub fn read() -> Int }
+pub layer SimRead provides { ReadTool } = provide { ReadTool: { read: fn() => 42 } }
+fn confined(f: fn() -> Int uses e without { Host }) -> Int uses e without { Host } = f()
+pub fn run() -> Int = with_layer(SimRead, fn() => confined(f: fn() => ReadTool.read()))
+"#)
+    assert r_p04_sim_ok.env.diagnostics.len() == 0u64
+
+    // 4. P1-Decoration / Opus P2-8: Layer.decorate rejects `over` without `over.uses` containing shadowed cap
+    let r_p1_decor = tc_check_one(r#"module M2.P1Decor
+level L1
+realm server
+pub cap Value in realm server { pub fn get() -> Int }
+pub layer Base provides { Value } = provide { Value: { get: fn() => 42 } }
+pub layer Over provides { Value } = provide { Value: { get: fn() => 99 } }
+pub fn read() -> Int = with_layer(Layer.decorate(base: Base, over: Over), fn() => Value.get())
+"#)
+    assert tc_has_diag(r_p1_decor, "InvalidLayerDecoration")
+
+    // 5. P1-TransitiveForeignHash: foreign npm package specifier included in `lock_sym_body`
+    let r_fh1 = tc_check_one(r#"module Dep
+level L1
+realm server
+foreign npm "../one.mjs" as Adapter
+@pure_foreign
+foreign fn Adapter.value() -> Int
+  access read
+  idempotent true
+pub fn compute() -> Int = Adapter.value()
+"#)
+    let r_fh2 = tc_check_one(r#"module Dep
+level L1
+realm server
+foreign npm "../two.mjs" as Adapter
+@pure_foreign
+foreign fn Adapter.value() -> Int
+  access read
+  idempotent true
+pub fn compute() -> Int = Adapter.value()
+"#)
+    assert r_fh1.env.diagnostics.len() == 0u64 && r_fh2.env.diagnostics.len() == 0u64
+    let fh1_h: str = match r_fh1.env.lock_sym_body.get_view_str("fn:Dep.Adapter.value") {
+        Option.Some(v) => v.to_owned(),
+        Option.None => "",
+    }
+    let fh2_h: str = match r_fh2.env.lock_sym_body.get_view_str("fn:Dep.Adapter.value") {
+        Option.Some(v) => v.to_owned(),
+        Option.None => "",
+    }
+    assert fh1_h.len() == 64u64 && fh2_h.len() == 64u64 && fh1_h != fh2_h
+    let dep_refs_has_ff: bool = match r_fh1.env.lock_sym_refs.get_view_str("fn:Dep.compute") {
+        Option.Some(rs) => {
+            let found_ff: bool = false
+            let rfi: u64 = 0u64
+            while rfi < rs.len() {
+                if rs[rfi] == "fn:Dep.Adapter.value" { found_ff = true; break }
+                rfi = rfi + 1u64
+            }
+            found_ff
+        },
+        Option.None => false,
+    }
+    assert dep_refs_has_ff
+
+    // 6. P1-ExitCauseSync: Async Scope.on_exit_cause observer rejected in async fn too
+    let r_ec_async = tc_check_one(r#"module M2.P1ExitAsync
+level L1
+realm server
+pub fn run() -> Int uses { Async } = {
+  let flag = Ref.new(0)
+  let _ = with_scope(fn(s) => {
+    Scope.on_exit_cause(s, fn(c) => {
+      let _ = c
+      Scope.sleep(2).await
+      Ref.set(flag, 42)
+    })
+  }).await
+  Ref.get(flag)
+}
+"#)
+    assert tc_has_diag(r_ec_async, "AsyncCallbackForbiddenInSyncRow")
+
+    let r_ec_unsync_row = tc_check_one(r#"module M2.P1ExitUnsyncRow
+level L1
+realm server
+pub fn reg(obs: fn(ExitCause) -> Unit uses e) -> Unit uses { Async, ..e } =
+  with_scope(fn(s) => Scope.on_exit_cause(s, obs)).await
+"#)
+    assert tc_has_diag(r_ec_unsync_row, "AsyncCallbackForbiddenInSyncRow")
+
+    let r_ec_sync_row_ok = tc_check_one(r#"module M2.P1ExitSyncRowOk
+level L1
+realm server
+pub fn reg(obs: fn(ExitCause) -> Unit uses sync e) -> Unit uses { Async, ..sync e } =
+  with_scope(fn(s) => Scope.on_exit_cause(s, obs)).await
+"#)
+    assert r_ec_sync_row_ok.env.diagnostics.len() == 0u64
+}

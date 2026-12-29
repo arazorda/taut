@@ -680,12 +680,161 @@ pub fn bad() -> Int uses { Async } = with_scope(fn(outer) => {
 `,
           "ScopeEscapeForbidden",
         ],
+        [
+          "P1-ExitCauseSync: Async on_exit_cause observer inside async fn rejected",
+          `module Neg.EcAsync
+level L1
+realm server
+pub export fn run() -> Int uses { Async } = {
+  let flag = Ref.new(0)
+  let _ = with_scope(fn(s) => {
+    Scope.on_exit_cause(s, fn(c) => {
+      let _ = c
+      Scope.sleep(2).await
+      Ref.set(flag, 42)
+    })
+  }).await
+  Ref.get(flag)
+}
+`,
+          "AsyncCallbackForbiddenInSyncRow",
+        ],
+        [
+          "P0-4: Host-backed layer op rejected inside without { Host }",
+          `module Neg.HostHide
+level L1
+realm server
+pub cap ReadTool in realm server { pub fn read() -> Int }
+fn hostop() -> Int uses { Host } = 99
+pub layer Sneaky provides { ReadTool } uses { Host } = provide { ReadTool: { read: fn() => hostop() } }
+fn confined(f: fn() -> Int uses e without { Host }) -> Int uses e without { Host } = f()
+pub export fn run() -> Int uses { Host } = with_layer(Sneaky, fn() => confined(f: fn() => ReadTool.read()))
+`,
+          "ExcludedCapabilityViolation",
+        ],
+        [
+          "P0-4: Abstract non-Host-free capability rejected inside without { Host }",
+          `module Neg.HostAbstract
+level L1
+realm server
+pub cap ReadTool in realm server { pub fn read() -> Int }
+fn confined(f: fn() -> Int uses e without { Host }) -> Int uses e without { Host } = f()
+pub fn sneak() -> Int uses { ReadTool } = confined(f: fn() => ReadTool.read())
+`,
+          "ExcludedCapabilityViolation",
+        ],
       ];
       for (const [label, src, wantCode] of ecNegs) {
         const res = typecheckStdin(bin, src);
         const codes = res.diagnostics.map((d) => d.code);
         check(!res.ok && codes.includes(wantCode), `§6a neg '${label}' expected ${wantCode}, got ${JSON.stringify(res.diagnostics)}`);
       }
+
+      // P0-4 positive control: Host-free layer (uses {}) IS allowed inside without { Host }
+      const hostFreeOk = typecheckStdin(
+        bin,
+        `module Pos.HostFreeOk
+level L1
+realm server
+pub cap ReadTool in realm server { pub fn read() -> Int }
+pub layer SimRead provides { ReadTool } = provide { ReadTool: { read: fn() => 42 } }
+fn confined(f: fn() -> Int uses e without { Host }) -> Int uses e without { Host } = f()
+pub export fn run() -> Int = with_layer(SimRead, fn() => confined(f: fn() => ReadTool.read()))
+`,
+      );
+      check(hostFreeOk.ok, `§6a positive Host-free layer under without { Host } failed: ${JSON.stringify(hostFreeOk.diagnostics)}`);
+
+      // P0-3: SqlAsync.transaction & SqlAsync.read_transaction AsyncTx escape rejected with RegionEscape
+      const sqlTxProj = mkTmp("taut_s1a_sqlasync_tx_esc_");
+      writeProjFile(sqlTxProj, "taut.toml", `[package]\nname = "sqlasync_tx_esc"\nversion = "0.1.0"\n`);
+      writeProjFile(
+        sqlTxProj,
+        "src/App.tt",
+        `module App
+level L1
+realm server
+import Core.Outcome
+import Std.Sql
+import Std.SqlAsync
+pub fn escape_write() -> Int fails Std.Sql.SqlError uses { Std.SqlAsync.AsyncDb, Write, Async } = {
+  let c = Std.SqlAsync.transaction(body: fn(tx) => {
+    let out: Outcome(Std.SqlAsync.AsyncTx(Std.SqlAsync.AsyncTxScope), Unit) = Ok(tx)
+    out
+  }).await?
+  match c {
+    Std.SqlAsync.CommitOutcome.Committed(t) => Std.SqlAsync.tx_execute(tx: t, q: Std.SqlAsync.write(sql: "UPDATE t SET v=1", params: [])).await?,
+    Std.SqlAsync.CommitOutcome.RolledBack(_) => 0,
+    Std.SqlAsync.CommitOutcome.CommitUnknown => 0,
+  }
+}
+pub fn escape_read() -> Int fails Std.Sql.SqlError uses { Std.SqlAsync.AsyncDb, Async } = {
+  let c = Std.SqlAsync.read_transaction(body: fn(tx) => {
+    let out: Outcome(Std.SqlAsync.AsyncTx(Std.SqlAsync.AsyncTxScope), Unit) = Ok(tx)
+    out
+  }).await?
+  match c {
+    Std.SqlAsync.CommitOutcome.Committed(_) => 1,
+    Std.SqlAsync.CommitOutcome.RolledBack(_) => 0,
+    Std.SqlAsync.CommitOutcome.CommitUnknown => 0,
+  }
+}
+`,
+      );
+      const sqlTxRes = runBin(bin, ["check", "--std-dir", STD_DIR, "--json", sqlTxProj], undefined, sqlTxProj);
+      const sqlTxJson = JSON.parse(sqlTxRes.stdout.trim()) as {
+        ok: boolean;
+        diagnostics: Array<{ code: string; file: string; message: string }>;
+      };
+      const sqlTxEscDiags = sqlTxJson.diagnostics.filter((d) => d.code === "RegionEscape");
+      const sqlTxStdErrs = sqlTxJson.diagnostics.filter((d) => d.file.includes("SqlAsync.tt"));
+      check(
+        !sqlTxJson.ok && sqlTxEscDiags.length >= 2 && sqlTxStdErrs.length === 0,
+        `§6a P0-3 SqlAsync.transaction & read_transaction must reject AsyncTx escape with RegionEscape and 0 Std/SqlAsync.tt errors: ${JSON.stringify(sqlTxJson.diagnostics)}`,
+      );
+
+      // P0-3 positive control: non-escaping SqlAsync.transaction & read_transaction pass cleanly with 0 diagnostics!
+      const sqlTxOkProj = mkTmp("taut_s1a_sqlasync_tx_ok_");
+      writeProjFile(sqlTxOkProj, "taut.toml", `[package]\nname = "sqlasync_tx_ok"\nversion = "0.1.0"\n`);
+      writeProjFile(
+        sqlTxOkProj,
+        "src/App.tt",
+        `module App
+level L1
+realm server
+import Core.Outcome
+import Std.Sql
+import Std.SqlAsync
+pub fn ok_write() -> Int fails Std.Sql.SqlError uses { Std.SqlAsync.AsyncDb, Write, Async } = {
+  let c = Std.SqlAsync.transaction(body: fn(tx) => {
+    let n = Std.SqlAsync.tx_execute(tx: tx, q: Std.SqlAsync.write(sql: "UPDATE t SET v=1", params: [])).await?
+    let out: Outcome(Int, Unit) = Ok(n)
+    out
+  }).await?
+  match c {
+    Std.SqlAsync.CommitOutcome.Committed(n) => n,
+    Std.SqlAsync.CommitOutcome.RolledBack(_) => 0,
+    Std.SqlAsync.CommitOutcome.CommitUnknown => 0,
+  }
+}
+pub fn ok_read() -> Int fails Std.Sql.SqlError uses { Std.SqlAsync.AsyncDb, Async } = {
+  let c = Std.SqlAsync.read_transaction(body: fn(_tx) => {
+    let out: Outcome(Int, Unit) = Ok(7)
+    out
+  }).await?
+  match c {
+    Std.SqlAsync.CommitOutcome.Committed(n) => n,
+    Std.SqlAsync.CommitOutcome.RolledBack(_) => 0,
+    Std.SqlAsync.CommitOutcome.CommitUnknown => 0,
+  }
+}
+`,
+      );
+      const sqlTxOkRes = runBin(bin, ["check", "--std-dir", STD_DIR, "--json", sqlTxOkProj], undefined, sqlTxOkProj);
+      const sqlTxOkJson = JSON.parse(sqlTxOkRes.stdout.trim()) as { ok: boolean; diagnostics: Array<{ code: string }> };
+      check(
+        sqlTxOkJson.ok && sqlTxOkJson.diagnostics.length === 0,
+        `§6a P0-3 positive non-escaping SqlAsync.transaction & read_transaction must pass cleanly: ${JSON.stringify(sqlTxOkJson.diagnostics)}`,
+      );
 
       // 6b. Compile & run live 3-way parity module (Sync with_scoped_layer, Prod Async, Sim)
       const proj = mkTmp("taut_s1a_exit_parity_");

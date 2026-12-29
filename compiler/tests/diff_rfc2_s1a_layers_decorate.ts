@@ -801,6 +801,114 @@ pub fn bad() -> Text uses { ExternalEgress } = with_layer(Layer.decorate(BaseKv,
         !propDec.ok && propDec.diagnostics.some((d) => d.code === "CapOpEffectMismatch"),
         `§3h Propagating cap cannot be hidden by a decorator: ${JSON.stringify(propDec.diagnostics)}`,
       );
+
+      // P1-Decoration / Opus P2-8: Layer.decorate(base, over) MUST reject `over` missing shadowed cap in `over.uses`
+      const replDec = typecheckStdin(
+        bin,
+        `module App.ReplaceDec
+level L1
+realm server
+pub cap Value in realm server { pub fn get() -> Int }
+pub layer Base provides { Value } = provide { Value: { get: fn() => 42 } }
+pub layer Over provides { Value } = provide { Value: { get: fn() => 99 } }
+pub export fn read() -> Int = with_layer(Layer.decorate(base: Base, over: Over), fn() => Value.get())
+`,
+      );
+      check(
+        !replDec.ok && replDec.diagnostics.some((d) => d.code === "InvalidLayerDecoration"),
+        `§3i Layer.decorate rejects pure replacement without over.uses: ${JSON.stringify(replDec.diagnostics)}`,
+      );
+
+      // P0-2: Parameterized layer scope escape (explicit outer scope AND implicit scope)
+      const scopeEscExplicit = typecheckStdin(
+        bin,
+        `module App.ParamScopeEscExplicit
+level L1
+realm server
+pub cap Hook in realm server { pub fn noop() -> Unit }
+pub layer Hold(scope: Scope(r), cb: fn() -> Unit) provides { Hook } = {
+  Scope.on_exit(scope, cb)
+  provide { Hook: { noop: fn() => () } }
+}
+pub export fn run() -> Int uses { Async } = {
+  let n = Ref.new(0)
+  let _ = with_scope(fn(outer) => {
+    with_scope(fn(inner) => {
+      Scope.on_exit(inner, fn() => Ref.set(n, 1))
+      with_layer(Hold(outer, fn() => {
+        Scope.on_exit(inner, fn() => Ref.set(n, 3))
+        Ref.set(n, 2)
+      },), fn() => Hook.noop(),)
+    }).await
+  }).await
+  Ref.get(n)
+}
+`,
+      );
+      check(
+        !scopeEscExplicit.ok &&
+          scopeEscExplicit.diagnostics.some((d) => d.code === "ScopeEscapeForbidden" || d.code === "RegionEscape"),
+        `§3j parameterized layer rejects inner-scope capture passed to outer explicit scope: ${JSON.stringify(scopeEscExplicit.diagnostics)}`,
+      );
+
+      const scopeEscImplicit = typecheckStdin(
+        bin,
+        `module App.ParamScopeEscImplicit
+level L1
+realm server
+pub cap Hook in realm server { pub fn noop() -> Unit }
+pub layer Hold(scope: Scope(r), cb: fn() -> Unit) provides { Hook } = {
+  Scope.on_exit(scope, cb)
+  provide { Hook: { noop: fn() => () } }
+}
+pub export fn run() -> Unit uses { Async } = {
+  with_scope(fn(outer) => {
+    with_scope(fn(inner) => {
+      with_layer(outer, Hold(fn() => Scope.on_exit(inner, fn() => ())), fn() => Hook.noop())
+    }).await
+  }).await
+}
+`,
+      );
+      check(
+        !scopeEscImplicit.ok &&
+          scopeEscImplicit.diagnostics.some((d) => d.code === "ScopeEscapeForbidden" || d.code === "RegionEscape"),
+        `§3k parameterized layer rejects inner-scope capture with implicit outer scope: ${JSON.stringify(scopeEscImplicit.diagnostics)}`,
+      );
+
+      // P1-SyncLayerTDZ: Nested sync with_layer & with_scoped_layer evaluating arg against parent _ctx
+      const tdzProj = mkTmp("taut_s1a_p2_sync_tdz_");
+      writeProjFile(tdzProj, "taut.toml", `[package]\nname = "sync_tdz"\nversion = "0.1.0"\n`);
+      writeProjFile(
+        tdzProj,
+        "src/App/SyncTdz.tt",
+        `module App.SyncTdz
+level L1
+realm server
+pub cap NumberSource in realm server { pub fn get() -> Int }
+pub cap ResultSource in realm server { pub fn get() -> Int }
+pub layer Num provides { NumberSource } = provide { NumberSource: { get: fn() => 42 } }
+pub layer Res(n: Int) provides { ResultSource } = provide { ResultSource: { get: fn() => n } }
+pub layer ScopedRes(s: Scope(r), n: Int) provides { ResultSource } = {
+  Scope.on_exit(s, fn() => ())
+  provide { ResultSource: { get: fn() => n + 1 } }
+}
+pub export fn run_sync() -> Int =
+  with_layer(Num, fn() => with_layer(Res(NumberSource.get()), fn() => ResultSource.get()))
+pub export fn run_scoped() -> Int =
+  with_layer(Num, fn() => with_scoped_layer(ScopedRes(NumberSource.get()), fn() => ResultSource.get()))
+`,
+      );
+      const tdzOut = join(tdzProj, "dist");
+      const tdzBuild = runBin(bin, ["build", "--js", "--std-dir", STD_DIR, "--no-cache", tdzProj, "--out", tdzOut], undefined, tdzProj);
+      check(tdzBuild.status === 0, `§3l sync layer TDZ regression build failed: ${tdzBuild.stdout}\n${tdzBuild.stderr}`);
+      if (tdzBuild.status === 0) {
+        const modTdz = await import(`${pathToFileURL(join(tdzOut, "App.SyncTdz.mjs")).href}?v=${Date.now()}`);
+        const r1 = modTdz.run_sync();
+        const r2 = modTdz.run_scoped();
+        check(r1.ok && r1.value === 42, `§3l nested sync with_layer must not hit _ctx TDZ: ${JSON.stringify(r1)}`);
+        check(r2.ok && r2.value === 43, `§3l nested sync with_scoped_layer must not hit _ctx TDZ: ${JSON.stringify(r2)}`);
+      }
       console.log(`  [§3] Layer.decorate sync/async/2-deep nesting & invariants (${engine}): OK`);
     }
 
@@ -953,6 +1061,63 @@ pub layer LiveLoop provides { Loop } = provide {
       const cycLock = join(cycProj, "taut.contracts.lock");
       const lCyc = runBin(bin, ["lock", "--out", cycLock, cycProj], undefined, cycProj);
       check(lCyc.status === 0, `§4d cycle-safe cross-module layer lock terminates cleanly: ${lCyc.stderr}`);
+
+      // P1-TransitiveForeignHash: changing `foreign npm "<pkg>" as Adapter` in Dep MUST change App.LiveCalc bodyHash!
+      const fh1Proj = mkTmp("taut_s1a_p2_fhash_v1_");
+      const fh2Proj = mkTmp("taut_s1a_p2_fhash_v2_");
+      const fhApp = `module App
+level L1
+realm server
+import Dep
+pub cap Calc in realm server { pub fn run() -> Int }
+pub layer LiveCalc provides { Calc } = provide { Calc: { run: fn() => Dep.compute() } }
+pub export fn result() -> Int = with_layer(LiveCalc, fn() => Calc.run())
+`;
+      const fhDep1 = `module Dep
+level L1
+realm server
+foreign npm "../one.mjs" as Adapter
+@pure_foreign
+foreign fn Adapter.value() -> Int
+  access read
+  idempotent true
+pub fn compute() -> Int = Adapter.value()
+`;
+      const fhDep2 = `module Dep
+level L1
+realm server
+foreign npm "../two.mjs" as Adapter
+@pure_foreign
+foreign fn Adapter.value() -> Int
+  access read
+  idempotent true
+pub fn compute() -> Int = Adapter.value()
+`;
+      writeProjFile(fh1Proj, "taut.toml", toml);
+      writeProjFile(fh1Proj, "src/Dep.tt", fhDep1);
+      writeProjFile(fh1Proj, "src/App.tt", fhApp);
+      writeProjFile(fh2Proj, "taut.toml", toml);
+      writeProjFile(fh2Proj, "src/Dep.tt", fhDep2);
+      writeProjFile(fh2Proj, "src/App.tt", fhApp);
+      const fhLock1 = join(fh1Proj, "taut.contracts.lock");
+      const fhLock2 = join(fh2Proj, "taut.contracts.lock");
+      const fhl1 = runBin(bin, ["lock", "--out", fhLock1, fh1Proj], undefined, fh1Proj);
+      const fhl2 = runBin(bin, ["lock", "--out", fhLock2, fh2Proj], undefined, fh2Proj);
+      check(fhl1.status === 0 && fhl2.status === 0, `§4e foreign-binding lock v1/v2 succeeded`);
+      if (fhl1.status === 0 && fhl2.status === 0) {
+        const fj1 = JSON.parse(readFileSync(fhLock1, "utf8")) as {
+          modules: Record<string, { layers?: Array<{ name: string; bodyHash: string }> }>;
+        };
+        const fj2 = JSON.parse(readFileSync(fhLock2, "utf8")) as {
+          modules: Record<string, { layers?: Array<{ name: string; bodyHash: string }> }>;
+        };
+        const fhH1 = fj1.modules["App"]?.layers?.find((l) => l.name === "LiveCalc")?.bodyHash ?? "";
+        const fhH2 = fj2.modules["App"]?.layers?.find((l) => l.name === "LiveCalc")?.bodyHash ?? "";
+        check(
+          fhH1.length === 64 && fhH2.length === 64 && fhH1 !== fhH2,
+          `§4e foreign npm specifier change in Dep changes App.LiveCalc bodyHash (${fhH1} !== ${fhH2})`,
+        );
+      }
       console.log(`  [§4] Transitive cross-module compute_layer_body_hash & audit --diff (${engine}): OK`);
     }
   } finally {

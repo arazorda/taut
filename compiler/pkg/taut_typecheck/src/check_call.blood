@@ -308,6 +308,28 @@ fn fn_ty_uses_async_cap(ctx: CheckCtx, fn_ty: TypeId) -> bool {
     }
 }
 
+/// Returns true iff a `TypeKind.Fn` carries an effect-row variable that does NOT exclude `"Async"`.
+fn fn_ty_has_unsync_uses_row(ctx: CheckCtx, fn_ty: TypeId) -> bool {
+    match ctx.env.pool.kind(fn_ty) {
+        TypeKind.Fn { uses, .. } => {
+            let ui: u32 = 0u32
+            while ui < uses.len {
+                let u_str: view str = ctx.env.interner.resolve(taut_base.Sym { raw: ctx.env.pool.u32_at(uses, ui) })
+                let (is_r, is_sync, _) = parse_uses_row_sym_str(u_str)
+                if is_r && !is_sync {
+                    let excl: Vec<str> = parse_uses_row_exclusions(u_str)
+                    if !excl_has(excl.view_of(), "Async") {
+                        return true
+                    }
+                }
+                ui = ui + 1u32
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
 /// Validates a builtin callback `cb_ty` against the enclosing scope's allowed `uses`/`fails`
 /// (including any forwarded enclosing row variables when `cb_ty` carries a row var).
 fn check_builtin_cb_assign(
@@ -5096,7 +5118,12 @@ fn check_scope_finalizer(
     }
     let cb_hint: TypeId = mk_row_inferred_cb_hint(mut ctx, cb_params.view_of(), TY_UNIT, false)
     let cb_ty: TypeId = check_expr(mut ctx, a1.value, cb_hint)
-    if ctx.in_sync_cb && fn_ty_uses_async_cap(ctx, cb_ty) {
+    if fn_name == "on_exit_cause" {
+        // RFC-0002 §4.3: Scope.on_exit_cause observers MUST be strictly synchronous in EVERY context.
+        if fn_ty_uses_async_cap(ctx, cb_ty) || fn_ty_has_unsync_uses_row(ctx, cb_ty) {
+            ctx.diag("AsyncCallbackForbiddenInSyncRow", a1.span, "Scope.on_exit_cause observer callback must be synchronous (cannot use 'Async' or '.await')")
+        }
+    } else if ctx.in_sync_cb && fn_ty_uses_async_cap(ctx, cb_ty) {
         ctx.diag("TypeMismatch", sp, "Cannot use 'Async' in 'Scope.${fn_name}' inside a synchronous callback (use 'Array.map_seq_async' or 'Array.map_par_async')")
     }
     let empty_excl_fin: [str; 0] = []
@@ -5432,9 +5459,91 @@ pub struct ResolvedLayerMeta {
     pub provides_qnames: Vec<str>,
     pub provides_defs: Vec<DefId>,
     pub provides_scope_regs: Vec<u32>,
+    pub provides_host_state: Vec<u8>, // 0 = unknown/abstract, 1 = host-free, 2 = host-backed
     pub uses_names: Vec<str>,
     pub fails_defs: Vec<DefId>,
     pub args_saw_async: bool,
+    pub scoped_arg_regions: RegionSetId,
+    pub scoped_arg_escapes_tx: bool,
+}
+
+fn is_non_host_marker_cap(env: TypeEnv, qname: view str, mod_idx: u32) -> bool {
+    qname == "Write"
+        || qname == "NonIdempotent"
+        || qname == "Async"
+        || qname == "Div"
+        || is_user_propagating_cap_env(env, qname, mod_idx)
+}
+
+fn combine_host_state(a: u8, b: u8) -> u8 {
+    if a == 2u8 || b == 2u8 {
+        2u8
+    } else if a == 0u8 || b == 0u8 {
+        0u8
+    } else {
+        1u8
+    }
+}
+
+fn compute_uses_host_state_ctx(ctx: CheckCtx, uses_names: [str]) -> u8 {
+    let st: u8 = 1u8
+    let i: u64 = 0u64
+    while i < uses_names.len() {
+        let u: view str = uses_names[i]
+        let cur: u8 = if u == "Host" {
+            2u8
+        } else if is_non_host_marker_cap(ctx.env, u, ctx.mod_idx) {
+            1u8
+        } else if ctx.cap_host_backed.contains(u.to_owned()) {
+            2u8
+        } else if ctx.cap_host_free.contains(u.to_owned()) {
+            1u8
+        } else {
+            0u8
+        }
+        st = combine_host_state(st, cur)
+        if st == 2u8 { return 2u8 }
+        i = i + 1u64
+    }
+    st
+}
+
+fn compute_over_uses_host_state(ctx: CheckCtx, m1: ResolvedLayerMeta, m2_uses: [str]) -> u8 {
+    let st: u8 = 1u8
+    let i: u64 = 0u64
+    while i < m2_uses.len() {
+        let u: view str = m2_uses[i]
+        let cur: u8 = if u == "Host" {
+            2u8
+        } else if is_non_host_marker_cap(ctx.env, u, ctx.mod_idx) {
+            1u8
+        } else {
+            let found_m1: bool = false
+            let m1_st: u8 = 0u8
+            let k: u64 = 0u64
+            while k < m1.provides_qnames.len() {
+                if m1.provides_qnames[k] == u {
+                    found_m1 = true
+                    m1_st = if k < m1.provides_host_state.len() { m1.provides_host_state[k] } else { 0u8 }
+                    break
+                }
+                k = k + 1u64
+            }
+            if found_m1 {
+                m1_st
+            } else if ctx.cap_host_backed.contains(u.to_owned()) {
+                2u8
+            } else if ctx.cap_host_free.contains(u.to_owned()) {
+                1u8
+            } else {
+                0u8
+            }
+        }
+        st = combine_host_state(st, cur)
+        if st == 2u8 { return 2u8 }
+        i = i + 1u64
+    }
+    st
 }
 
 fn max_region_in_set(pool: TypePool, rs: RegionSetId) -> u32 {
@@ -5496,6 +5605,9 @@ fn check_param_layer_call(
     while bi0 < exp_slots.len() { bound.push(false); bi0 = bi0 + 1u64 }
     let bound_scope_reg: u32 = 0u32
     let max_arg_reg: u32 = 0u32
+    let arg_reg_sets: Vec<RegionSetId> = Vec.new()
+    let arg_reg_spans: Vec<taut_syntax.NodeSpan> = Vec.new()
+    let arg_tx_escapes: Vec<bool> = Vec.new()
     let saw_async: bool = false
     let prev_rsa: bool = ctx.retry_saw_async
     let ai: u32 = 0u32
@@ -5551,7 +5663,11 @@ fn check_param_layer_call(
                 let r1: RegionSetId = collect_ty_regions(mut ctx.env.pool, got_ty)
                 let r2: RegionSetId = collect_nominal_captured_regions(mut ctx.env.pool, got_ty)
                 let r3: RegionSetId = ctx.collect_fn_uses_cap_regions(got_ty)
-                let ar: u32 = max_region_in_set(ctx.env.pool, ctx.env.pool.union_regions(ctx.env.pool.union_regions(r1, r2), r3))
+                let arg_rs: RegionSetId = ctx.env.pool.union_regions(ctx.env.pool.union_regions(r1, r2), r3)
+                arg_reg_sets.push(arg_rs)
+                arg_reg_spans.push(a.span)
+                arg_tx_escapes.push(expr_or_ty_escapes_std_sql_tx(ctx, got_ty, a.value))
+                let ar: u32 = max_region_in_set(ctx.env.pool, arg_rs)
                 if ar > max_arg_reg { max_arg_reg = ar }
             }
         }
@@ -5565,12 +5681,45 @@ fn check_param_layer_call(
         }
         mi_chk = mi_chk + 1u64
     }
+    // P0-2: Validate ALL captured regions in arguments passed to a scoped parameterized layer
+    // against its actual owning scope (explicit `Scope(r)` param OR implicit scope from `with_layer`).
+    if explicit_scope_passed && bound_scope_reg != 0u32 {
+        let owner_rs: RegionSetId = region_set_from_single(mut ctx.env.pool, bound_scope_reg)
+        let ari: u64 = 0u64
+        while ari < arg_reg_sets.len() {
+            let ars: RegionSetId = arg_reg_sets[ari]
+            let asp: taut_syntax.NodeSpan = arg_reg_spans[ari]
+            if ars.raw != 0u32 && region_set_has_inner_than(ctx.env.pool, ars, owner_rs) {
+                if ctx.region_set_has_scoped_cap_inner(ars, owner_rs) {
+                    ctx.diag("RegionEscape", asp, "Argument passed to scoped layer '${lname}' captures a scoped capability shorter-lived than its owning scope")
+                } else {
+                    ctx.diag("ScopeEscapeForbidden", asp, "Argument passed to scoped layer '${lname}' captures an inner scope shorter-lived than its owning scope")
+                }
+            } else if arg_tx_escapes[ari] {
+                ctx.diag("RegionEscape", asp, "Transaction handle or closure capturing it cannot be passed to scoped layer '${lname}'")
+            }
+            ari = ari + 1u64
+        }
+    } else if sc_idx >= 0i32 && !explicit_scope_passed {
+        let ari: u64 = 0u64
+        while ari < arg_reg_sets.len() {
+            if arg_reg_sets[ari].raw != 0u32 {
+                meta.scoped_arg_regions = ctx.env.pool.union_regions(meta.scoped_arg_regions, arg_reg_sets[ari])
+            }
+            if arg_tx_escapes[ari] {
+                meta.scoped_arg_escapes_tx = true
+            }
+            ari = ari + 1u64
+        }
+    }
     if explicit_scope_passed {
         meta.is_scoped = false
     }
     let eff_reg: u32 = if bound_scope_reg > max_arg_reg { bound_scope_reg } else { max_arg_reg }
     if eff_reg > 0u32 {
-        let _ = ctx.scoped_cap_regions.insert(eff_reg)
+        if !(sc_idx >= 0i32 && !explicit_scope_passed) {
+            let _ = ctx.scoped_cap_regions.insert(eff_reg)
+        }
         let ri_p: u64 = 0u64
         while ri_p < meta.provides_scope_regs.len() {
             meta.provides_scope_regs[ri_p] = eff_reg
@@ -5715,16 +5864,19 @@ pub fn resolve_layer_expr_meta(
                         let prov_q: Vec<str> = Vec.new()
                         let prov_d: Vec<DefId> = Vec.new()
                         let prov_regs: Vec<u32> = Vec.new()
+                        let prov_hst: Vec<u8> = Vec.new()
                         if fnm == "decorate" {
                             if m2.provides_qnames.len() == 0u64 {
                                 ctx.diag("InvalidLayerDecoration", sp, "Layer.decorate 'over' must provide at least one capability from 'base'")
                             }
+                            let over_hst: u8 = compute_over_uses_host_state(ctx, m1, m2.uses_names.view_of())
                             let k: u64 = 0u64
                             while k < m1.provides_qnames.len() {
                                 prov_raw.push(m1.provides_raw[k].clone())
                                 prov_q.push(m1.provides_qnames[k].clone())
                                 prov_d.push(m1.provides_defs[k])
                                 prov_regs.push(if k < m1.provides_scope_regs.len() { m1.provides_scope_regs[k] } else { 0u32 })
+                                prov_hst.push(if k < m1.provides_host_state.len() { m1.provides_host_state[k] } else { 0u8 })
                                 k = k + 1u64
                             }
                             let i2: u64 = 0u64
@@ -5742,12 +5894,30 @@ pub fn resolve_layer_expr_meta(
                                         found_in_base = true
                                         let r2: u32 = if i2 < m2.provides_scope_regs.len() { m2.provides_scope_regs[i2] } else { 0u32 }
                                         if r2 > prov_regs[i1] { prov_regs[i1] = r2 }
+                                        let h2_own: u8 = if i2 < m2.provides_host_state.len() { m2.provides_host_state[i2] } else { 0u8 }
+                                        let h2_eff: u8 = if h2_own == 2u8 { 2u8 } else { over_hst }
+                                        prov_hst[i1] = combine_host_state(prov_hst[i1], h2_eff)
                                         break
                                     }
                                     i1 = i1 + 1u64
                                 }
                                 if !found_in_base {
                                     ctx.diag("InvalidLayerDecoration", sp, "Layer.decorate 'over' provides '${q2}' which is not provided by 'base' (use Layer.compose or Layer.merge for additional capabilities)")
+                                } else {
+                                    // P1-Decoration / Opus P2-8 (RFC-0002 §4.2): every shadowed capability
+                                    // provided by `over` MUST appear in `over.uses`.
+                                    let in_over_uses: bool = false
+                                    let u2i: u64 = 0u64
+                                    while u2i < m2.uses_names.len() {
+                                        if m2.uses_names[u2i] == q2 {
+                                            in_over_uses = true
+                                            break
+                                        }
+                                        u2i = u2i + 1u64
+                                    }
+                                    if !in_over_uses {
+                                        ctx.diag("InvalidLayerDecoration", sp, "Layer.decorate 'over' provides '${q2}' without declaring '${q2}' in 'uses' (decorators must wrap 'base' rather than replacing it)")
+                                    }
                                 }
                                 i2 = i2 + 1u64
                             }
@@ -5765,12 +5935,18 @@ pub fn resolve_layer_expr_meta(
                                 }
                                 i1 = i1 + 1u64
                             }
+                            let over_hst_c: u8 = if fnm == "compose" {
+                                compute_over_uses_host_state(ctx, m1, m2.uses_names.view_of())
+                            } else {
+                                1u8
+                            }
                             let k: u64 = 0u64
                             while k < m1.provides_qnames.len() {
                                 prov_raw.push(m1.provides_raw[k].clone())
                                 prov_q.push(m1.provides_qnames[k].clone())
                                 prov_d.push(m1.provides_defs[k])
                                 prov_regs.push(if k < m1.provides_scope_regs.len() { m1.provides_scope_regs[k] } else { 0u32 })
+                                prov_hst.push(if k < m1.provides_host_state.len() { m1.provides_host_state[k] } else { 0u8 })
                                 k = k + 1u64
                             }
                             k = 0u64
@@ -5779,6 +5955,13 @@ pub fn resolve_layer_expr_meta(
                                 prov_q.push(m2.provides_qnames[k].clone())
                                 prov_d.push(m2.provides_defs[k])
                                 prov_regs.push(if k < m2.provides_scope_regs.len() { m2.provides_scope_regs[k] } else { 0u32 })
+                                let h2_m: u8 = if k < m2.provides_host_state.len() { m2.provides_host_state[k] } else { 0u8 }
+                                let h2_out: u8 = if fnm == "compose" {
+                                    if h2_m == 2u8 { 2u8 } else { over_hst_c }
+                                } else {
+                                    h2_m
+                                }
+                                prov_hst.push(h2_out)
                                 k = k + 1u64
                             }
                         }
@@ -5821,9 +6004,12 @@ pub fn resolve_layer_expr_meta(
                             provides_qnames: prov_q,
                             provides_defs: prov_d,
                             provides_scope_regs: prov_regs,
+                            provides_host_state: prov_hst,
                             uses_names: uses_out,
                             fails_defs: fails_out,
                             args_saw_async: m1.args_saw_async || m2.args_saw_async,
+                            scoped_arg_regions: ctx.env.pool.union_regions(m1.scoped_arg_regions, m2.scoped_arg_regions),
+                            scoped_arg_escapes_tx: m1.scoped_arg_escapes_tx || m2.scoped_arg_escapes_tx,
                         })
                     }
                 },
@@ -5873,17 +6059,26 @@ fn layer_meta_from_info(ctx: CheckCtx, lidx_u32: u32, _l_prefix: view str) -> Re
         fi = fi + 1u64
     }
     let prov_regs: Vec<u32> = Vec.with_capacity(prov_q.len())
+    let layer_hst: u8 = compute_uses_host_state_ctx(ctx, reqs.view_of())
+    let prov_hst: Vec<u8> = Vec.with_capacity(prov_q.len())
     let pri: u64 = 0u64
-    while pri < prov_q.len() { prov_regs.push(0u32); pri = pri + 1u64 }
+    while pri < prov_q.len() {
+        prov_regs.push(0u32)
+        prov_hst.push(layer_hst)
+        pri = pri + 1u64
+    }
     ResolvedLayerMeta {
         is_scoped: ctx.env.layers[lidx].is_scoped,
         provides_raw: prov_raw,
         provides_qnames: prov_q,
         provides_defs: prov_d,
         provides_scope_regs: prov_regs,
+        provides_host_state: prov_hst,
         uses_names: reqs,
         fails_defs: fdefs,
         args_saw_async: false,
+        scoped_arg_regions: RegionSetId { raw: 0u32 },
+        scoped_arg_escapes_tx: false,
     }
 }
 
@@ -5931,6 +6126,27 @@ fn check_with_layer_impl(
             ctx.diag("MissingScopeForLayer", sp, "Scoped layer requires a `Scope(r)` argument: use `with_layer(scope, Layer, ...)` or `with_scoped_layer(Layer, ...)`")
         }
         Option.None
+    }
+
+    // P0-2: Validate captured regions of arguments passed to scoped layers with implicit Scope(r)
+    // against the owning scope provided by `with_layer(scope, ...)` / `with_scoped_layer(...)`.
+    match bound_reg_opt {
+        Option.Some(owner_reg) => {
+            if lmeta.scoped_arg_regions.raw != 0u32 {
+                let owner_rs: RegionSetId = region_set_from_single(mut ctx.env.pool, owner_reg)
+                if region_set_has_inner_than(ctx.env.pool, lmeta.scoped_arg_regions, owner_rs) {
+                    if ctx.region_set_has_scoped_cap_inner(lmeta.scoped_arg_regions, owner_rs) {
+                        ctx.diag("RegionEscape", layer_sp, "Argument passed to scoped layer captures a scoped capability shorter-lived than the owning scope")
+                    } else {
+                        ctx.diag("ScopeEscapeForbidden", layer_sp, "Argument passed to scoped layer captures an inner scope shorter-lived than the owning scope")
+                    }
+                }
+            }
+            if lmeta.scoped_arg_escapes_tx {
+                ctx.diag("RegionEscape", layer_sp, "Transaction handle or closure capturing it cannot be passed to a scoped layer")
+            }
+        },
+        Option.None => {},
     }
 
     // Check required capabilities of the layer (propagating non-dischargeable `Host`!).
@@ -5986,11 +6202,13 @@ fn check_with_layer_impl(
         }
     }
 
-    // Save & extend `current_uses` AND `cap_region_map` for the body callback!
+    // Save & extend `current_uses`, `cap_region_map`, and `cap_host_{backed,free}` for the body callback!
     let prev_uses: Vec<str> = Vec.with_capacity(ctx.current_uses.len())
     let pui: u64 = 0u64
     while pui < ctx.current_uses.len() { prev_uses.push(ctx.current_uses[pui].clone()); pui = pui + 1u64 }
     let prev_cap_reg_map: std.Map<str, u32> = ctx.cap_region_map.clone()
+    let prev_cap_host_backed: std.Set<str> = ctx.cap_host_backed.clone()
+    let prev_cap_host_free: std.Set<str> = ctx.cap_host_free.clone()
     let prev_lam_cap_regs_wl: RegionSetId = ctx.active_lam_cap_regions
     let prev_sc_reg_wl: u32 = ctx.current_scope_reg
 
@@ -6000,10 +6218,22 @@ fn check_with_layer_impl(
         if !ctx.has_capability(p_q) {
             ctx.current_uses.push(p_q.to_owned())
         }
+        let p_hst: u8 = if pvi < lmeta.provides_host_state.len() { lmeta.provides_host_state[pvi] } else { 0u8 }
+        if p_hst == 2u8 {
+            let _ = ctx.cap_host_backed.insert(p_q.to_owned())
+            let _ = ctx.cap_host_free.remove(p_q)
+        } else if p_hst == 1u8 {
+            let _ = ctx.cap_host_free.insert(p_q.to_owned())
+            let _ = ctx.cap_host_backed.remove(p_q)
+        } else {
+            let _ = ctx.cap_host_backed.remove(p_q)
+            let _ = ctx.cap_host_free.remove(p_q)
+        }
         let p_reg: u32 = if pvi < lmeta.provides_scope_regs.len() { lmeta.provides_scope_regs[pvi] } else { 0u32 }
         match bound_reg_opt {
             Option.Some(reg_id) => {
                 let eff_r: u32 = if p_reg > reg_id { p_reg } else { reg_id }
+                let _ = ctx.scoped_cap_regions.insert(eff_r)
                 ctx.cap_region_map.insert(p_q.to_owned(), eff_r)
             },
             Option.None => {
@@ -6129,6 +6359,8 @@ fn check_with_layer_impl(
     ctx.retry_saw_async = prev_rsa_wl
     ctx.current_uses = prev_uses
     ctx.cap_region_map = prev_cap_reg_map
+    ctx.cap_host_backed = prev_cap_host_backed
+    ctx.cap_host_free = prev_cap_host_free
     ctx.current_scope_reg = prev_sc_reg_wl
     if auto_scope {
         // Propagate only outer-scoped cap regions (strictly `< fresh_r`) back to enclosing lambda.
@@ -8769,10 +9001,11 @@ fn lookup_sql_tx_def(env: TypeEnv, sql_mod_idx: u32) -> Option<DefId> {
         return Option.None
     }
     let m: view ModuleEnv = env.modules[sql_mod_idx.to_u64()]
-    match m.name_to_kind.get_view_str("Tx") {
+    let tx_type_name: view str = if m.name == "Std.SqlAsync" { "AsyncTx" } else { "Tx" }
+    match m.name_to_kind.get_view_str(tx_type_name) {
         Option.Some(kv) => {
             if kv == DECL_KIND_OPAQUE {
-                match m.name_to_idx.get_view_str("Tx") {
+                match m.name_to_idx.get_view_str(tx_type_name) {
                     Option.Some(iv) => {
                         let oidx: u64 = iv.to_u64()
                         if oidx < env.opaques.len() {
@@ -8894,13 +9127,45 @@ fn lookup_any_std_sql_tx_def(env: TypeEnv) -> Option<DefId> {
 }
 
 @inline(never)
-fn expr_or_ty_escapes_std_sql_tx(ctx: CheckCtx, val_ty: TypeId, val_expr: u32) -> bool {
-    if ctx.mod_name == "Std.Sql" { return false }
-    let tx_def: DefId = match lookup_any_std_sql_tx_def(ctx.env) {
-        Option.Some(d) => d,
-        Option.None => return false,
+fn lookup_any_std_sql_async_tx_def(env: TypeEnv) -> Option<DefId> {
+    match env.mod_name_to_idx.get_view_str("Std.SqlAsync") {
+        Option.Some(midx) => lookup_sql_tx_def(env, midx),
+        Option.None => Option.None,
     }
-    if ty_contains_opaque_def(ctx.env.pool, ctx.env.payloads, val_ty, tx_def, false) {
+}
+
+@inline(never)
+pub fn ty_contains_any_sql_tx_def(env: TypeEnv, ty: TypeId, only_unregioned: bool) -> bool {
+    match lookup_any_std_sql_tx_def(env) {
+        Option.Some(d) => {
+            if ty_contains_opaque_def(env.pool, env.payloads, ty, d, only_unregioned) {
+                return true
+            }
+        },
+        Option.None => {},
+    }
+    match lookup_any_std_sql_async_tx_def(env) {
+        Option.Some(d) => {
+            if ty_contains_opaque_def(env.pool, env.payloads, ty, d, only_unregioned) {
+                return true
+            }
+        },
+        Option.None => {},
+    }
+    false
+}
+
+fn is_sql_tx_entrypoint(mod_name: view str, fn_name: view str, param_len: u64) -> bool {
+    if param_len != 1u64 { return false }
+    if mod_name == "Std.Sql" && fn_name == "transaction" { return true }
+    if mod_name == "Std.SqlAsync" && (fn_name == "transaction" || fn_name == "read_transaction") { return true }
+    false
+}
+
+@inline(never)
+fn expr_or_ty_escapes_std_sql_tx(ctx: CheckCtx, val_ty: TypeId, val_expr: u32) -> bool {
+    if ctx.mod_name == "Std.Sql" || ctx.mod_name == "Std.SqlAsync" { return false }
+    if ty_contains_any_sql_tx_def(ctx.env, val_ty, false) {
         return true
     }
     if val_expr == taut_syntax.NO_ID { return false }
@@ -8909,7 +9174,7 @@ fn expr_or_ty_escapes_std_sql_tx(ctx: CheckCtx, val_ty: TypeId, val_expr: u32) -
     for rname in refs.items_view() {
         match ctx.lookup_local(rname) {
             Option.Some(lty) => {
-                if ty_contains_opaque_def(ctx.env.pool, ctx.env.payloads, lty, tx_def, false) {
+                if ty_contains_any_sql_tx_def(ctx.env, lty, false) {
                     return true
                 }
             },
@@ -8954,8 +9219,11 @@ fn resolve_std_sql_callee_fn_idx(ctx: CheckCtx, expr_id: u32) -> Option<u32> {
     let lk: SymbolLookup = resolve_symbol_path(ctx.env, ctx.mod_idx, segs)
     if lk.found && !lk.is_private && lk.kind == DECL_KIND_FN && lk.idx.to_u64() < ctx.env.fns.len() {
         let fi: view FnInfo = ctx.env.fns[lk.idx.to_u64()]
-        if fi.mod_idx.to_u64() < ctx.env.modules.len() && ctx.env.modules[fi.mod_idx.to_u64()].name == "Std.Sql" {
-            return Option.Some(lk.idx)
+        if fi.mod_idx.to_u64() < ctx.env.modules.len() {
+            let fmn: view str = ctx.env.modules[fi.mod_idx.to_u64()].name
+            if fmn == "Std.Sql" || fmn == "Std.SqlAsync" {
+                return Option.Some(lk.idx)
+            }
         }
     }
     Option.None
@@ -8970,7 +9238,8 @@ fn extract_direct_sql_read_sql_arg(ctx: CheckCtx, expr_id: u32) -> Option<(u32, 
             if args.len < 1u32 { return Option.None }
             match resolve_std_sql_callee_fn_idx(ctx, callee) {
                 Option.Some(fidx) => {
-                    if ctx.env.fns[fidx.to_u64()].name == "read" {
+                    let fi_rd: view FnInfo = ctx.env.fns[fidx.to_u64()]
+                    if fi_rd.name == "read" && fi_rd.mod_idx.to_u64() < ctx.env.modules.len() && ctx.env.modules[fi_rd.mod_idx.to_u64()].name == "Std.Sql" {
                         let a0: view taut_syntax.CallArg = ctx.ast.call_args[args.start.to_u64()]
                         return Option.Some((a0.value, a0.span))
                     }
@@ -8982,7 +9251,8 @@ fn extract_direct_sql_read_sql_arg(ctx: CheckCtx, expr_id: u32) -> Option<(u32, 
         taut_syntax.ExprKind.Pipe { left, right } => {
             match resolve_std_sql_callee_fn_idx(ctx, right) {
                 Option.Some(fidx) => {
-                    if ctx.env.fns[fidx.to_u64()].name == "read" {
+                    let fi_rd: view FnInfo = ctx.env.fns[fidx.to_u64()]
+                    if fi_rd.name == "read" && fi_rd.mod_idx.to_u64() < ctx.env.modules.len() && ctx.env.modules[fi_rd.mod_idx.to_u64()].name == "Std.Sql" {
                         return Option.Some((left, ctx.ast.exprs[left.to_u64()].span))
                     }
                     Option.None
@@ -9215,6 +9485,21 @@ fn check_std_sql_tx_escape(
                             collect_expr_refs(ctx.ast, tail_id, mut lrefs)
                             if lrefs.contains(tx_nm) { tx_escaped = true }
                         },
+                        taut_syntax.ExprKind.Call { args: cargs, .. } => {
+                            let ci_tx: u32 = 0u32
+                            while ci_tx < cargs.len {
+                                let ca_v: u32 = unwrap_paren_expr(ctx.ast, ctx.ast.call_args[(cargs.start + ci_tx).to_u64()].value)
+                                match ctx.ast.exprs[ca_v.to_u64()].kind {
+                                    taut_syntax.ExprKind.Lambda { .. } => {
+                                        let lrefs: std.Set<str> = std.Set.new()
+                                        collect_expr_refs(ctx.ast, ca_v, mut lrefs)
+                                        if lrefs.contains(tx_nm.clone()) { tx_escaped = true; break }
+                                    },
+                                    _ => {},
+                                }
+                                ci_tx = ci_tx + 1u32
+                            }
+                        },
                         _ => {},
                     }
                 }
@@ -9223,7 +9508,16 @@ fn check_std_sql_tx_escape(
         }
     }
     if tx_escaped {
-        ctx.diag("RegionEscape", sp, "Transaction handle 'Tx(r)' or closure capturing it cannot escape 'Sql.transaction'")
+        let tx_mod_nm: view str = if finfo.mod_idx.to_u64() < ctx.env.modules.len() {
+            ctx.env.modules[finfo.mod_idx.to_u64()].name
+        } else {
+            "Std.Sql"
+        }
+        if tx_mod_nm == "Std.SqlAsync" {
+            ctx.diag("RegionEscape", sp, "Transaction handle 'AsyncTx(r)' or closure capturing it cannot escape 'SqlAsync.${finfo.name}'")
+        } else {
+            ctx.diag("RegionEscape", sp, "Transaction handle 'Tx(r)' or closure capturing it cannot escape 'Sql.transaction'")
+        }
     }
 }
 
@@ -9253,7 +9547,7 @@ fn check_user_fn_call_pipe_ex(
         ""
     }
     let is_std_sql: bool = finfo_mod_name == "Std.Sql"
-    let is_sql_transaction: bool = is_std_sql && finfo.name == "transaction" && finfo.param_types.len() == 1u64
+    let is_sql_transaction: bool = is_sql_tx_entrypoint(finfo_mod_name, finfo.name, finfo.param_types.len())
     let tx_fresh_reg: u32 = 0u32
     let pushed_tx_reg_here: bool = false
     let total_args: u64 = args_sr.len.to_u64() + (if has_pipe_lhs { 1u64 } else { 0u64 })
@@ -9778,6 +10072,14 @@ fn check_user_fn_call_pipe_ex(
                                         } else {
                                             ctx.diag("ExcludedCapabilityViolation", arg_spans[rpi], "Callback using capability '${au_s}' is forbidden by 'without' exclusion on '${finfo.name}'")
                                         }
+                                    } else if finfo.uses_row_exclusions.len() > 0u64
+                                        && excl_has(finfo.uses_row_exclusions.view_of(), "Host")
+                                        && !is_non_host_marker_cap(ctx.env, au_q, ctx.mod_idx)
+                                        && !ctx.cap_host_free.contains(au_q.clone())
+                                    {
+                                        // P0-4: Fail-closed `without { Host }` — reject any non-marker
+                                        // capability that is Host-backed or not proven Host-free in lexical scope.
+                                        ctx.diag("ExcludedCapabilityViolation", arg_spans[rpi], "Callback using capability '${au_s}' is forbidden by 'without { Host }' exclusion on '${finfo.name}' (capability is Host-backed or not proven Host-free in scope)")
                                     }
                                     let in_ci: bool = false
                                     let ci_k: u64 = 0u64
@@ -11374,7 +11676,13 @@ pub fn check_pipe_call(
     } else {
         match resolve_std_sql_callee_fn_idx(ctx, right) {
             Option.Some(fidx_p) => {
-                if ctx.env.fns[fidx_p.to_u64()].name == "transaction" {
+                let fi_p: view FnInfo = ctx.env.fns[fidx_p.to_u64()]
+                let fmn_p: view str = if fi_p.mod_idx.to_u64() < ctx.env.modules.len() {
+                    ctx.env.modules[fi_p.mod_idx.to_u64()].name
+                } else {
+                    ""
+                }
+                if is_sql_tx_entrypoint(fmn_p, fi_p.name, fi_p.param_types.len()) {
                     pipe_tx_reg_alloc = ctx.alloc_region()
                     let _ = ctx.scoped_cap_regions.insert(pipe_tx_reg_alloc)
                     ctx.active_tx_regions.push(pipe_tx_reg_alloc)

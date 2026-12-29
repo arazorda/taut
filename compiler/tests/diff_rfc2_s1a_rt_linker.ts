@@ -644,6 +644,111 @@ pub export fn val_b() -> Int = {
 
       console.log(`  [§3] Incremental .tmi caching (0 warm misses), partial hash update & toggle ON/OFF (${engine}): OK`);
     }
+
+    // -------------------------------------------------------------------------
+    // §4. P0-7: Incremental --link-runtime MUST NOT corrupt user string literals
+    //     that match the previous `_taut_rt.<hash12>.mjs` filename!
+    // -------------------------------------------------------------------------
+    {
+      const litProj = mkTmp("taut_s1a_p07_strlit_");
+      const outWarm = join(litProj, "out");
+      const outCold = join(litProj, "cold");
+      const cacheDir = join(litProj, ".taut-cache");
+
+      writeProjFile(litProj, "src/A.tt", `module A\nlevel L1\nrealm server\npub export fn a() -> Text = "placeholder"\n`);
+      writeProjFile(litProj, "src/B.tt", `module B\nlevel L1\nrealm server\npub export fn b() -> Int = 1\n`);
+
+      // Discover initial linked runtime filename for A+B without Core.Bytes
+      const probe = runCmd(bin, [
+        "build",
+        "--js",
+        "--link-runtime",
+        "--std-dir",
+        STD_DIR,
+        "--no-cache",
+        litProj,
+        "--out",
+        outWarm,
+      ]);
+      check(probe.status === 0, `§4 probe build failed: ${probe.stdout}\n${probe.stderr}`);
+      const initialRt = listRuntimeMjs(outWarm).linked[0];
+      check(initialRt !== undefined && initialRt.startsWith("_taut_rt."), `§4 expected initial linked rt, got ${initialRt}`);
+      rmSync(outWarm, { recursive: true, force: true });
+
+      // Now embed initialRt verbatim as a user string literal in A.tt and cold-build with cache
+      writeProjFile(litProj, "src/A.tt", `module A\nlevel L1\nrealm server\npub export fn a() -> Text = "${initialRt}"\n`);
+      const b1 = runCmd(bin, [
+        "build",
+        "--js",
+        "--link-runtime",
+        "--std-dir",
+        STD_DIR,
+        "--cache-dir",
+        cacheDir,
+        "--json",
+        litProj,
+        "--out",
+        outWarm,
+      ]);
+      check(b1.status === 0, `§4 initial cached build failed: ${b1.stdout}\n${b1.stderr}`);
+      const rt1 = listRuntimeMjs(outWarm).linked[0];
+      check(rt1 === initialRt, `§4 expected rt1 === ${initialRt}, got ${rt1}`);
+
+      // Edit B.tt to pull in Core.Bytes -> linked runtime hash changes, A.tt is a cache hit!
+      writeProjFile(
+        litProj,
+        "src/B.tt",
+        `module B\nlevel L1\nrealm server\nimport Core.Bytes\npub export fn b() -> Int = Core.Bytes.len(b: Core.Bytes.from_utf8(s: "b"))\n`,
+      );
+      const b2 = runCmd(bin, [
+        "build",
+        "--js",
+        "--link-runtime",
+        "--std-dir",
+        STD_DIR,
+        "--cache-dir",
+        cacheDir,
+        "--json",
+        litProj,
+        "--out",
+        outWarm,
+      ]);
+      check(b2.status === 0, `§4 warm incremental build failed: ${b2.stdout}\n${b2.stderr}`);
+      const j2 = JSON.parse(b2.stdout.trim()) as { ok: boolean; skipped_modules: string[] };
+      check(j2.ok && j2.skipped_modules.includes("A"), `§4 expected A to be skipped (cached): ${b2.stdout}`);
+      const rt2 = listRuntimeMjs(outWarm).linked[0];
+      check(rt2 !== rt1, `§4 expected new linked runtime hash != ${rt1}, got ${rt2}`);
+
+      // Cold --no-cache reference build
+      const bCold = runCmd(bin, [
+        "build",
+        "--js",
+        "--link-runtime",
+        "--std-dir",
+        STD_DIR,
+        "--no-cache",
+        litProj,
+        "--out",
+        outCold,
+      ]);
+      check(bCold.status === 0, `§4 cold build failed: ${bCold.stdout}\n${bCold.stderr}`);
+
+      const modWarm = await import(`${pathToFileURL(join(outWarm, "A.mjs")).href}?v=${Date.now()}`);
+      const modCold = await import(`${pathToFileURL(join(outCold, "A.mjs")).href}?v=${Date.now()}`);
+      const valWarm = modWarm.a();
+      const valCold = modCold.a();
+      check(
+        valWarm.ok && valWarm.value === initialRt && valCold.ok && valCold.value === initialRt,
+        `§4 P0-7 warm A.a() must preserve literal '${initialRt}' without corruption (warm=${JSON.stringify(valWarm)}, cold=${JSON.stringify(valCold)})`,
+      );
+      const warmInt = readFileSync(join(outWarm, "_internal", "A.mjs"), "utf8");
+      const coldInt = readFileSync(join(outCold, "_internal", "A.mjs"), "utf8");
+      check(
+        warmInt === coldInt,
+        `§4 P0-7 warm _internal/A.mjs must be byte-identical to cold --no-cache build`,
+      );
+      console.log(`  [§4] P0-7 incremental --link-runtime string-literal preservation (${engine}): OK`);
+    }
   } finally {
     for (const d of tmpDirs) {
       rmSync(d, { recursive: true, force: true });
