@@ -228,6 +228,110 @@ function canonicalKey(key) {
 }
 
 // ---------------------------------------------------------------------------
+// O(1) Index-Based Ring Buffer & Intrusive FIFO Waiter Queue (R0-8a)
+// ---------------------------------------------------------------------------
+
+class RingBuffer {
+  constructor(maxCap) {
+    this.maxCap = maxCap;
+    this.buf = new Array(maxCap < 16 ? maxCap : 16);
+    this.head = 0;
+    this.tail = 0;
+    this.len = 0;
+  }
+
+  push(item) {
+    if (this.len === this.buf.length) {
+      this._grow();
+    }
+    this.buf[this.tail] = item;
+    if (++this.tail === this.buf.length) this.tail = 0;
+    this.len++;
+  }
+
+  shift() {
+    if (this.len === 0) return undefined;
+    const item = this.buf[this.head];
+    this.buf[this.head] = undefined;
+    if (++this.head === this.buf.length) this.head = 0;
+    this.len--;
+    return item;
+  }
+
+  clear() {
+    if (this.len > 0) {
+      const b = this.buf;
+      const cap = b.length;
+      let i = this.head;
+      for (let n = this.len; n > 0; n--) {
+        b[i] = undefined;
+        if (++i === cap) i = 0;
+      }
+      this.head = 0;
+      this.tail = 0;
+      this.len = 0;
+    }
+  }
+
+  _grow() {
+    const old = this.buf;
+    const oldCap = old.length;
+    const nextCap = Math.min(this.maxCap, oldCap * 2);
+    const next = new Array(nextCap);
+    let i = this.head;
+    for (let k = 0; k < this.len; k++) {
+      next[k] = old[i];
+      old[i] = undefined;
+      if (++i === oldCap) i = 0;
+    }
+    this.buf = next;
+    this.head = 0;
+    this.tail = this.len;
+  }
+}
+
+class WaiterQueue {
+  constructor() {
+    this.head = null;
+    this.tail = null;
+    this.len = 0;
+  }
+
+  push(w) {
+    w._p = this.tail;
+    w._n = null;
+    if (this.tail) this.tail._n = w;
+    else this.head = w;
+    this.tail = w;
+    this.len++;
+  }
+
+  shift() {
+    const w = this.head;
+    if (!w) return undefined;
+    const next = w._n;
+    this.head = next;
+    if (next) next._p = null;
+    else this.tail = null;
+    w._p = null;
+    w._n = null;
+    this.len--;
+    return w;
+  }
+
+  remove(w) {
+    if (w._p === null && w._n === null && this.head !== w) return;
+    if (w._p) w._p._n = w._n;
+    else this.head = w._n;
+    if (w._n) w._n._p = w._p;
+    else this.tail = w._p;
+    w._p = null;
+    w._n = null;
+    this.len--;
+  }
+}
+
+// ---------------------------------------------------------------------------
 // 1. Bounded Channel (`Std.Channel`)
 // ---------------------------------------------------------------------------
 
@@ -243,10 +347,10 @@ function createChannelInternal(scope, capacity, policy) {
     dporKey,
     capacity,
     policy,
-    buf: [],
+    buf: new RingBuffer(capacity),
     closed: isScopeAborted(scope),
-    sendWaiters: [],
-    recvWaiters: [],
+    sendWaiters: new WaiterQueue(),
+    recvWaiters: new WaiterQueue(),
     droppedCount: 0,
     disposed: false,
   };
@@ -259,6 +363,7 @@ function createChannelInternal(scope, capacity, policy) {
     },
     () => {
       closeChannelObject(ch);
+      ch.buf.clear();
       ch.disposed = true;
       _channels.delete(id);
     },
@@ -272,14 +377,15 @@ function closeChannelObject(ch) {
   ch.closed = true;
 
   // Wake all blocked receivers cleanly with Option.None (`has_value: false`).
-  while (ch.recvWaiters.length > 0) {
+  while (ch.recvWaiters.len > 0) {
     const w = ch.recvWaiters.shift();
     w.finish({ has_value: false, value: undefined });
   }
 
   // Wake all blocked senders with ChannelError.Closed (`err_code: 3`).
-  while (ch.sendWaiters.length > 0) {
+  while (ch.sendWaiters.len > 0) {
     const w = ch.sendWaiters.shift();
+    w.item = undefined;
     w.finish(CHAN_ERR_CLOSED);
   }
 
@@ -296,14 +402,14 @@ function trySendChannelObject(ch, item) {
   }
 
   // Direct handoff to oldest waiting receiver when buffer is empty.
-  if (ch.buf.length === 0 && ch.recvWaiters.length > 0) {
+  if (ch.buf.len === 0 && ch.recvWaiters.len > 0) {
     const w = ch.recvWaiters.shift();
     w.finish({ has_value: true, value: item });
     bumpSimProgress(ch.scope);
     return CHAN_OK;
   }
 
-  if (ch.buf.length < ch.capacity) {
+  if (ch.buf.len < ch.capacity) {
     ch.buf.push(item);
     bumpSimProgress(ch.scope);
     return CHAN_OK;
@@ -343,6 +449,8 @@ function sendChannelObjectAsync(signal, ch, item) {
     _blockedSenders++;
     const waiter = {
       item,
+      _p: null,
+      _n: null,
       finish(code) {
         if (done) return;
         done = true;
@@ -354,8 +462,8 @@ function sendChannelObjectAsync(signal, ch, item) {
         if (done) return;
         done = true;
         _blockedSenders--;
-        const idx = ch.sendWaiters.indexOf(waiter);
-        if (idx >= 0) ch.sendWaiters.splice(idx, 1);
+        ch.sendWaiters.remove(waiter);
+        waiter.item = undefined;
         detachAbort();
         reject(makeInterruptError(reason));
       },
@@ -369,23 +477,27 @@ function tryRecvChannelObject(ch) {
   if (!ch) {
     return { ready: true, has_value: false, value: undefined };
   }
-  if (ch.buf.length > 0) {
+  if (ch.buf.len > 0) {
     const item = ch.buf.shift();
     // Promote oldest suspended sender into the freed buffer slot (strict FIFO).
-    if (!ch.closed && ch.sendWaiters.length > 0) {
+    if (!ch.closed && ch.sendWaiters.len > 0) {
       const sw = ch.sendWaiters.shift();
-      ch.buf.push(sw.item);
+      const swItem = sw.item;
+      sw.item = undefined;
+      ch.buf.push(swItem);
       sw.finish(CHAN_OK);
     }
     bumpSimProgress(ch.scope);
     return { ready: true, has_value: true, value: item };
   }
-  if (ch.sendWaiters.length > 0) {
+  if (ch.sendWaiters.len > 0) {
     // Should only happen if capacity was 0 (impossible) or racing; hand off directly.
     const sw = ch.sendWaiters.shift();
+    const swItem = sw.item;
+    sw.item = undefined;
     sw.finish(CHAN_OK);
     bumpSimProgress(ch.scope);
-    return { ready: true, has_value: true, value: sw.item };
+    return { ready: true, has_value: true, value: swItem };
   }
   if (ch.closed) {
     return { ready: true, has_value: false, value: undefined };
@@ -406,6 +518,8 @@ function recvChannelObjectAsync(signal, ch) {
     let done = false;
     _blockedReceivers++;
     const waiter = {
+      _p: null,
+      _n: null,
       finish(res) {
         if (done) return;
         done = true;
@@ -417,8 +531,7 @@ function recvChannelObjectAsync(signal, ch) {
         if (done) return;
         done = true;
         _blockedReceivers--;
-        const idx = ch.recvWaiters.indexOf(waiter);
-        if (idx >= 0) ch.recvWaiters.splice(idx, 1);
+        ch.recvWaiters.remove(waiter);
         detachAbort();
         reject(makeInterruptError(reason));
       },
@@ -470,7 +583,7 @@ export function chan_is_closed_raw(id) {
 
 export function chan_len_raw(id) {
   const ch = _channels.get(id);
-  return ch ? ch.buf.length : 0;
+  return ch ? ch.buf.len : 0;
 }
 
 export function chan_capacity_raw(id) {
