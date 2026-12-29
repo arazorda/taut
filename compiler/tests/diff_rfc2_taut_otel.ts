@@ -36,6 +36,7 @@
  *   node compiler/tests/diff_rfc2_taut_otel.ts [--bin <path-to-tautc>]
  */
 
+import { countTestZ3 as countOrphanZ3 } from "./helpers/process_leaks.ts";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -184,17 +185,6 @@ function runTautc(bin: string, args: string[], cwd?: string) {
   });
   if (r.error) throw r.error;
   return { status: r.status, stdout: r.stdout ?? "", stderr: r.stderr ?? "" };
-}
-
-function countOrphanZ3(): number {
-  const r = spawnSync("ps", ["-eo", "pid=,ppid=,comm="], { encoding: "utf8" });
-  if (r.status !== 0 || !r.stdout.trim()) return 0;
-  let n = 0;
-  for (const line of r.stdout.trim().split("\n")) {
-    const parts = line.trim().split(/\s+/);
-    if (parts.length >= 3 && parts[1] === "1" && (parts[2] === "z3" || parts[2].endsWith("/z3"))) n++;
-  }
-  return n;
 }
 
 interface VerifyJson {

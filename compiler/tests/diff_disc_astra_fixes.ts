@@ -173,6 +173,26 @@ async function main(): Promise<void> {
 
   try {
     // =========================================================================
+    const empty = mkTmp("taut-no-modules-");
+    mkdirSync(join(empty, "src"));
+    for (const args of [["build", "--js", "--out", join(empty, "dist")], ["test"], ["verify"]]) {
+      for (const json of [true, false]) {
+        const r = runCmd(bin, [...args, ...(json ? ["--json"] : []), "src"], { cwd: empty, env: shareEnv });
+        check(r.status === 1 && (json ? JSON.parse(r.stdout).error === "NoModulesFound" :
+          r.stderr.includes("NoModulesFound")), "empty project " + args[0] + " " + r.stdout + r.stderr);
+      }
+    }
+    const match = spawnSync(bin, ["check", "--stdin", "--json"], {
+      env: shareEnv, encoding: "utf8",
+      input: "module Test\nlevel L1\npub fn bad() -> Int = match missing { true => 1, false => 2, }\n" +
+        "pub fn other(n: Int) -> Int = match n { true => 1, _ => 2, }\n",
+    });
+    const errors = JSON.parse(match.stdout).diagnostics;
+    check(match.status === 1 && errors.some((d: any) => d.code === "UnknownIdentifier") &&
+      !errors.some((d: any) => d.line === 3 && d.code === "PatternTypeMismatch") &&
+      errors.some((d: any) => d.line === 4 && d.code === "PatternTypeMismatch"),
+      "only suppress the failed scrutinee cascade: " + match.stdout);
+
     // §1. P2-8: `query --emitted` & `_taut_artifacts.json` public-only parity
     // =========================================================================
     {
@@ -725,7 +745,7 @@ import Core.Array
 
     // =========================================================================
     // §7. Opus 5.6 High fixes: query default `.`, 0-module reject, check --stdin,
-    //     Std.Clipboard NOT SHIPPED hint, and Never-call cascade suppression
+    //     Std.Resumability NOT SHIPPED hint, and Never-call cascade suppression
     // =========================================================================
     {
       const opProj = mkTmp("taut_opus_cli_");
@@ -762,18 +782,18 @@ import Core.Array
       check(stdinOk.status === 0, `§7c check --stdin valid module exits 0 (rc=${stdinOk.status}, err=${stdinOk.stderr})`);
 
       const stdinBad = spawnSync(bin, [...stdExtraArgs, "check", "--stdin", "--json"], {
-        input: "module StdinBad\nlevel L1\nrealm shared\nimport Std.Clipboard\npub fn copy(s: Text) -> Text = s\n",
+        input: "module StdinBad\nlevel L1\nrealm shared\nimport Std.Resumability\npub fn copy(s: Text) -> Text = s\n",
         encoding: "utf8",
         env: shareEnv,
       });
-      check(stdinBad.status !== 0, `§7c/7d check --stdin with Std.Clipboard fails nonzero`);
+      check(stdinBad.status !== 0, `§7c/7d check --stdin with Std.Resumability fails nonzero`);
       const sbJ = JSON.parse((stdinBad.stdout ?? "").trim());
       check(
         sbJ.ok === false &&
           sbJ.diagnostics?.some((d: { help?: string; docs?: string }) =>
-            String(d.help).includes("NOT SHIPPED (1.0.0)") && d.docs === "tautc docs host.clipboard",
+            String(d.help).includes("NOT SHIPPED (1.0.0)") && d.docs === "tautc docs ssr.compiler_resumability",
           ),
-        `§7d import Std.Clipboard emits NOT SHIPPED (1.0.0) + tautc docs host.clipboard: ${stdinBad.stdout}`,
+        `§7d import Std.Resumability emits NOT SHIPPED (1.0.0) + tautc docs ssr.compiler_resumability: ${stdinBad.stdout}`,
       );
 
       // 7e. `Cannot call value of non-function type 'Never'` cascade suppression

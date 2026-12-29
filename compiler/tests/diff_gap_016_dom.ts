@@ -22,6 +22,7 @@
  *   node compiler/tests/diff_gap_016_dom.ts --bin <path-to-tautc>
  */
 
+import { countTestZ3 as countZombieZ3 } from "./helpers/process_leaks.ts";
 import { spawnSync } from "node:child_process";
 import {
   existsSync,
@@ -110,20 +111,6 @@ function runBin(
   });
   if (r.error) throw r.error;
   return { status: r.status, stdout: r.stdout ?? "", stderr: r.stderr ?? "" };
-}
-
-function countZombieZ3(): number {
-  const r = spawnSync("ps", ["-eo", "pid,ppid,comm"], { encoding: "utf8" });
-  if (r.status !== 0) return 0;
-  let count = 0;
-  for (const line of (r.stdout ?? "").split("\n")) {
-    const m = line.trim().match(/^(\d+)\s+(\d+)\s+(.+)$/);
-    if (!m) continue;
-    const comm = m[3].trim();
-    const ppid = Number(m[2]);
-    if ((comm === "z3" || comm.endsWith("/z3")) && (ppid === process.pid || ppid === 1)) count++;
-  }
-  return count;
 }
 
 function countChromiumByPid(pid: number): number {
@@ -732,12 +719,12 @@ window.__tautMounted = mountSpa(document.getElementById("root"));
       const dispatched = [];
       const blk = window.__tautRootMatch.root_match_viewBlock();
       blk.create(r2, (m) => dispatched.push(m));
-      const base = { tab: { _tag: 0 }, leaf: 0, flag: true, count: 5, title: "RootT", picked: 0, rows: [] };
-      blk.patch({ ...base, sub: 0 });
+      const base = { tab: { tag: "Home" }, leaf: "StaticLeaf", flag: true, count: 5, title: "RootT", picked: 0, rows: [] };
+      blk.patch({ ...base, sub: "Alpha" });
       const h1 = r2.querySelector("#home-heading")?.textContent?.trim() || null;
       const b1 = r2.querySelector("#leaf-inc");
       b1?.click();
-      blk.patch({ ...base, sub: 1, count: 6 });
+      blk.patch({ ...base, sub: "Beta", count: 6 });
       const a1 = r2.querySelector("#about-title")?.textContent?.trim() || null;
       const hAfter = r2.querySelector("#home-heading");
       blk.destroy();

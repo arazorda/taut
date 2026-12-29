@@ -18,6 +18,7 @@
  *   node compiler/tests/diff_gate3_compiler_opt.ts [--bin <path-to-tautc>]
  */
 
+import { countTestZ3 as countZombieZ3 } from "./helpers/process_leaks.ts";
 import { spawnSync } from "node:child_process";
 import {
   existsSync,
@@ -102,20 +103,6 @@ function runBin(
   });
   if (r.error) throw r.error;
   return { status: r.status, stdout: r.stdout ?? "", stderr: r.stderr ?? "" };
-}
-
-function countZombieZ3(): number {
-  const r = spawnSync("ps", ["-eo", "pid,ppid,comm"], { encoding: "utf8" });
-  if (r.status !== 0) return 0;
-  let count = 0;
-  for (const line of (r.stdout ?? "").split("\n")) {
-    const m = line.trim().match(/^(\d+)\s+(\d+)\s+(.+)$/);
-    if (!m) continue;
-    const comm = m[3].trim();
-    const ppid = Number(m[2]);
-    if ((comm === "z3" || comm.endsWith("/z3")) && (ppid === process.pid || ppid === 1)) count++;
-  }
-  return count;
 }
 
 // =============================================================================
@@ -689,6 +676,7 @@ pub export app BugApp {
       const rootEl = new MiniElement("div");
       const oracleEl = new MiniElement("div");
       const mounted = mod.BugApp.mount(rootEl);
+      const initialState = mounted.controller.getSnapshot();
 
       const assertOracleParity = (label: string) => {
         renderVNodeToDom(mounted.controller.render(), oracleEl, () => {});
@@ -744,14 +732,12 @@ pub export app BugApp {
       assertOracleParity("after UpdateRow");
 
       // Also verify direct Block-DOM inline `Debug.show` inside `let` AND `text(...)` (Bug a+b)!
-      const intMod: any = await import(pathToFileURL(join(distDir, "_internal/BugRepro.mjs")).href);
       const ib = mod.inline_show_viewBlock();
       const iRoot = new MiniElement("div");
       ib.create(iRoot, () => {});
-      const s0 = intMod._mach$BugRepro$BugMach()[0];
-      ib.patch(s0);
+      ib.patch(initialState);
       check(findById(iRoot, "inline-show")?.textContent === "Inline: 1 / 7", `Bug(a+b) inline Debug.show render 1: ${findById(iRoot, "inline-show")?.textContent}`);
-      ib.patch({ ...s0, count: 9, ver: 12 });
+      ib.patch({ ...initialState, count: 9, ver: 12 });
       check(findById(iRoot, "inline-show")?.textContent === "Inline: 9 / 12", `Bug(a+b) inline Debug.show render 2: ${findById(iRoot, "inline-show")?.textContent}`);
       ib.destroy();
 
@@ -1030,7 +1016,9 @@ pub export app CutoffApp {
 
       // 5) Direct Block-DOM `patch(state)` WITHOUT `_dirtyMask` still enforces O(1) `===` cutoff + per-field `===`!
       const intMod: any = await import(pathToFileURL(join(distDir, "_internal/BitmaskCutoff.mjs")).href);
-      const blk = mod.cutoff_viewBlock();
+      // Reference identity is an optimization of the raw block used by
+      // compiled apps. The public block decodes untrusted JS on every patch.
+      const blk = intMod._dom$BitmaskCutoff$cutoff_view();
       const rawRoot = new MiniElement("div");
       blk.create(rawRoot, () => {});
       const s0 = intMod._mach$BitmaskCutoff$CutoffMach()[0];

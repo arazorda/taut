@@ -3,7 +3,7 @@
 Every `pub view` compiles to Direct-Bytes HTML SSR (`<view>Ssr`), Direct Block-DOM (`<view>Block`), and region metadata (`__tautSsrMeta`).
 
 ## Compiler-Emitted View Symbols (`<Mod>.mjs` & `.d.mts`)
-- **`<view>Ssr(...args) -> string`:** Direct-Bytes HTML emitter with auto-escaping (`0 B` VDOM/React). Called from JS host glue (`server.mjs`); `Std.HttpServer.serve_modules` does not mount `.tt` SSR page routes yet.
+- `<view>Ssr(...args)` accepts public JS inputs and escapes dynamic text. A server module can export `taut_get_routes()` with `Std.HttpServer.GetRoute.Page` to render a public view. See `tautc docs recipe.ssr`.
 - **`<view>Block() -> DomBlock`:** Flat monomorphic Direct Block-DOM factory (`create`/`hydrate`/`patch`/`destroy`).
 - **`__tautSsrMeta`:** Frozen metadata classifying view regions (`Static | Resumable | Eager`) and read masks.
 

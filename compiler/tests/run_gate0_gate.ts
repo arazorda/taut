@@ -32,6 +32,7 @@
  *   bun run test:gate0 [--json-out <path>]
  */
 
+import { countTestZ3 as countZombieZ3 } from "./helpers/process_leaks.ts";
 import { spawnSync } from "node:child_process";
 import { existsSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -198,12 +199,6 @@ function collectStdTtFiles(): string[] {
   }
   out.sort();
   return out;
-}
-
-function countZombieZ3(): number {
-  const ps = spawnSync("pgrep", ["-x", "z3"], { encoding: "utf8" });
-  if (ps.status !== 0) return 0;
-  return ps.stdout.trim().split("\n").filter(Boolean).length;
 }
 
 function main(): void {

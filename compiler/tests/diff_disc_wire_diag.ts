@@ -8,7 +8,7 @@
  *
  * Exercises:
  *   §1. `tautc docs` (root map, quoted phrase search, `-s` search, multi-ID lookup,
- *       `NOT SHIPPED` clipboard, `--json`) + `tautc spec --json` (`catalog.available: true`)
+ *       `SHIPPED` clipboard, `--json`) + `tautc spec --json` (`catalog.available: true`)
  *   §2. `tautc skill path [--json]` & `tautc tool path <taut-devtools|taut-import-openapi> [--json]`
  *   §3. `tautc add taut-ui-kit` & `tautc add taut-mcp` (transitive `taut-ai` vendoring,
  *       `taut.lock`, `tautc check --locked`), `--dry-run --json`, modified-file overwrite refusal
@@ -194,7 +194,7 @@ function main(): void {
 
       const dClip = runCmd(bin, ["docs", "clipboard"], { env: shareEnv });
       check(dClip.status === 0, `§1f tautc docs clipboard exited ${dClip.status}: ${dClip.stderr}`);
-      check(dClip.stdout.includes("NOT SHIPPED"), `§1f tautc docs clipboard clearly prints NOT SHIPPED:\n${dClip.stdout}`);
+      check(dClip.stdout.includes("Std.Clipboard") && !dClip.stdout.includes("NOT SHIPPED"), `§1f tautc docs clipboard lists Std.Clipboard:\n${dClip.stdout}`);
 
       const specRes = runCmd(bin, ["spec", "--json"], { env: shareEnv });
       check(specRes.status === 0, `§1g tautc spec --json exited ${specRes.status}`);

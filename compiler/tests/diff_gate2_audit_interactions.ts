@@ -35,6 +35,7 @@
  *   §4. Zero Zombie Z3 Processes (`zombieZ3=0`)
  */
 
+import { countTestZ3 as countLiveZ3 } from "./helpers/process_leaks.ts";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -120,12 +121,6 @@ function parseJson<T>(raw: string, label: string): T {
   } catch (e) {
     throw new Error(`Invalid JSON for ${label}: ${String(e)}\nRAW:\n${raw.slice(0, 1200)}`);
   }
-}
-
-function countLiveZ3(): number {
-  const r = spawnSync("pgrep", ["-x", "z3"], { encoding: "utf8" });
-  if (r.status !== 0 || !r.stdout.trim()) return 0;
-  return r.stdout.trim().split(/\s+/).filter(Boolean).length;
 }
 
 function buildCheckoutFixture(opts: {

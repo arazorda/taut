@@ -28,6 +28,7 @@
  *   node compiler/tests/diff_gate5_packages.ts [--bin <path-to-tautc>]
  */
 
+import { countTestZ3 as countLiveZ3 } from "./helpers/process_leaks.ts";
 import { spawnSync } from "node:child_process";
 import {
   cpSync,
@@ -133,12 +134,6 @@ function walkMjsFiles(dir: string, out: string[] = []): string[] {
     else if (ent.isFile() && ent.name.endsWith(".mjs")) out.push(abs);
   }
   return out;
-}
-
-function countLiveZ3(): number {
-  const r = spawnSync("pgrep", ["-x", "z3"], { encoding: "utf8" });
-  if (r.status !== 0 || !r.stdout.trim()) return 0;
-  return r.stdout.trim().split(/\s+/).filter(Boolean).length;
 }
 
 function isPidAlive(pid: number): boolean {

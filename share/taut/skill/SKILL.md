@@ -7,11 +7,11 @@ description: Author, verify, test, audit, and ship Taut applications (Z3-verifie
 
 ## Cold-Start Rule (NEVER GUESS)
 Before writing helper functions, adding npm dependencies, or claiming Taut lacks a feature:
-1. Run `tautc docs "<task or keyword>"` (or `tautc docs -s "<query>"`) to search the offline catalog (134 intrinsics, 784 stdlib decls, 19 official packages, 2 JS tools, 25 runtime units).
+1. Run `tautc docs "<task or keyword>"` (or `tautc docs -s "<query>"`) to search the offline catalog (134 intrinsics, 801 stdlib decls, 19 official packages, 2 JS tools, 25 runtime units).
 2. Check your own project declarations and emitted JS symbols with `tautc query <pattern>` and `tautc query --emitted`.
-3. Only an explicit `NOT SHIPPED` result (such as `host.clipboard`) means a capability is absent — and its entry links the exact `foreign npm` recipe.
+3. Only an explicit `NOT SHIPPED` result (such as `ssr.compiler_resumability`) means a capability is absent — and its entry links the exact `foreign npm` recipe.
 4. For fast offline symbol grepping, inspect sibling indexes in this skill directory:
-   - `std.sig` (918 Core/Std signatures)
+   - `std.sig` (935 Core/Std signatures)
    - `pkg.sig` (631 official package signatures across 19 packages)
    - `runtime.sig` (25 runtime units & host/compiler/sim exports)
 
@@ -53,8 +53,8 @@ tautc audit --ci --diff main             # verify contracts not weakened & wire 
 ## Honesty Reminders (Zero Overclaiming!)
 - **Compiled-view in-place hydration:** **SHIPPED** — emitted `<view>Block` (`_dom$...`) implements `.hydrate(...)`; `hydrateDirect(rootEl, controller, pageBlock)` adopts SSR DOM nodes in-place (preserving node identity & pre-hydration input edits) with clean zero-duplication fallback on mismatch.
 - **Compiler resumability:** **NOT SHIPPED** — `wrapResumableRegion`/`resumeRegions` are manual JS runtime helpers only (no compiler `data-taut-region` / lazy chunk emission yet).
-- **`serve_modules` & SSE:** `Std.HttpServer.serve_modules` mounts HTTP/SSE + static/SPA routes only (call `<view>Ssr` from JS host glue). Compiled `Stream(r, T)` routes live in `__tautHttpRoutes` (`isStream: true`); `__tautSseRoutes` is an optional hand-written JS export.
-- **Browser APIs in `.tt`:** `host.clipboard`, `host.history`, and `host.local_storage` have NO `.tt` wrappers yet — use JS host units (`_taut_router.mjs`, `_taut_storage.mjs`) or `foreign npm` (`tautc docs recipe.ffi`).
+- `Std.HttpServer.serve_modules` mounts HTTP/SSE, static files and public `taut_get_routes()` for SSR pages or downloads. Compiled SSE uses `__tautHttpRoutes` with `isStream: true`.
+- In `realm client`, use `Std.Clipboard`, `Std.Router` and `Std.Storage` for browser access. Handle permission and storage failures.
 
 ## Topic Cards (`tautc docs <topic>`)
 - `tautc docs overview` — Mini-program, 5 core laws, edit/verify workflow, and key CLI commands

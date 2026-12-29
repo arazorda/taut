@@ -2480,6 +2480,63 @@ export function createTautHttpServer({
   return tautServerFetch;
 }
 
+// Keep the public GET extension separate from generated JSON RPC contracts.
+// Header checks run before Headers normalizes whitespace or joins duplicates.
+function textResponse(value) {
+  const { status, headers, body } = value;
+  if (!Number.isInteger(status) || status < 200 || status > 599 ||
+      !Array.isArray(headers) || typeof body !== "string") {
+    throw new Error("Invalid TextResponse");
+  }
+  const out = new Headers();
+  for (const { name, value } of headers) {
+    if (typeof name !== "string" || !name || /[^!#$%&'*+.^_`|~0-9A-Za-z-]/.test(name) ||
+        typeof value !== "string" || /[^\t\x20-\x7e]/.test(value) ||
+        /^(connection|content-length|keep-alive|proxy-connection|te|trailer|transfer-encoding|upgrade)$/i.test(name) ||
+        out.has(name)) throw new Error("Invalid TextResponse header");
+    out.set(name, value);
+  }
+  const empty = status === 204 || status === 205 || status === 304;
+  if (empty && body !== "") throw new Error("Unexpected response body");
+  return new Response(empty ? null : body, { status, headers: out });
+}
+
+function getRouteFromModule(mod, spec) {
+  const { path, handler, tag, view_name } = spec;
+  if (typeof path !== "string" || !path.startsWith("/") || /[?#\\\s]/.test(path) ||
+      !["Page", "Raw"].includes(tag) || typeof handler !== "string" ||
+      !Object.hasOwn(mod, handler) || typeof mod[handler] !== "function" ||
+      handler.startsWith("_") || handler === "taut_get_routes") {
+    throw new Error("Invalid Std.HttpServer.GetRoute");
+  }
+  const run = mod[handler];
+  let render;
+  if (tag === "Page") {
+    const views = mod.__tautSsrMeta?.views;
+    if (typeof view_name !== "string" || !views || !Object.hasOwn(views, view_name) ||
+        !Object.hasOwn(mod, views[view_name].ssrFn) ||
+        typeof (render = mod[views[view_name].ssrFn]) !== "function") {
+      throw new Error("Missing SSR view for " + path);
+    }
+  }
+  const field = ([name, value]) => ({ name, value });
+  return {
+    method: "GET", path,
+    async handler({ url, params }) {
+      const result = await run({
+        path: url.pathname,
+        params: Object.entries(params).map(field),
+        query: Array.from(url.searchParams, field),
+      });
+      if (result?.ok !== true) throw new Error("GET handler failed");
+      if (!render) return textResponse(result.value);
+      return new Response(render(result.value), {
+        headers: { "content-type": "text/html; charset=utf-8" },
+      });
+    },
+  };
+}
+
 /**
  * Dynamically imports compiled Taut route modules relative to `baseDir` (with
  * strict `realpath` path containment), mounts `__tautHttpRoutes`, optional
@@ -2498,6 +2555,7 @@ export async function serveModules(baseDir, routeModules = [], opts = {}) {
 
   const baseReal = await fsMod.realpath(pathMod.resolve(baseDir));
   const collectedRoutes = [];
+  const publicGets = [];
   const collectedVerifiers = {};
 
   for (const rawSpec of Array.isArray(routeModules) ? routeModules : []) {
@@ -2528,6 +2586,13 @@ export async function serveModules(baseDir, routeModules = [], opts = {}) {
     }
 
     const mod = await import(urlMod.pathToFileURL(realMod).href);
+    if (Object.hasOwn(mod, "taut_get_routes")) {
+      const routes = await mod.taut_get_routes();
+      if (routes?.ok !== true || !Array.isArray(routes.value)) {
+        throw new Error("Expected taut_get_routes() to return Array(Std.HttpServer.GetRoute)");
+      }
+      for (const route of routes.value) publicGets.push(getRouteFromModule(mod, route));
+    }
     if (Array.isArray(mod.__tautHttpRoutes)) {
       for (const r of mod.__tautHttpRoutes) collectedRoutes.push(r);
     }
@@ -2543,6 +2608,19 @@ export async function serveModules(baseDir, routeModules = [], opts = {}) {
         }
       }
     }
+  }
+
+  // A public GET must never shadow an existing authenticated route.
+  for (const route of publicGets) {
+    const { segs } = compileRoute(route);
+    for (const existing of collectedRoutes) {
+      const other = compileRoute(existing);
+      if (other.method === "GET" && segs.length === other.segs.length &&
+          segs.every((seg, i) => seg.dynamic || other.segs[i].dynamic || seg.value === other.segs[i].value)) {
+        throw new Error("Overlapping GET routes: " + route.path + " and " + other.path);
+      }
+    }
+    collectedRoutes.push(route);
   }
 
   const hostname = opts.hostname ?? "127.0.0.1";

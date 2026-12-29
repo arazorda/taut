@@ -70,3 +70,12 @@ export interface VersionedStore<Snap = unknown, Op = unknown> {
 export declare function createVersionedStore<Snap = unknown, Op = unknown>(
   opts?: VersionedStoreOptions<Snap, Op>,
 ): VersionedStore<Snap, Op>;
+
+interface StorageReadResult { ok: boolean; found: boolean; value: string }
+export declare function localRead(key: string): StorageReadResult;
+export declare function localWrite(key: string, value: string, remove: boolean): boolean;
+export declare function indexedRead(db: string, key: string): Promise<StorageReadResult>;
+export declare function indexedWrite(db: string, key: string, value: string, remove: boolean): Promise<boolean>;
+
+export declare function clipboardReadText(): Promise<{ ok: boolean; value: string }>;
+export declare function clipboardWriteText(value: string): Promise<boolean>;

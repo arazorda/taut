@@ -8,6 +8,7 @@
  *   node compiler/tests/diff_gap_021_test_shims.ts --bin <path-to-tautc>
  */
 
+import { countTestZ3 as countZombieZ3 } from "./helpers/process_leaks.ts";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
@@ -29,7 +30,7 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(__dirname, "../..");
 const STD_DIR = resolve(REPO_ROOT, "std");
 const PKGS_DIR = resolve(REPO_ROOT, "packages");
-const SPLIIT_DIR = "/Users/givigelashvili/Development/spliit-taut";
+const SPLIIT_DIR = process.env.TAUT_SPLIIT_DIR ? resolve(process.env.TAUT_SPLIIT_DIR) : undefined;
 
 let passed = 0;
 let failed = 0;
@@ -91,22 +92,6 @@ function writeProjFile(root: string, rel: string, content: string): void {
 
 function engineName(): string {
   return typeof (globalThis as Record<string, unknown>).Bun !== "undefined" ? "bun" : "node";
-}
-
-function countZombieZ3(): number {
-  const r = spawnSync("ps", ["-eo", "pid,ppid,comm"], { encoding: "utf8" });
-  if (r.status !== 0) return 0;
-  let count = 0;
-  for (const line of (r.stdout ?? "").split("\n")) {
-    const m = line.trim().match(/^(\d+)\s+(\d+)\s+(.+)$/);
-    if (!m) continue;
-    const comm = m[3].trim();
-    const ppid = Number(m[2]);
-    if ((comm === "z3" || comm.endsWith("/z3")) && (ppid === process.pid || ppid === 1)) {
-      count++;
-    }
-  }
-  return count;
 }
 
 function collectStdFiles(root: string, dir: string, out: string[]): void {
@@ -570,10 +555,16 @@ test "calls traversal shim" = Esc.steal() == 1
     }
 
     // =========================================================================
-    // §4. Read-only smoke check against `/Users/givigelashvili/Development/spliit-taut`
+    // §4. Read-only smoke check against `TAUT_SPLIIT_DIR`
     //     (ZERO modifications to spliit-taut — uses `--no-cache` + temp `--cache-dir`)
     // =========================================================================
-    if (existsSync(join(SPLIIT_DIR, "taut.toml"))) {
+    if (SPLIIT_DIR) {
+      assert(existsSync(join(SPLIIT_DIR, "taut.toml")), "TAUT_SPLIIT_DIR must point to a Spliit checkout");
+      const src = join(SPLIIT_DIR, "src");
+      const declared = readdirSync(src, { recursive: true, encoding: "utf8" })
+        .filter(file => file.endsWith(".tt"))
+        .reduce((n, file) => n + (readFileSync(join(src, file), "utf8").match(/^\s*test\s+"/gm)?.length ?? 0), 0);
+      assert(declared > 0, "Expected Spliit test declarations");
       const spliitCache = mkTmp("taut_gap021_spliit_cache_");
       for (const rt of ["bun", "node"] as const) {
         const rSp = runCmd(bin, [
@@ -594,14 +585,14 @@ test "calls traversal shim" = Esc.steal() == 1
         if (rSp.status === 0) {
           const jSp = JSON.parse(rSp.stdout.trim()) as TestSuiteJson;
           check(
-            jSp.ok === true && jSp.failed === 0 && jSp.passed >= 15 && jSp.results.every((x) => x.ok),
-            `§4 spliit-taut --runtime ${rt} expected >=15 passed & 0 failed, got passed=${jSp.passed} failed=${jSp.failed}`,
+            jSp.ok === true && jSp.failed === 0 && jSp.passed === declared && jSp.results.length === declared && jSp.results.every((x) => x.ok),
+            `§4 spliit-taut --runtime ${rt} expected ${declared} passed & 0 failed, got passed=${jSp.passed} failed=${jSp.failed}`,
           );
         }
       }
       console.log(`  [§4] Read-only spliit-taut smoke test (bun & node): OK`);
     } else {
-      console.log(`  [§4] spliit-taut not present at ${SPLIIT_DIR} (skipped)`);
+      console.log(`  [§4] optional integration skipped (set TAUT_SPLIIT_DIR)`);
     }
 
     // =========================================================================

@@ -21,6 +21,7 @@
  *   bun run test:phase6a [--json-out <path>]
  */
 
+import { countTestZ3 as countZombieZ3 } from "./helpers/process_leaks.ts";
 import { spawnSync } from "node:child_process";
 import { existsSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -97,12 +98,6 @@ function checkLibcOnly(binPath: string): boolean {
     return libs.every((l) => /libc\.so|libm\.so|libdl\.so|libpthread\.so|ld-linux|linux-vdso/.test(l));
   }
   return true;
-}
-
-function countZombieZ3(): number {
-  const ps = spawnSync("pgrep", ["-x", "z3"], { encoding: "utf8" });
-  if (ps.status !== 0) return 0;
-  return ps.stdout.trim().split("\n").filter(Boolean).length;
 }
 
 function main(): void {

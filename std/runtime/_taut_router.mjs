@@ -178,3 +178,28 @@ export function createRouter(opts = {}) {
 
   return { mode, currentPath, push, replace, destroy };
 }
+
+export function browserPath() {
+  try {
+    const { pathname, search, hash } = globalThis.location;
+    return pathname + search + hash;
+  } catch { return ""; }
+}
+
+export function browserNavigate(action, path) {
+  try {
+    const history = globalThis.history;
+    if (action === "back" || action === "forward") {
+      history[action]();
+      return true;
+    }
+    if (action !== "push" && action !== "replace") return false;
+    if (!path.startsWith("/") || path.startsWith("//") || /[\\\x00-\x1f\x7f]/.test(path)) return false;
+    const loc = globalThis.location;
+    const url = new URL(path, loc.href);
+    if (url.origin !== loc.origin || !/^https?:$/.test(url.protocol)) return false;
+    if (action === "push") history.pushState(null, "", url.href);
+    else history.replaceState(history.state, "", url.href);
+    return true;
+  } catch { return false; }
+}

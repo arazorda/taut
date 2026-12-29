@@ -27,7 +27,7 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(__dirname, "../..");
 const STD_DIR = resolve(REPO_ROOT, "std");
 const PKGS_DIR = resolve(REPO_ROOT, "packages");
-const SPLIIT_DIR = "/Users/givigelashvili/Development/spliit-taut";
+const SPLIIT_DIR = process.env.TAUT_SPLIIT_DIR ? resolve(process.env.TAUT_SPLIIT_DIR) : undefined;
 
 let passed = 0;
 let failed = 0;
@@ -684,10 +684,11 @@ pub export fn go() -> Int = Esc.steal()
     }
 
     // =========================================================================
-    // §5. Read-only scratch build of `/Users/givigelashvili/Development/spliit-taut`
+    // §5. Read-only scratch build of `TAUT_SPLIIT_DIR`
     //     into `/tmp/spliit-gap014-dist-*` (ZERO modifications to spliit-taut!)
     // =========================================================================
-    if (existsSync(join(SPLIIT_DIR, "taut.toml"))) {
+    if (SPLIIT_DIR) {
+      assert(existsSync(join(SPLIIT_DIR, "taut.toml")), "TAUT_SPLIIT_DIR must point to a Spliit checkout");
       const spliitOut = mkTmp("spliit-gap014-dist-");
       const bSpliit = runCmd(
         bin,
@@ -707,11 +708,21 @@ pub export fn go() -> Int = Esc.steal()
       check(bSpliit.status === 0, `§5 spliit-taut scratch build failed: ${bSpliit.stdout}\n${bSpliit.stderr}`);
       assert(bSpliit.status === 0, "spliit-taut scratch build failed");
 
+      // Tier-2 telemetry adapters are optional application dependencies.
+      // The required transitive closure is exercised independently in §1.
+      const manifest = readFileSync(join(SPLIIT_DIR, "taut.toml"), "utf8");
+      for (const [pkg, shim, name] of [
+        ["taut-prom", "taut_prom.mjs", "renderPrometheusText"],
+        ["taut-otel", "otel_server.mjs", "createServerExporter"],
+      ]) {
+        if (manifest.includes(pkg)) {
+          const rt = await import(pathToFileURL(join(spliitOut, shim)).href);
+          check(typeof rt[name] === "function", shim + " exports " + name);
+        }
+      }
       const spliitExpected = [
         "taut_pg.mjs",
         "taut_cron.mjs",
-        "taut_prom.mjs",
-        "otel_server.mjs",
         "_taut_http_server.mjs",
         "_taut_rpc.mjs",
         "_taut_services.mjs",
@@ -720,7 +731,6 @@ pub export fn go() -> Int = Esc.steal()
         "_taut_outbox.mjs",
         "_taut_pool.mjs",
         "_taut_bytes.mjs",
-        "_taut_http.mjs",
         "_taut_dom.mjs",
         "_taut_ui.mjs",
         "_runtime.mjs",
@@ -735,19 +745,15 @@ pub export fn go() -> Int = Esc.steal()
       const sApi = await import(pathToFileURL(join(spliitOut, "Spliit.Api.mjs")).href);
       const sCron = await import(pathToFileURL(join(spliitOut, "Spliit.CronJobs.mjs")).href);
       const sHttpSrv = await import(pathToFileURL(join(spliitOut, "_taut_http_server.mjs")).href);
-      const sProm = await import(pathToFileURL(join(spliitOut, "taut_prom.mjs")).href);
-      const sOtel = await import(pathToFileURL(join(spliitOut, "otel_server.mjs")).href);
       const sPg = await import(pathToFileURL(join(spliitOut, "taut_pg.mjs")).href);
-      check(typeof sApi.authorize_cron_bearer === "function", "§5 Spliit.Api.mjs imported cleanly");
+      check(typeof sApi.get_group === "function" && sApi.get_group_http?.method === "GET", "§5 Spliit.Api.mjs imported cleanly");
       check(typeof sCron.db_migrate === "function", "§5 Spliit.CronJobs.mjs imported cleanly");
       check(typeof sHttpSrv.createHttpHandler === "function", "§5 spliit _taut_http_server.mjs imported cleanly");
-      check(typeof sProm.renderPrometheusText === "function", "§5 spliit taut_prom.mjs imported cleanly");
-      check(typeof sOtel.createServerExporter === "function", "§5 spliit otel_server.mjs imported cleanly");
       check(typeof sPg.registerPgAdapter === "function", "§5 spliit taut_pg.mjs imported cleanly");
 
       console.log(`  [§5] Read-only spliit-taut scratch build -> dist/ (${engine}): OK`);
     } else {
-      console.log(`  [§5] spliit-taut not present at ${SPLIIT_DIR} (skipped)`);
+      console.log(`  [§5] optional integration skipped (set TAUT_SPLIIT_DIR)`);
     }
   } finally {
     for (const d of tmpDirs) {

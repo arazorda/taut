@@ -19,10 +19,8 @@
 ## Runtime Honesty Notes (Zero Overclaiming!)
 - **Compiled-view in-place hydration is SHIPPED:** Emitted `<view>Block` (`_dom$...`) factories implement `.hydrate(...)` alongside `create/patch/destroy`. `hydrateDirect(rootEl, controller, pageBlock)` adopts SSR DOM nodes in-place (`adoptedInPlace: true`, preserving node identity & pre-hydration `<input>`/`<textarea>` edits) and cleanly clears + mounts a single fresh copy (`adoptedInPlace: false`, zero duplication) on SSR mismatch, empty root, or non-hydrating custom blocks.
 - **`__tautHttpRoutes` (`isStream: true`) vs `__tautSseRoutes`:** `tautc` emits `__tautHttpRoutes` (with `isStream: true` for `Stream(r, T)` `remote fn`s) and `__tautAuthVerifiers`. It does **not** emit `__tautSseRoutes` (that is an optional hand-written JS host-module export accepted by `serveModules`).
-- **`Std.HttpServer.serve_modules`:** Mounts HTTP/SSE routes + static files + SPA fallback, NOT `.tt` SSR page routes yet (`<view>Ssr` is invoked from JS host glue).
+- Public GET handlers in `taut_get_routes()` run without authentication. Keep protected endpoints on authenticated routes.
 - **Browser storage durability:** IndexedDB is never unconditionally durable (Safari 7-day ITP). Model `Std.Ui.Storage.DurabilityTier`.
 
 ## NOT SHIPPED (1.0.0)
 - **`ssr.compiler_resumability`:** Compiler emission of `data-taut-region` / `moduleRef` / lazy split chunks is **NOT SHIPPED** (`wrapResumableRegion`/`resumeRegions` are manual JS runtime helpers only).
-- **`host.clipboard`:** **NOT SHIPPED (1.0.0)** — wrap `navigator.clipboard` via `foreign npm` (`recipes/ffi.md`).
-- **`host.history` & `host.local_storage` (`.tt` wrappers):** **NOT SHIPPED** in `.tt` — wire JS host units `_taut_router.mjs` / `_taut_storage.mjs` or `foreign npm`.

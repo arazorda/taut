@@ -317,3 +317,78 @@ export function createVersionedStore(opts = {}) {
     close,
   };
 }
+
+// Std.Storage uses a separate text store. It never touches outbox records.
+function readTextResult(value) {
+  if (value === undefined) return { ok: true, found: false, value: "" };
+  if (typeof value === "string" && value.isWellFormed()) return { ok: true, found: true, value };
+  return { ok: false, found: false, value: "" };
+}
+
+export function localRead(key) {
+  try { return readTextResult(globalThis.localStorage.getItem(key) ?? undefined); }
+  catch { return readTextResult(null); }
+}
+
+export function localWrite(key, value, remove) {
+  try {
+    if (remove) globalThis.localStorage.removeItem(key);
+    else globalThis.localStorage.setItem(key, value);
+    return true;
+  } catch { return false; }
+}
+
+function indexedText(db, key, op, value) {
+  return new Promise((resolve, reject) => {
+    const open = globalThis.indexedDB.open("taut:text:" + db, 1);
+    let blocked = false;
+    open.onblocked = () => { blocked = true; reject(); };
+    open.onerror = () => reject();
+    open.onupgradeneeded = () => {
+      if (blocked) open.transaction.abort();
+      else open.result.createObjectStore("text");
+    };
+    open.onsuccess = () => {
+      const conn = open.result;
+      try {
+        if (blocked) return;
+        const tx = conn.transaction("text", op === "get" ? "readonly" : "readwrite");
+        const store = tx.objectStore("text");
+        const request = op === "put" ? store.put(value, key) :
+          op === "delete" ? store.delete(key) : store.get(key);
+        // Request success alone doesn't guarantee that a write committed.
+        tx.oncomplete = () => resolve(request.result);
+        tx.onabort = () => reject();
+      } catch (err) { reject(err); }
+      finally { conn.close(); }
+    };
+  });
+}
+
+export async function indexedRead(db, key) {
+  try { return readTextResult(await indexedText(db, key, "get")); }
+  catch { return readTextResult(null); }
+}
+
+export async function indexedWrite(db, key, value, remove) {
+  try {
+    await indexedText(db, key, remove ? "delete" : "put", value);
+    return true;
+  } catch { return false; }
+}
+
+// Plain text only. Let the browser enforce user activation and permissions.
+export async function clipboardReadText() {
+  try {
+    const value = await globalThis.navigator.clipboard.readText();
+    if (typeof value === "string" && value.isWellFormed()) return { ok: true, value };
+  } catch {}
+  return { ok: false, value: "" };
+}
+
+export async function clipboardWriteText(value) {
+  try {
+    await globalThis.navigator.clipboard.writeText(value);
+    return true;
+  } catch { return false; }
+}

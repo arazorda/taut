@@ -4,6 +4,7 @@
  * and guaranteed process teardown (zero orphan Chromium processes).
  */
 
+import { profilePrefix } from "./process_leaks.ts";
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
@@ -200,7 +201,7 @@ export class CdpBrowser {
   static async launch(): Promise<CdpBrowser> {
     const bin = findChromiumBinary();
     const isHeadlessShell = bin.includes("chrome-headless-shell");
-    const userDataDir = mkdtempSync(join(tmpdir(), "taut_cdp_profile_"));
+    const userDataDir = mkdtempSync(join(tmpdir(), profilePrefix));
     const args = [
       ...(isHeadlessShell ? [] : ["--headless=new"]),
       "--remote-debugging-port=0",

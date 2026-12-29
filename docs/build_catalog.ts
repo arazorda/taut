@@ -151,7 +151,7 @@ const RUNTIME_UNIT_SUMMARIES: Record<string, string> = {
   hydrate: "Public in-place DOM hydration & pre-hydration input preservation JS runtime (hydrateDirect on compiled <view>Block with clean mismatch fallback, capturePreHydrationInputs, restorePreHydrationInputs, hydrateCursor, applyStreamedHole, resumeRegions)",
   outbox: "Compiler-backing transactional outbox row decoder runtime for Std.Outbox",
   pool: "Compiler-backing bounded resource pool runtime for Std.Pool",
-  router: "Public JS host Baseline 2026 Navigation API + History/Hash fallback router (createRouter; no .tt history/location wrapper yet)",
+  router: "Public JS host Baseline 2026 Navigation API + History/Hash fallback router (createRouter, Std.Router)",
   rpc: "Public typed wire RPC client/handler & bounded JSON codec runtime (createRemoteClient, createRemoteHandler)",
   server: "Public server lifecycle, graceful drain & W3C traceparent runtime (createServerLifecycle, deferTask)",
   services: "Compiler-backing live/sim clock, random, config, crypto/JWT, logging, metrics & tracing services",
@@ -160,7 +160,7 @@ const RUNTIME_UNIT_SUMMARIES: Record<string, string> = {
   sql: "Compiler-backing SQLite & Durable Object SQL storage driver + read-only validator runtime",
   sse_client: "Public typed Server-Sent Events client runtime with reconnection (subscribeSse)",
   ssr: "Public JS host two-phase streaming SSR & manual region helpers (renderToString, renderPageStream, createSsrResponse, wrapResumableRegion; compiler resumability emission is not-shipped)",
-  storage: "Public JS host versioned IndexedDB/memory snapshot + transactional outbox store (createVersionedStore; no .tt localStorage wrapper yet)",
+  storage: "Public JS host versioned IndexedDB/memory snapshot + transactional outbox store (createVersionedStore, Std.Storage)",
   stream: "Compiler-backing bounded channels, pubsub, keyed feeds & async streams runtime",
   ui: "Public React 19 adapter & controller runtime (createReactApp, createTautController, renderToHtmlString)",
 };
@@ -1008,41 +1008,41 @@ function buildEmittedEntries(): IndexEntry[] {
   ];
 }
 
-function buildNotShippedEntries(): IndexEntry[] {
+function buildHostEntries(): IndexEntry[] {
   return [
     {
       id: "host.clipboard",
       kind: "host",
-      status: "not-shipped",
+      status: "shipped",
       realm: "client",
-      summary: "Browser Clipboard API (navigator.clipboard) is NOT SHIPPED in std/ 1.0.0; wrap via foreign npm browser host adapter",
-      import_or_cmd: "foreign npm './clipboard_host.mjs' as ClipboardRt",
-      signature: "NOT SHIPPED (1.0.0) — see recipes/ffi.md for capability-scoped LiveClipboard + SimClipboard",
-      keywords: "clipboard,copy,paste,navigator.clipboard,browser,not shipped,ffi",
-      related: "topic.traps,topic.ffi,recipe.ffi",
+      summary: "Read and write plain text using Std.Clipboard in a secure browser context",
+      import_or_cmd: "import Std.Clipboard",
+      signature: "read_text() -> Outcome(Text, Text), write_text(value: Text) -> Outcome(Unit, Text)",
+      keywords: "clipboard,copy,paste,navigator.clipboard,browser,permission",
+      related: "Std.Clipboard.read_text,Std.Clipboard.write_text,topic.browser,recipe.ffi",
       file_or_example: "recipes/ffi.md",
     },
     {
       id: "host.history",
       kind: "host",
-      status: "not-shipped",
+      status: "shipped",
       realm: "client",
-      summary: "Browser window.history / location has NO .tt wrapper in 1.0.0; wire JS host runtime _taut_router.mjs (createRouter) with pure Std.Ui.Router or foreign npm",
-      import_or_cmd: "[build] runtime_units = [\"router\"] -> import { createRouter } from './dist/_taut_router.mjs'",
-      signature: "NOT SHIPPED in .tt (1.0.0) — use JS host _taut_router.mjs + Std.Ui.Router",
-      keywords: "history,location,window.history,pushstate,popstate,browser,router,not shipped",
+      summary: "Std.Router reads location and updates same-origin browser history",
+      import_or_cmd: "import Std.Router",
+      signature: "current_path(), push(path: Text), replace(path: Text), back(), forward()",
+      keywords: "history,location,window.history,pushstate,popstate,browser,router",
       related: "runtime.router.createRouter,Std.Ui.Router.NavState,topic.browser,recipe.router",
       file_or_example: "recipes/router.md",
     },
     {
       id: "host.local_storage",
       kind: "host",
-      status: "not-shipped",
+      status: "shipped",
       realm: "client",
-      summary: "Browser localStorage / sessionStorage has NO .tt wrapper in 1.0.0; wire JS host runtime _taut_storage.mjs (createVersionedStore) with pure Std.Ui.Storage or foreign npm",
-      import_or_cmd: "[build] runtime_units = [\"storage\"] -> import { createVersionedStore } from './dist/_taut_storage.mjs'",
-      signature: "NOT SHIPPED in .tt (1.0.0) — use JS host _taut_storage.mjs + Std.Ui.Storage",
-      keywords: "localstorage,sessionstorage,storage,browser,indexeddb,not shipped",
+      summary: "Std.Storage provides text keys and values in localStorage and IndexedDB",
+      import_or_cmd: "import Std.Storage",
+      signature: "local_get/set/remove, indexed_get/set/remove. Reads return Outcome(Option(Text), Text)",
+      keywords: "localstorage,storage,browser,indexeddb",
       related: "runtime.storage.createVersionedStore,Std.Ui.Storage.LocalState,topic.browser,recipe.offline",
       file_or_example: "recipes/offline.md",
     },
@@ -1119,7 +1119,7 @@ description: Author, verify, test, audit, and ship Taut applications (Z3-verifie
 Before writing helper functions, adding npm dependencies, or claiming Taut lacks a feature:
 1. Run \`tautc docs "<task or keyword>"\` (or \`tautc docs -s "<query>"\`) to search the offline catalog (${counts.intrinsics} intrinsics, ${counts.std_decls} stdlib decls, ${counts.packages} official packages, ${counts.tools} JS tools, ${counts.runtime_units} runtime units).
 2. Check your own project declarations and emitted JS symbols with \`tautc query <pattern>\` and \`tautc query --emitted\`.
-3. Only an explicit \`NOT SHIPPED\` result (such as \`host.clipboard\`) means a capability is absent — and its entry links the exact \`foreign npm\` recipe.
+3. Only an explicit \`NOT SHIPPED\` result (such as \`ssr.compiler_resumability\`) means a capability is absent — and its entry links the exact \`foreign npm\` recipe.
 4. For fast offline symbol grepping, inspect sibling indexes in this skill directory:
    - \`std.sig\` (${counts.intrinsics + counts.std_decls} Core/Std signatures)
    - \`pkg.sig\` (${counts.pkg_decls} official package signatures across ${counts.packages} packages)
@@ -1163,8 +1163,8 @@ tautc audit --ci --diff main             # verify contracts not weakened & wire 
 ## Honesty Reminders (Zero Overclaiming!)
 - **Compiled-view in-place hydration:** **SHIPPED** — emitted \`<view>Block\` (\`_dom$...\`) implements \`.hydrate(...)\`; \`hydrateDirect(rootEl, controller, pageBlock)\` adopts SSR DOM nodes in-place (preserving node identity & pre-hydration input edits) with clean zero-duplication fallback on mismatch.
 - **Compiler resumability:** **NOT SHIPPED** — \`wrapResumableRegion\`/\`resumeRegions\` are manual JS runtime helpers only (no compiler \`data-taut-region\` / lazy chunk emission yet).
-- **\`serve_modules\` & SSE:** \`Std.HttpServer.serve_modules\` mounts HTTP/SSE + static/SPA routes only (call \`<view>Ssr\` from JS host glue). Compiled \`Stream(r, T)\` routes live in \`__tautHttpRoutes\` (\`isStream: true\`); \`__tautSseRoutes\` is an optional hand-written JS export.
-- **Browser APIs in \`.tt\`:** \`host.clipboard\`, \`host.history\`, and \`host.local_storage\` have NO \`.tt\` wrappers yet — use JS host units (\`_taut_router.mjs\`, \`_taut_storage.mjs\`) or \`foreign npm\` (\`tautc docs recipe.ffi\`).
+- \`Std.HttpServer.serve_modules\` mounts HTTP/SSE, static files and public \`taut_get_routes()\` for SSR pages or downloads. Compiled SSE uses \`__tautHttpRoutes\` with \`isStream: true\`.
+- In \`realm client\`, use \`Std.Clipboard\`, \`Std.Router\` and \`Std.Storage\` for browser access. Handle permission and storage failures.
 
 ## Topic Cards (\`tautc docs <topic>\`)
 ${topicLines}
@@ -1234,8 +1234,8 @@ function buildCapabilitiesMd(
 ## 5. Explicit Non-Shipped & Honesty Notes (1.0.0)
 - **\`ssr.compiled_hydration\`:** **SHIPPED** — compiled \`<view>Block\` implements \`.hydrate(...)\`; \`hydrateDirect\` adopts SSR DOM nodes in-place with clean zero-duplication fallback on mismatch (\`recipes/ssr.md\`).
 - **\`ssr.compiler_resumability\`:** **NOT SHIPPED** — \`wrapResumableRegion\`/\`resumeRegions\` are manual JS runtime helpers only (no compiler chunk emission yet).
-- **\`Std.HttpServer.serve_modules\`:** Mounts HTTP/SSE + static/SPA only (\`<view>Ssr\` is called from JS host glue). \`__tautSseRoutes\` is an optional hand-written JS export; compiled SSE routes use \`__tautHttpRoutes\` (\`isStream: true\`).
-- **Browser \`.tt\` APIs (\`host.clipboard\`, \`host.history\`, \`host.local_storage\`):** **NOT SHIPPED** in \`.tt\` — wire \`_taut_router.mjs\` / \`_taut_storage.mjs\` or \`foreign npm\` (\`recipes/ffi.md\`).
+- \`Std.HttpServer.serve_modules\` accepts \`taut_get_routes()\` for SSR or downloads. Compiled SSE uses \`__tautHttpRoutes\` with \`isStream: true\`.
+- Browser access in \`realm client\` uses \`Std.Clipboard\`, \`Std.Router\` and \`Std.Storage\`.
 `;
 
   const byteLen = Buffer.byteLength(md, "utf8");
@@ -1482,8 +1482,8 @@ function main(): void {
   const emittedEntries = buildEmittedEntries();
   for (const e of emittedEntries) addEntry(e);
 
-  const notShippedEntries = buildNotShippedEntries();
-  for (const e of notShippedEntries) addEntry(e);
+  const hostEntries = buildHostEntries();
+  for (const e of hostEntries) addEntry(e);
 
   const cmdEntries = buildCliCommandEntries();
   for (const e of cmdEntries) addEntry(e);
@@ -1612,7 +1612,7 @@ function main(): void {
     commands: cmdEntries.length,
     topics: topics.length,
     recipes: recipes.length,
-    not_shipped: notShippedEntries.length,
+    not_shipped: hostEntries.filter(e => e.status === "not-shipped").length,
     aliases: aliases.length,
     total_index_entries: sortedEntries.length,
   };
