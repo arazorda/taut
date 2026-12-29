@@ -1,0 +1,180 @@
+-- Workshop OTLP Reference Integration — Business Logic & Composition Root
+-- Demonstrates RFC-0002 §5.1–§5.3:
+--   - Clean business logic (`uses { Db, Log, Metrics }`, ZERO `Trace` pollution!)
+--   - Composition root decorating layers via `Layer.decorate(SimSql, TracedDb)`
+--     and `Layer.decorate(SimLog, FilteredLog(LogLevel.Info))`
+--   - Compile-time cardinality-safe `Std.Metrics` static-label counters
+--   - Automatic finite `Std.Durable` machine transition counters
+--   - Public ingress tracing defaulting to `Std.Server.RemoteParentPolicy.LinkOnly`
+module WorkshopOtel.App
+level L1
+realm server
+
+import Core.Array
+import Core.Option
+import Core.Text
+import Std.Durable
+import Std.Log
+import Std.Metrics
+import Std.Server
+import Std.Sql
+import Std.Trace
+import WorkshopOtel.Policy
+
+pub struct PollRow {
+  id: Text,
+  phase: Text,
+  taut_votes: Int,
+  z3_votes: Int,
+  otel_votes: Int,
+  revision: Int,
+}
+
+pub struct VoteFlowSummary {
+  poll_id: Text,
+  total_votes: Int,
+  revision: Int,
+  debug_enabled: Bool,
+  info_enabled: Bool,
+  metrics_snapshot: Std.Metrics.MetricsSnapshot,
+}
+
+pub error WorkshopVoteError =
+  | SqlFailed
+  | PollClosed
+
+fn choice_from_code(
+  code: Int,
+) -> WorkshopOtel.Policy.VoteChoice
+= if code == 0 {
+  WorkshopOtel.Policy.VoteChoice.TautContracts
+} else if code == 1 {
+  WorkshopOtel.Policy.VoteChoice.EffectRows
+} else {
+  WorkshopOtel.Policy.VoteChoice.ZeroDepOtel
+}
+
+-- ---------------------------------------------------------------------------
+-- Clean Business Logic: `uses { Db, Log }` / `uses { Db, Log, Metrics }` ONLY
+-- ZERO `Trace` capability pollution in any business function signature!
+-- ---------------------------------------------------------------------------
+fn biz_init_schema() -> Unit
+  fails Std.Sql.SqlError
+  uses { Std.Sql.Db, Std.Log.Log, Write }
+= {
+  let migs = [Std.Sql.Migration { version: 1, name: "create_workshop_otel_polls", sql: "CREATE TABLE IF NOT EXISTS polls (id TEXT PRIMARY KEY, phase TEXT NOT NULL, taut_votes INTEGER NOT NULL, z3_votes INTEGER NOT NULL, otel_votes INTEGER NOT NULL, revision INTEGER NOT NULL); INSERT OR IGNORE INTO polls (id, phase, taut_votes, z3_votes, otel_votes, revision) VALUES ('poll-1', 'open', 0, 0, 0, 1);" }]
+  Std.Sql.migrate(migrations: migs)?
+  Std.Log.Log.info(message: "workshop_db_ready", fields: [Std.Log.field_static(key: "poll_id", value: "poll-1")])
+}
+
+fn biz_cast_vote(
+  poll_id: Text,
+  choice: WorkshopOtel.Policy.VoteChoice,
+  zero_guard: Int,
+) -> PollRow
+  fails { Std.Sql.SqlError, WorkshopVoteError }
+  uses { Std.Sql.Db, Std.Log.Log, Std.Metrics.Metrics, Write }
+= {
+  -- Debug thunk is completely skipped (0 allocations, never traps on `100 / 0`)
+  -- when `FilteredLog(LogLevel.Info)` is installed at the composition root.
+  Std.Log.debug_with(message: "workshop_vote_debug_skipped", fields_thunk: fn() => [Std.Log.field_static_int(key: "unused", value: 100 / zero_guard)])
+  let opt_lbl = WorkshopOtel.Policy.choice_label(choice)
+  let updated = Std.Sql.transaction(
+    body: fn(tx) => try {
+      let current = Std.Sql.one(q: Std.Sql.read(sql: "SELECT id, phase, taut_votes, z3_votes, otel_votes, revision FROM polls WHERE id = ?", params: [Std.Sql.SqlParam.Text(poll_id)]), row: PollRow.schema)?
+      if current.phase != "open" {
+        fail WorkshopVoteError.PollClosed
+      }
+      let next_taut = match choice {
+        WorkshopOtel.Policy.VoteChoice.TautContracts => current.taut_votes + 1,
+        WorkshopOtel.Policy.VoteChoice.EffectRows | WorkshopOtel.Policy.VoteChoice.ZeroDepOtel => current.taut_votes,
+      }
+      let next_z3 = match choice {
+        WorkshopOtel.Policy.VoteChoice.EffectRows => current.z3_votes + 1,
+        WorkshopOtel.Policy.VoteChoice.TautContracts | WorkshopOtel.Policy.VoteChoice.ZeroDepOtel => current.z3_votes,
+      }
+      let next_otel = match choice {
+        WorkshopOtel.Policy.VoteChoice.ZeroDepOtel => current.otel_votes + 1,
+        WorkshopOtel.Policy.VoteChoice.TautContracts | WorkshopOtel.Policy.VoteChoice.EffectRows => current.otel_votes,
+      }
+      let next_rev = current.revision + 1
+      let _ = Std.Sql.execute(q: Std.Sql.write(sql: "UPDATE polls SET taut_votes = ?, z3_votes = ?, otel_votes = ?, revision = ? WHERE id = ?", params: [Std.Sql.SqlParam.Int(next_taut), Std.Sql.SqlParam.Int(next_z3), Std.Sql.SqlParam.Int(next_otel), Std.Sql.SqlParam.Int(next_rev), Std.Sql.SqlParam.Text(poll_id)]))?
+      Std.Sql.after_commit(
+        tx: tx,
+        f: fn() => {
+          Std.Log.Log.info(message: "workshop_vote_committed", fields: [Std.Log.field_static(key: "option", value: opt_lbl), Std.Log.field_static_int(key: "revision", value: next_rev)])
+        },
+      )
+      Std.Sql.one(q: Std.Sql.read(sql: "SELECT id, phase, taut_votes, z3_votes, otel_votes, revision FROM polls WHERE id = ?", params: [Std.Sql.SqlParam.Text(poll_id)]), row: PollRow.schema)?
+    } catch {
+      WorkshopVoteError.PollClosed => fail WorkshopVoteError.PollClosed,
+      WorkshopVoteError.SqlFailed => fail WorkshopVoteError.SqlFailed,
+      Std.Sql.SqlError.ReadOnlyViolation(_) | Std.Sql.SqlError.SyntaxError(_) | Std.Sql.SqlError.ConstraintViolation(_) | Std.Sql.SqlError.Decode(_) | Std.Sql.SqlError.NotFound | Std.Sql.SqlError.MultipleRows(_) | Std.Sql.SqlError.TransactionError(_) | Std.Sql.SqlError.MigrationTampered(_, _) | Std.Sql.SqlError.MigrationMissing(_, _) | Std.Sql.SqlError.MigrationError(_) | Std.Sql.SqlError.DriverError(_) => fail WorkshopVoteError.SqlFailed,
+    },
+  )?
+  -- Cardinality-safe static-label counter (`StaticText` key AND value only!).
+  Std.Metrics.counter_inc_static(name: "workshop_votes_total", delta: 1, labels: [Std.Metrics.static_label(key: "option", value: opt_lbl)])
+  -- Automatic finite `Machine` transition counter (`machine_transitions_total`).
+  let tm = WorkshopOtel.Policy.poll_transition_metric(from_phase: WorkshopOtel.Policy.PollPhase.Open, ev: WorkshopOtel.Policy.PollEvent.CastVote)
+  Std.Metrics.Metrics.counter_inc(name: tm.metric_name, delta: tm.delta, labels: tm.labels)
+  updated
+}
+
+fn biz_get_poll(
+  poll_id: Text,
+) -> PollRow
+  fails Std.Sql.SqlError
+  uses { Std.Sql.Db, Std.Log.Log, Std.Metrics.Metrics }
+= {
+  Std.Log.Log.info(message: "workshop_poll_read", fields: [Std.Log.field_static(key: "poll_id", value: poll_id)])
+  Std.Metrics.counter_inc_static(name: "workshop_poll_reads_total", delta: 1, labels: [Std.Metrics.static_label(key: "route", value: "/api/poll")])
+  Std.Sql.one(q: Std.Sql.read(sql: "SELECT id, phase, taut_votes, z3_votes, otel_votes, revision FROM polls WHERE id = ?", params: [Std.Sql.SqlParam.Text(poll_id)]), row: PollRow.schema)?
+}
+
+-- ---------------------------------------------------------------------------
+-- Composition Root: Decorates `SimSql` with `TracedDb` and `SimLog` with
+-- `FilteredLog(LogLevel.Info)` without touching business function signatures!
+-- ---------------------------------------------------------------------------
+pub export fn run_decorated_vote_flow(
+  option_code: Int,
+) -> VoteFlowSummary
+  fails { Std.Sql.SqlError, WorkshopVoteError }
+  uses { Write }
+= {
+  Std.Sql.configure_sim_key(db_key: "db:workshop-otel-sim")
+  let choice = choice_from_code(code: option_code)
+  with_layer(
+    Std.Trace.SimTrace,
+    fn() => with_layer(
+      Std.Metrics.SimMetrics,
+      fn() => with_layer(
+        Layer.decorate(Std.Log.SimLog, Std.Log.FilteredLog(Std.Log.LogLevel.Info)),
+        fn() => with_scoped_layer(
+          Layer.decorate(Std.Sql.SimSql, Std.Sql.TracedDb),
+          fn() => Std.Trace.with_span_opts(
+            name: "workshop.http.vote",
+            kind: Std.Trace.SpanKind.Server,
+            links: [],
+            attrs: [Std.Trace.attr_static(key: "http.route", value: "/api/vote"), Std.Trace.attr_static(key: "http.method", value: "POST")],
+            body: fn() => {
+              let dbg_on = Std.Log.enabled(level: Std.Log.LogLevel.Debug)
+              let inf_on = Std.Log.enabled(level: Std.Log.LogLevel.Info)
+              biz_init_schema()?
+              let _ = biz_cast_vote(poll_id: "poll-1", choice: choice, zero_guard: 0)?
+              let row = biz_get_poll(poll_id: "poll-1")?
+              let snap = Std.Metrics.snapshot()
+              VoteFlowSummary { poll_id: row.id, total_votes: row.taut_votes + row.z3_votes + row.otel_votes, revision: row.revision, debug_enabled: dbg_on, info_enabled: inf_on, metrics_snapshot: snap }
+            },
+          )?,
+        )?,
+      ),
+    ),
+  )
+}
+
+-- Verifies default public ingress trace configuration is `LinkOnly`.
+pub export fn default_public_ingress_is_link_only() -> Bool
+= match Std.Server.default_ingress_config().remote_policy {
+  Std.Server.RemoteParentPolicy.LinkOnly => true,
+  Std.Server.RemoteParentPolicy.TrustContinue => false,
+}
