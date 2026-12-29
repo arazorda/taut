@@ -1,0 +1,231 @@
+-- Taut Tier-2 Package — Money.Kernel
+-- Pure L3, realm shared, standalone Wasm/C99/JS verified monetary arithmetic kernel.
+-- All exported functions use only scalar & flat-array types so this module compiles
+-- directly via `tautc build --wasm --verified --opt`, `tautc build --c`, and `tautc build --js`.
+module Money.Kernel
+level L3
+realm shared
+
+import Core.Array
+import Core.Decimal
+
+pub domain WasmCents = Decimal53(2) in 0.00d..=10_000_000_000.00d
+
+pub domain WasmMinor = Int in 0..=100_000_000_000
+
+pub domain WasmSum = Int in -1_000_000_000_000_000..=1_000_000_000_000_000
+
+pub domain WasmParts = Int in 1..=10_000
+
+pub domain WasmRate = Decimal53(4) in 0.0000d..=1.0000d
+
+-- Base per-part floor share of `total` split evenly across `parts`.
+@complete
+pub export fn split_even_base(
+  total: WasmMinor,
+  parts: WasmParts,
+) -> WasmMinor
+  uses {}
+  ensures match outcome {
+    Ok(q) => {
+      let t = WasmSum.from_int(total)
+      let p = WasmSum.from_int(parts)
+      let qs = WasmSum.from_int(q)
+      qs == t / p && 0 <= qs && qs * p <= t && t - qs * p < p
+    },
+    Fail(_) => false,
+  }
+= {
+  let t = WasmSum.from_int(total)
+  let p = WasmSum.from_int(parts)
+  WasmMinor.from_int(t / p)
+}
+
+-- Exact remainder pennies (`0 <= rem < parts`) for even division.
+@complete
+pub export fn split_even_remainder(
+  total: WasmMinor,
+  parts: WasmParts,
+) -> WasmSum
+  uses {}
+  ensures match outcome {
+    Ok(r) => {
+      let t = WasmSum.from_int(total)
+      let p = WasmSum.from_int(parts)
+      let q = t / p
+      r == t - q * p && 0 <= r && r < p && r * (q + 1) + (p - r) * q == t
+    },
+    Fail(_) => false,
+  }
+= {
+  let t = WasmSum.from_int(total)
+  let p = WasmSum.from_int(parts)
+  let q = t / p
+  t - q * p
+}
+
+-- Deterministic share for slot `index` (`0 <= index < parts`) in an even split:
+-- first `rem` slots receive `base + 1`, remaining slots receive `base`.
+-- Bare Z3-proved: non-negativity, `max - min <= 1` fairness, and exact penny conservation identity.
+@complete
+pub export fn split_even_share(
+  total: WasmMinor,
+  parts: WasmParts,
+  index: Int,
+) -> WasmMinor
+  uses {}
+  requires 0 <= index && index < 10_000 && WasmSum.from_int(index) < WasmSum.from_int(parts)
+  ensures match outcome {
+    Ok(share) => {
+      let t = WasmSum.from_int(total)
+      let p = WasmSum.from_int(parts)
+      let q = t / p
+      let rem = t - q * p
+      let hi = if rem > 0 {
+        q + 1
+      } else {
+        q
+      }
+      let s = WasmSum.from_int(share)
+      s >= 0 && q <= s && s <= hi && hi - q <= 1 && rem * (q + 1) + (p - rem) * q == t && s == (if WasmSum.from_int(index) < rem {
+        q + 1
+      } else {
+        q
+      })
+    },
+    Fail(_) => false,
+  }
+= {
+  let t = WasmSum.from_int(total)
+  let p = WasmSum.from_int(parts)
+  let q = t / p
+  let rem = t - q * p
+  if WasmSum.from_int(index) < rem {
+    WasmMinor.from_int(q + 1)
+  } else {
+    WasmMinor.from_int(q)
+  }
+}
+
+-- Overflow-free exact sum of bounded minor-unit amounts (`<= 10_000` elements).
+pub export fn sum_minor(
+  xs: Array(WasmMinor),
+) -> WasmSum
+  uses {}
+  requires Array.len(xs) <= 10_000
+  ensures match outcome {
+    Ok(s) => s == Array.sum_by(xs, fn(x) => WasmSum.from_int(x)) && 0 <= s && s <= WasmSum.from_int(Array.len(xs)) * 100_000_000_000,
+    Fail(_) => false,
+  }
+= Array.fold(xs, init: WasmSum.from_int(0), invariant (i, acc) => 0 <= acc && acc <= WasmSum.from_int(i) * 100_000_000_000 && acc == Array.prefix_sum_by(xs, i, fn(x) => WasmSum.from_int(x)), step: fn(acc, x) => acc + WasmSum.from_int(x))
+
+-- Banker's rounding (HalfEven) tax computation in `Decimal53(2)`.
+@complete
+pub export fn tax_half_even(
+  subtotal: WasmCents,
+  tax_rate: WasmRate,
+) -> WasmCents
+  uses {}
+  ensures match outcome {
+    Ok(tax) => tax == WasmCents.from_decimal(Decimal.mul(subtotal, tax_rate, to: 2, round: HalfEven)) && 0.00d <= tax && tax <= subtotal,
+    Fail(_) => false,
+  }
+= WasmCents.from_decimal(Decimal.mul(subtotal, tax_rate, to: 2, round: HalfEven))
+
+-- Total with HalfEven tax, guaranteed non-overflowing on bounded `subtotal <= 5_000_000_000.00d`.
+@complete
+pub export fn total_with_tax(
+  subtotal: WasmCents,
+  tax_rate: WasmRate,
+) -> WasmCents
+  uses {}
+  requires subtotal <= 5_000_000_000.00d
+  ensures match outcome {
+    Ok(tot) => {
+      let tax = WasmCents.from_decimal(Decimal.mul(subtotal, tax_rate, to: 2, round: HalfEven))
+      tot == subtotal + tax && subtotal <= tot
+    },
+    Fail(_) => false,
+  }
+= {
+  let tax = WasmCents.from_decimal(Decimal.mul(subtotal, tax_rate, to: 2, round: HalfEven))
+  subtotal + tax
+}
+
+-- Applies a flat discount capped by both `max_discount` and `amount` (never negative).
+@complete
+pub export fn discount_capped(
+  amount: WasmCents,
+  discount: WasmCents,
+  max_discount: WasmCents,
+) -> WasmCents
+  uses {}
+  ensures match outcome {
+    Ok(net) => {
+      let capped = if discount <= max_discount {
+        discount
+      } else {
+        max_discount
+      }
+      let applied = if capped <= amount {
+        capped
+      } else {
+        amount
+      }
+      net == amount - applied && 0.00d <= net && net <= amount
+    },
+    Fail(_) => false,
+  }
+= {
+  let capped = if discount <= max_discount {
+    discount
+  } else {
+    max_discount
+  }
+  let applied = if capped <= amount {
+    capped
+  } else {
+    amount
+  }
+  amount - applied
+}
+
+-- Applies a percentage discount (HalfEven) capped by `max_discount` and `amount`.
+@complete
+pub export fn discount_rate_capped(
+  amount: WasmCents,
+  rate: WasmRate,
+  max_discount: WasmCents,
+) -> WasmCents
+  uses {}
+  ensures match outcome {
+    Ok(net) => {
+      let raw = WasmCents.from_decimal(Decimal.mul(amount, rate, to: 2, round: HalfEven))
+      let capped = if raw <= max_discount {
+        raw
+      } else {
+        max_discount
+      }
+      let applied = if capped <= amount {
+        capped
+      } else {
+        amount
+      }
+      net == amount - applied && 0.00d <= net && net <= amount
+    },
+    Fail(_) => false,
+  }
+= {
+  let raw = WasmCents.from_decimal(Decimal.mul(amount, rate, to: 2, round: HalfEven))
+  let capped = if raw <= max_discount {
+    raw
+  } else {
+    max_discount
+  }
+  let applied = if capped <= amount {
+    capped
+  } else {
+    amount
+  }
+  amount - applied
+}

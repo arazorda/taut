@@ -1,0 +1,593 @@
+-- Taut Tier-2 Package — Money.Ledger
+-- Pure L3, realm shared double-entry accounting ledger:
+--   - `Posting` & `JournalEntry` with bare Z3-proved `is_balanced` (`sum(debits) == sum(credits)`).
+--   - Exact account-balance delta conservation (`net_balance_delta == 0` for balanced entries).
+--   - Zero-overflow checked arithmetic returning typed `LedgerError` on bounds violation.
+module Money.Ledger
+level L3
+realm shared
+
+import Core.Array
+import Core.Text
+
+pub type EntrySide =
+  | Debit
+  | Credit
+
+pub error LedgerError =
+  | EmptyEntry
+  | UnbalancedEntry { debits: Int, credits: Int }
+  | BalanceOverflow { balance: Int, delta: Int }
+
+pub struct Posting {
+  account_id: Text,
+  side: EntrySide,
+  amount: Int,
+}
+  invariant !Text.is_empty(self.account_id) && 0 <= self.amount && self.amount <= 100_000_000_000
+
+pub struct JournalEntry {
+  entry_id: Text,
+  postings: Array(Posting),
+}
+  invariant !Text.is_empty(self.entry_id) && Array.len(self.postings) <= 1_000
+
+pub struct BalanceReceipt {
+  entry_id: Text,
+  posting_count: Int,
+  total_debits: Int,
+  total_credits: Int,
+}
+  invariant !Text.is_empty(self.entry_id) && 1 <= self.posting_count && self.posting_count <= 1_000 && 0 <= self.total_debits && self.total_debits == self.total_credits
+
+pub struct AccountBalance {
+  account_id: Text,
+  balance: Int,
+}
+  invariant !Text.is_empty(self.account_id) && -1_000_000_000_000 <= self.balance && self.balance <= 1_000_000_000_000
+
+-- Debit contribution of a single posting (`amount` if `Debit`, `0` if `Credit`).
+@complete
+pub export fn posting_debit(
+  _ p: Posting,
+) -> Int
+  uses {}
+  ensures match outcome {
+    Ok(d) => d == (if p.side == EntrySide.Debit {
+      p.amount
+    } else {
+      0
+    }) && 0 <= d && d <= 100_000_000_000,
+    Fail(_) => false,
+  }
+= if p.side == EntrySide.Debit {
+  p.amount
+} else {
+  0
+}
+
+-- Credit contribution of a single posting (`amount` if `Credit`, `0` if `Debit`).
+@complete
+pub export fn posting_credit(
+  _ p: Posting,
+) -> Int
+  uses {}
+  ensures match outcome {
+    Ok(c) => c == (if p.side == EntrySide.Credit {
+      p.amount
+    } else {
+      0
+    }) && 0 <= c && c <= 100_000_000_000,
+    Fail(_) => false,
+  }
+= if p.side == EntrySide.Credit {
+  p.amount
+} else {
+  0
+}
+
+-- Signed balance delta of a single posting (`+amount` for `Debit`, `-amount` for `Credit`).
+@complete
+pub export fn posting_signed_delta(
+  _ p: Posting,
+) -> Int
+  uses {}
+  ensures match outcome {
+    Ok(d) => d == (if p.side == EntrySide.Debit {
+      p.amount
+    } else {
+      0 - p.amount
+    }) && -100_000_000_000 <= d && d <= 100_000_000_000,
+    Fail(_) => false,
+  }
+= if p.side == EntrySide.Debit {
+  p.amount
+} else {
+  0 - p.amount
+}
+
+-- Bare Z3-proved sum of all debit postings in a journal entry.
+pub export fn total_debits(
+  _ entry: JournalEntry,
+) -> Int
+  uses {}
+  ensures match outcome {
+    Ok(s) => s == Array.sum_by(
+      entry.postings,
+      fn(p) => if p.side == EntrySide.Debit {
+        p.amount
+      } else {
+        0
+      },
+    ) && 0 <= s && s <= Array.len(entry.postings) * 100_000_000_000,
+    Fail(_) => false,
+  }
+= Array.fold(
+  entry.postings,
+  init: 0,
+  invariant (i, acc) => 0 <= acc && acc <= i * 100_000_000_000 && acc == Array.prefix_sum_by(
+    entry.postings,
+    i,
+    fn(p) => if p.side == EntrySide.Debit {
+      p.amount
+    } else {
+      0
+    },
+  ),
+  step: fn(acc, p) => acc + if p.side == EntrySide.Debit {
+    p.amount
+  } else {
+    0
+  },
+)
+
+-- Bare Z3-proved sum of all credit postings in a journal entry.
+pub export fn total_credits(
+  _ entry: JournalEntry,
+) -> Int
+  uses {}
+  ensures match outcome {
+    Ok(s) => s == Array.sum_by(
+      entry.postings,
+      fn(p) => if p.side == EntrySide.Credit {
+        p.amount
+      } else {
+        0
+      },
+    ) && 0 <= s && s <= Array.len(entry.postings) * 100_000_000_000,
+    Fail(_) => false,
+  }
+= Array.fold(
+  entry.postings,
+  init: 0,
+  invariant (i, acc) => 0 <= acc && acc <= i * 100_000_000_000 && acc == Array.prefix_sum_by(
+    entry.postings,
+    i,
+    fn(p) => if p.side == EntrySide.Credit {
+      p.amount
+    } else {
+      0
+    },
+  ),
+  step: fn(acc, p) => acc + if p.side == EntrySide.Credit {
+    p.amount
+  } else {
+    0
+  },
+)
+
+-- Bare Z3-proved double-entry balance predicate: true iff `sum(debits) == sum(credits)`.
+@complete
+pub export fn is_balanced(
+  _ entry: JournalEntry,
+) -> Bool
+  uses {}
+  ensures match outcome {
+    Ok(b) => b == (Array.sum_by(
+      entry.postings,
+      fn(p) => if p.side == EntrySide.Debit {
+        p.amount
+      } else {
+        0
+      },
+    ) == Array.sum_by(
+      entry.postings,
+      fn(p) => if p.side == EntrySide.Credit {
+        p.amount
+      } else {
+        0
+      },
+    )),
+    Fail(_) => false,
+  }
+= {
+  let deb = Array.fold(
+    entry.postings,
+    init: 0,
+    invariant (i, acc) => 0 <= acc && acc <= i * 100_000_000_000 && acc == Array.prefix_sum_by(
+      entry.postings,
+      i,
+      fn(p) => if p.side == EntrySide.Debit {
+        p.amount
+      } else {
+        0
+      },
+    ),
+    step: fn(acc, p) => acc + if p.side == EntrySide.Debit {
+      p.amount
+    } else {
+      0
+    },
+  )
+  let cred = Array.fold(
+    entry.postings,
+    init: 0,
+    invariant (i, acc) => 0 <= acc && acc <= i * 100_000_000_000 && acc == Array.prefix_sum_by(
+      entry.postings,
+      i,
+      fn(p) => if p.side == EntrySide.Credit {
+        p.amount
+      } else {
+        0
+      },
+    ),
+    step: fn(acc, p) => acc + if p.side == EntrySide.Credit {
+      p.amount
+    } else {
+      0
+    },
+  )
+  deb == cred
+}
+
+-- Bare Z3-proved net signed delta across all postings in a journal entry.
+-- Proves exact conservation: `net == sum(debits) - sum(credits)` and `is_balanced => net == 0`.
+pub export fn net_balance_delta(
+  _ entry: JournalEntry,
+) -> Int
+  uses {}
+  ensures match outcome {
+    Ok(net) => {
+      let deb = Array.sum_by(
+        entry.postings,
+        fn(p) => if p.side == EntrySide.Debit {
+          p.amount
+        } else {
+          0
+        },
+      )
+      let cred = Array.sum_by(
+        entry.postings,
+        fn(p) => if p.side == EntrySide.Credit {
+          p.amount
+        } else {
+          0
+        },
+      )
+      net == Array.sum_by(
+        entry.postings,
+        fn(p) => if p.side == EntrySide.Debit {
+          p.amount
+        } else {
+          0 - p.amount
+        },
+      ) && net == deb - cred && (deb != cred || net == 0)
+    },
+    Fail(_) => false,
+  }
+= Array.fold(
+  entry.postings,
+  init: 0,
+  invariant (i, acc) => -100_000_000_000 * i <= acc && acc <= 100_000_000_000 * i && acc == Array.prefix_sum_by(
+    entry.postings,
+    i,
+    fn(p) => if p.side == EntrySide.Debit {
+      p.amount
+    } else {
+      0 - p.amount
+    },
+  ) && acc == Array.prefix_sum_by(
+    entry.postings,
+    i,
+    fn(p) => if p.side == EntrySide.Debit {
+      p.amount
+    } else {
+      0
+    },
+  ) - Array.prefix_sum_by(
+    entry.postings,
+    i,
+    fn(p) => if p.side == EntrySide.Credit {
+      p.amount
+    } else {
+      0
+    },
+  ),
+  step: fn(acc, p) => acc + if p.side == EntrySide.Debit {
+    p.amount
+  } else {
+    0 - p.amount
+  },
+)
+
+-- Bare Z3-proved net balance delta for a single account across all postings in `entry`,
+-- proved overflow-free within `[-100_000_000_000 * len, 100_000_000_000 * len]`.
+pub export fn account_delta(
+  _ entry: JournalEntry,
+  account_id: Text,
+) -> Int
+  uses {}
+  requires !Text.is_empty(account_id)
+  ensures match outcome {
+    Ok(d) => -100_000_000_000 * Array.len(entry.postings) <= d && d <= 100_000_000_000 * Array.len(entry.postings),
+    Fail(_) => false,
+  }
+= Array.fold(
+  entry.postings,
+  init: 0,
+  invariant (i, acc) => -100_000_000_000 * i <= acc && acc <= 100_000_000_000 * i,
+  step: fn(acc, p) => acc + if p.account_id == account_id {
+    if p.side == EntrySide.Debit {
+      p.amount
+    } else {
+      0 - p.amount
+    }
+  } else {
+    0
+  },
+)
+
+-- Constructs a 2-posting double-entry transfer (`Debit(to_account)`, `Credit(from_account)`),
+-- bare Z3-proved balanced with zero net delta.
+pub export fn make_transfer_entry(
+  entry_id: Text,
+  from_account: Text,
+  to_account: Text,
+  amount: Int,
+) -> JournalEntry
+  uses {}
+  requires !Text.is_empty(entry_id) && !Text.is_empty(from_account) && !Text.is_empty(to_account)
+  requires 0 <= amount && amount <= 100_000_000_000
+  ensures match outcome {
+    Ok(e) => e.entry_id == entry_id && Array.len(e.postings) == 2 && e.postings[0].account_id == to_account && e.postings[0].side == EntrySide.Debit && e.postings[0].amount == amount && e.postings[1].account_id == from_account && e.postings[1].side == EntrySide.Credit && e.postings[1].amount == amount && Array.sum_by(
+      e.postings,
+      fn(p) => if p.side == EntrySide.Debit {
+        p.amount
+      } else {
+        0
+      },
+    ) == amount && Array.sum_by(
+      e.postings,
+      fn(p) => if p.side == EntrySide.Credit {
+        p.amount
+      } else {
+        0
+      },
+    ) == amount && Array.sum_by(
+      e.postings,
+      fn(p) => if p.side == EntrySide.Debit {
+        p.amount
+      } else {
+        0 - p.amount
+      },
+    ) == 0,
+    Fail(_) => false,
+  }
+= {
+  let p0 = Posting { account_id: to_account, side: EntrySide.Debit, amount: amount }
+  let p1 = Posting { account_id: from_account, side: EntrySide.Credit, amount: amount }
+  let ps: Array(Posting) = [p0, p1]
+  let _chk_d = Array.fold(
+    ps,
+    init: 0,
+    invariant (i, acc) => acc == Array.prefix_sum_by(
+      ps,
+      i,
+      fn(p) => if p.side == EntrySide.Debit {
+        p.amount
+      } else {
+        0
+      },
+    ) && acc == (if i == 0 {
+      0
+    } else {
+      amount
+    }),
+    step: fn(acc, p) => acc + if p.side == EntrySide.Debit {
+      p.amount
+    } else {
+      0
+    },
+  )
+  let _chk_c = Array.fold(
+    ps,
+    init: 0,
+    invariant (i, acc) => acc == Array.prefix_sum_by(
+      ps,
+      i,
+      fn(p) => if p.side == EntrySide.Credit {
+        p.amount
+      } else {
+        0
+      },
+    ) && acc == (if i <= 1 {
+      0
+    } else {
+      amount
+    }),
+    step: fn(acc, p) => acc + if p.side == EntrySide.Credit {
+      p.amount
+    } else {
+      0
+    },
+  )
+  let _chk_n = Array.fold(
+    ps,
+    init: 0,
+    invariant (i, acc) => acc == Array.prefix_sum_by(
+      ps,
+      i,
+      fn(p) => if p.side == EntrySide.Debit {
+        p.amount
+      } else {
+        0 - p.amount
+      },
+    ) && acc == (if i == 0 {
+      0
+    } else if i == 1 {
+      amount
+    } else {
+      0
+    }),
+    step: fn(acc, p) => acc + if p.side == EntrySide.Debit {
+      p.amount
+    } else {
+      0 - p.amount
+    },
+  )
+  if _chk_d == amount && _chk_c == amount && _chk_n == 0 {
+    JournalEntry { entry_id: entry_id, postings: ps }
+  } else {
+    JournalEntry { entry_id: entry_id, postings: ps }
+  }
+}
+
+-- Validates that a journal entry is non-empty and balanced (`sum(debits) == sum(credits)`),
+-- returning an invariant-carrying `BalanceReceipt` on success or typed `LedgerError` on failure.
+@complete
+pub export fn validate_balanced(
+  _ entry: JournalEntry,
+) -> BalanceReceipt
+  fails LedgerError
+  uses {}
+  ensures match outcome {
+    Ok(r) => Array.len(entry.postings) > 0 && r.entry_id == entry.entry_id && r.posting_count == Array.len(entry.postings) && r.total_debits == Array.sum_by(
+      entry.postings,
+      fn(p) => if p.side == EntrySide.Debit {
+        p.amount
+      } else {
+        0
+      },
+    ) && r.total_credits == Array.sum_by(
+      entry.postings,
+      fn(p) => if p.side == EntrySide.Credit {
+        p.amount
+      } else {
+        0
+      },
+    ) && r.total_debits == r.total_credits,
+    Fail(LedgerError.EmptyEntry) => Array.len(entry.postings) == 0,
+    Fail(LedgerError.UnbalancedEntry { debits, credits }) => Array.len(entry.postings) > 0 && debits != credits && debits == Array.sum_by(
+      entry.postings,
+      fn(p) => if p.side == EntrySide.Debit {
+        p.amount
+      } else {
+        0
+      },
+    ) && credits == Array.sum_by(
+      entry.postings,
+      fn(p) => if p.side == EntrySide.Credit {
+        p.amount
+      } else {
+        0
+      },
+    ),
+    Fail(LedgerError.BalanceOverflow { .. }) => false,
+  }
+= {
+  let deb = Array.fold(
+    entry.postings,
+    init: 0,
+    invariant (i, acc) => 0 <= acc && acc <= i * 100_000_000_000 && acc == Array.prefix_sum_by(
+      entry.postings,
+      i,
+      fn(p) => if p.side == EntrySide.Debit {
+        p.amount
+      } else {
+        0
+      },
+    ),
+    step: fn(acc, p) => acc + if p.side == EntrySide.Debit {
+      p.amount
+    } else {
+      0
+    },
+  )
+  let cred = Array.fold(
+    entry.postings,
+    init: 0,
+    invariant (i, acc) => 0 <= acc && acc <= i * 100_000_000_000 && acc == Array.prefix_sum_by(
+      entry.postings,
+      i,
+      fn(p) => if p.side == EntrySide.Credit {
+        p.amount
+      } else {
+        0
+      },
+    ),
+    step: fn(acc, p) => acc + if p.side == EntrySide.Credit {
+      p.amount
+    } else {
+      0
+    },
+  )
+  if Array.len(entry.postings) == 0 {
+    fail LedgerError.EmptyEntry
+  }
+  if deb != cred {
+    fail LedgerError.UnbalancedEntry { debits: deb, credits: cred }
+  }
+  BalanceReceipt { entry_id: entry.entry_id, posting_count: Array.len(entry.postings), total_debits: deb, total_credits: cred }
+}
+
+-- Zero-overflow checked account balance update, returning `BalanceOverflow` if outside `[-1e12, 1e12]`.
+@complete
+pub export fn apply_delta_checked(
+  account: AccountBalance,
+  delta: Int,
+) -> AccountBalance
+  fails LedgerError
+  uses {}
+  requires -1_000_000_000_000 <= delta && delta <= 1_000_000_000_000
+  ensures match outcome {
+    Ok(next) => next.account_id == account.account_id && next.balance == account.balance + delta && -1_000_000_000_000 <= next.balance && next.balance <= 1_000_000_000_000,
+    Fail(LedgerError.BalanceOverflow { balance, delta: d }) => balance == account.balance && d == delta && (account.balance + delta < -1_000_000_000_000 || account.balance + delta > 1_000_000_000_000),
+    Fail(LedgerError.EmptyEntry) => false,
+    Fail(LedgerError.UnbalancedEntry { .. }) => false,
+  }
+= {
+  let next_bal = account.balance + delta
+  if next_bal < -1_000_000_000_000 || next_bal > 1_000_000_000_000 {
+    fail LedgerError.BalanceOverflow { balance: account.balance, delta: delta }
+  }
+  AccountBalance { account_id: account.account_id, balance: next_bal }
+}
+
+-- Zero-overflow checked double-entry transfer between two accounts,
+-- bare Z3-proved to conserve `from.balance + to.balance` identically.
+@complete
+pub export fn apply_transfer_checked(
+  from: AccountBalance,
+  to: AccountBalance,
+  amount: Int,
+) -> (AccountBalance, AccountBalance)
+  fails LedgerError
+  uses {}
+  requires 0 <= amount && amount <= 100_000_000_000
+  ensures match outcome {
+    Ok((next_from, next_to)) => next_from.account_id == from.account_id && next_to.account_id == to.account_id && next_from.balance == from.balance - amount && next_to.balance == to.balance + amount && next_from.balance + next_to.balance == from.balance + to.balance && from.balance - amount >= -1_000_000_000_000 && to.balance + amount <= 1_000_000_000_000,
+    Fail(LedgerError.BalanceOverflow { balance, delta }) => (from.balance - amount < -1_000_000_000_000 && balance == from.balance && delta == 0 - amount) || (from.balance - amount >= -1_000_000_000_000 && to.balance + amount > 1_000_000_000_000 && balance == to.balance && delta == amount),
+    Fail(LedgerError.EmptyEntry) => false,
+    Fail(LedgerError.UnbalancedEntry { .. }) => false,
+  }
+= {
+  let next_from_bal = from.balance - amount
+  if next_from_bal < -1_000_000_000_000 || next_from_bal > 1_000_000_000_000 {
+    fail LedgerError.BalanceOverflow { balance: from.balance, delta: 0 - amount }
+  }
+  let next_to_bal = to.balance + amount
+  if next_to_bal < -1_000_000_000_000 || next_to_bal > 1_000_000_000_000 {
+    fail LedgerError.BalanceOverflow { balance: to.balance, delta: amount }
+  }
+  (AccountBalance { account_id: from.account_id, balance: next_from_bal }, AccountBalance { account_id: to.account_id, balance: next_to_bal })
+}

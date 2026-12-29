@@ -1,0 +1,1430 @@
+-- Taut Tier-2 Package — Regex.Nfa
+-- Pure `.tt`, `level L1`, `realm shared`, `uses {}`, 0 external dependencies.
+-- Guaranteed linear-time O(n * m) Thompson two-list NFA (RE2-style safe subset):
+--   - Supported: literals, escapes (`\d`, `\D`, `\w`, `\W`, `\s`, `\S`, `\n`, `\r`, `\t`, `\.`, ...),
+--     `.`, character classes `[a-z0-9_-]`, negated classes `[^...]`, `*`, `+`, `?`,
+--     bounded `{m}` / `{m,}` / `{m,n}`, `|`, `(...)` & `(?:...)` grouping, `^` / `$` anchors.
+--   - Rejected with typed `RegexError`: backreferences (`\1`..`\9`), lookarounds (`(?=`, `(?!`,
+--     `(?<=`, `(?<!`), over-budget patterns (`> 256` scalars), over-budget repetitions (`> 64`),
+--     deep nesting (`> 32`), and over-budget NFAs (`> 512` states). Never traps or OOMs.
+--   - Zero-ReDoS execution: precomputed epsilon-closure 50-bit single-Int fast path (zero per-char
+--     heap allocations for <= 50 states) + 512-bit BitSet512 general path + leftmost-longest `find_first`.
+module Regex.Nfa
+level L1
+realm shared
+
+import Core.Array
+import Core.Option
+import Core.Text
+import Regex.Limits
+
+pub struct CharRange {
+  lo: Int,
+  hi: Int,
+}
+
+-- Flat NFA state representation (zero ADT boxing in hot matching loops):
+--   kind_tag: 0 = Lit(code), 1 = Dot, 2 = Class(negated, ranges),
+--             3 = Split, 4 = StartAnchor, 5 = EndAnchor, 6 = Match
+pub struct NfaState {
+  kind_tag: Int,
+  code: Int,
+  negated: Bool,
+  ranges: Array(CharRange),
+  out1: Int,
+  out2: Int,
+}
+
+pub struct CompiledRegex {
+  pattern: Text,
+  states: Array(NfaState),
+  start: Int,
+  match_state: Int,
+  anchored_start: Bool,
+  fast50: Bool,
+  match_bit: Int,
+  start_eps_init: Int,
+  start_eps_mid: Int,
+  start_eps_end: Int,
+  eps_mid: Array(Int),
+  eps_end: Array(Int),
+}
+
+pub struct MatchSpan {
+  start: Int,
+  end: Int,
+  text: Text,
+}
+
+-- Flat arena AST (no recursive ADT cycles) for safe, bounded JS + C99 compilation.
+type AstOp =
+  | Empty
+  | Lit(Int)
+  | Dot
+  | Class { negated: Bool, ranges: Array(CharRange) }
+  | StartAnchor
+  | EndAnchor
+  | Concat { left: Int, right: Int }
+  | Alt { left: Int, right: Int }
+  | Repeat { inner: Int, min_rep: Int, max_rep: Int }
+
+struct ParseState {
+  pat: Array(Int),
+  pos: Int,
+  nodes: Array(AstOp),
+}
+
+struct Thread {
+  state: Int,
+  start_pos: Int,
+}
+
+-- 550-bit fixed-width bitset (11 x 50-bit words) for O(1) state deduplication up to 512 states.
+struct BitSet512 {
+  w0: Int,
+  w1: Int,
+  w2: Int,
+  w3: Int,
+  w4: Int,
+  w5: Int,
+  w6: Int,
+  w7: Int,
+  w8: Int,
+  w9: Int,
+  w10: Int,
+}
+
+-- ============================================================================
+-- Section A — Bitset & Character-Class Helpers
+-- ============================================================================
+fn make_pow2() -> Array(Int)
+= [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576, 2097152, 4194304, 8388608, 16777216, 33554432, 67108864, 134217728, 268435456, 536870912, 1073741824, 2147483648, 4294967296, 8589934592, 17179869184, 34359738368, 68719476736, 137438953472, 274877906944, 549755813888, 1099511627776, 2199023255552, 4398046511104, 8796093022208, 17592186044416, 35184372088832, 70368744177664, 140737488355328, 281474976710656, 562949953421312]
+
+fn has_bit50(
+  pow2: Array(Int),
+  mask: Int,
+  bit: Int,
+) -> Bool
+= {
+  let b = Array.get(pow2, bit)
+  (mask / b) % 2 != 0
+}
+
+fn set_bit50(
+  pow2: Array(Int),
+  mask: Int,
+  bit: Int,
+) -> Int
+= {
+  let b = Array.get(pow2, bit)
+  if (mask / b) % 2 == 0 {
+    mask + b
+  } else {
+    mask
+  }
+}
+
+-- Zero-allocation union of two 50-bit masks (fast-pathed for empty/equal masks).
+fn union_mask50_loop(
+  acc: Int,
+  rem_a: Int,
+  rem_b: Int,
+  bit_val: Int,
+) -> Int
+= if rem_b == 0 {
+  acc
+} else {
+  let ba = rem_a % 2
+  let bb = rem_b % 2
+  let next_acc = if bb == 1 && ba == 0 {
+    acc + bit_val
+  } else {
+    acc
+  }
+  union_mask50_loop(acc: next_acc, rem_a: rem_a / 2, rem_b: rem_b / 2, bit_val: bit_val * 2)
+}
+
+fn union_mask50(
+  a: Int,
+  b: Int,
+) -> Int
+= if a == 0 {
+  b
+} else if b == 0 || a == b {
+  a
+} else {
+  union_mask50_loop(acc: a, rem_a: a, rem_b: b, bit_val: 1)
+}
+
+fn bs_empty() -> BitSet512
+= BitSet512 { w0: 0, w1: 0, w2: 0, w3: 0, w4: 0, w5: 0, w6: 0, w7: 0, w8: 0, w9: 0, w10: 0 }
+
+fn bs_is_empty(
+  bs: BitSet512,
+) -> Bool
+= bs.w0 == 0 && bs.w1 == 0 && bs.w2 == 0 && bs.w3 == 0 && bs.w4 == 0 && bs.w5 == 0 && bs.w6 == 0 && bs.w7 == 0 && bs.w8 == 0 && bs.w9 == 0 && bs.w10 == 0
+
+fn bs_word(
+  bs: BitSet512,
+  wi: Int,
+) -> Int
+= if wi == 0 {
+  bs.w0
+} else if wi == 1 {
+  bs.w1
+} else if wi == 2 {
+  bs.w2
+} else if wi == 3 {
+  bs.w3
+} else if wi == 4 {
+  bs.w4
+} else if wi == 5 {
+  bs.w5
+} else if wi == 6 {
+  bs.w6
+} else if wi == 7 {
+  bs.w7
+} else if wi == 8 {
+  bs.w8
+} else if wi == 9 {
+  bs.w9
+} else {
+  bs.w10
+}
+
+fn bs_set_word(
+  bs: BitSet512,
+  wi: Int,
+  val: Int,
+) -> BitSet512
+= if wi == 0 {
+  BitSet512 { ..bs, w0: val }
+} else if wi == 1 {
+  BitSet512 { ..bs, w1: val }
+} else if wi == 2 {
+  BitSet512 { ..bs, w2: val }
+} else if wi == 3 {
+  BitSet512 { ..bs, w3: val }
+} else if wi == 4 {
+  BitSet512 { ..bs, w4: val }
+} else if wi == 5 {
+  BitSet512 { ..bs, w5: val }
+} else if wi == 6 {
+  BitSet512 { ..bs, w6: val }
+} else if wi == 7 {
+  BitSet512 { ..bs, w7: val }
+} else if wi == 8 {
+  BitSet512 { ..bs, w8: val }
+} else if wi == 9 {
+  BitSet512 { ..bs, w9: val }
+} else {
+  BitSet512 { ..bs, w10: val }
+}
+
+fn bs_has(
+  pow2: Array(Int),
+  bs: BitSet512,
+  idx: Int,
+) -> Bool
+= {
+  let wi = idx / 50
+  let bi = idx % 50
+  has_bit50(pow2: pow2, mask: bs_word(bs: bs, wi: wi), bit: bi)
+}
+
+fn bs_set(
+  pow2: Array(Int),
+  bs: BitSet512,
+  idx: Int,
+) -> BitSet512
+= {
+  let wi = idx / 50
+  let bi = idx % 50
+  let old_w = bs_word(bs: bs, wi: wi)
+  let new_w = set_bit50(pow2: pow2, mask: old_w, bit: bi)
+  if new_w == old_w {
+    bs
+  } else {
+    bs_set_word(bs: bs, wi: wi, val: new_w)
+  }
+}
+
+fn ranges_match_loop(
+  ranges: Array(CharRange),
+  idx: Int,
+  n: Int,
+  ch: Int,
+) -> Bool
+= if idx >= n {
+  false
+} else {
+  let r = Array.get(ranges, idx)
+  if ch >= r.lo && ch <= r.hi {
+    true
+  } else {
+    ranges_match_loop(ranges: ranges, idx: idx + 1, n: n, ch: ch)
+  }
+}
+
+fn state_matches_char(
+  st: NfaState,
+  ch: Int,
+) -> Bool
+= if st.kind_tag == 0 {
+  ch == st.code
+} else if st.kind_tag == 1 {
+  ch != 10
+} else if st.kind_tag == 2 {
+  let hit = ranges_match_loop(ranges: st.ranges, idx: 0, n: Array.len(st.ranges), ch: ch)
+  if st.negated {
+    !hit
+  } else {
+    hit
+  }
+} else {
+  false
+}
+
+fn mk_state(
+  kind_tag: Int,
+  code: Int,
+  negated: Bool,
+  ranges: Array(CharRange),
+  out1: Int,
+  out2: Int,
+) -> NfaState
+= NfaState { kind_tag: kind_tag, code: code, negated: negated, ranges: ranges, out1: out1, out2: out2 }
+
+fn mk_simple_state(
+  kind_tag: Int,
+  code: Int,
+  out1: Int,
+  out2: Int,
+) -> NfaState
+= {
+  let empty_r: Array(CharRange) = []
+  mk_state(kind_tag: kind_tag, code: code, negated: false, ranges: empty_r, out1: out1, out2: out2)
+}
+
+-- ============================================================================
+-- Section B — Safe Recursive-Descent Regex Parser (RE2 Subset)
+-- ============================================================================
+fn push_node(
+  ps: ParseState,
+  op: AstOp,
+) -> (Int, ParseState)
+= {
+  let id = Array.len(ps.nodes)
+  (id, ParseState { ..ps, nodes: Array.push(ps.nodes, value: op) })
+}
+
+fn shorthand_ranges(
+  code: Int,
+) -> (Bool, Bool, Array(CharRange))
+= if code == 100 {
+  (true, false, [CharRange { lo: 48, hi: 57 }])
+} else if code == 68 {
+  (true, true, [CharRange { lo: 48, hi: 57 }])
+} else if code == 119 {
+  (true, false, [CharRange { lo: 48, hi: 57 }, CharRange { lo: 65, hi: 90 }, CharRange { lo: 95, hi: 95 }, CharRange { lo: 97, hi: 122 }])
+} else if code == 87 {
+  (true, true, [CharRange { lo: 48, hi: 57 }, CharRange { lo: 65, hi: 90 }, CharRange { lo: 95, hi: 95 }, CharRange { lo: 97, hi: 122 }])
+} else if code == 115 {
+  (true, false, [CharRange { lo: 9, hi: 13 }, CharRange { lo: 32, hi: 32 }])
+} else if code == 83 {
+  (true, true, [CharRange { lo: 9, hi: 13 }, CharRange { lo: 32, hi: 32 }])
+} else {
+  let empty: Array(CharRange) = []
+  (false, false, empty)
+}
+
+fn decode_escape_char(
+  code: Int,
+) -> Int
+= if code == 110 {
+  10
+} else if code == 114 {
+  13
+} else if code == 116 {
+  9
+} else {
+  code
+}
+
+fn append_ranges(
+  dst: Array(CharRange),
+  src: Array(CharRange),
+  idx: Int,
+) -> Array(CharRange)
+= if idx >= Array.len(src) {
+  dst
+} else {
+  append_ranges(dst: Array.push(dst, value: Array.get(src, idx)), src: src, idx: idx + 1)
+}
+
+fn parse_class_loop(
+  pat: Array(Int),
+  pos: Int,
+  n: Int,
+  first: Bool,
+  ranges: Array(CharRange),
+  open_pos: Int,
+) -> (Array(CharRange), Int)
+  fails Regex.Limits.RegexError
+= {
+  if pos >= n {
+    fail Regex.Limits.RegexError.UnterminatedClass { pos: open_pos }
+  }
+  let c = Array.get(pat, pos)
+  if c == 93 && !first {
+    (ranges, pos + 1)
+  } else if c == 92 {
+    if pos + 1 >= n {
+      fail Regex.Limits.RegexError.TrailingEscape { pos: pos }
+    }
+    let esc = Array.get(pat, pos + 1)
+    if esc >= 49 && esc <= 57 {
+      fail Regex.Limits.RegexError.UnsupportedFeature { feature: "backreference" }
+    }
+    let (is_sh, sh_neg, sh_rs) = shorthand_ranges(code: esc)
+    if is_sh {
+      if sh_neg {
+        fail Regex.Limits.RegexError.UnsupportedFeature { feature: "negated_shorthand_in_class" }
+      }
+      let next_r = append_ranges(dst: ranges, src: sh_rs, idx: 0)
+      parse_class_loop(pat: pat, pos: pos + 2, n: n, first: false, ranges: next_r, open_pos: open_pos)?
+    } else {
+      let lo = decode_escape_char(code: esc)
+      let after_lo = pos + 2
+      parse_class_maybe_range(pat: pat, lo: lo, after_lo: after_lo, n: n, ranges: ranges, open_pos: open_pos)?
+    }
+  } else {
+    parse_class_maybe_range(pat: pat, lo: c, after_lo: pos + 1, n: n, ranges: ranges, open_pos: open_pos)?
+  }
+}
+
+fn parse_class_maybe_range(
+  pat: Array(Int),
+  lo: Int,
+  after_lo: Int,
+  n: Int,
+  ranges: Array(CharRange),
+  open_pos: Int,
+) -> (Array(CharRange), Int)
+  fails Regex.Limits.RegexError
+= {
+  if after_lo + 1 < n && Array.get(pat, after_lo) == 45 && Array.get(pat, after_lo + 1) != 93 {
+    let hi_pos = after_lo + 1
+    let raw_hi = Array.get(pat, hi_pos)
+    if raw_hi == 92 {
+      if hi_pos + 1 >= n {
+        fail Regex.Limits.RegexError.TrailingEscape { pos: hi_pos }
+      }
+      let esc = Array.get(pat, hi_pos + 1)
+      if esc >= 49 && esc <= 57 {
+        fail Regex.Limits.RegexError.UnsupportedFeature { feature: "backreference" }
+      }
+      let (is_sh, sh_neg, sh_rs) = shorthand_ranges(code: esc)
+      if is_sh || (sh_neg && Array.len(sh_rs) > 0) {
+        fail Regex.Limits.RegexError.UnexpectedToken { pos: hi_pos, detail: "shorthand in range endpoint" }
+      }
+      let hi = decode_escape_char(code: esc)
+      if hi < lo {
+        fail Regex.Limits.RegexError.InvalidCharRange { pos: after_lo, lo: lo, hi: hi }
+      }
+      let next_r = Array.push(ranges, value: CharRange { lo: lo, hi: hi })
+      parse_class_loop(pat: pat, pos: hi_pos + 2, n: n, first: false, ranges: next_r, open_pos: open_pos)?
+    } else {
+      if raw_hi < lo {
+        fail Regex.Limits.RegexError.InvalidCharRange { pos: after_lo, lo: lo, hi: raw_hi }
+      }
+      let next_r = Array.push(ranges, value: CharRange { lo: lo, hi: raw_hi })
+      parse_class_loop(pat: pat, pos: hi_pos + 1, n: n, first: false, ranges: next_r, open_pos: open_pos)?
+    }
+  } else {
+    let next_r = Array.push(ranges, value: CharRange { lo: lo, hi: lo })
+    parse_class_loop(pat: pat, pos: after_lo, n: n, first: false, ranges: next_r, open_pos: open_pos)?
+  }
+}
+
+fn parse_uint_loop(
+  pat: Array(Int),
+  pos: Int,
+  n: Int,
+  acc: Int,
+  digits: Int,
+) -> (Int, Int, Int)
+= if pos >= n {
+  (acc, digits, pos)
+} else {
+  let c = Array.get(pat, pos)
+  if c >= 48 && c <= 57 {
+    let next_acc = if acc < 100_000 {
+      acc * 10 + (c - 48)
+    } else {
+      100_000
+    }
+    parse_uint_loop(pat: pat, pos: pos + 1, n: n, acc: next_acc, digits: digits + 1)
+  } else {
+    (acc, digits, pos)
+  }
+}
+
+fn parse_brace_quant(
+  pat: Array(Int),
+  open_pos: Int,
+  n: Int,
+) -> (Int, Int, Int)
+  fails Regex.Limits.RegexError
+= {
+  let (min_v, d1, p1) = parse_uint_loop(pat: pat, pos: open_pos + 1, n: n, acc: 0, digits: 0)
+  if d1 == 0 || p1 >= n {
+    fail Regex.Limits.RegexError.UnexpectedToken { pos: open_pos, detail: "invalid repetition quantifier" }
+  }
+  let sep = Array.get(pat, p1)
+  if sep == 125 {
+    let (lo, hi) = Regex.Limits.check_repeat_bounds(min_rep: min_v, max_rep: min_v)?
+    (lo, hi, p1 + 1)
+  } else if sep == 44 {
+    if p1 + 1 >= n {
+      fail Regex.Limits.RegexError.UnexpectedToken { pos: open_pos, detail: "unterminated repetition quantifier" }
+    }
+    if Array.get(pat, p1 + 1) == 125 {
+      let (lo, hi) = Regex.Limits.check_repeat_bounds(min_rep: min_v, max_rep: -1)?
+      (lo, hi, p1 + 2)
+    } else {
+      let (max_v, d2, p2) = parse_uint_loop(pat: pat, pos: p1 + 1, n: n, acc: 0, digits: 0)
+      if d2 == 0 || p2 >= n || Array.get(pat, p2) != 125 {
+        fail Regex.Limits.RegexError.UnexpectedToken { pos: open_pos, detail: "invalid upper repetition bound" }
+      }
+      let (lo, hi) = Regex.Limits.check_repeat_bounds(min_rep: min_v, max_rep: max_v)?
+      (lo, hi, p2 + 1)
+    }
+  } else {
+    fail Regex.Limits.RegexError.UnexpectedToken { pos: p1, detail: "expected ',' or '}' in repetition" }
+  }
+}
+
+fn parse_atom(
+  ps: ParseState,
+  depth: Int,
+) -> (Int, ParseState)
+  fails Regex.Limits.RegexError
+= {
+  let n = Array.len(ps.pat)
+  let c = Array.get(ps.pat, ps.pos)
+  if c == 40 {
+    let next_depth = Regex.Limits.check_group_depth(depth: depth + 1)?
+    let open_pos = ps.pos
+    let p1 = ps.pos + 1
+    let start_pos = if p1 < n && Array.get(ps.pat, p1) == 63 {
+      if p1 + 1 < n {
+        let g = Array.get(ps.pat, p1 + 1)
+        if g == 61 || g == 33 || g == 60 {
+          fail Regex.Limits.RegexError.UnsupportedFeature { feature: "lookaround" }
+        } else if g == 58 {
+          p1 + 2
+        } else {
+          fail Regex.Limits.RegexError.UnsupportedFeature { feature: "group_extension" }
+        }
+      } else {
+        fail Regex.Limits.RegexError.UnterminatedGroup { pos: open_pos }
+      }
+    } else {
+      p1
+    }
+    let ps_in = ParseState { ..ps, pos: start_pos }
+    let (inner_id, ps_after) = parse_alt(ps: ps_in, depth: next_depth)?
+    if ps_after.pos >= n || Array.get(ps_after.pat, ps_after.pos) != 41 {
+      fail Regex.Limits.RegexError.UnterminatedGroup { pos: open_pos }
+    }
+    (inner_id, ParseState { ..ps_after, pos: ps_after.pos + 1 })
+  } else if c == 91 {
+    let open_pos = ps.pos
+    let p1 = ps.pos + 1
+    let (negated, body_pos) = if p1 < n && Array.get(ps.pat, p1) == 94 {
+      (true, p1 + 1)
+    } else {
+      (false, p1)
+    }
+    let empty_r: Array(CharRange) = []
+    let (ranges, after_pos) = parse_class_loop(pat: ps.pat, pos: body_pos, n: n, first: true, ranges: empty_r, open_pos: open_pos)?
+    let ps_next = ParseState { ..ps, pos: after_pos }
+    push_node(ps: ps_next, op: AstOp.Class { negated: negated, ranges: ranges })
+  } else if c == 46 {
+    push_node(ps: ParseState { ..ps, pos: ps.pos + 1 }, op: AstOp.Dot)
+  } else if c == 94 {
+    push_node(ps: ParseState { ..ps, pos: ps.pos + 1 }, op: AstOp.StartAnchor)
+  } else if c == 36 {
+    push_node(ps: ParseState { ..ps, pos: ps.pos + 1 }, op: AstOp.EndAnchor)
+  } else if c == 92 {
+    if ps.pos + 1 >= n {
+      fail Regex.Limits.RegexError.TrailingEscape { pos: ps.pos }
+    }
+    let esc = Array.get(ps.pat, ps.pos + 1)
+    if esc >= 49 && esc <= 57 {
+      fail Regex.Limits.RegexError.UnsupportedFeature { feature: "backreference" }
+    }
+    let (is_sh, sh_neg, sh_rs) = shorthand_ranges(code: esc)
+    let ps_next = ParseState { ..ps, pos: ps.pos + 2 }
+    if is_sh {
+      push_node(ps: ps_next, op: AstOp.Class { negated: sh_neg, ranges: sh_rs })
+    } else {
+      push_node(ps: ps_next, op: AstOp.Lit(decode_escape_char(code: esc)))
+    }
+  } else if c == 42 || c == 43 || c == 63 || c == 123 {
+    fail Regex.Limits.RegexError.EmptyQuantifierTarget { pos: ps.pos }
+  } else if c == 41 {
+    fail Regex.Limits.RegexError.UnexpectedToken { pos: ps.pos, detail: "unmatched ')'" }
+  } else {
+    push_node(ps: ParseState { ..ps, pos: ps.pos + 1 }, op: AstOp.Lit(c))
+  }
+}
+
+fn parse_quantified(
+  ps: ParseState,
+  depth: Int,
+) -> (Int, ParseState)
+  fails Regex.Limits.RegexError
+= {
+  let (atom_id, ps1) = parse_atom(ps: ps, depth: depth)?
+  let n = Array.len(ps1.pat)
+  if ps1.pos >= n {
+    (atom_id, ps1)
+  } else {
+    let q = Array.get(ps1.pat, ps1.pos)
+    if q == 42 {
+      push_node(ps: ParseState { ..ps1, pos: ps1.pos + 1 }, op: AstOp.Repeat { inner: atom_id, min_rep: 0, max_rep: -1 })
+    } else if q == 43 {
+      push_node(ps: ParseState { ..ps1, pos: ps1.pos + 1 }, op: AstOp.Repeat { inner: atom_id, min_rep: 1, max_rep: -1 })
+    } else if q == 63 {
+      push_node(ps: ParseState { ..ps1, pos: ps1.pos + 1 }, op: AstOp.Repeat { inner: atom_id, min_rep: 0, max_rep: 1 })
+    } else if q == 123 {
+      let (lo, hi, after_q) = parse_brace_quant(pat: ps1.pat, open_pos: ps1.pos, n: n)?
+      push_node(ps: ParseState { ..ps1, pos: after_q }, op: AstOp.Repeat { inner: atom_id, min_rep: lo, max_rep: hi })
+    } else {
+      (atom_id, ps1)
+    }
+  }
+}
+
+fn parse_concat_loop(
+  ps: ParseState,
+  depth: Int,
+  acc_id: Int,
+  has_acc: Bool,
+) -> (Int, ParseState)
+  fails Regex.Limits.RegexError
+= {
+  let n = Array.len(ps.pat)
+  if ps.pos >= n {
+    if has_acc {
+      (acc_id, ps)
+    } else {
+      push_node(ps: ps, op: AstOp.Empty)
+    }
+  } else {
+    let c = Array.get(ps.pat, ps.pos)
+    if c == 124 || c == 41 {
+      if has_acc {
+        (acc_id, ps)
+      } else {
+        push_node(ps: ps, op: AstOp.Empty)
+      }
+    } else {
+      let (item_id, ps1) = parse_quantified(ps: ps, depth: depth)?
+      if has_acc {
+        let (comb_id, ps2) = push_node(ps: ps1, op: AstOp.Concat { left: acc_id, right: item_id })
+        parse_concat_loop(ps: ps2, depth: depth, acc_id: comb_id, has_acc: true)?
+      } else {
+        parse_concat_loop(ps: ps1, depth: depth, acc_id: item_id, has_acc: true)?
+      }
+    }
+  }
+}
+
+fn parse_alt_loop(
+  ps: ParseState,
+  depth: Int,
+  lhs_id: Int,
+) -> (Int, ParseState)
+  fails Regex.Limits.RegexError
+= {
+  let n = Array.len(ps.pat)
+  if ps.pos < n && Array.get(ps.pat, ps.pos) == 124 {
+    let ps_after_bar = ParseState { ..ps, pos: ps.pos + 1 }
+    let (rhs_id, ps1) = parse_concat_loop(ps: ps_after_bar, depth: depth, acc_id: -1, has_acc: false)?
+    let (alt_id, ps2) = push_node(ps: ps1, op: AstOp.Alt { left: lhs_id, right: rhs_id })
+    parse_alt_loop(ps: ps2, depth: depth, lhs_id: alt_id)?
+  } else {
+    (lhs_id, ps)
+  }
+}
+
+fn parse_alt(
+  ps: ParseState,
+  depth: Int,
+) -> (Int, ParseState)
+  fails Regex.Limits.RegexError
+= {
+  let (first_id, ps1) = parse_concat_loop(ps: ps, depth: depth, acc_id: -1, has_acc: false)?
+  parse_alt_loop(ps: ps1, depth: depth, lhs_id: first_id)?
+}
+
+-- ============================================================================
+-- Section C — Continuation-Passing Thompson NFA Compiler (Capped <= 512 States)
+-- ============================================================================
+fn alloc_state(
+  states: Array(NfaState),
+  st: NfaState,
+) -> (Int, Array(NfaState))
+  fails Regex.Limits.RegexError
+= {
+  let idx = Array.len(states)
+  let checked = Regex.Limits.check_state_budget(states: idx + 1)?
+  (checked - 1, Array.push(states, value: st))
+}
+
+fn compile_opt_chain(
+  nodes: Array(AstOp),
+  inner: Int,
+  count: Int,
+  cont: Int,
+  states: Array(NfaState),
+) -> (Int, Array(NfaState))
+  fails Regex.Limits.RegexError
+= {
+  if count <= 0 {
+    (cont, states)
+  } else {
+    let (tail_start, st1) = compile_opt_chain(nodes: nodes, inner: inner, count: count - 1, cont: cont, states: states)?
+    let (body_start, st2) = compile_node(nodes: nodes, nid: inner, cont: tail_start, states: st1)?
+    alloc_state(states: st2, st: mk_simple_state(kind_tag: 3, code: 0, out1: body_start, out2: tail_start))?
+  }
+}
+
+fn compile_req_chain(
+  nodes: Array(AstOp),
+  inner: Int,
+  count: Int,
+  cont: Int,
+  states: Array(NfaState),
+) -> (Int, Array(NfaState))
+  fails Regex.Limits.RegexError
+= {
+  if count <= 0 {
+    (cont, states)
+  } else {
+    let (tail_start, st1) = compile_req_chain(nodes: nodes, inner: inner, count: count - 1, cont: cont, states: states)?
+    compile_node(nodes: nodes, nid: inner, cont: tail_start, states: st1)?
+  }
+}
+
+fn compile_node(
+  nodes: Array(AstOp),
+  nid: Int,
+  cont: Int,
+  states: Array(NfaState),
+) -> (Int, Array(NfaState))
+  fails Regex.Limits.RegexError
+= match Array.get(nodes, nid) {
+  AstOp.Empty => (cont, states),
+  AstOp.Lit(c) => alloc_state(states: states, st: mk_simple_state(kind_tag: 0, code: c, out1: cont, out2: -1))?,
+  AstOp.Dot => alloc_state(states: states, st: mk_simple_state(kind_tag: 1, code: 0, out1: cont, out2: -1))?,
+  AstOp.Class { negated, ranges } => alloc_state(states: states, st: mk_state(kind_tag: 2, code: 0, negated: negated, ranges: ranges, out1: cont, out2: -1))?,
+  AstOp.StartAnchor => alloc_state(states: states, st: mk_simple_state(kind_tag: 4, code: 0, out1: cont, out2: -1))?,
+  AstOp.EndAnchor => alloc_state(states: states, st: mk_simple_state(kind_tag: 5, code: 0, out1: cont, out2: -1))?,
+  AstOp.Concat { left, right } => {
+    let (r_start, st1) = compile_node(nodes: nodes, nid: right, cont: cont, states: states)?
+    compile_node(nodes: nodes, nid: left, cont: r_start, states: st1)?
+  },
+  AstOp.Alt { left, right } => {
+    let (l_start, st1) = compile_node(nodes: nodes, nid: left, cont: cont, states: states)?
+    let (r_start, st2) = compile_node(nodes: nodes, nid: right, cont: cont, states: st1)?
+    alloc_state(states: st2, st: mk_simple_state(kind_tag: 3, code: 0, out1: l_start, out2: r_start))?
+  },
+  AstOp.Repeat { inner, min_rep, max_rep } => if min_rep == 0 && max_rep == -1 {
+    let (sp, st1) = alloc_state(states: states, st: mk_simple_state(kind_tag: 3, code: 0, out1: -1, out2: cont))?
+    let (body_start, st2) = compile_node(nodes: nodes, nid: inner, cont: sp, states: st1)?
+    let st3 = Array.set(st2, sp, value: mk_simple_state(kind_tag: 3, code: 0, out1: body_start, out2: cont))
+    (sp, st3)
+  } else if min_rep == 1 && max_rep == -1 {
+    let (sp, st1) = alloc_state(states: states, st: mk_simple_state(kind_tag: 3, code: 0, out1: -1, out2: cont))?
+    let (body_start, st2) = compile_node(nodes: nodes, nid: inner, cont: sp, states: st1)?
+    let st3 = Array.set(st2, sp, value: mk_simple_state(kind_tag: 3, code: 0, out1: body_start, out2: cont))
+    (body_start, st3)
+  } else if max_rep == -1 {
+    let (sp, st1) = alloc_state(states: states, st: mk_simple_state(kind_tag: 3, code: 0, out1: -1, out2: cont))?
+    let (star_body, st2) = compile_node(nodes: nodes, nid: inner, cont: sp, states: st1)?
+    let st3 = Array.set(st2, sp, value: mk_simple_state(kind_tag: 3, code: 0, out1: star_body, out2: cont))
+    compile_req_chain(nodes: nodes, inner: inner, count: min_rep, cont: sp, states: st3)?
+  } else {
+    let opt_count = max_rep - min_rep
+    let (tail_start, st1) = compile_opt_chain(nodes: nodes, inner: inner, count: opt_count, cont: cont, states: states)?
+    compile_req_chain(nodes: nodes, inner: inner, count: min_rep, cont: tail_start, states: st1)?
+  },
+}
+
+fn is_start_anchored_ast(
+  nodes: Array(AstOp),
+  nid: Int,
+) -> Bool
+= match Array.get(nodes, nid) {
+  AstOp.StartAnchor => true,
+  AstOp.Concat { left, right: _ } => is_start_anchored_ast(nodes: nodes, nid: left),
+  AstOp.Alt { left, right } => is_start_anchored_ast(nodes: nodes, nid: left) && is_start_anchored_ast(nodes: nodes, nid: right),
+  AstOp.Empty => false,
+  AstOp.Lit(_) => false,
+  AstOp.Dot => false,
+  AstOp.Class { .. } => false,
+  AstOp.EndAnchor => false,
+  AstOp.Repeat { inner, min_rep, max_rep: _ } => min_rep >= 1 && is_start_anchored_ast(nodes: nodes, nid: inner),
+}
+
+-- Compile-time epsilon closure for 50-bit fast path (returns consuming+match+anchor mask).
+fn eps_close50_compile_step(
+  states: Array(NfaState),
+  pow2: Array(Int),
+  s_idx: Int,
+  n_states: Int,
+  at_start: Bool,
+  at_end: Bool,
+  visited: Int,
+) -> Int
+= if s_idx >= n_states {
+  visited
+} else if !has_bit50(pow2: pow2, mask: visited, bit: s_idx) {
+  eps_close50_compile_step(states: states, pow2: pow2, s_idx: s_idx + 1, n_states: n_states, at_start: at_start, at_end: at_end, visited: visited)
+} else {
+  let st = Array.get(states, s_idx)
+  let v1 = if st.kind_tag == 3 {
+    let va = if st.out1 >= 0 {
+      set_bit50(pow2: pow2, mask: visited, bit: st.out1)
+    } else {
+      visited
+    }
+    if st.out2 >= 0 {
+      set_bit50(pow2: pow2, mask: va, bit: st.out2)
+    } else {
+      va
+    }
+  } else if st.kind_tag == 4 && at_start && st.out1 >= 0 {
+    set_bit50(pow2: pow2, mask: visited, bit: st.out1)
+  } else if st.kind_tag == 5 && at_end && st.out1 >= 0 {
+    set_bit50(pow2: pow2, mask: visited, bit: st.out1)
+  } else {
+    visited
+  }
+  eps_close50_compile_step(states: states, pow2: pow2, s_idx: s_idx + 1, n_states: n_states, at_start: at_start, at_end: at_end, visited: v1)
+}
+
+fn eps_close50_fixpoint(
+  states: Array(NfaState),
+  pow2: Array(Int),
+  n_states: Int,
+  at_start: Bool,
+  at_end: Bool,
+  visited: Int,
+) -> Int
+= {
+  let next_vis = eps_close50_compile_step(states: states, pow2: pow2, s_idx: 0, n_states: n_states, at_start: at_start, at_end: at_end, visited: visited)
+  if next_vis == visited {
+    visited
+  } else {
+    eps_close50_fixpoint(states: states, pow2: pow2, n_states: n_states, at_start: at_start, at_end: at_end, visited: next_vis)
+  }
+}
+
+-- Retains only consuming states (tags 0,1,2) + Match (tag 6) in precomputed masks
+-- so the runtime hot loop skips Split/Anchor states completely!
+fn filter_active_bits50(
+  states: Array(NfaState),
+  pow2: Array(Int),
+  s_idx: Int,
+  n_states: Int,
+  full_mask: Int,
+  out_mask: Int,
+) -> Int
+= if s_idx >= n_states {
+  out_mask
+} else if !has_bit50(pow2: pow2, mask: full_mask, bit: s_idx) {
+  filter_active_bits50(states: states, pow2: pow2, s_idx: s_idx + 1, n_states: n_states, full_mask: full_mask, out_mask: out_mask)
+} else {
+  let tag = Array.get(states, s_idx).kind_tag
+  let next_out = if tag <= 2 || tag == 6 {
+    set_bit50(pow2: pow2, mask: out_mask, bit: s_idx)
+  } else {
+    out_mask
+  }
+  filter_active_bits50(states: states, pow2: pow2, s_idx: s_idx + 1, n_states: n_states, full_mask: full_mask, out_mask: next_out)
+}
+
+fn build_eps_table50(
+  states: Array(NfaState),
+  pow2: Array(Int),
+  s_idx: Int,
+  n_states: Int,
+  at_end: Bool,
+  acc: Array(Int),
+) -> Array(Int)
+= if s_idx >= n_states {
+  acc
+} else {
+  let seed = Array.get(pow2, s_idx)
+  let closed = eps_close50_fixpoint(states: states, pow2: pow2, n_states: n_states, at_start: false, at_end: at_end, visited: seed)
+  let active = filter_active_bits50(states: states, pow2: pow2, s_idx: 0, n_states: n_states, full_mask: closed, out_mask: 0)
+  build_eps_table50(states: states, pow2: pow2, s_idx: s_idx + 1, n_states: n_states, at_end: at_end, acc: Array.push(acc, value: active))
+}
+
+-- Compiles a regular expression pattern into a bounded Thompson NFA (`<= 512` states).
+-- Returns a typed `RegexError` on syntax errors, unsupported features (backreferences,
+-- lookarounds), or budget exhaustion — never traps or OOMs.
+pub export fn compile(
+  pattern: Text,
+) -> CompiledRegex
+  fails Regex.Limits.RegexError
+  uses {}
+= {
+  let pat = Text.scalars(pattern)
+  let pat_len = Regex.Limits.check_pattern_len(len: Array.len(pat))?
+  let empty_nodes: Array(AstOp) = []
+  let ps0 = ParseState { pat: pat, pos: 0, nodes: empty_nodes }
+  let (root_id, ps_end) = parse_alt(ps: ps0, depth: 0)?
+  if ps_end.pos < pat_len {
+    fail Regex.Limits.RegexError.UnexpectedToken { pos: ps_end.pos, detail: "unexpected trailing token" }
+  }
+  let empty_states: Array(NfaState) = []
+  let (match_id, st0) = alloc_state(states: empty_states, st: mk_simple_state(kind_tag: 6, code: 0, out1: -1, out2: -1))?
+  let (start_id, st_final) = compile_node(nodes: ps_end.nodes, nid: root_id, cont: match_id, states: st0)?
+  let anchored = is_start_anchored_ast(nodes: ps_end.nodes, nid: root_id)
+  let n_states = Array.len(st_final)
+  if n_states <= 50 {
+    let pow2 = make_pow2()
+    let empty_eps: Array(Int) = []
+    let eps_mid = build_eps_table50(states: st_final, pow2: pow2, s_idx: 0, n_states: n_states, at_end: false, acc: empty_eps)
+    let eps_end = build_eps_table50(states: st_final, pow2: pow2, s_idx: 0, n_states: n_states, at_end: true, acc: empty_eps)
+    let start_seed = Array.get(pow2, start_id)
+    let init_full = eps_close50_fixpoint(states: st_final, pow2: pow2, n_states: n_states, at_start: true, at_end: false, visited: start_seed)
+    let start_eps_init = filter_active_bits50(states: st_final, pow2: pow2, s_idx: 0, n_states: n_states, full_mask: init_full, out_mask: 0)
+    let start_eps_mid = Array.get(eps_mid, start_id)
+    let start_eps_end = Array.get(eps_end, start_id)
+    CompiledRegex { pattern: pattern, states: st_final, start: start_id, match_state: match_id, anchored_start: anchored, fast50: true, match_bit: Array.get(pow2, match_id), start_eps_init: start_eps_init, start_eps_mid: start_eps_mid, start_eps_end: start_eps_end, eps_mid: eps_mid, eps_end: eps_end }
+  } else {
+    let empty_eps: Array(Int) = []
+    CompiledRegex { pattern: pattern, states: st_final, start: start_id, match_state: match_id, anchored_start: anchored, fast50: false, match_bit: 0, start_eps_init: 0, start_eps_mid: 0, start_eps_end: 0, eps_mid: empty_eps, eps_end: empty_eps }
+  }
+}
+
+pub export fn state_count(
+  _ re: CompiledRegex,
+) -> Int
+  uses {}
+= Array.len(re.states)
+
+pub export fn pattern_text(
+  _ re: CompiledRegex,
+) -> Text
+  uses {}
+= re.pattern
+
+-- ============================================================================
+-- Section D — Zero-Alloc Precomputed 50-Bit Fast Path (`num_states <= 50`)
+-- ============================================================================
+fn step50_precomp(
+  states: Array(NfaState),
+  eps_tbl: Array(Int),
+  rem: Int,
+  bit_idx: Int,
+  ch: Int,
+  next_mask: Int,
+) -> Int
+= if rem == 0 {
+  next_mask
+} else if rem % 2 == 0 {
+  step50_precomp(states: states, eps_tbl: eps_tbl, rem: rem / 2, bit_idx: bit_idx + 1, ch: ch, next_mask: next_mask)
+} else {
+  let st = Array.get(states, bit_idx)
+  let matched = if st.kind_tag == 0 {
+    ch == st.code
+  } else if st.kind_tag == 1 {
+    ch != 10
+  } else if st.kind_tag == 2 {
+    let hit = ranges_match_loop(ranges: st.ranges, idx: 0, n: Array.len(st.ranges), ch: ch)
+    if st.negated {
+      !hit
+    } else {
+      hit
+    }
+  } else {
+    false
+  }
+  let nm = if matched && st.out1 >= 0 {
+    let add = Array.get(eps_tbl, st.out1)
+    if next_mask == 0 {
+      add
+    } else if add == 0 || next_mask == add {
+      next_mask
+    } else {
+      union_mask50_loop(acc: next_mask, rem_a: next_mask, rem_b: add, bit_val: 1)
+    }
+  } else {
+    next_mask
+  }
+  step50_precomp(states: states, eps_tbl: eps_tbl, rem: rem / 2, bit_idx: bit_idx + 1, ch: ch, next_mask: nm)
+}
+
+fn is_match50_fast(
+  states: Array(NfaState),
+  eps_mid: Array(Int),
+  eps_end: Array(Int),
+  scalars: Array(Int),
+  n: Int,
+  idx: Int,
+  cur_mask: Int,
+  start_eps_mid: Int,
+  start_eps_end: Int,
+  match_bit: Int,
+  anchored_start: Bool,
+) -> Bool
+= if idx >= n {
+  false
+} else {
+  let ch = Array.get(scalars, idx)
+  let at_end = idx + 1 == n
+  let eps_tbl = if at_end {
+    eps_end
+  } else {
+    eps_mid
+  }
+  let stepped = if cur_mask == 0 {
+    0
+  } else {
+    step50_precomp(states: states, eps_tbl: eps_tbl, rem: cur_mask, bit_idx: 0, ch: ch, next_mask: 0)
+  }
+  let next_closed = if anchored_start {
+    stepped
+  } else {
+    let seed = if at_end {
+      start_eps_end
+    } else {
+      start_eps_mid
+    }
+    if stepped == 0 {
+      seed
+    } else if seed == 0 || stepped == seed {
+      stepped
+    } else {
+      union_mask50_loop(acc: stepped, rem_a: stepped, rem_b: seed, bit_val: 1)
+    }
+  }
+  if (next_closed / match_bit) % 2 != 0 {
+    true
+  } else if next_closed == 0 && anchored_start {
+    false
+  } else {
+    is_match50_fast(states: states, eps_mid: eps_mid, eps_end: eps_end, scalars: scalars, n: n, idx: idx + 1, cur_mask: next_closed, start_eps_mid: start_eps_mid, start_eps_end: start_eps_end, match_bit: match_bit, anchored_start: anchored_start)
+  }
+}
+
+-- ============================================================================
+-- Section E — General 512-Bit Thompson Two-List Engine (`51..=512` States)
+-- ============================================================================
+fn eps_expand_bs_word(
+  states: Array(NfaState),
+  pow2: Array(Int),
+  rem: Int,
+  base: Int,
+  bit_off: Int,
+  at_start: Bool,
+  at_end: Bool,
+  visited: BitSet512,
+  added: BitSet512,
+) -> (BitSet512, BitSet512)
+= if rem == 0 {
+  (visited, added)
+} else if rem % 2 == 0 {
+  eps_expand_bs_word(states: states, pow2: pow2, rem: rem / 2, base: base, bit_off: bit_off + 1, at_start: at_start, at_end: at_end, visited: visited, added: added)
+} else {
+  let s_idx = base + bit_off
+  let st = Array.get(states, s_idx)
+  let (v1, a1) = if st.kind_tag == 3 {
+    let (va, aa) = if st.out1 >= 0 && !bs_has(pow2: pow2, bs: visited, idx: st.out1) {
+      (bs_set(pow2: pow2, bs: visited, idx: st.out1), bs_set(pow2: pow2, bs: added, idx: st.out1))
+    } else {
+      (visited, added)
+    }
+    if st.out2 >= 0 && !bs_has(pow2: pow2, bs: va, idx: st.out2) {
+      (bs_set(pow2: pow2, bs: va, idx: st.out2), bs_set(pow2: pow2, bs: aa, idx: st.out2))
+    } else {
+      (va, aa)
+    }
+  } else if st.kind_tag == 4 && at_start && st.out1 >= 0 && !bs_has(pow2: pow2, bs: visited, idx: st.out1) {
+    (bs_set(pow2: pow2, bs: visited, idx: st.out1), bs_set(pow2: pow2, bs: added, idx: st.out1))
+  } else if st.kind_tag == 5 && at_end && st.out1 >= 0 && !bs_has(pow2: pow2, bs: visited, idx: st.out1) {
+    (bs_set(pow2: pow2, bs: visited, idx: st.out1), bs_set(pow2: pow2, bs: added, idx: st.out1))
+  } else {
+    (visited, added)
+  }
+  eps_expand_bs_word(states: states, pow2: pow2, rem: rem / 2, base: base, bit_off: bit_off + 1, at_start: at_start, at_end: at_end, visited: v1, added: a1)
+}
+
+fn eps_expand_bs_words(
+  states: Array(NfaState),
+  pow2: Array(Int),
+  work: BitSet512,
+  wi: Int,
+  at_start: Bool,
+  at_end: Bool,
+  visited: BitSet512,
+  added: BitSet512,
+) -> (BitSet512, BitSet512)
+= if wi >= 11 {
+  (visited, added)
+} else {
+  let w = bs_word(bs: work, wi: wi)
+  let (v1, a1) = if w == 0 {
+    (visited, added)
+  } else {
+    eps_expand_bs_word(states: states, pow2: pow2, rem: w, base: wi * 50, bit_off: 0, at_start: at_start, at_end: at_end, visited: visited, added: added)
+  }
+  eps_expand_bs_words(states: states, pow2: pow2, work: work, wi: wi + 1, at_start: at_start, at_end: at_end, visited: v1, added: a1)
+}
+
+fn eps_close512_loop(
+  states: Array(NfaState),
+  pow2: Array(Int),
+  work: BitSet512,
+  visited: BitSet512,
+  at_start: Bool,
+  at_end: Bool,
+) -> BitSet512
+= if bs_is_empty(bs: work) {
+  visited
+} else {
+  let (next_vis, next_work) = eps_expand_bs_words(states: states, pow2: pow2, work: work, wi: 0, at_start: at_start, at_end: at_end, visited: visited, added: bs_empty())
+  eps_close512_loop(states: states, pow2: pow2, work: next_work, visited: next_vis, at_start: at_start, at_end: at_end)
+}
+
+fn step512_word(
+  states: Array(NfaState),
+  pow2: Array(Int),
+  rem: Int,
+  base: Int,
+  bit_off: Int,
+  ch: Int,
+  next_bs: BitSet512,
+) -> BitSet512
+= if rem == 0 {
+  next_bs
+} else if rem % 2 == 0 {
+  step512_word(states: states, pow2: pow2, rem: rem / 2, base: base, bit_off: bit_off + 1, ch: ch, next_bs: next_bs)
+} else {
+  let st = Array.get(states, base + bit_off)
+  let nb = if st.out1 >= 0 && state_matches_char(st: st, ch: ch) {
+    bs_set(pow2: pow2, bs: next_bs, idx: st.out1)
+  } else {
+    next_bs
+  }
+  step512_word(states: states, pow2: pow2, rem: rem / 2, base: base, bit_off: bit_off + 1, ch: ch, next_bs: nb)
+}
+
+fn step512_words(
+  states: Array(NfaState),
+  pow2: Array(Int),
+  cur: BitSet512,
+  wi: Int,
+  ch: Int,
+  next_bs: BitSet512,
+) -> BitSet512
+= if wi >= 11 {
+  next_bs
+} else {
+  let w = bs_word(bs: cur, wi: wi)
+  let nb = if w == 0 {
+    next_bs
+  } else {
+    step512_word(states: states, pow2: pow2, rem: w, base: wi * 50, bit_off: 0, ch: ch, next_bs: next_bs)
+  }
+  step512_words(states: states, pow2: pow2, cur: cur, wi: wi + 1, ch: ch, next_bs: nb)
+}
+
+fn is_match512_loop(
+  states: Array(NfaState),
+  pow2: Array(Int),
+  scalars: Array(Int),
+  n: Int,
+  idx: Int,
+  cur: BitSet512,
+  start_state: Int,
+  match_state: Int,
+  anchored_start: Bool,
+) -> Bool
+= if idx >= n {
+  false
+} else {
+  let ch = Array.get(scalars, idx)
+  let stepped = step512_words(states: states, pow2: pow2, cur: cur, wi: 0, ch: ch, next_bs: bs_empty())
+  let seeded = if anchored_start {
+    stepped
+  } else {
+    bs_set(pow2: pow2, bs: stepped, idx: start_state)
+  }
+  let next_closed = eps_close512_loop(states: states, pow2: pow2, work: seeded, visited: seeded, at_start: false, at_end: idx + 1 == n)
+  if bs_has(pow2: pow2, bs: next_closed, idx: match_state) {
+    true
+  } else if anchored_start && bs_is_empty(bs: next_closed) {
+    false
+  } else {
+    is_match512_loop(states: states, pow2: pow2, scalars: scalars, n: n, idx: idx + 1, cur: next_closed, start_state: start_state, match_state: match_state, anchored_start: anchored_start)
+  }
+}
+
+-- Returns true iff `re` matches anywhere inside `input` in guaranteed O(n * m) linear time.
+pub export fn is_match(
+  _ re: CompiledRegex,
+  input: Text,
+) -> Bool
+  uses {}
+= {
+  let scalars = Text.scalars(input)
+  let n = Array.len(scalars)
+  if re.fast50 {
+    if n == 0 {
+      let pow2 = make_pow2()
+      let seed = Array.get(pow2, re.start)
+      let empty_closed = eps_close50_fixpoint(states: re.states, pow2: pow2, n_states: Array.len(re.states), at_start: true, at_end: true, visited: seed)
+      (empty_closed / re.match_bit) % 2 != 0
+    } else if (re.start_eps_init / re.match_bit) % 2 != 0 {
+      true
+    } else {
+      is_match50_fast(states: re.states, eps_mid: re.eps_mid, eps_end: re.eps_end, scalars: scalars, n: n, idx: 0, cur_mask: re.start_eps_init, start_eps_mid: re.start_eps_mid, start_eps_end: re.start_eps_end, match_bit: re.match_bit, anchored_start: re.anchored_start)
+    }
+  } else {
+    let pow2 = make_pow2()
+    let init_bs = bs_set(pow2: pow2, bs: bs_empty(), idx: re.start)
+    let init_closed = eps_close512_loop(states: re.states, pow2: pow2, work: init_bs, visited: init_bs, at_start: true, at_end: n == 0)
+    if bs_has(pow2: pow2, bs: init_closed, idx: re.match_state) {
+      true
+    } else {
+      is_match512_loop(states: re.states, pow2: pow2, scalars: scalars, n: n, idx: 0, cur: init_closed, start_state: re.start, match_state: re.match_state, anchored_start: re.anchored_start)
+    }
+  }
+}
+
+-- ============================================================================
+-- Section F — Leftmost-Longest `find_first` Over Ordered Thread Two-List NFA
+-- ============================================================================
+fn add_thread_eps(
+  states: Array(NfaState),
+  pow2: Array(Int),
+  stack: Array(Int),
+  start_pos: Int,
+  at_start: Bool,
+  at_end: Bool,
+  visited: BitSet512,
+  out: Array(Thread),
+) -> (BitSet512, Array(Thread))
+= {
+  let slen = Array.len(stack)
+  if slen == 0 {
+    (visited, out)
+  } else {
+    let s_idx = Array.get(stack, slen - 1)
+    let rest = Array.slice(stack, start: 0, end: slen - 1)
+    if s_idx < 0 || bs_has(pow2: pow2, bs: visited, idx: s_idx) {
+      add_thread_eps(states: states, pow2: pow2, stack: rest, start_pos: start_pos, at_start: at_start, at_end: at_end, visited: visited, out: out)
+    } else {
+      let vis1 = bs_set(pow2: pow2, bs: visited, idx: s_idx)
+      let st = Array.get(states, s_idx)
+      if st.kind_tag == 3 {
+        let st_a = if st.out2 >= 0 {
+          Array.push(rest, value: st.out2)
+        } else {
+          rest
+        }
+        let st_b = if st.out1 >= 0 {
+          Array.push(st_a, value: st.out1)
+        } else {
+          st_a
+        }
+        add_thread_eps(states: states, pow2: pow2, stack: st_b, start_pos: start_pos, at_start: at_start, at_end: at_end, visited: vis1, out: out)
+      } else if st.kind_tag == 4 {
+        let st_next = if at_start && st.out1 >= 0 {
+          Array.push(rest, value: st.out1)
+        } else {
+          rest
+        }
+        add_thread_eps(states: states, pow2: pow2, stack: st_next, start_pos: start_pos, at_start: at_start, at_end: at_end, visited: vis1, out: out)
+      } else if st.kind_tag == 5 {
+        let st_next = if at_end && st.out1 >= 0 {
+          Array.push(rest, value: st.out1)
+        } else {
+          rest
+        }
+        add_thread_eps(states: states, pow2: pow2, stack: st_next, start_pos: start_pos, at_start: at_start, at_end: at_end, visited: vis1, out: out)
+      } else {
+        let out1 = Array.push(out, value: Thread { state: s_idx, start_pos: start_pos })
+        add_thread_eps(states: states, pow2: pow2, stack: rest, start_pos: start_pos, at_start: at_start, at_end: at_end, visited: vis1, out: out1)
+      }
+    }
+  }
+}
+
+fn close_threads_loop(
+  states: Array(NfaState),
+  pow2: Array(Int),
+  src: Array(Thread),
+  idx: Int,
+  n: Int,
+  at_start: Bool,
+  at_end: Bool,
+  visited: BitSet512,
+  out: Array(Thread),
+) -> (BitSet512, Array(Thread))
+= if idx >= n {
+  (visited, out)
+} else {
+  let th = Array.get(src, idx)
+  let (v1, o1) = add_thread_eps(states: states, pow2: pow2, stack: [th.state], start_pos: th.start_pos, at_start: at_start, at_end: at_end, visited: visited, out: out)
+  close_threads_loop(states: states, pow2: pow2, src: src, idx: idx + 1, n: n, at_start: at_start, at_end: at_end, visited: v1, out: o1)
+}
+
+fn scan_best_match(
+  threads: Array(Thread),
+  idx: Int,
+  n: Int,
+  match_state: Int,
+  pos: Int,
+  best_start: Int,
+  best_end: Int,
+) -> (Int, Int)
+= if idx >= n {
+  (best_start, best_end)
+} else {
+  let th = Array.get(threads, idx)
+  if th.state == match_state {
+    let (bs1, be1) = if best_start == -1 || th.start_pos < best_start || (th.start_pos == best_start && pos > best_end) {
+      (th.start_pos, pos)
+    } else {
+      (best_start, best_end)
+    }
+    scan_best_match(threads: threads, idx: idx + 1, n: n, match_state: match_state, pos: pos, best_start: bs1, best_end: be1)
+  } else {
+    scan_best_match(threads: threads, idx: idx + 1, n: n, match_state: match_state, pos: pos, best_start: best_start, best_end: best_end)
+  }
+}
+
+fn step_threads_loop(
+  states: Array(NfaState),
+  pow2: Array(Int),
+  threads: Array(Thread),
+  idx: Int,
+  n: Int,
+  ch: Int,
+  best_start: Int,
+  seen: BitSet512,
+  out: Array(Thread),
+) -> Array(Thread)
+= if idx >= n {
+  out
+} else {
+  let th = Array.get(threads, idx)
+  if best_start >= 0 && th.start_pos > best_start {
+    out
+  } else {
+    let st = Array.get(states, th.state)
+    if st.out1 >= 0 && state_matches_char(st: st, ch: ch) && !bs_has(pow2: pow2, bs: seen, idx: st.out1) {
+      let seen1 = bs_set(pow2: pow2, bs: seen, idx: st.out1)
+      let out1 = Array.push(out, value: Thread { state: st.out1, start_pos: th.start_pos })
+      step_threads_loop(states: states, pow2: pow2, threads: threads, idx: idx + 1, n: n, ch: ch, best_start: best_start, seen: seen1, out: out1)
+    } else {
+      step_threads_loop(states: states, pow2: pow2, threads: threads, idx: idx + 1, n: n, ch: ch, best_start: best_start, seen: seen, out: out)
+    }
+  }
+}
+
+fn find_first_loop(
+  re: CompiledRegex,
+  pow2: Array(Int),
+  scalars: Array(Int),
+  n: Int,
+  pos: Int,
+  cur: Array(Thread),
+  best_start: Int,
+  best_end: Int,
+) -> (Int, Int)
+= {
+  let seeded = if best_start == -1 && (pos == 0 || !re.anchored_start) {
+    Array.push(cur, value: Thread { state: re.start, start_pos: pos })
+  } else {
+    cur
+  }
+  let empty_t: Array(Thread) = []
+  let (vis_out, closed) = close_threads_loop(states: re.states, pow2: pow2, src: seeded, idx: 0, n: Array.len(seeded), at_start: pos == 0, at_end: pos == n, visited: bs_empty(), out: empty_t)
+  let (bs1, be1) = if bs_is_empty(bs: vis_out) {
+    (best_start, best_end)
+  } else {
+    scan_best_match(threads: closed, idx: 0, n: Array.len(closed), match_state: re.match_state, pos: pos, best_start: best_start, best_end: best_end)
+  }
+  if pos >= n {
+    (bs1, be1)
+  } else {
+    let ch = Array.get(scalars, pos)
+    let empty_next: Array(Thread) = []
+    let next = step_threads_loop(states: re.states, pow2: pow2, threads: closed, idx: 0, n: Array.len(closed), ch: ch, best_start: bs1, seen: bs_empty(), out: empty_next)
+    if bs1 >= 0 && Array.len(next) == 0 {
+      (bs1, be1)
+    } else if re.anchored_start && Array.len(next) == 0 {
+      (bs1, be1)
+    } else {
+      find_first_loop(re: re, pow2: pow2, scalars: scalars, n: n, pos: pos + 1, cur: next, best_start: bs1, best_end: be1)
+    }
+  }
+}
+
+-- Finds the leftmost-longest match span `(start, end, text)` in `input`, or `None`.
+-- Pre-screens with the zero-alloc `is_match` pass so non-matching adversarial inputs return in O(n * m).
+pub export fn find_first(
+  _ re: CompiledRegex,
+  input: Text,
+) -> Core.Option.Option(MatchSpan)
+  uses {}
+= if !is_match(re, input: input) {
+  Core.Option.Option.None
+} else {
+  let pow2 = make_pow2()
+  let scalars = Text.scalars(input)
+  let n = Array.len(scalars)
+  let empty_t: Array(Thread) = []
+  let (bs, be) = find_first_loop(re: re, pow2: pow2, scalars: scalars, n: n, pos: 0, cur: empty_t, best_start: -1, best_end: -1)
+  if bs < 0 {
+    Core.Option.Option.None
+  } else {
+    let matched_scalars = Array.slice(scalars, start: bs, end: be)
+    Core.Option.Option.Some(MatchSpan { start: bs, end: be, text: Text.from_scalars(matched_scalars) })
+  }
+}
+
+-- Convenience helper compiling and testing a match in one call (ideal for CLI/C99 parity tests).
+pub export fn compile_and_is_match(
+  pattern: Text,
+  input: Text,
+) -> Bool
+  fails Regex.Limits.RegexError
+  uses {}
+= {
+  let re = compile(pattern: pattern)?
+  is_match(re, input: input)
+}
+
+-- Convenience helper compiling and finding the first match span in one call.
+pub export fn compile_and_find_first(
+  pattern: Text,
+  input: Text,
+) -> Core.Option.Option(MatchSpan)
+  fails Regex.Limits.RegexError
+  uses {}
+= {
+  let re = compile(pattern: pattern)?
+  find_first(re, input: input)
+}

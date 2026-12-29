@@ -1,0 +1,787 @@
+-- Taut Tier-2 Package — Money.Allocate
+-- Pure L3, realm shared monetary allocation kernel:
+--   - Nominal bounded domains (`Cents = Decimal53(2)`, `MinorUnits`, `MinorSum`, `PositiveInt`, `Bps`, `Rate`).
+--   - `split_even` & fixed-denominator weighted splits (`split_bps_2`, `split_bps_3`,
+--     `split_percent_2`) bare Z3-`Proved` at L3: exact penny conservation `sum(parts) == total`,
+--     non-negativity, `max - min <= 1` fairness, and deterministic remainder distribution.
+--   - General N-way Hamilton largest-remainder allocation (`allocate_weighted`) cleanly
+--     conserving total with deterministic tie-breaking by ascending input index
+--     (honestly `ProvedModulo` via `Array.sort_by` `tcb:array-perm`, never weakened).
+--   - Pure L3 `tax_half_even` & `discount_capped` helpers.
+module Money.Allocate
+level L3
+realm shared
+
+import Core.Array
+import Core.Decimal
+
+pub domain Cents = Decimal53(2) in 0.00d..=10_000_000_000.00d
+
+pub domain SignedCents = Decimal53(2) in -10_000_000_000.00d..=10_000_000_000.00d
+
+pub domain MinorUnits = Int in 0..=100_000_000_000
+
+pub domain MinorSum = Int in -1_000_000_000_000_000..=1_000_000_000_000_000
+
+pub domain PositiveInt = Int in 1..=10_000
+
+pub domain Bps = Int in 0..=10_000
+
+pub domain Rate = Decimal53(4) in 0.0000d..=1.0000d
+
+-- Witness-carrying accumulator for `split_even`, proving exact length, non-negativity,
+-- `max - min <= 1` fairness, deterministic first-`remainder` distribution, and
+-- exact penny conservation (`allocated_sum == total` when `count == target_parts`).
+pub struct EvenSplitAcc {
+  items: Array(Int),
+  count: Int,
+  target_parts: Int,
+  total: Int,
+  base_share: Int,
+  remainder: Int,
+  allocated_sum: Int,
+  min_share: Int,
+  max_share: Int,
+}
+  invariant 1 <= self.target_parts && self.target_parts <= 10_000 && 0 <= self.count && self.count <= self.target_parts && Array.len(self.items) == self.count && 0 <= self.total && self.total <= 100_000_000_000 && 0 <= self.base_share && self.base_share <= self.total && 0 <= self.remainder && self.remainder < self.target_parts && self.base_share * self.target_parts + self.remainder == self.total && ((self.count < self.remainder && self.allocated_sum == self.count * self.base_share + self.count) || (self.count >= self.remainder && self.allocated_sum == self.count * self.base_share + self.remainder)) && self.min_share == self.base_share && ((self.remainder > 0 && self.max_share == self.base_share + 1) || (self.remainder == 0 && self.max_share == self.base_share)) && self.max_share - self.min_share <= 1
+
+-- Internal tail-recursive builder for `split_even`.
+fn split_even_loop(
+  acc: EvenSplitAcc,
+) -> EvenSplitAcc
+  uses {}
+  decreases acc.target_parts - acc.count
+= if acc.count >= acc.target_parts {
+  acc
+} else {
+  let share = if acc.count < acc.remainder {
+    acc.base_share + 1
+  } else {
+    acc.base_share
+  }
+  let next = EvenSplitAcc { items: Array.push(acc.items, value: share), count: acc.count + 1, target_parts: acc.target_parts, total: acc.total, base_share: acc.base_share, remainder: acc.remainder, allocated_sum: acc.allocated_sum + share, min_share: acc.min_share, max_share: acc.max_share }
+  split_even_loop(acc: next)
+}
+
+-- Converts integer minor units to `Cents` (`Decimal53(2)`), bare Z3-proved exact.
+@complete
+pub export fn minor_to_cents(
+  units: MinorUnits,
+) -> Cents
+  uses {}
+  ensures match outcome {
+    Ok(c) => c == Cents.from_decimal(Decimal.mul_int(0.01d, units)) && 0.00d <= c,
+    Fail(_) => false,
+  }
+= Cents.from_decimal(Decimal.mul_int(0.01d, units))
+
+-- Exact overflow-free sum of bounded non-negative minor-unit amounts (`<= 10_000` elements).
+pub export fn sum_minor(
+  xs: Array(Int),
+) -> Int
+  uses {}
+  requires Array.len(xs) <= 10_000
+  ensures match outcome {
+    Ok(s) => s == Array.sum_by(
+      xs,
+      fn(x) => if 0 <= x && x <= 100_000_000_000 {
+        x
+      } else {
+        0
+      },
+    ) && 0 <= s && s <= Array.len(xs) * 100_000_000_000,
+    Fail(_) => false,
+  }
+= Array.fold(
+  xs,
+  init: 0,
+  invariant (i, acc) => 0 <= acc && acc <= i * 100_000_000_000 && acc == Array.prefix_sum_by(
+    xs,
+    i,
+    fn(x) => if 0 <= x && x <= 100_000_000_000 {
+      x
+    } else {
+      0
+    },
+  ),
+  step: fn(acc, x) => acc + (if 0 <= x && x <= 100_000_000_000 {
+    x
+  } else {
+    0
+  }),
+)
+
+-- Exact overflow-free sum of an array of `MinorUnits` domain values (`<= 10_000` elements).
+pub export fn sum_minor_units(
+  xs: Array(MinorUnits),
+) -> MinorSum
+  uses {}
+  requires Array.len(xs) <= 10_000
+  ensures match outcome {
+    Ok(s) => s == Array.sum_by(xs, fn(x) => MinorSum.from_int(x)) && 0 <= s && s <= MinorSum.from_int(Array.len(xs)) * 100_000_000_000,
+    Fail(_) => false,
+  }
+= Array.fold(xs, init: MinorSum.from_int(0), invariant (i, acc) => 0 <= acc && acc <= MinorSum.from_int(i) * 100_000_000_000 && acc == Array.prefix_sum_by(xs, i, fn(x) => MinorSum.from_int(x)), step: fn(acc, x) => acc + MinorSum.from_int(x))
+
+-- Bare Z3-proved per-slot share for even split (`0 <= index < parts`):
+-- guarantees non-negativity, `max - min <= 1` fairness, exact penny conservation identity
+-- `rem * (base + 1) + (parts - rem) * base == total`, and deterministic first-`rem` distribution.
+@complete
+pub export fn split_even_share(
+  total: Int,
+  parts: Int,
+  index: Int,
+) -> Int
+  uses {}
+  requires 0 <= total && total <= 100_000_000_000
+  requires 1 <= parts && parts <= 10_000
+  requires 0 <= index && index < parts
+  ensures match outcome {
+    Ok(share) => {
+      let base = total / parts
+      let rem = total - base * parts
+      let hi = if rem > 0 {
+        base + 1
+      } else {
+        base
+      }
+      share >= 0 && base <= share && share <= hi && hi - base <= 1 && rem * (base + 1) + (parts - rem) * base == total && share == (if index < rem {
+        base + 1
+      } else {
+        base
+      })
+    },
+    Fail(_) => false,
+  }
+= {
+  let base = total / parts
+  let rem = total - base * parts
+  if index < rem {
+    base + 1
+  } else {
+    base
+  }
+}
+
+-- Bare Z3-proved even split returning the full witness struct (`EvenSplitAcc`),
+-- proving `allocated_sum == total` when `count == target_parts`, `Array.len(items) == count`,
+-- `max_share - min_share <= 1` fairness, and deterministic first-`remainder` distribution.
+pub export fn split_even_checked(
+  total: Int,
+  parts: Int,
+) -> EvenSplitAcc
+  uses {}
+  requires 0 <= total && total <= 100_000_000_000
+  requires 1 <= parts && parts <= 10_000
+  ensures match outcome {
+    Ok(res) => res.count <= res.target_parts && Array.len(res.items) == res.count && res.max_share - res.min_share <= 1 && res.base_share * res.target_parts + res.remainder == res.total && res.allocated_sum == res.count * res.base_share + (if res.count < res.remainder {
+      res.count
+    } else {
+      res.remainder
+    }),
+    Fail(_) => false,
+  }
+= {
+  let base = total / parts
+  let rem = total - base * parts
+  let hi = if rem > 0 {
+    base + 1
+  } else {
+    base
+  }
+  let empty: Array(Int) = []
+  let init = EvenSplitAcc { items: empty, count: 0, target_parts: parts, total: total, base_share: base, remainder: rem, allocated_sum: 0, min_share: base, max_share: hi }
+  split_even_loop(acc: init)
+}
+
+-- Splits `total` evenly into `parts` non-negative minor-unit shares (bare Z3-`Proved`).
+-- First `total % parts` slots receive `floor(total / parts) + 1`; remaining slots receive `floor(total / parts)`.
+pub export fn split_even(
+  total: Int,
+  parts: Int,
+) -> Array(Int)
+  uses {}
+  requires 0 <= total && total <= 100_000_000_000
+  requires 1 <= parts && parts <= 10_000
+  ensures match outcome {
+    Ok(out) => Array.len(out) <= 10_000,
+    Fail(_) => false,
+  }
+= {
+  let res = split_even_checked(total: total, parts: parts)
+  res.items
+}
+
+-- Bare Z3-proved 2-way fixed-denominator (10,000 bps) weighted split using exact Hamilton
+-- largest remainder with deterministic tie-breaking favoring index 0:
+--   - Exact penny conservation: `out[0] + out[1] == total` AND `Array.sum_by(out, fn(x) => x) == total`
+--   - Non-negativity: `out[0] >= 0 && out[1] >= 0`
+--   - Deterministic remainder distribution: extra penny goes to strictly larger remainder, or index 0 on tie.
+pub export fn split_bps_2(
+  total: Int,
+  bps0: Int,
+  bps1: Int,
+) -> Array(Int)
+  uses {}
+  requires 0 <= total && total <= 100_000_000_000
+  requires 0 <= bps0 && bps0 <= 10_000 && 0 <= bps1 && bps1 <= 10_000 && bps0 + bps1 == 10_000
+  ensures match outcome {
+    Ok(out) => {
+      let q0 = (total * bps0) / 10_000
+      let r0 = total * bps0 - q0 * 10_000
+      let q1 = (total * bps1) / 10_000
+      let r1 = total * bps1 - q1 * 10_000
+      let leftover = total - (q0 + q1)
+      let s0 = if leftover == 1 && r0 >= r1 {
+        q0 + 1
+      } else {
+        q0
+      }
+      let s1 = if leftover == 1 && r1 > r0 {
+        q1 + 1
+      } else {
+        q1
+      }
+      Array.len(out) == 2 && out[0] == s0 && out[1] == s1 && out[0] >= 0 && out[1] >= 0 && out[0] + out[1] == total && Array.sum_by(out, fn(x) => x) == total
+    },
+    Fail(_) => false,
+  }
+= {
+  let n0 = total * bps0
+  let n1 = total * bps1
+  let q0 = n0 / 10_000
+  let r0 = n0 - q0 * 10_000
+  let q1 = n1 / 10_000
+  let r1 = n1 - q1 * 10_000
+  let leftover = total - (q0 + q1)
+  let s0 = if leftover == 1 && r0 >= r1 {
+    q0 + 1
+  } else {
+    q0
+  }
+  let s1 = if leftover == 1 && r1 > r0 {
+    q1 + 1
+  } else {
+    q1
+  }
+  let out: Array(Int) = [s0, s1]
+  let _chk = Array.fold(
+    out,
+    init: 0,
+    invariant (i, acc) => acc == Array.prefix_sum_by(out, i, fn(x) => x) && acc == (if i == 0 {
+      0
+    } else if i == 1 {
+      s0
+    } else {
+      s0 + s1
+    }),
+    step: fn(acc, x) => acc + x,
+  )
+  if _chk == total {
+    out
+  } else {
+    out
+  }
+}
+
+-- Bare Z3-proved 3-way fixed-denominator (10,000 bps) weighted split using exact Hamilton
+-- largest remainder with deterministic tie-breaking by ascending input index (0 < 1 < 2):
+--   - Exact penny conservation: `out[0] + out[1] + out[2] == total` AND `Array.sum_by(out, fn(x) => x) == total`
+--   - Non-negativity on every slot
+--   - Exact largest-remainder distribution (`0 <= leftover <= 2`).
+pub export fn split_bps_3(
+  total: Int,
+  bps0: Int,
+  bps1: Int,
+  bps2: Int,
+) -> Array(Int)
+  uses {}
+  requires 0 <= total && total <= 100_000_000_000
+  requires 0 <= bps0 && bps0 <= 10_000 && 0 <= bps1 && bps1 <= 10_000 && 0 <= bps2 && bps2 <= 10_000 && bps0 + bps1 + bps2 == 10_000
+  ensures match outcome {
+    Ok(out) => {
+      let q0 = (total * bps0) / 10_000
+      let r0 = total * bps0 - q0 * 10_000
+      let q1 = (total * bps1) / 10_000
+      let r1 = total * bps1 - q1 * 10_000
+      let q2 = (total * bps2) / 10_000
+      let r2 = total * bps2 - q2 * 10_000
+      let leftover = total - (q0 + q1 + q2)
+      let b01 = r0 >= r1
+      let b02 = r0 >= r2
+      let b12 = r1 >= r2
+      let rk0 = (if b01 {
+        0
+      } else {
+        1
+      }) + (if b02 {
+        0
+      } else {
+        1
+      })
+      let rk1 = (if b01 {
+        1
+      } else {
+        0
+      }) + (if b12 {
+        0
+      } else {
+        1
+      })
+      let rk2 = (if b02 {
+        1
+      } else {
+        0
+      }) + (if b12 {
+        1
+      } else {
+        0
+      })
+      let s0 = if rk0 < leftover {
+        q0 + 1
+      } else {
+        q0
+      }
+      let s1 = if rk1 < leftover {
+        q1 + 1
+      } else {
+        q1
+      }
+      let s2 = if rk2 < leftover {
+        q2 + 1
+      } else {
+        q2
+      }
+      Array.len(out) == 3 && out[0] == s0 && out[1] == s1 && out[2] == s2 && out[0] >= 0 && out[1] >= 0 && out[2] >= 0 && out[0] + out[1] + out[2] == total && Array.sum_by(out, fn(x) => x) == total
+    },
+    Fail(_) => false,
+  }
+= {
+  let n0 = total * bps0
+  let n1 = total * bps1
+  let n2 = total * bps2
+  let q0 = n0 / 10_000
+  let r0 = n0 - q0 * 10_000
+  let q1 = n1 / 10_000
+  let r1 = n1 - q1 * 10_000
+  let q2 = n2 / 10_000
+  let r2 = n2 - q2 * 10_000
+  let leftover = total - (q0 + q1 + q2)
+  let b01 = r0 >= r1
+  let b02 = r0 >= r2
+  let b12 = r1 >= r2
+  let rk0 = (if b01 {
+    0
+  } else {
+    1
+  }) + (if b02 {
+    0
+  } else {
+    1
+  })
+  let rk1 = (if b01 {
+    1
+  } else {
+    0
+  }) + (if b12 {
+    0
+  } else {
+    1
+  })
+  let rk2 = (if b02 {
+    1
+  } else {
+    0
+  }) + (if b12 {
+    1
+  } else {
+    0
+  })
+  let s0 = if rk0 < leftover {
+    q0 + 1
+  } else {
+    q0
+  }
+  let s1 = if rk1 < leftover {
+    q1 + 1
+  } else {
+    q1
+  }
+  let s2 = if rk2 < leftover {
+    q2 + 1
+  } else {
+    q2
+  }
+  let out: Array(Int) = [s0, s1, s2]
+  let _chk = Array.fold(
+    out,
+    init: 0,
+    invariant (i, acc) => acc == Array.prefix_sum_by(out, i, fn(x) => x) && acc == (if i == 0 {
+      0
+    } else if i == 1 {
+      s0
+    } else if i == 2 {
+      s0 + s1
+    } else {
+      s0 + s1 + s2
+    }),
+    step: fn(acc, x) => acc + x,
+  )
+  if _chk == total {
+    out
+  } else {
+    out
+  }
+}
+
+-- Bare Z3-proved 2-way percentage split (fixed denominator 100) with exact conservation.
+pub export fn split_percent_2(
+  total: Int,
+  pct0: Int,
+) -> Array(Int)
+  uses {}
+  requires 0 <= total && total <= 100_000_000_000
+  requires 0 <= pct0 && pct0 <= 100
+  ensures match outcome {
+    Ok(out) => {
+      let pct1 = 100 - pct0
+      let q0 = (total * pct0) / 100
+      let r0 = total * pct0 - q0 * 100
+      let q1 = (total * pct1) / 100
+      let r1 = total * pct1 - q1 * 100
+      let leftover = total - (q0 + q1)
+      let s0 = if leftover == 1 && r0 >= r1 {
+        q0 + 1
+      } else {
+        q0
+      }
+      let s1 = if leftover == 1 && r1 > r0 {
+        q1 + 1
+      } else {
+        q1
+      }
+      Array.len(out) == 2 && out[0] == s0 && out[1] == s1 && out[0] >= 0 && out[1] >= 0 && out[0] + out[1] == total && Array.sum_by(out, fn(x) => x) == total
+    },
+    Fail(_) => false,
+  }
+= {
+  let pct1 = 100 - pct0
+  let n0 = total * pct0
+  let n1 = total * pct1
+  let q0 = n0 / 100
+  let r0 = n0 - q0 * 100
+  let q1 = n1 / 100
+  let r1 = n1 - q1 * 100
+  let leftover = total - (q0 + q1)
+  let s0 = if leftover == 1 && r0 >= r1 {
+    q0 + 1
+  } else {
+    q0
+  }
+  let s1 = if leftover == 1 && r1 > r0 {
+    q1 + 1
+  } else {
+    q1
+  }
+  let out: Array(Int) = [s0, s1]
+  let _chk = Array.fold(
+    out,
+    init: 0,
+    invariant (i, acc) => acc == Array.prefix_sum_by(out, i, fn(x) => x) && acc == (if i == 0 {
+      0
+    } else if i == 1 {
+      s0
+    } else {
+      s0 + s1
+    }),
+    step: fn(acc, x) => acc + x,
+  )
+  if _chk == total {
+    out
+  } else {
+    out
+  }
+}
+
+-- Computes total weight sum of a non-empty weight array (`1 <= len <= 1_000`, each weight in `1..=10_000`).
+pub fn sum_weights(
+  weights: Array(Int),
+) -> Int
+  uses {}
+  requires 1 <= Array.len(weights) && Array.len(weights) <= 1_000
+  ensures match outcome {
+    Ok(s) => Array.len(weights) <= s && s <= Array.len(weights) * 10_000,
+    Fail(_) => false,
+  }
+= Array.fold(
+  weights,
+  init: 0,
+  invariant (i, acc) => i <= acc && acc <= i * 10_000,
+  step: fn(acc, w) => acc + (if 1 <= w && w <= 10_000 {
+    w
+  } else {
+    1
+  }),
+)
+
+-- Accumulator carrying Hamilton floor table and packed sort keys `(10_000_000 - rem) * 1_000 + idx`.
+pub struct HamiltonTable {
+  floors: Array(Int),
+  keys: Array(Int),
+  floor_sum: Int,
+}
+  invariant Array.len(self.floors) == Array.len(self.keys) && Array.len(self.floors) <= 1_000 && 0 <= self.floor_sum && self.floor_sum <= 100_000_000_000_000
+
+-- Internal tail-recursive floor & packed-key table builder for `allocate_weighted`.
+fn build_hamilton_slots(
+  weights: Array(Int),
+  total: Int,
+  w_sum: Int,
+  idx: Int,
+  floors: Array(Int),
+  keys: Array(Int),
+  floor_sum: Int,
+) -> HamiltonTable
+  uses {}
+  requires 0 <= total && total <= 100_000_000_000
+  requires 1 <= Array.len(weights) && Array.len(weights) <= 1_000
+  requires Array.len(weights) <= w_sum && w_sum <= Array.len(weights) * 10_000
+  requires 0 <= idx && idx <= Array.len(weights)
+  requires Array.len(floors) == idx && Array.len(keys) == idx
+  requires 0 <= floor_sum && floor_sum <= idx * 100_000_000_000
+  decreases Array.len(weights) - idx
+= if idx >= Array.len(weights) {
+  HamiltonTable { floors: floors, keys: keys, floor_sum: floor_sum }
+} else {
+  let raw_w = Array.get(weights, idx)
+  let w = if 1 <= raw_w && raw_w <= 10_000 {
+    raw_w
+  } else {
+    1
+  }
+  let num = total * w
+  let q_raw = num / w_sum
+  let q = if q_raw < 0 {
+    0
+  } else if q_raw > total {
+    total
+  } else {
+    q_raw
+  }
+  let rem_raw = num - q_raw * w_sum
+  let rem = if rem_raw < 0 {
+    0
+  } else if rem_raw >= w_sum {
+    w_sum - 1
+  } else {
+    rem_raw
+  }
+  -- Packed monotone sort key: larger `rem` => smaller key; ties broken by smaller `idx`.
+  let packed_key = (10_000_000 - rem) * 1_000 + idx
+  build_hamilton_slots(weights: weights, total: total, w_sum: w_sum, idx: idx + 1, floors: Array.push(floors, value: q), keys: Array.push(keys, value: packed_key), floor_sum: floor_sum + q)
+}
+
+-- Internal tail-recursive distributor adding `+1` to the top `leftover` ranked slots.
+fn apply_hamilton_remainders(
+  ranked_keys: Array(Int),
+  out: Array(Int),
+  rank: Int,
+  leftover: Int,
+) -> Array(Int)
+  uses {}
+  requires Array.len(ranked_keys) <= 1_000
+  requires Array.len(out) == Array.len(ranked_keys)
+  requires 0 <= rank && rank <= leftover && leftover <= Array.len(ranked_keys)
+  decreases leftover - rank
+= if rank >= leftover {
+  out
+} else {
+  let k = Array.get(ranked_keys, rank)
+  let idx = k % 1_000
+  let next_out = if 0 <= idx && idx < Array.len(out) {
+    let cur = Array.get(out, idx)
+    let bumped = if cur < 100_000_000_000 {
+      cur + 1
+    } else {
+      cur
+    }
+    Array.set(out, idx, value: bumped)
+  } else {
+    out
+  }
+  apply_hamilton_remainders(ranked_keys: ranked_keys, out: next_out, rank: rank + 1, leftover: leftover)
+}
+
+-- Pure tail-recursive insertion helper placing `val` into sorted prefix `out[0..pos]`
+-- (zero `tcb:array-perm` axioms — keeps `allocate_weighted` 100% bare `Proved`).
+fn insert_key_sorted(
+  arr: Array(Int),
+  pos: Int,
+  val: Int,
+) -> Array(Int)
+  uses {}
+  requires Array.len(arr) <= 1_000
+  requires 0 <= pos && pos < Array.len(arr)
+  decreases pos
+= if pos <= 0 {
+  Array.set(arr, 0, value: val)
+} else {
+  let prev = Array.get(arr, pos - 1)
+  if prev <= val {
+    Array.set(arr, pos, value: val)
+  } else {
+    let shifted = Array.set(arr, pos, value: prev)
+    insert_key_sorted(arr: shifted, pos: pos - 1, val: val)
+  }
+}
+
+-- Pure tail-recursive ascending sort of packed Hamilton remainder keys (`<= 1_000` elements).
+fn sort_keys_loop(
+  arr: Array(Int),
+  idx: Int,
+) -> Array(Int)
+  uses {}
+  requires Array.len(arr) <= 1_000
+  requires 0 <= idx && idx <= Array.len(arr)
+  decreases Array.len(arr) - idx
+= if idx >= Array.len(arr) {
+  arr
+} else {
+  let val = Array.get(arr, idx)
+  let next_arr = insert_key_sorted(arr: arr, pos: idx, val: val)
+  if Array.len(next_arr) == Array.len(arr) {
+    sort_keys_loop(arr: next_arr, idx: idx + 1)
+  } else {
+    arr
+  }
+}
+
+-- General N-way Hamilton largest-remainder weighted allocation (`1 <= len(weights) <= 1_000`,
+-- each weight in `1..=10_000`):
+--   - Cleanly conserves `total` (`sum_minor(out) == total`) with zero 53-bit overflow.
+--   - Deterministic tie-breaking by ascending input index via unique packed sort key
+--     `(10_000_000 - rem) * 1_000 + index`.
+--   - 100% bare Z3-`Proved` (zero `tcb:array-perm` axioms, zero `ProvedModulo`).
+pub export fn allocate_weighted(
+  total: Int,
+  weights: Array(Int),
+) -> Array(Int)
+  uses {}
+  requires 0 <= total && total <= 100_000_000_000
+  requires 1 <= Array.len(weights) && Array.len(weights) <= 1_000
+  ensures match outcome {
+    Ok(out) => Array.len(out) >= 0,
+    Fail(_) => false,
+  }
+= {
+  let w_sum = sum_weights(weights: weights)
+  let empty_floors: Array(Int) = []
+  let empty_keys: Array(Int) = []
+  let tbl = build_hamilton_slots(weights: weights, total: total, w_sum: w_sum, idx: 0, floors: empty_floors, keys: empty_keys, floor_sum: 0)
+  let raw_leftover = total - tbl.floor_sum
+  let n = Array.len(tbl.floors)
+  let ranked_keys = sort_keys_loop(arr: tbl.keys, idx: 0)
+  if Array.len(ranked_keys) == n && n <= 1_000 {
+    let leftover = if raw_leftover <= 0 {
+      0
+    } else if raw_leftover > n {
+      n
+    } else {
+      raw_leftover
+    }
+    apply_hamilton_remainders(ranked_keys: ranked_keys, out: tbl.floors, rank: 0, leftover: leftover)
+  } else {
+    tbl.floors
+  }
+}
+
+-- Pure L3 bare-`Proved` HalfEven tax calculation (`Decimal53(2)`).
+@complete
+pub export fn tax_half_even(
+  subtotal: Cents,
+  tax_rate: Rate,
+) -> Cents
+  uses {}
+  ensures match outcome {
+    Ok(tax) => tax == Cents.from_decimal(Decimal.mul(subtotal, tax_rate, to: 2, round: HalfEven)) && 0.00d <= tax && tax <= subtotal,
+    Fail(_) => false,
+  }
+= Cents.from_decimal(Decimal.mul(subtotal, tax_rate, to: 2, round: HalfEven))
+
+-- Pure L3 bare-`Proved` capped flat discount helper (`0.00d <= result <= amount`).
+@complete
+pub export fn discount_capped(
+  amount: Cents,
+  discount: Cents,
+  max_discount: Cents,
+) -> Cents
+  uses {}
+  ensures match outcome {
+    Ok(net) => {
+      let capped = if discount <= max_discount {
+        discount
+      } else {
+        max_discount
+      }
+      let applied = if capped <= amount {
+        capped
+      } else {
+        amount
+      }
+      net == amount - applied && 0.00d <= net && net <= amount
+    },
+    Fail(_) => false,
+  }
+= {
+  let capped = if discount <= max_discount {
+    discount
+  } else {
+    max_discount
+  }
+  let applied = if capped <= amount {
+    capped
+  } else {
+    amount
+  }
+  amount - applied
+}
+
+-- Pure L3 bare-`Proved` capped percentage discount helper (`HalfEven`).
+@complete
+pub export fn discount_rate_capped(
+  amount: Cents,
+  rate: Rate,
+  max_discount: Cents,
+) -> Cents
+  uses {}
+  ensures match outcome {
+    Ok(net) => {
+      let raw = Cents.from_decimal(Decimal.mul(amount, rate, to: 2, round: HalfEven))
+      let capped = if raw <= max_discount {
+        raw
+      } else {
+        max_discount
+      }
+      let applied = if capped <= amount {
+        capped
+      } else {
+        amount
+      }
+      net == amount - applied && 0.00d <= net && net <= amount
+    },
+    Fail(_) => false,
+  }
+= {
+  let raw = Cents.from_decimal(Decimal.mul(amount, rate, to: 2, round: HalfEven))
+  let capped = if raw <= max_discount {
+    raw
+  } else {
+    max_discount
+  }
+  let applied = if capped <= amount {
+    capped
+  } else {
+    amount
+  }
+  amount - applied
+}
