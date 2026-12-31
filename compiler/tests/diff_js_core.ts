@@ -32,6 +32,7 @@
  *   node compiler/tests/diff_js_core.ts --self-check
  */
 
+import { oracleInput } from "./oracleInput.ts";
 import { spawnSync } from "node:child_process";
 import {
   existsSync,
@@ -69,7 +70,7 @@ import { typecheckModule, typecheckProgram } from "../../phase0/0a-kernel/src/ty
 
 const THIS_DIR = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(THIS_DIR, "../..");
-const CORES_DIR = resolve(REPO_ROOT, "phase0/0b-verify/cores");
+const CORES_DIR = resolve(REPO_ROOT, "compiler/tests/cores");
 
 // =============================================================================
 // Subprocess helper (1x ETIMEDOUT retry for macOS / Node v26 pipe stability)
@@ -730,6 +731,28 @@ function buildCases(): JsCase[] {
   const invSrc = loadCoreSrc("inventory");
   const invoiceSrc = loadCoreSrc("invoice");
   const USD_MAX = 10_000_000_000_000;
+  const tailDomain = `module Tco.Domain
+realm shared
+
+pub domain Qty = Int in 0..=3
+pub struct Item { value: Qty }
+pub error E = | Empty
+
+fn take(q: Qty) -> Item fails E = {
+  if q == 0 { fail Empty }
+  Item { value: q }
+}
+
+pub fn repeat(n: Int, q: Qty) -> Item fails E = {
+  let item = take(q: q)?
+  if n == 0 { item } else { repeat(n: n - 1, q: q)? }
+}
+
+pub fn increase(n: Int, q: Qty) -> Qty = {
+  if n == 0 { q } else { increase(n: n - 1, q: q + 1) }
+}
+`;
+  const qty = (value: number) => vDomain("Tco.Domain", "Qty", { kind: "Int", value });
 
   const maxItems500 = Array.from({ length: 500 }, (_, i) =>
     mkLine(`SKU-${i}`, 100_000_000, 10_000),
@@ -983,7 +1006,6 @@ function buildCases(): JsCase[] {
       group: "multimod",
       files: {
         "src/Base/Consts.tt": `module Base.Consts
-level L3
 realm shared
 
 pub let seed: Int = 10
@@ -993,7 +1015,6 @@ pub fn add_bias(x: Int) -> Int = {
 }
 `,
         "src/App/Run.tt": `module App.Run
-level L3
 realm shared
 import Base.Consts
 
@@ -1012,10 +1033,40 @@ pub fn run(x: Int) -> Int = {
 
     // --- 5. 50,000-deep while (true) self-tail-call recursion ---
     {
+      id: "tco/unchanged-scalar-domain",
+      group: "tco",
+      src: tailDomain,
+      fn: "Tco.Domain.repeat",
+      args: [vInt(5), qty(2)],
+      expectStatus: "ok",
+      checkJsSource: (sources) => {
+        const loop = sources.get("Tco.Domain")?.split("repeat$raw(n, q) {")[1]?.split("while (true) {");
+        if (!loop?.[0]?.includes("_trapDomInt") || !loop[1]) return "missing initial Qty check";
+        if (loop[1].split("continue;")[0]!.includes("_trapDomInt")) return "rechecked unchanged Qty parameter";
+        return null;
+      },
+    },
+    {
+      id: "tco/struct-failure-propagates",
+      group: "tco",
+      src: tailDomain,
+      fn: "Tco.Domain.repeat",
+      args: [vInt(5), qty(0)],
+      expectStatus: "fail",
+    },
+    {
+      id: "tco/changed-domain-still-checked",
+      group: "tco",
+      src: tailDomain,
+      fn: "Tco.Domain.increase",
+      args: [vInt(2), qty(2)],
+      expectStatus: "trap",
+      expectTrapKind: "DomainBoundViolation",
+    },
+    {
       id: "tco/sum-50000-while-true",
       group: "tco",
       src: `module Tco.Sum
-level L1
 realm shared
 
 pub fn sum_to(n: Int, acc: Int) -> Int = {
@@ -1039,7 +1090,6 @@ pub fn sum_to(n: Int, acc: Int) -> Int = {
       id: "tco/closure-capture-in-tail-loop-50000",
       group: "tco",
       src: `module Tco.Cap
-level L1
 realm shared
 
 pub fn apply_fn(f: fn(Int) -> Int, x: Int) -> Int = { f(x) }
@@ -1075,7 +1125,6 @@ pub fn run(n: Int) -> Int = {
       id: "tco/match-and-try-prop-50000",
       group: "tco",
       src: `module Tco.Match
-level L1
 realm shared
 
 pub error E =
@@ -1098,7 +1147,6 @@ pub fn count_down(n: Int, acc: Int) -> Int fails E = {
       id: "numerics/int32-min-div-neg1-trap",
       group: "numerics",
       src: `module Num.I32Div
-level L3
 realm shared
 
 pub fn div(a: Int32, b: Int32) -> Int32 = { a / b }
@@ -1112,7 +1160,6 @@ pub fn div(a: Int32, b: Int32) -> Int32 = { a / b }
       id: "numerics/int32-min-rem-neg1-zero",
       group: "numerics",
       src: `module Num.I32Rem
-level L3
 realm shared
 
 pub fn rem(a: Int32, b: Int32) -> Int32 = { a % b }
@@ -1126,7 +1173,6 @@ pub fn rem(a: Int32, b: Int32) -> Int32 = { a % b }
       id: "numerics/neg-zero-canon-int-and-int32",
       group: "numerics",
       src: `module Num.NegZero
-level L3
 realm shared
 
 pub fn neg_int(x: Int) -> Int = { -x }
@@ -1142,7 +1188,6 @@ pub fn div_zero(a: Int32, b: Int32) -> Int32 = { a / b }
       id: "numerics/wrapint32-overflow-wraps",
       group: "numerics",
       src: `module Num.W32
-level L3
 realm shared
 
 pub fn wrap_add(a: WrapInt32, b: WrapInt32) -> WrapInt32 = { a + b }
@@ -1155,7 +1200,6 @@ pub fn wrap_add(a: WrapInt32, b: WrapInt32) -> WrapInt32 = { a + b }
       id: "numerics/decimal53-astra-div-exact",
       group: "numerics",
       src: `module Num.DecDiv
-level L3
 realm shared
 import Core.Decimal
 
@@ -1172,7 +1216,6 @@ pub fn div2(a: Decimal53(2), b: Decimal53(2)) -> Decimal53(2) = {
       id: "numerics/decimal53-opus-halfeven-div-exact",
       group: "numerics",
       src: `module Num.DecDivOpus
-level L3
 realm shared
 import Core.Decimal
 
@@ -1189,7 +1232,6 @@ pub fn div2(a: Decimal53(2), b: Decimal53(2)) -> Decimal53(2) = {
       id: "numerics/decimal53-mul-rounding-modes",
       group: "numerics",
       src: `module Num.DecMul
-level L3
 realm shared
 import Core.Decimal
 
@@ -1205,7 +1247,6 @@ pub fn round_mul(a: Decimal53(2), b: Decimal53(2), m: RoundingMode) -> Decimal53
       id: "numerics/int-div-by-zero-trap",
       group: "numerics",
       src: `module Num.Div0
-level L3
 realm shared
 
 pub fn div(a: Int, b: Int) -> Int = { a / b }
@@ -1221,7 +1262,6 @@ pub fn div(a: Int, b: Int) -> Int = { a / b }
       id: "text/metrics-unicode-astral",
       group: "text",
       src: `module Txt.M
-level L3
 realm shared
 import Core.Text
 
@@ -1237,7 +1277,6 @@ pub fn metrics(s: Text) -> (Int, Int, Int) = {
       id: "numerics/decimal53-mul-bigint-intermediate",
       group: "numerics",
       src: `module Num.DecMulBig
-level L3
 realm shared
 import Core.Decimal
 
@@ -1255,7 +1294,6 @@ pub fn mul2(a: Decimal53(2), b: Decimal53(2)) -> Decimal53(2) = {
       id: "array/build-and-map",
       group: "array",
       src: `module Arr.Ops
-level L3
 realm shared
 import Core.Array
 
@@ -1275,7 +1313,6 @@ pub fn build_double(n: Int) -> Array(Int) = {
       id: "array/oob-trap",
       group: "array",
       src: `module Arr.Oob
-level L3
 realm shared
 import Core.Array
 
@@ -1292,7 +1329,6 @@ pub fn pick(xs: Array(Int), i: Int) -> Int = { xs[i] }
       id: "errors/try-catch-and-prop",
       group: "errors",
       src: `module Err.Try
-level L3
 realm shared
 
 pub error E =
@@ -1322,7 +1358,6 @@ pub fn run(x: Int) -> Int = {
       id: "errors/nullary-error-propagates",
       group: "errors",
       src: `module Err.Nullary
-level L3
 realm shared
 
 pub error E =
@@ -1340,7 +1375,6 @@ pub fn run() -> Int fails E = { fail Boom }
       id: "patterns/or-pattern-and-rest",
       group: "patterns",
       src: `module Pat.Or
-level L3
 realm shared
 
 pub type Shape =
@@ -1371,7 +1405,6 @@ pub fn score(s: Shape) -> Int = {
       id: "patterns/bigint-match-literal",
       group: "patterns",
       src: `module Pat.Big
-level L3
 realm shared
 
 pub fn classify(x: BigInt) -> Int = {
@@ -1391,7 +1424,6 @@ pub fn classify(x: BigInt) -> Int = {
       id: "patterns/unreachable-trap",
       group: "patterns",
       src: `module Pat.Unreach
-level L3
 realm shared
 
 pub fn boom(x: Int) -> Int = {
@@ -1412,7 +1444,6 @@ pub fn boom(x: Int) -> Int = {
       id: "mangling/then-proto-constructor",
       group: "mangling",
       src: `module Mangle.Fields
-level L3
 realm shared
 
 pub struct Bag {
@@ -1444,7 +1475,6 @@ pub fn roundtrip(b: Bag) -> (Bag, { then: Text, constructor: Int }) = {
       id: "mangling/proto-field",
       group: "mangling",
       src: `module Mangle.Proto
-level L3
 realm shared
 
 pub struct ProtoBox {
@@ -1477,7 +1507,6 @@ pub fn bump(p: ProtoBox) -> ProtoBox = {
       id: "specs/precondition-violation-trap",
       group: "specs",
       src: `module Spec.Pre
-level L3
 realm shared
 
 pub fn positive(x: Int) -> Int
@@ -1494,12 +1523,14 @@ pub fn positive(x: Int) -> Int
       id: "specs/postcondition-violation-trap",
       group: "specs",
       src: `module Spec.Post
-level L3
 realm shared
 
 pub fn broken(x: Int) -> Int
-  ensures outcome == Ok(x + 1)
 = { x + 2 }
+
+summary rule "broken" for broken {
+  result == x + 1
+}
 `,
       fn: "Spec.Post.broken",
       args: [vInt(5)],
@@ -1511,7 +1542,6 @@ pub fn broken(x: Int) -> Int
       id: "specs/loop-invariant-violation-trap",
       group: "specs",
       src: `module Spec.Loop
-level L3
 realm shared
 import Core.Array
 
@@ -1534,7 +1564,6 @@ pub fn bad(xs: Array(Int)) -> Int = {
       id: "specs/struct-invariant-violation-trap",
       group: "specs",
       src: `module Spec.StructInv
-level L3
 realm shared
 
 pub struct Pair {
@@ -1557,7 +1586,6 @@ pub fn make_bad(a: Int, b: Int) -> Pair = {
       id: "specs/opaque-invariant-violation-trap",
       group: "specs",
       src: `module Spec.OpaqueInv
-level L3
 realm shared
 import Core.Text
 
@@ -1587,10 +1615,10 @@ function evalOracle(tc: JsCase): EvalResult {
   try {
     let outcome;
     if (tc.files) {
-      const prog = typecheckProgram(Object.values(tc.files).map((s) => parseModule(s)));
+      const prog = typecheckProgram(Object.values(tc.files).map((s) => parseModule(oracleInput(s))));
       outcome = runProgramFn(prog, modName, fnName, tc.args, opts);
     } else {
-      const checked = typecheckModule(parseModule(tc.src!));
+      const checked = typecheckModule(parseModule(oracleInput(tc.src!)));
       outcome = runModuleFn(checked, fnName, tc.args, opts);
     }
     if (outcome.ok) return { status: "ok", value: oracleToTagged(outcome.value) };
@@ -1869,7 +1897,6 @@ async function checkFinishedBuilderTrap(
   mkdirSync(outDir, { recursive: true });
   try {
     const src = `module Arr.BuilderTrap
-level L3
 realm shared
 import Core.Array
 

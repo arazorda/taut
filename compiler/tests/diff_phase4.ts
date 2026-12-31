@@ -1,6 +1,6 @@
 /**
- * Taut Phase 4 — Differential Equivalence, Proof-Guided Erasure Soundness,
- * Certified Loop Fusion, TCO Lowering, and V8 `--trace-deopt` Suite
+ * Taut Phase 4 — Differential Equivalence, Kept Guards, Trap-Free Loop Fusion,
+ * TCO Lowering, and V8 `--trace-deopt` Suite
  * (`diff_phase4.ts`)
  *
  * Cross-runtime safe on BOTH Bun (JSC) and Node (V8):
@@ -9,19 +9,20 @@
  *   TAUTC_BIN=<path> bun run compiler/tests/diff_phase4.ts [--runtime bun|node]
  *
  * Sections:
- *   §1 CLI & Flag Safety (`--erase-proved-checks` gating, `--opt` vs `--verified --opt`,
- *      bare-`Proved` erasure boundary vs `ProvedModulo`/`L1`/`L0`/`view`/`machine`/facade)
+ *   §1 CLI & Flag Safety (`--opt` and `--verified --opt` keep every runtime guard,
+ *      whatever has been proved)
  *   §2 Cache Isolation (cycling default / `--opt` / `--verified --opt` / `--runtime-check-specs`
  *      / default under one shared `--cache-dir`)
  *   §3 3-Way Differential Equivalence (`tautc run` / `taut_interp` == `--runtime-check-specs`
  *      == `--verified --opt`) across `Billing.Ledger`, `Inventory.Reserve`, `Billing.Invoice`,
- *      `Checkout.Machine`, and custom L3 arithmetic/invariant/hostile-JS inputs
+ *      `Checkout.Machine`, and custom arithmetic/invariant/hostile-JS inputs
  *   §4 Composable-Effect-Certified Loop Fusion equivalence & negative tests
  *   §5 Self-Tail-Recursion Lowering (`while (true)`, n = 50_000 plain & `fails ?`,
  *      plus lambda-capture and `try/catch` safety checks)
  *   §6 Automated V8 `--trace-deopt` audit (when running under Node)
  */
 
+import { countTestZ3 } from "./helpers/process_leaks.ts";
 import { spawnSync } from "node:child_process";
 import {
   existsSync,
@@ -35,9 +36,11 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
+import { lockContracts } from "./rulesV1.ts";
+
 const THIS_DIR = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(THIS_DIR, "../..");
-const CORES_DIR = resolve(REPO_ROOT, "phase0/0b-verify/cores");
+const CORES_DIR = resolve(THIS_DIR, "cores");
 const CHECKOUT_MACHINE_PATH = resolve(
   THIS_DIR,
   "phase3b_cores/checkout_ui/src/Checkout/Machine.tt",
@@ -132,18 +135,6 @@ function writeProjFile(root: string, rel: string, content: string): void {
   writeFileSync(p, content, "utf8");
 }
 
-function countZombieZ3(): number {
-  const r = spawnSync("ps", ["-eo", "pid,ppid,comm"], { encoding: "utf8" });
-  if (r.status !== 0) return 0;
-  let count = 0;
-  for (const line of (r.stdout ?? "").split("\n")) {
-    const m = line.trim().match(/^(\d+)\s+(\d+)\s+(.+)$/);
-    if (!m) continue;
-    if (m[3]!.trim() === "z3" && Number(m[2]) === process.pid) count++;
-  }
-  return count;
-}
-
 function sliceFnBody(src: string, fnHeader: string): string {
   let start = src.indexOf(fnHeader);
   if (start < 0) {
@@ -164,12 +155,9 @@ function sliceFnBody(src: string, fnHeader: string): string {
   return rest.slice(0, end);
 }
 
-function parseErasedList(internalJs: string): string[] | null {
-  const m = internalJs.match(/^\/\/ taut-opt: mode=verified-opt erased-proved=\[([^\]]*)\]/m);
-  if (!m) return null;
-  const raw = m[1]!.trim();
-  if (!raw) return [];
-  return raw.split(",").map((s) => s.trim()).filter(Boolean);
+/** Proofs never remove a guard: no emitted module may claim that one was removed. */
+function checkGuardsKept(check: (cond: unknown, msg: string) => void, internalJs: string, label: string): void {
+  check(!/erased|mode=verified-opt/.test(internalJs), `${label}: emitted JS claims to have removed a proved check`);
 }
 
 function fmtDec(coeff: bigint, scale: number): string {
@@ -432,7 +420,6 @@ async function runSuite(): Promise<void> {
     {
       const tmp = mkTmp("taut_p4_s1_");
       const simpleSrc = `module FlagSafety
-level L3
 realm shared
 
 import Core.Array
@@ -443,26 +430,16 @@ pub export fn proved_add(a: Int, b: Int) -> Int
   requires a >= 0 && a <= 1000 && b >= 0 && b <= 1000
 = a + b
 `;
-      // 1a. --erase-proved-checks without --verified MUST exit 2
+      // 1a. No flag removes proved checks
       const badStdin = runBin(bin, ["build", "--js", "--erase-proved-checks", "--stdin", "--out", join(tmp, "bad1")], simpleSrc);
-      check(badStdin.status === 2, `--erase-proved-checks --stdin without --verified expected exit 2, got ${badStdin.status}`);
-      check(
-        (badStdin.stderr + badStdin.stdout).includes("--erase-proved-checks requires --verified"),
-        `missing diagnostic for --erase-proved-checks without --verified: ${badStdin.stderr}`,
-      );
-
+      check(badStdin.status === 2, `--erase-proved-checks --stdin expected exit 2, got ${badStdin.status}`);
       const badProj = join(tmp, "badproj");
       writeProjFile(badProj, "src/FlagSafety.tt", simpleSrc);
-      const badProjRes = runBin(bin, ["build", "--js", "--erase-proved-checks", badProj, "--out", join(tmp, "bad2")]);
-      check(badProjRes.status === 2, `--erase-proved-checks <proj> without --verified expected exit 2, got ${badProjRes.status}`);
-      check(
-        (badProjRes.stderr + badProjRes.stdout).includes("--erase-proved-checks requires --verified"),
-        `missing proj diagnostic for --erase-proved-checks without --verified: ${badProjRes.stderr}`,
-      );
+      const badProjRes = runBin(bin, ["build", "--js", "--verified", "--erase-proved-checks", badProj, "--out", join(tmp, "bad2")]);
+      check(badProjRes.status === 2, `--verified --erase-proved-checks <proj> expected exit 2, got ${badProjRes.status}`);
 
-      // 1b. --opt (without --verified) MUST NOT emit erased-proved / mode=verified-opt
+      // 1b. --opt keeps every check
       const optSrc = `module OptOnlySafe
-level L3
 realm shared
 
 import Core.Array
@@ -488,20 +465,17 @@ pub export fn tail_sum(n: Int, acc: Int) -> Int
       const optRes = runBin(bin, ["build", "--js", "--opt", "--stdin", "--out", optOut], optSrc);
       check(optRes.status === 0, `build --js --opt failed: ${optRes.stderr}\n${optRes.stdout}`);
       const optInt = readFileSync(join(optOut, "_internal/OptOnlySafe.mjs"), "utf8");
-      check(!optInt.includes("mode=verified-opt"), `--opt without --verified must NOT emit mode=verified-opt`);
-      check(!optInt.includes("erased-proved=["), `--opt without --verified must NOT emit erased-proved header`);
-      check(optInt.includes("_i53Add("), `--opt without --verified must keep checked _i53Add(`);
+      checkGuardsKept(check, optInt, "--opt");
+      check(optInt.includes("_i53Add("), `--opt must keep checked _i53Add(`);
       check(optInt.includes("while (true)"), `--opt should still enable TCO while (true)`);
       check(optInt.includes("/* taut-fused */"), `--opt should still enable certified loop fusion`);
 
-      // 1c. Mixed-trust project: bare-Proved L3 erased; ProvedModulo (assume / L1 callee),
-      //     L1, L0, view, machine, and public facade boundaries NEVER erased!
+      // 1c. `--verified --opt` keeps every check too, in proved and unproved functions alike
       const mixProj = join(tmp, "mixproj");
       writeProjFile(
         mixProj,
         "src/Trust/L0Util.tt",
         `module Trust.L0Util
-level L0
 realm shared
 
 pub fn l0_bump(x: Int) -> Int
@@ -513,7 +487,6 @@ pub fn l0_bump(x: Int) -> Int
         mixProj,
         "src/Trust/L1Util.tt",
         `module Trust.L1Util
-level L1
 realm shared
 
 pub fn l1_bump(x: Int) -> Int
@@ -525,7 +498,6 @@ pub fn l1_bump(x: Int) -> Int
         mixProj,
         "src/Trust/Mixed.tt",
         `module Trust.Mixed
-level L3
 realm shared
 
 import Trust.L1Util
@@ -554,7 +526,6 @@ pub view sample_view(a: SmallInt) -> View(Msg) content { Flow } = {
         mixProj,
         "src/Trust/Mach.tt",
         `module Trust.Mach
-level L3
 realm shared
 
 pub type St = | Idle | Done
@@ -574,33 +545,19 @@ pub export machine Flow {
 `,
       );
       const mixOut = join(tmp, "mix_out");
+      lockContracts(bin, mixProj);
       const mixRes = runBin(bin, ["build", "--js", "--verified", "--opt", mixProj, "--out", mixOut]);
       check(mixRes.status === 0, `mixed --verified --opt failed: ${mixRes.stderr}\n${mixRes.stdout}`);
       const mixInt = readFileSync(join(mixOut, "_internal/Trust.Mixed.mjs"), "utf8");
       const mixPub = readFileSync(join(mixOut, "Trust.Mixed.mjs"), "utf8");
-      const erasedMix = parseErasedList(mixInt);
-      check(erasedMix !== null, `Trust.Mixed internal JS missing erased-proved header`);
-      check(erasedMix!.includes("Trust.Mixed.pure_proved"), `pure_proved should be erased, got ${JSON.stringify(erasedMix)}`);
-      check(!erasedMix!.includes("Trust.Mixed.sample_view"), `sample_view MUST NOT be erased: ${JSON.stringify(erasedMix)}`);
-
+      checkGuardsKept(check, mixInt, "Trust.Mixed");
       const pureBody = sliceFnBody(mixInt, "function _fn$$Trust$Mixed$$pure_proved$$raw");
-      check(!pureBody.includes("_i53Add("), `pure_proved body should erase _i53Add(`);
-
-      // L0 / L1 modules and any direct or transitive L2/L3 caller of L0/L1 MUST NOT be erased (`#2262`)
-      const l0Int = readFileSync(join(mixOut, "_internal/Trust.L0Util.mjs"), "utf8");
-      const l1Int = readFileSync(join(mixOut, "_internal/Trust.L1Util.mjs"), "utf8");
-      check(!l0Int.includes("mode=verified-opt"), `L0 module must NOT have erased checks: ${l0Int.slice(0, 200)}`);
-      check(!l1Int.includes("mode=verified-opt"), `L1 module must NOT have erased checks: ${l1Int.slice(0, 200)}`);
-      check(
-        !erasedMix!.includes("Trust.Mixed.mod_calls_l1"),
-        `mod_calls_l1 (calls L1 callee) MUST NOT be erased: ${JSON.stringify(erasedMix)}`,
-      );
-      check(
-        !erasedMix!.includes("Trust.Mixed.mod_calls_calls_l1"),
-        `mod_calls_calls_l1 (transitively calls L1 callee) MUST NOT be erased: ${JSON.stringify(erasedMix)}`,
-      );
-      const l1CallerBody = sliceFnBody(mixInt, "function _fn$$Trust$Mixed$$mod_calls_l1$$raw");
-      check(l1CallerBody.length > 0, `missing mod_calls_l1 body`);
+      check(pureBody.includes("_i53Add("), `pure_proved must keep _i53Add(, although its sum is proved in range`);
+      for (const util of ["L0Util", "L1Util"]) {
+        const utilInt = readFileSync(join(mixOut, `_internal/Trust.${util}.mjs`), "utf8");
+        checkGuardsKept(check, utilInt, `Trust.${util}`);
+        check(utilInt.includes("_i53Add("), `Trust.${util} must keep _i53Add(`);
+      }
 
       // Non-JSON `tautc verify` and `tautc build --js --verified` MUST print error to stderr on typecheck failure (`#2262`)
       const badTcProj = join(tmp, "badtcproj");
@@ -608,7 +565,6 @@ pub export machine Flow {
         badTcProj,
         "src/BadTc.tt",
         `module BadTc
-level L3
 realm shared
 
 pub export fn broken() -> Int = "not-an-int"
@@ -617,23 +573,22 @@ pub export fn broken() -> Int = "not-an-int"
       const badVer = runBin(bin, ["verify", badTcProj]);
       check(badVer.status !== 0, `tautc verify on ill-typed project must exit non-zero`);
       check(
-        badVer.stderr.trim().length > 0 && badVer.stderr.includes("typecheck error"),
-        `tautc verify (human) must print typecheck error to stderr, got stdout=${JSON.stringify(badVer.stdout)} stderr=${JSON.stringify(badVer.stderr)}`,
+        badVer.stderr.trim().length > 0 && badVer.stderr.includes("[TypeMismatch]"),
+        `tautc verify (human) must print the type error to stderr, got stdout=${JSON.stringify(badVer.stdout)} stderr=${JSON.stringify(badVer.stderr)}`,
       );
       const badBld = runBin(bin, ["build", "--js", "--verified", badTcProj, "--out", join(tmp, "badtc_out")]);
       check(badBld.status !== 0, `tautc build --js --verified on ill-typed project must exit non-zero`);
       check(
-        badBld.stderr.trim().length > 0 && badBld.stderr.includes("typecheck error"),
-        `tautc build --js --verified (human) must print typecheck error to stderr, got stdout=${JSON.stringify(badBld.stdout)} stderr=${JSON.stringify(badBld.stderr)}`,
+        badBld.stderr.trim().length > 0 && badBld.stderr.includes("[TypeMismatch]"),
+        `tautc build --js --verified (human) must print the type error to stderr, got stdout=${JSON.stringify(badBld.stdout)} stderr=${JSON.stringify(badBld.stderr)}`,
       );
 
-      // ProvedModulo via `assume(...)` MUST NOT pass --verified --opt erasure
+      // An assumption outside the reviewed contract lock blocks a verified build
       const assProj = join(tmp, "assproj");
       writeProjFile(
         assProj,
         "src/Trust/AssMod.tt",
         `module Trust.AssMod
-level L3
 realm shared
 
 pub export fn mod_assume(a: Int, b: Int) -> Int
@@ -642,15 +597,14 @@ pub export fn mod_assume(a: Int, b: Int) -> Int
 `,
       );
       const assRes = runBin(bin, ["build", "--js", "--verified", "--opt", assProj, "--out", join(tmp, "ass_out")]);
-      check(assRes.status !== 0, `ProvedModulo (assume) module must NOT pass --verified --opt erasure`);
+      check(assRes.status !== 0, `unreviewed assumption must block --verified: ${assRes.stdout}`);
 
-      // Foreign fn module MUST NOT pass --verified --opt erasure (stays Unknown -> exit 1)
+      // So does an unreviewed foreign call
       const fgnProj = join(tmp, "fgnproj");
       writeProjFile(
         fgnProj,
         "src/Trust/Fgn.tt",
         `module Trust.Fgn
-level L3
 realm shared
 
 pub foreign fn ext_inc(x: Int) -> Int
@@ -659,18 +613,15 @@ pub export fn calls_foreign(a: Int) -> Int uses { NonIdempotent } = ext_inc(x: a
 `,
       );
       const fgnRes = runBin(bin, ["build", "--js", "--verified", "--opt", fgnProj, "--out", join(tmp, "fgn_out")]);
-      check(fgnRes.status !== 0, `module calling foreign fn must not pass --verified --opt erasure`);
+      check(fgnRes.status !== 0, `unreviewed foreign call must block --verified: ${fgnRes.stdout}`);
 
       // Public facade MUST retain hostile-JS ingress checks
       check(mixPub.includes("_inInt") || mixPub.includes("_inDomInt") || mixPub.includes("Taut.Boundary"), `public facade must keep boundary checks`);
       check(mixPub.includes("export function pure_proved"), `public facade missing pure_proved export`);
 
-      // Machine module must NOT erase checks in state machine driver/exports
-      const machInt = readFileSync(join(mixOut, "_internal/Trust.Mach.mjs"), "utf8");
-      const machErased = parseErasedList(machInt) ?? [];
-      check(!machErased.some((fn) => fn.includes("Flow")), `machine 'Flow' must NOT be in erased-proved: ${JSON.stringify(machErased)}`);
+      checkGuardsKept(check, readFileSync(join(mixOut, "_internal/Trust.Mach.mjs"), "utf8"), "Trust.Mach");
 
-      console.log(`  [§1] CLI & flag safety (bare-Proved vs ProvedModulo/L1/L0/view/machine/facade): OK`);
+      console.log(`  [§1] CLI & flag safety (guards kept under --opt and --verified --opt): OK`);
     }
 
     // =========================================================================
@@ -684,7 +635,6 @@ pub export fn calls_foreign(a: Int) -> Int uses { NonIdempotent } = ext_inc(x: a
         proj,
         "src/CacheMod.tt",
         `module CacheMod
-level L3
 realm shared
 
 pub export fn add_pair(a: Int, b: Int) -> Int
@@ -697,7 +647,6 @@ pub export fn add_pair(a: Int, b: Int) -> Int
         fuseProj,
         "src/CacheFuse.tt",
         `module CacheFuse
-level L1
 realm shared
 
 import Core.Array
@@ -713,27 +662,19 @@ pub export fn count_scaled(xs: Array(ItemBox)) -> Int =
 `,
       );
 
+      for (const p of [proj, fuseProj]) lockContracts(bin, p);
       const cycle = async (
         step: string,
         extraFlags: string[],
-        expectVerifiedOpt: boolean,
         expectFused: boolean,
       ): Promise<void> => {
         const outDir = join(tmp, `out_${step}`);
         const r = runBin(bin, ["build", "--js", "--cache-dir", cacheDir, ...extraFlags, proj, "--out", outDir]);
         check(r.status === 0, `cache cycle ${step} failed: ${r.stderr}\n${r.stdout}`);
         const ijs = readFileSync(join(outDir, "_internal/CacheMod.mjs"), "utf8");
-        check(
-          ijs.includes("mode=verified-opt") === expectVerifiedOpt,
-          `cache cycle ${step}: mode=verified-opt expected=${expectVerifiedOpt}`,
-        );
-        if (!expectVerifiedOpt) {
-          check(ijs.includes("_i53Add("), `cache cycle ${step}: expected checked _i53Add(`);
-        } else {
-          const body = sliceFnBody(ijs, "function _fn$$CacheMod$$add_pair$$raw");
-          check(!body.includes("_i53Add("), `cache cycle ${step}: expected erased add_pair`);
-        }
-        if (!extraFlags.includes("--verified")) {
+        checkGuardsKept(check, ijs, `cache cycle ${step}`);
+        check(ijs.includes("_i53Add("), `cache cycle ${step}: expected checked _i53Add(`);
+        {
           const fOut = join(tmp, `fout_${step}`);
           const fr = runBin(bin, ["build", "--js", "--cache-dir", cacheDir, ...extraFlags, fuseProj, "--out", fOut]);
           check(fr.status === 0, `cache fuse cycle ${step} failed: ${fr.stderr}\n${fr.stdout}`);
@@ -745,11 +686,11 @@ pub export fn count_scaled(xs: Array(ItemBox)) -> Int =
         }
       };
 
-      await cycle("1_default", [], false, false);
-      await cycle("2_opt", ["--opt"], false, true);
-      await cycle("3_vopt", ["--verified", "--opt"], true, true);
-      await cycle("4_specs", ["--runtime-check-specs"], false, false);
-      await cycle("5_default_again", [], false, false);
+      await cycle("1_default", [], false);
+      await cycle("2_opt", ["--opt"], true);
+      await cycle("3_vopt", ["--verified", "--opt"], true);
+      await cycle("4_specs", ["--runtime-check-specs"], false);
+      await cycle("5_default_again", [], false);
 
       console.log(`  [§2] Cache isolation (default -> opt -> vopt -> specs -> default): OK`);
     }
@@ -767,6 +708,7 @@ pub export fn count_scaled(xs: Array(ItemBox)) -> Int =
         const voptDir = join(tmp, `vopt_${name}`);
         const r1 = runBin(bin, ["build", "--js", "--runtime-check-specs", proj, "--out", specsDir]);
         check(r1.status === 0, `${name} --runtime-check-specs failed: ${r1.stderr}\n${r1.stdout}`);
+        lockContracts(bin, proj);
         const r2 = runBin(bin, ["build", "--js", "--verified", "--opt", proj, "--out", voptDir]);
         check(r2.status === 0, `${name} --verified --opt failed: ${r2.stderr}\n${r2.stdout}`);
         return { proj, specsDir, voptDir };
@@ -777,8 +719,7 @@ pub export fn count_scaled(xs: Array(ItemBox)) -> Int =
       const ledgerSpecs = await importFresh(join(ledger.specsDir, "Billing.Ledger.mjs"));
       const ledgerVopt = await importFresh(join(ledger.voptDir, "Billing.Ledger.mjs"));
       const ledgerInt = readFileSync(join(ledger.voptDir, "_internal/Billing.Ledger.mjs"), "utf8");
-      const ledgerErased = parseErasedList(ledgerInt) ?? [];
-      check(ledgerErased.includes("Billing.Ledger.transfer"), `Ledger.transfer should be erased: ${JSON.stringify(ledgerErased)}`);
+      checkGuardsKept(check, ledgerInt, "Billing.Ledger");
 
       const ledgerCases: Array<[string, { id: string; balance: string; frozen: boolean }, { id: string; balance: string; frozen: boolean }, string]> = [
         ["valid_basic", { id: "a", balance: "100.00", frozen: false }, { id: "b", balance: "50.25", frozen: false }, "25.75"],
@@ -831,7 +772,7 @@ pub export fn count_scaled(xs: Array(ItemBox)) -> Int =
       const invSpecs = await importFresh(join(inv.specsDir, "Inventory.Reserve.mjs"));
       const invVopt = await importFresh(join(inv.voptDir, "Inventory.Reserve.mjs"));
       const invInt = readFileSync(join(inv.voptDir, "_internal/Inventory.Reserve.mjs"), "utf8");
-      check((parseErasedList(invInt) ?? []).includes("Inventory.Reserve.reserve"), `Reserve.reserve should be erased`);
+      checkGuardsKept(check, invInt, "Inventory.Reserve");
 
       const invCases: Array<[string, { available: number; reserved: number; version: number }, number, number]> = [
         ["valid_basic", { available: 100, reserved: 20, version: 3 }, 3, 15],
@@ -877,7 +818,7 @@ pub export fn count_scaled(xs: Array(ItemBox)) -> Int =
       const invoiceSpecs = await importFresh(join(invoice.specsDir, "Billing.Invoice.mjs"));
       const invoiceVopt = await importFresh(join(invoice.voptDir, "Billing.Invoice.mjs"));
       const invoiceInt = readFileSync(join(invoice.voptDir, "_internal/Billing.Invoice.mjs"), "utf8");
-      check((parseErasedList(invoiceInt) ?? []).includes("Billing.Invoice.compute_totals"), `Invoice.compute_totals should be erased`);
+      checkGuardsKept(check, invoiceInt, "Billing.Invoice");
 
       const invItemsCases: Array<[string, Array<{ sku: string; unit_price: string; qty: number }>, string]> = [
         ["empty", [], "0.0825"],
@@ -930,8 +871,7 @@ pub export fn count_scaled(xs: Array(ItemBox)) -> Int =
       const machSpecs = await importFresh(join(mach.specsDir, "_internal/Checkout.Machine.mjs"));
       const machVopt = await importFresh(join(mach.voptDir, "_internal/Checkout.Machine.mjs"));
       const machInt = readFileSync(join(mach.voptDir, "_internal/Checkout.Machine.mjs"), "utf8");
-      const machErased = parseErasedList(machInt) ?? [];
-      check(!machErased.some((f) => f.includes("CheckoutFlow")), `CheckoutFlow machine must not be erased`);
+      checkGuardsKept(check, machInt, "Checkout.Machine");
 
       const intentVal: TaggedVal = {
         k: "Struct",
@@ -976,7 +916,6 @@ pub export fn count_scaled(xs: Array(ItemBox)) -> Int =
 
       // 3e. Custom L3 Arithmetic, Int32, Decimal53, Array indexing, Struct invariants, -0 canonicalization
       const arithSrc = `module ArithP4
-level L3
 realm shared
 
 import Core.Array
@@ -1074,7 +1013,6 @@ pub export fn mk_pair(a: Small, b: Small) -> Pair
       // taut_typecheck / taut_interp; test all currently supported fusion pipelines here.
       const tmp = mkTmp("taut_p4_s4_");
       const fuseSrc = `module FusionP4
-level L1
 realm shared
 
 import Core.Array
@@ -1123,7 +1061,7 @@ pub export fn uncert_arith_fold(xs: Array(Int)) -> Int =
       }
       for (const negFn of ["uncert_div_count", "uncert_arith_fold"]) {
         const body = sliceFnBody(optInt, `function _fn$$FusionP4$$${negFn}$$raw`);
-        check(!body.includes("/* taut-fused */"), `uncertified '${negFn}' MUST NOT emit /* taut-fused */ under non-erased --opt`);
+        check(!body.includes("/* taut-fused */"), `uncertified '${negFn}' MUST NOT emit /* taut-fused */ under --opt`);
       }
 
       const uMod = await importFresh(join(unfusedDir, "FusionP4.mjs"));
@@ -1181,7 +1119,6 @@ pub export fn uncert_arith_fold(xs: Array(Int)) -> Int =
     {
       const tmp = mkTmp("taut_p4_s5_");
       const tcoSrc = `module TcoP4
-level L1
 realm shared
 
 pub error NegInput = | Negative
@@ -1291,7 +1228,7 @@ pub export fn catch_rec(n: Int) -> Int fails NegInput =
         ["invoice", invoiceSrc],
       ] as const) {
         const outDir = join(tmp, sub);
-        const r = runBin(bin, ["build", "--js", "--verified", "--opt", "--stdin", "--out", outDir], src);
+        const r = runBin(bin, ["build", "--js", "--opt", "--stdin", "--out", outDir], src);
         check(r.status === 0, `deopt audit build ${sub} failed: ${r.stderr}\n${r.stdout}`);
       }
 
@@ -1372,14 +1309,12 @@ console.log("=== STEADY_STATE_END ===", w ^ s);
     {
       const tmp = mkTmp("taut_p4_s7_");
 
-      // 7.1 Opus #1: L3 `view` calling L3 `dv` (requires b != 0) & L1 `view` calling L3 `fn`
-      //     MUST exclude those callees (and transitive callees) from `erased-proved`!
+      // 7.1 A view reaches `dv` outside its precondition: the callee keeps its checks
       const vProj = join(tmp, "v_taint");
       writeProjFile(
         vProj,
         "src/Vt/Tgt.tt",
         `module Vt.Tgt
-level L3
 realm shared
 
 pub type Msg = | Ping
@@ -1407,7 +1342,6 @@ pub view sv(a: Int) -> View(Msg) content { Flow } = {
         vProj,
         "src/Vt/LowView.tt",
         `module Vt.LowView
-level L1
 realm shared
 
 import Vt.Tgt
@@ -1423,22 +1357,19 @@ pub view lv(a: Int) -> View(LMsg) content { Flow } = {
       );
       const vOut = join(tmp, "v_taint_out");
       const vDefOut = join(tmp, "v_taint_def");
-      const vRes = runBin(bin, ["build", "--js", "--verified", "--opt", vProj, "--out", vOut]);
-      check(vRes.status === 0, `§7.1 view-taint --verified --opt failed: ${vRes.stderr}\n${vRes.stdout}`);
+      const vRes = runBin(bin, ["build", "--js", "--opt", vProj, "--out", vOut]);
+      check(vRes.status === 0, `§7.1 view-taint --opt failed: ${vRes.stderr}\n${vRes.stdout}`);
       check(runBin(bin, ["build", "--js", vProj, "--out", vDefOut]).status === 0, `§7.1 default build failed`);
       const vtInt = readFileSync(join(vOut, "_internal/Vt.Tgt.mjs"), "utf8");
-      const vtErased = parseErasedList(vtInt) ?? [];
-      check(vtErased.includes("Vt.Tgt.pure_untouched"), `§7.1 pure_untouched should be erased: ${JSON.stringify(vtErased)}`);
-      check(!vtErased.includes("Vt.Tgt.dv"), `§7.1 dv (called from L3 view) MUST NOT be erased: ${JSON.stringify(vtErased)}`);
-      check(!vtErased.includes("Vt.Tgt.from_l1_view"), `§7.1 from_l1_view (called from L1 view) MUST NOT be erased: ${JSON.stringify(vtErased)}`);
+      checkGuardsKept(check, vtInt, "§7.1");
       const dvBody = sliceFnBody(vtInt, "function _fn$Vt_DTgt$dv$raw");
       check(dvBody.includes("_i53Div("), `§7.1 dv body must keep checked _i53Div(`);
       const vtModDef = await importFresh(join(vDefOut, "Vt.Tgt.mjs"));
       const vtModOpt = await importFresh(join(vOut, "Vt.Tgt.mjs"));
-      assertJsEquiv(check, "§7.1 dv(10, 0) def==vopt", callJsSafely(vtModDef.dv, [10, 0]), callJsSafely(vtModOpt.dv, [10, 0]));
+      assertJsEquiv(check, "§7.1 dv(10, 0) def==opt", callJsSafely(vtModDef.dv, [10, 0]), callJsSafely(vtModOpt.dv, [10, 0]));
       const vtIntMod = await importFresh(join(vOut, "_internal/Vt.Tgt.mjs"));
       const dvRawRes = callJsSafely(vtIntMod._fn$Vt_DTgt$dv$raw, [10, 0]);
-      check(!dvRawRes.ok && isTrapCompat(dvRawRes.kind, "DivisionByZero"), `§7.1 raw dv(10, 0) must still trap DivByZero, got ${JSON.stringify(dvRawRes)}`);
+      check(!dvRawRes.ok && isTrapCompat(dvRawRes.kind, "PreconditionViolation"), `§7.1 raw dv(10, 0) must trap on its own precondition, got ${JSON.stringify(dvRawRes)}`);
 
       // 7.2 Opus #2: `.await` in `Array.map` source must NOT emit unparseable JS inside non-async IIFE
       const awProj = join(tmp, "aw_src");
@@ -1446,7 +1377,6 @@ pub view lv(a: Int) -> View(LMsg) content { Flow } = {
         awProj,
         "src/Aw144.tt",
         `module Aw144
-level L1
 realm shared
 
 import Core.Array
@@ -1476,7 +1406,6 @@ pub export fn run_map(n: Int) -> Array(Int) uses { Async } =
         shProj,
         "src/My/Array.tt",
         `module My.Array
-level L1
 realm shared
 
 pub fn len(xs: Array(Int)) -> Int = 0
@@ -1486,7 +1415,6 @@ pub fn len(xs: Array(Int)) -> Int = 0
         shProj,
         "src/ShG.tt",
         `module ShG
-level L1
 realm shared
 
 import My.Array
@@ -1523,7 +1451,6 @@ pub export fn sh0(ys: Array(Int)) -> Int
         cbProj,
         "src/Cb144.tt",
         `module Cb144
-level L1
 realm shared
 
 import Core.Array
@@ -1591,7 +1518,6 @@ pub export fn fused_fold_mid_trap(xs: Array(Pos)) -> Int =
         foProj,
         "src/Fo144.tt",
         `module Fo144
-level L1
 realm shared
 
 import Core.Array
@@ -1626,13 +1552,12 @@ pub export fn div_before_init(n: Int) -> Int fails Boom =
       check(!f2o.ok && isTrapCompat(f2o.kind, "DivisionByZero"), `§7.5 div_before_init must trap DivisionByZero before may_fail(), got ${JSON.stringify(f2o)}`);
       assertJsEquiv(check, "§7.5 div_before_init def==opt", f2d, f2o);
 
-      // 7.6 Neon #2a/#2b: `resolve_callee_qns` same-leaf-segment & unimported top-level collision
+      // 7.6 Same-leaf module names and an unimported top-level collision
       const colProj = join(tmp, "col_qns");
       writeProjFile(
         colProj,
         "src/C/B.tt",
         `module C.B
-level L1
 realm shared
 
 pub fn l1_add(x: Int) -> Int
@@ -1644,7 +1569,6 @@ pub fn l1_add(x: Int) -> Int
         colProj,
         "src/A/B.tt",
         `module A.B
-level L3
 realm shared
 
 import C.B
@@ -1662,7 +1586,6 @@ pub export fn ab_pure(x: Int) -> Int
         colProj,
         "src/Util.tt",
         `module Util
-level L3
 realm shared
 
 pub fn bump(x: Int) -> Int
@@ -1674,7 +1597,6 @@ pub fn bump(x: Int) -> Int
         colProj,
         "src/Low/Util.tt",
         `module Low.Util
-level L1
 realm shared
 
 pub fn bump(x: Int) -> Int
@@ -1686,7 +1608,6 @@ pub fn bump(x: Int) -> Int
         colProj,
         "src/Caller.tt",
         `module Caller
-level L3
 realm shared
 
 import Low.Util
@@ -1701,27 +1622,23 @@ pub export fn caller_pure(x: Int) -> Int
 `,
       );
       const colOut = join(tmp, "col_out");
+      lockContracts(bin, colProj);
       const colRes = runBin(bin, ["build", "--js", "--verified", "--opt", colProj, "--out", colOut]);
       check(colRes.status === 0, `§7.6 col --verified --opt failed: ${colRes.stderr}\n${colRes.stdout}`);
       const abInt = readFileSync(join(colOut, "_internal/A.B.mjs"), "utf8");
-      const abErased = parseErasedList(abInt) ?? [];
-      check(abErased.includes("A.B.ab_pure"), `§7.6 ab_pure should be erased: ${JSON.stringify(abErased)}`);
-      check(!abErased.includes("A.B.call_cb"), `§7.6 A.B.call_cb (same-leaf C.B L1) MUST NOT be erased: ${JSON.stringify(abErased)}`);
+      checkGuardsKept(check, abInt, "§7.6 A.B");
       check(sliceFnBody(abInt, "function _fn$A_DB$call_cb$raw").includes("_i53Add("), `§7.6 A.B.call_cb must keep _i53Add(`);
 
       const clInt = readFileSync(join(colOut, "_internal/Caller.mjs"), "utf8");
-      const clErased = parseErasedList(clInt) ?? [];
-      check(clErased.includes("Caller.caller_pure"), `§7.6 caller_pure should be erased: ${JSON.stringify(clErased)}`);
-      check(!clErased.includes("Caller.call_low"), `§7.6 Caller.call_low (unimported Util collision) MUST NOT be erased: ${JSON.stringify(clErased)}`);
+      checkGuardsKept(check, clInt, "§7.6 Caller");
       check(sliceFnBody(clInt, "function _fn$Caller$call_low$raw").includes("_i53Add("), `§7.6 Caller.call_low must keep _i53Add(`);
 
-      // 7.7 Neon #4: warm FP7 cache preserves `erased_proved_fns` & erased JS with cache_hits >= 1
+      // 7.7 A verified build ignores local caches, and every run emits the same checked JS
       const wProj = join(tmp, "warm_fp7");
       writeProjFile(
         wProj,
         "src/Warm3.tt",
         `module Warm3
-level L3
 realm shared
 
 pub export fn add_ok(a: Int, b: Int) -> Int
@@ -1729,25 +1646,20 @@ pub export fn add_ok(a: Int, b: Int) -> Int
 = a + b
 `,
       );
+      lockContracts(bin, wProj);
       const cA = join(tmp, "cA");
       const oA = join(tmp, "oA");
+      let firstJs = "";
       for (const runIdx of [1, 2, 3]) {
         const wr = runBin(bin, ["build", "--js", "--verified", "--opt", "--cache-dir", cA, "--json", wProj, "--out", oA]);
         check(wr.status === 0, `§7.7a run ${runIdx} failed: ${wr.stderr}\n${wr.stdout}`);
-        const wj = JSON.parse(wr.stdout.trim()) as { erased_proved_fns: string[]; cache_hits: number; recompiled_modules: string[] };
-        check(
-          wj.erased_proved_fns.includes("Warm3.add_ok"),
-          `§7.7a run ${runIdx} dropped erased_proved_fns: ${wr.stdout}`,
-        );
-        if (runIdx >= 2) {
-          check(
-            wj.cache_hits >= 1 && wj.recompiled_modules.length === 0,
-            `§7.7a run ${runIdx} expected warm cache hit with 0 recompiles, got: ${wr.stdout}`,
-          );
-        }
+        const wj = JSON.parse(wr.stdout.trim()) as { cache_hits: number };
+        check(wj.cache_hits === 0, `§7.7a run ${runIdx} took a module from the local cache: ${wr.stdout}`);
         const wijs = readFileSync(join(oA, "_internal/Warm3.mjs"), "utf8");
-        check(wijs.includes("mode=verified-opt erased-proved=[Warm3.add_ok]"), `§7.7a run ${runIdx} missing erased header`);
-        check(!wijs.includes("_i53Add("), `§7.7a run ${runIdx} unexpectedly reverted to _i53Add(`);
+        if (runIdx === 1) firstJs = wijs;
+        check(wijs === firstJs, `§7.7a run ${runIdx} emitted different JS`);
+        checkGuardsKept(check, wijs, `§7.7a run ${runIdx}`);
+        check(wijs.includes("_i53Add("), `§7.7a run ${runIdx} dropped _i53Add(`);
       }
 
       const cB = join(tmp, "cB");
@@ -1756,10 +1668,9 @@ pub export fn add_ok(a: Int, b: Int) -> Int
       check(vrB.status === 0, `§7.7b verify failed: ${vrB.stderr}\n${vrB.stdout}`);
       const brB = runBin(bin, ["build", "--js", "--verified", "--opt", "--cache-dir", cB, "--json", wProj, "--out", oB]);
       check(brB.status === 0, `§7.7b build after verify failed: ${brB.stderr}\n${brB.stdout}`);
-      const bjB = JSON.parse(brB.stdout.trim()) as { erased_proved_fns: string[] };
-      check(bjB.erased_proved_fns.includes("Warm3.add_ok"), `§7.7b first build after verify dropped erased_proved_fns: ${brB.stdout}`);
       const bijs = readFileSync(join(oB, "_internal/Warm3.mjs"), "utf8");
-      check(bijs.includes("mode=verified-opt erased-proved=[Warm3.add_ok]") && !bijs.includes("_i53Add("), `§7.7b first build after verify must emit erased JS`);
+      checkGuardsKept(check, bijs, "§7.7b");
+      check(bijs.includes("_i53Add("), `§7.7b first build after verify dropped _i53Add(`);
 
       // 7.8 Astra #1: TopDecl.Let function alias / chained alias / container ref called from `view`
       const alProj = join(tmp, "fn_alias");
@@ -1767,7 +1678,6 @@ pub export fn add_ok(a: Int, b: Int) -> Int
         alProj,
         "src/Alias145.tt",
         `module Alias145
-level L3
 realm shared
 
 pub domain Pos = Int in 1..=100
@@ -1804,24 +1714,19 @@ pub view v_chain() -> View(Msg) content { Flow } = {
       const alDefRes = runBin(bin, ["build", "--js", alProj, "--out", alDefOut]);
       check(alDefRes.status === 0, `§7.8 alias default failed: ${alDefRes.stderr}\n${alDefRes.stdout}`);
       for (const runIdx of [1, 2, 3]) {
-        const ar = runBin(bin, ["build", "--js", "--verified", "--opt", "--cache-dir", alCache, "--json", alProj, "--out", alOptOut]);
+        const ar = runBin(bin, ["build", "--js", "--opt", "--cache-dir", alCache, "--json", alProj, "--out", alOptOut]);
         check(ar.status === 0, `§7.8 alias run ${runIdx} failed: ${ar.stderr}\n${ar.stdout}`);
-        const aj = JSON.parse(ar.stdout.trim()) as { erased_proved_fns: string[] };
-        check(aj.erased_proved_fns.includes("Alias145.pure_ok"), `§7.8 run ${runIdx} pure_ok should be erased: ${ar.stdout}`);
-        check(!aj.erased_proved_fns.includes("Alias145.positive"), `§7.8 run ${runIdx} positive (aliased into view) MUST NOT be erased: ${ar.stdout}`);
-        check(!aj.erased_proved_fns.includes("Alias145.positive_chain"), `§7.8 run ${runIdx} positive_chain (chained alias) MUST NOT be erased: ${ar.stdout}`);
-        check(!aj.erased_proved_fns.includes("Alias145.positive_arr"), `§7.8 run ${runIdx} positive_arr (array first-class ref) MUST NOT be erased: ${ar.stdout}`);
       }
       const alDefMod = await importFresh(join(alDefOut, "Alias145.mjs"));
       const alOptMod = await importFresh(join(alOptOut, "Alias145.mjs"));
       const vDef = callJsSafely(alDefMod.v, []);
       const vOpt = callJsSafely(alOptMod.v, []);
-      check(!vDef.ok && !vOpt.ok, `§7.8 v() must trap on default & --verified --opt (got def=${JSON.stringify(vDef)} opt=${JSON.stringify(vOpt)})`);
-      assertJsEquiv(check, "§7.8 v() def==vopt", vDef, vOpt);
+      check(!vDef.ok && !vOpt.ok, `§7.8 v() must trap on default & --opt (got def=${JSON.stringify(vDef)} opt=${JSON.stringify(vOpt)})`);
+      assertJsEquiv(check, "§7.8 v() def==opt", vDef, vOpt);
       const vcDef = callJsSafely(alDefMod.v_chain, []);
       const vcOpt = callJsSafely(alOptMod.v_chain, []);
-      check(!vcDef.ok && !vcOpt.ok, `§7.8 v_chain() must trap on default & --verified --opt`);
-      assertJsEquiv(check, "§7.8 v_chain() def==vopt", vcDef, vcOpt);
+      check(!vcDef.ok && !vcOpt.ok, `§7.8 v_chain() must trap on default & --opt`);
+      assertJsEquiv(check, "§7.8 v_chain() def==opt", vcDef, vcOpt);
 
       // 7.9 Opus #1 + Astra #2 + Neon #2: piped / nested / `invariant` `Array.fold` `.await`
       const faProj = join(tmp, "fold_await");
@@ -1829,7 +1734,6 @@ pub view v_chain() -> View(Msg) content { Flow } = {
         faProj,
         "src/FoldAwait145.tt",
         `module FoldAwait145
-level L1
 realm shared
 
 import Core.Array
@@ -1883,7 +1787,6 @@ pub export fn inv_fold_await(n: Int) -> Int uses { Async } =
         ffProj,
         "src/FoldUnann145.tt",
         `module FoldUnann145
-level L1
 realm shared
 
 import Core.Array
@@ -1941,7 +1844,7 @@ pub export fn fused_fold_rec_bad_init(xs: Array(Box), seed: Pos) -> { v: Pos } =
       console.log(`  [§7] Commit 144/145 external-audit regressions (10/10 blockers): OK`);
     }
 
-    const z3Left = countZombieZ3();
+    const z3Left = countTestZ3();
     check(z3Left === 0, `lingering zombie z3 processes: ${z3Left}`);
     console.log(`PASS diff_phase4 (${runtimeFlag}): ${checks}/${checks} checks, zombieZ3=${z3Left}`);
   } finally {

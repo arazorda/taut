@@ -1,0 +1,416 @@
+namespace taut_typecheck
+
+// Published signatures, guards and statements may only expose public
+// names. Check source identifiers as well as the synthesized law name.
+fn check_rule_visibility(mut ctx: CheckCtx, rule: taut_syntax.RuleDecl) {
+    let i = 0u64
+    while i < ctx.ast.idents.len() {
+        let id = ctx.ast.idents[i]
+        i = i + 1u64
+        if id.span.start < rule.span.start || id.span.end > rule.span.end { continue }
+        let hidden = match ctx.env.modules[ctx.mod_idx.to_u64()].name_to_pub.get_view(id.name) {
+            .Some(b) => !b, .None => false,
+        }
+        if hidden {
+            ctx.diag("PrivateRuleDependency", id.span, "Public rule '${rule.label}' refers to private name '${id.name}'")
+            return
+        }
+    }
+}
+
+// Keep entry resolution identical in type checking, lowering and key
+// construction. An executable profile cannot unfold another package.
+pub struct RunEntry {
+    pub found: bool,
+    pub kind: u8,
+    pub mod_idx: u32,
+    pub idx: u32,
+    pub app: u32,
+}
+
+pub fn resolve_run_entry(env: TypeEnv, mi: u32, path: view str) -> RunEntry {
+    let entry = resolve_symbol_path(env, mi, split_dot_segs(path))
+    let missing = RunEntry { found: false, kind: 0u8, mod_idx: NO_DEF, idx: NO_DEF, app: NO_DEF }
+    if !entry.found || entry.is_private || entry.ambiguous ||
+        env.modules[entry.mod_idx.to_u64()].checked_dependency != env.modules[mi.to_u64()].checked_dependency {
+        return missing
+    }
+    if entry.kind == DECL_KIND_APP {
+        if entry.idx.to_u64() >= env.apps.len() { return missing }
+        let a = env.apps[entry.idx.to_u64()]
+        if !a.is_export || a.mod_idx != entry.mod_idx || a.name != taut_core.module_leaf_name(path) ||
+            a.machine_idx.to_u64() >= env.machines.len() { return missing }
+        let m = env.machines[a.machine_idx.to_u64()]
+        if env.modules[m.mod_idx.to_u64()].checked_dependency != env.modules[mi.to_u64()].checked_dependency { return missing }
+        return RunEntry { found: true, kind: DECL_KIND_MACHINE, mod_idx: m.mod_idx, idx: a.machine_idx, app: entry.idx }
+    }
+    if entry.kind == DECL_KIND_MACHINE {
+        if entry.idx.to_u64() >= env.machines.len() { return missing }
+        let m = env.machines[entry.idx.to_u64()]
+        if m.mod_idx != entry.mod_idx || m.name != taut_core.module_leaf_name(path) || !m.is_export { return missing }
+    } else if entry.kind != DECL_KIND_FN { return missing }
+    RunEntry { found: true, kind: entry.kind, mod_idx: entry.mod_idx, idx: entry.idx, app: NO_DEF }
+}
+
+fn check_run_rules(mut ctx: CheckCtx) {
+    let ri = 0u64
+    while ri < ctx.ast.rules.len() {
+        let rule = ctx.ast.rules[ri]
+        ri = ri + 1u64
+        if rule.is_pub { check_rule_visibility(mut ctx, rule) }
+        let run = rule.run
+        if run.root.len() == 0u64 { continue }
+        let entry = resolve_run_entry(ctx.env, ctx.mod_idx, run.root)
+        if !entry.found {
+            ctx.diag("InvalidRunRoot", rule.span, "Unknown or inaccessible run entry '${run.root}'")
+            continue
+        }
+        let local = taut_core.module_leaf_name(run.root)
+        if entry.kind == DECL_KIND_FN {
+            if run.profile.len() > 0u64 { check_worker_rule(mut ctx, rule, entry.mod_idx, local) }
+            else { ctx.diag("InvalidRunRoot", rule.span, "Unscoped runs require an exported machine") }
+            continue
+        }
+        let m = ctx.env.machines[entry.idx.to_u64()].clone()
+        if entry.app != NO_DEF {
+            let app = ctx.env.apps[entry.app.to_u64()]
+            if run.profile.len() == 0u64 {
+                ctx.diag("InvalidRunRoot", rule.span, "An application run requires a profile")
+                continue
+            }
+            if app.needs_expr != taut_syntax.NO_ID || app.load_expr != taut_syntax.NO_ID ||
+                app.subscriptions_expr != taut_syntax.NO_ID || app.route_expr != taut_syntax.NO_ID {
+                ctx.diag("UnsupportedAppRun", rule.span, "Loading, routes or subscriptions need an executable model")
+                continue
+            }
+            if app.perform_expr != taut_syntax.NO_ID || m.cmd_ty.raw != TY_NEVER.raw || m.server_msg_ty.raw != TY_NEVER.raw {
+                if !m.is_split || m.cmd_ty.raw == TY_NEVER.raw || m.server_msg_ty.raw == TY_NEVER.raw ||
+                    app.perform_fn_idx.to_u64() >= ctx.env.fns.len() {
+                    ctx.diag("UnsupportedAppRun", rule.span, "Commands require a resolved performer and server handler")
+                    continue
+                }
+                let f = ctx.env.fns[app.perform_fn_idx.to_u64()]
+                if ctx.env.modules[f.mod_idx.to_u64()].checked_dependency ||
+                    worker_index(ctx.env, f.mod_idx, f.name) != app.perform_fn_idx.to_u64() {
+                    ctx.diag("UnsupportedAppRun", rule.span, "A run requires a pure synchronous performer in this package")
+                    continue
+                }
+            }
+        }
+        if run.channel.len() != 0u64 && !(if m.is_split {
+            run.channel == "ui_msg" || (run.channel == "server_msg" && m.server_msg_ty.raw != TY_NEVER.raw)
+        } else { run.channel == "msg" }) {
+            ctx.diag("InvalidRunChannel", rule.span, "No such input channel '${run.channel}' on ${run.root}")
+        }
+        ctx.in_contract = true
+        if run.guard != taut_syntax.NO_ID {
+            if !m.has_flags { ctx.diag("InvalidRunGuard", rule.span, "A machine guard requires flags") }
+            ctx.push_scope()
+            ctx.bind_local("flags", m.flags_ty, rule.span)
+            let guard = check_expr(mut ctx, run.guard, TY_BOOL)
+            let _ = ctx.check_assign(TY_BOOL, guard, rule.span, "initial guard")
+            ctx.pop_scope()
+        }
+        if run.kind == "always" || run.kind == "leads_to" {
+            let state = ctx.env.interner.intern("state")
+            let cmds = ctx.env.interner.intern("cmds")
+            let arr = ctx.env.pool.mk_array(m.cmd_ty)
+            let entries: [FieldEntry; 2] = [FieldEntry { name: state, ty: m.state_ty }, FieldEntry { name: cmds, ty: arr }]
+            let snapshot = ctx.env.pool.mk_record(entries)
+            if entry.app != NO_DEF && m.cmd_ty.raw != TY_NEVER.raw {
+                let pending = ctx.env.interner.intern("pending")
+                let startup = ctx.env.interner.intern("startup")
+                let fields: [FieldEntry; 4] = [entries[0u64], entries[1u64], FieldEntry { name: pending, ty: arr }, FieldEntry { name: startup, ty: arr }]
+                snapshot = ctx.env.pool.mk_record(fields)
+            }
+            ctx.push_scope()
+            ctx.bind_local("snapshot", snapshot, rule.span)
+            let result = check_expr(mut ctx, rule.predicate, TY_BOOL)
+            let _ = ctx.check_assign(TY_BOOL, result, rule.span, "snapshot predicate")
+            if run.goal != taut_syntax.NO_ID {
+                let goal = check_expr(mut ctx, run.goal, TY_BOOL)
+                let _ = ctx.check_assign(TY_BOOL, goal, rule.span, "progress target")
+            }
+            ctx.pop_scope()
+            ctx.in_contract = false
+            continue
+        }
+        ctx.in_contract = false
+        let ty = if run.target == "Cmd" { m.cmd_ty } else { m.state_ty }
+        let found = false
+        match ctx.env.pool.kind(ty) {
+            TypeKind.Adt { def, .. } => {
+                match ctx.env.adt_by_def.get_view(def.raw) {
+                    .Some(ai) => {
+                        let a = ctx.env.adts[ai.to_u64()]
+                        let i = 0u64
+                        while i < a.variants.len() {
+                            if a.variants[i].name == run.tag { found = true; break }
+                            i = i + 1u64
+                        }
+                    },
+                    .None => {},
+                }
+            },
+            _ => {},
+        }
+        if !found { ctx.diag("InvalidRunObservation", rule.span, "No such constructor '${run.target}.${run.tag}' on ${run.root}") }
+    }
+}
+
+// This finite worker ABI exposes a scheduling point at each call. Its
+// Boolean result says whether that concrete action was enabled. A blocked
+// call must preserve the complete state, checked by the scheduler.
+fn worker_index(env: TypeEnv, mi: u32, name: view str) -> u64 {
+    let i = 0u64
+    while i < env.fns.len() {
+        let f = env.fns[i]
+        if f.mod_idx == mi && f.name == name && !f.is_spec && !f.is_proof && !f.is_remote && !f.is_foreign &&
+            !f.has_assume && !f.has_requires && f.uses_names.len() == 0u64 && f.fails_names.len() == 0u64 &&
+            f.uses_row_var.len() == 0u64 && f.fails_row_var.len() == 0u64 { return i }
+        i = i + 1u64
+    }
+    env.fns.len()
+}
+
+// Async profile roots describe an actual call, not a second transition
+// function. The initial parameter and returned snapshot have one type.
+fn async_entry(env: TypeEnv, mi: u32, name: view str) -> u64 {
+    let i = 0u64
+    while i < env.fns.len() {
+        let f = env.fns[i]
+        if f.mod_idx == mi && f.name == name && f.is_export && !f.is_spec && !f.is_proof && !f.is_foreign
+            && !f.is_remote && !f.has_requires && !f.has_ensures && !f.has_assume && f.fails_names.len() == 0u64
+            && f.uses_names.len() == 1u64 && f.uses_names[0u64] == "Async" && f.param_types.len() == 1u64
+            && type_eq_strict(env.pool, f.param_types[0u64], f.ret_type)
+            && f.uses_row_var.len() == 0u64 && f.fails_row_var.len() == 0u64 { return i }
+        i = i + 1u64
+    }
+    env.fns.len()
+}
+
+fn check_worker_rule(mut ctx: CheckCtx, rule: taut_syntax.RuleDecl, mi: u32, name: view str) {
+    let idx = worker_index(ctx.env, mi, name)
+    let concurrent = idx == ctx.env.fns.len()
+    if concurrent { idx = async_entry(ctx.env, mi, name) }
+    let invalid = "Expected exported step(state, action) -> (Bool, State) or an Async entry taking and returning its state"
+    if idx == ctx.env.fns.len() {
+        ctx.diag("InvalidRunRoot", rule.span, invalid)
+        return
+    }
+    let f = ctx.env.fns[idx].clone()
+    if !f.is_export || (!concurrent && f.param_types.len() != 2u64) { ctx.diag("InvalidRunRoot", rule.span, invalid); return }
+    let state = f.param_types[0u64]
+    let ok = concurrent || match ctx.env.pool.kind(f.ret_type) {
+        TypeKind.Tuple { elems } => elems.len == 2u32 && ctx.env.pool.id_at(elems, 0u32).raw == TY_BOOL.raw
+            && type_eq_strict(ctx.env.pool, ctx.env.pool.id_at(elems, 1u32), state),
+        _ => false,
+    }
+    if !ok { ctx.diag("InvalidRunRoot", rule.span, invalid); return }
+    ctx.in_contract = true
+    if rule.run.guard != taut_syntax.NO_ID {
+        ctx.push_scope()
+        ctx.bind_local(f.param_names[0u64], state, rule.span)
+        let guard = check_expr(mut ctx, rule.run.guard, TY_BOOL)
+        let _ = ctx.check_assign(TY_BOOL, guard, rule.span, "initial guard")
+        ctx.pop_scope()
+    }
+    ctx.push_scope()
+    ctx.bind_local("snapshot", state, rule.span)
+    let predicate = check_expr(mut ctx, rule.predicate, TY_BOOL)
+    let _ = ctx.check_assign(TY_BOOL, predicate, rule.span, "snapshot predicate")
+    if rule.run.goal != taut_syntax.NO_ID {
+        let q = check_expr(mut ctx, rule.run.goal, TY_BOOL)
+        let _ = ctx.check_assign(TY_BOOL, q, rule.span, "progress target")
+    }
+    ctx.pop_scope()
+    ctx.in_contract = false
+}
+
+fn contains_binding(names: [str], name: view str) -> bool {
+    let i = 0u64
+    while i < names.len() {
+        if names[i] == name { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+fn profile_bindings(env: TypeEnv, mi: u32, run: taut_syntax.RunSpec, p: taut_syntax.RunProfile) -> str {
+    let idx = worker_index(env, mi, run.root)
+    let concurrent = idx == env.fns.len()
+    if concurrent { idx = async_entry(env, mi, run.root) }
+    if idx >= env.fns.len() || (!concurrent && env.fns[idx].param_types.len() != 2u64) { return "Missing worker entry" }
+    let state = env.fns[idx].param_types[0u64]
+    let init = worker_index(env, mi, p.initial)
+    if init == env.fns.len() || env.fns[init].param_types.len() != 0u64 || !type_eq_strict(env.pool, env.fns[init].ret_type, state) {
+        return "Expected ${p.initial}() to return the worker state"
+    }
+    let i = 0u64
+    while i <= p.capacity.len() {
+        let name = if i == p.capacity.len() { p.terminal.clone() } else { p.capacity[i].clone() }
+        let k = worker_index(env, mi, name)
+        if k == env.fns.len() || env.fns[k].param_types.len() != 1u64 || env.fns[k].ret_type.raw != TY_BOOL.raw
+            || !type_eq_strict(env.pool, env.fns[k].param_types[0u64], state) {
+            return "Expected ${name}(state) to return Bool"
+        }
+        i = i + 1u64
+    }
+    let record = match env.pool.kind(state) {
+        TypeKind.Struct { def, args } => {
+            if args.len > 0u32 { return "Expected a concrete worker state" }
+            match env.struct_by_def.get_view(def.raw) { .Some(v) => v.to_u64(), .None => return "Unknown state record" }
+        },
+        _ => return "Worker state must be a named record",
+    }
+    if concurrent {
+        if p.inputs.len() != 1u64 || p.inputs[0u64] != env.fns[idx].param_names[0u64] {
+            return "Bind inputs to the exported entry parameter"
+        }
+        let cells = p.hosts.len()
+        if contains_binding(p.hosts.view_of(), "SimClock") { cells = cells - 1u64 }
+        if p.instances.len() > 63u64 || cells == 0u64 || cells > 63u64 || p.faults.len() + p.capacity.len() > 0u64 {
+            return "Structured scopes require 1–63 shared Refs and no external capacity or fault bindings"
+        }
+        let j = 0u64
+        let fair = 0u64
+        while j < p.instances.len() {
+            let name = p.instances[j]
+            let weak = contains_binding(p.weak.view_of(), name)
+            let strong = contains_binding(p.strong.view_of(), name)
+            if weak && strong { return "Contradictory task fairness" }
+            if weak || strong { fair = fair + 1u64 }
+            j = j + 1u64
+        }
+        if fair != p.weak.len() + p.strong.len() { return "Unresolved task in fairness bindings" }
+        return ""
+    }
+    let fields = env.structs[record].field_names
+    i = 0u64
+    while i < p.instances.len() {
+        if !contains_binding(fields.view_of(), p.instances[i]) || contains_binding(p.hosts.view_of(), p.instances[i]) {
+            return "Missing or ambiguous instance '${p.instances[i]}'"
+        }
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < p.hosts.len() {
+        if !contains_binding(fields.view_of(), p.hosts[i]) { return "Missing host state '${p.hosts[i]}'" }
+        i = i + 1u64
+    }
+    let names: Vec<str> = Vec.new()
+    let error = collect_actions(env, env.fns[idx].param_types[1u64], mut names)
+    if error.len() > 0u64 { return error }
+    check_actions(names.view_of(), p)
+}
+
+// Fairness identifies a concrete message, including its channel. Require
+// disjoint nullary constructors so no two choices share a binding.
+fn collect_actions(env: TypeEnv, ty: TypeId, mut names: Vec<str>) -> str {
+    if ty.raw == TY_NEVER.raw { return "" }
+    let adt = match env.pool.kind(ty) {
+        TypeKind.Adt { def, args, is_open } => {
+            if args.len > 0u32 || is_open { return "Actions must form a finite closed type" }
+            match env.adt_by_def.get_view(def.raw) { .Some(v) => v.to_u64(), .None => return "Unknown action type" }
+        },
+        _ => return "Expected a closed action type",
+    }
+    let a = env.adts[adt]
+    let i = 0u64
+    while i < a.variants.len() {
+        let v = a.variants[i]
+        if v.is_tuple || v.is_record || contains_binding(names.view_of(), v.name) {
+            return "Expected a unique nullary action '${v.name}'"
+        }
+        names.push(v.name.clone())
+        i = i + 1u64
+    }
+    ""
+}
+
+fn check_actions(names: [str], p: taut_syntax.RunProfile) -> str {
+    if names.len() != p.inputs.len() { return "Profile inputs must cover every action instance" }
+    let i = 0u64
+    let used = 0u64
+    while i < names.len() {
+        let name = names[i]
+        if !contains_binding(p.inputs.view_of(), name) { return "Missing action '${name}'" }
+        let weak = contains_binding(p.weak.view_of(), name)
+        let strong = contains_binding(p.strong.view_of(), name)
+        let fault = contains_binding(p.faults.view_of(), name)
+        if (weak && strong) || ((weak || strong) && fault) { return "Contradictory fairness for '${name}'" }
+        if weak || strong || fault { used = used + 1u64 }
+        i = i + 1u64
+    }
+    if used != p.weak.len() + p.strong.len() + p.faults.len() { return "Unknown action in fairness or fault bindings" }
+    ""
+}
+
+fn run_bindings(env: TypeEnv, ast: taut_syntax.Ast, entry: RunEntry, run: taut_syntax.RunSpec, p: taut_syntax.RunProfile) -> str {
+    let mi = entry.mod_idx
+    if entry.kind == DECL_KIND_MACHINE {
+        let m = env.machines[entry.idx.to_u64()]
+        if p.instances.len() != 1u64 || p.instances[0u64] != run.root || p.capacity.len() != 0u64 {
+            return "Bind exactly the selected instance without a queue"
+        }
+        if entry.app != NO_DEF {
+            if p.hosts.len() != 1u64 || p.hosts[0u64] != "view" || p.faults.len() > 0u64 {
+                return "Bind the view host to external UI messages without faults"
+            }
+        } else if p.hosts.len() > 0u64 { return "An isolated machine has no hosts" }
+        let init = match ast.exprs[m.init_expr.to_u64()].kind {
+            taut_syntax.ExprKind.Var { name } => ast.idents[name.to_u64()].name.clone(),
+            _ => return "A scoped machine requires a named initializer",
+        }
+        if init != p.initial || worker_index(env, mi, init) == env.fns.len() {
+            return "Bind initial to the machine initializer '${init}'"
+        }
+        let k = worker_index(env, mi, p.terminal)
+        if k == env.fns.len() || env.fns[k].param_types.len() != 1u64 || env.fns[k].ret_type.raw != TY_BOOL.raw
+            || !type_eq_strict(env.pool, env.fns[k].param_types[0u64], m.state_ty) {
+            return "Expected ${p.terminal}(state) to return Bool"
+        }
+        let names: Vec<str> = Vec.new()
+        let error = collect_actions(env, m.msg_ty, mut names)
+        if error.len() > 0u64 { return error }
+        if m.is_split && entry.app == NO_DEF {
+            error = collect_actions(env, m.server_msg_ty, mut names)
+            if error.len() > 0u64 { return error }
+        }
+        return check_actions(names.view_of(), p)
+    }
+    profile_bindings(env, mi, run, p)
+}
+
+pub fn validate_profiles(env: TypeEnv, asts: [taut_syntax.Ast], index: std.Map<str, u64>, profiles: [taut_syntax.RunProfile]) -> str {
+    let used: std.Set<str> = std.Set.new()
+    let mi = 0u64
+    while mi < env.modules.len() {
+        if env.modules[mi].checked_dependency { mi = mi + 1u64; continue }
+        let ai = match index.get_view_str(env.modules[mi].path) { .Some(v) => v, .None => return "Unknown profile module" }
+        let ri = 0u64
+        while ri < asts[ai].rules.len() {
+            let run = asts[ai].rules[ri].run
+            ri = ri + 1u64
+            if run.profile.len() == 0u64 { continue }
+            let k = 0u64
+            while k < profiles.len() && profiles[k].name != run.profile { k = k + 1u64 }
+            if k == profiles.len() { return "Missing verification profile '${run.profile}'" }
+            let entry = resolve_run_entry(env, mi.to_u32(), run.root)
+            if !entry.found { return "Unresolved profile entry" }
+            let ei = match index.get_view_str(env.modules[entry.mod_idx.to_u64()].path) { .Some(v) => v, .None => return "Missing profile entry" }
+            let local = run.clone()
+            local.root = taut_core.module_leaf_name(run.root).to_owned()
+            let error = run_bindings(env, asts[ei], entry, local, profiles[k])
+            if error.len() > 0u64 { return "${run.profile}: ${error}" }
+            used.insert(run.profile.clone())
+        }
+        mi = mi + 1u64
+    }
+    let i = 0u64
+    while i < profiles.len() {
+        if !used.contains(profiles[i].name) { return "Unused verification profile '${profiles[i].name}'" }
+        i = i + 1u64
+    }
+    ""
+}

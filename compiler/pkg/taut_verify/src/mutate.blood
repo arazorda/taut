@@ -24,6 +24,7 @@ pub struct MutantResult {
 }
 
 pub struct MutateReport {
+    pub solver_error: str = "",
     pub module_path: str,
     pub total: u64,
     pub killed: u64,
@@ -524,6 +525,25 @@ pub fn mutate_spec_source(
     mutate_spec_project(ps, cs, opts, max_mutants)?
 }
 
+// Fail the whole measurement on a solver error. A partial score could
+// otherwise report that every mutation was caught.
+priv fn unscored_mutations(path: view str, error: view str, start: u64) -> MutateReport needs { std.sys.Clock } {
+    MutateReport {
+        module_path: path.to_owned(), solver_error: error.to_owned(),
+        total: 0u64, killed: 0u64, survived: 0u64, kill_rate_pct: 0u64,
+        results: Vec.new(), total_duration_ms: (std.sys.Clock.now() - start) / 1000000u64,
+    }
+}
+
+priv fn mutation_refuted(report: view ProjectVerifyReport) -> bool {
+    for m in report.modules.view_of() {
+        for f in m.functions.view_of() {
+            if f.status is EvidenceStatus.Refuted { return true }
+        }
+    }
+    false
+}
+
 /// Runs mutation testing across a multi-module project using `verify_project` so cross-module
 /// imports typecheck cleanly instead of falsely reporting `TypeRejected` = 100% killed!
 pub fn mutate_spec_project(
@@ -534,7 +554,7 @@ pub fn mutate_spec_project(
 ) -> MutateReport needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let t0 = std.sys.Clock.now()
     let label_path = if rel_paths.len() > 0u64 { rel_paths[0u64].clone() } else { "<empty>" }
-    let mopts = clone_verify_options(opts)
+    let mopts = opts.clone()
     mopts.replay_counterexamples = false
 
     // Verify baseline first — refuse to report a fake 100% kill rate if baseline fails typecheck!
@@ -548,15 +568,7 @@ pub fn mutate_spec_project(
     }
     let base_rep = verify_project(base_ps, base_cs, mopts)?
     if base_rep.modules.len() == 0u64 || !base_rep.all_proved {
-        return MutateReport {
-            module_path: label_path,
-            total: 0u64,
-            killed: 0u64,
-            survived: 0u64,
-            kill_rate_pct: 0u64,
-            results: Vec.new(),
-            total_duration_ms: (std.sys.Clock.now() - t0) / 1000000u64,
-        }
+        return unscored_mutations(label_path, base_rep.solver_error, t0)
     }
 
     let results: Vec<MutantResult> = Vec.new()
@@ -581,9 +593,12 @@ pub fn mutate_spec_project(
                 ci = ci + 1u64
             }
             let rep = verify_project(mp, mc, mopts)?
+            if rep.solver_error.len() > 0u64 {
+                return unscored_mutations(label_path, rep.solver_error, t0)
+            }
             // Do NOT count `TypeRejected` mutants as `killed` (exclude from `total`/`killed`/`kill_rate_pct`!).
             let is_invalid = rep.modules.len() == 0u64
-            let is_killed = !is_invalid && !rep.all_proved
+            let is_killed = !is_invalid && !rep.all_proved && mutation_refuted(rep)
             if is_invalid {
                 results.push(MutantResult {
                     id: "f${fi}_${m.id}",
@@ -600,7 +615,7 @@ pub fn mutate_spec_project(
                     kind: m.kind.clone(),
                     description: m.description.clone(),
                     killed: is_killed,
-                    status: if is_killed { "Killed" } else { "Survived" },
+                    status: if is_killed { "Killed" } else if rep.all_proved { "Survived" } else { "Inconclusive" },
                     duration_ms: (std.sys.Clock.now() - mt0) / 1000000u64,
                 })
                 total = total + 1u64

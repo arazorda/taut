@@ -133,7 +133,6 @@ function main() {
       stdProj,
       "src/App/Main.tt",
       `module App.Main
-level L1
 realm server
 import Std.Clock
 
@@ -154,7 +153,6 @@ pub fn read_now() -> Text uses { Std.Clock.Clock } = {
       pureProj,
       "src/App/Pure.tt",
       `module App.Pure
-level L3
 realm shared
 
 pub fn add(a: Int, b: Int) -> Int = {
@@ -174,7 +172,6 @@ pub fn add(a: Int, b: Int) -> Int = {
       apiProj,
       "src/Api/Users.tt",
       `module Api.Users
-level L1
 realm shared
 
 pub struct User {

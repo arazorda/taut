@@ -291,7 +291,6 @@ async function main(): Promise<void> {
         pureProj,
         "src/App/Pure.tt",
         `module App.Pure
-level L3
 realm shared
 pub export fn dbl(x: Int) -> Int
   requires x >= -1000 && x <= 1000
@@ -312,7 +311,6 @@ pub export fn dbl(x: Int) -> Int
         clientBadHcProj,
         "src/App/ClientHttp.tt",
         `module App.ClientHttp
-level L1
 realm client
 import Std.HttpClient
 pub fn check_url(u: Text) -> Bool = match Std.HttpClient.validate_url(url: u, allow_private_ips: false, allowed_hosts: []) {
@@ -329,7 +327,6 @@ pub fn check_url(u: Text) -> Bool = match Std.HttpClient.validate_url(url: u, al
         clientBadProj,
         "src/App/ClientSrv.tt",
         `module App.ClientSrv
-level L1
 realm client
 import Std.Server
 pub fn bad() -> Int = Std.Server.default_lifecycle_config().drain_timeout_ms
@@ -343,7 +340,6 @@ pub fn bad() -> Int = Std.Server.default_lifecycle_config().drain_timeout_ms
         [
           "live_post_bypasses_without_host_write_nonidemp",
           `module App.NegLivePost
-level L1
 realm server
 import Core.Option
 import Std.HttpClient
@@ -365,7 +361,6 @@ pub fn send() -> Int uses { Async } = guard(f: fn() => with_layer(Std.HttpClient
         [
           "live_get_rejected_without_host",
           `module App.NegLiveHost
-level L1
 realm server
 import Std.HttpClient
 fn no_host(f: fn() -> Int uses e without { Host }) -> Int uses e without { Host } = f()
@@ -378,7 +373,6 @@ pub fn send() -> Int uses { Async, Host } = no_host(f: fn() => with_layer(Std.Ht
         [
           "sim_write_rejected_without_write",
           `module App.NegSimWrite
-level L1
 realm server
 import Core.Option
 import Std.HttpClient
@@ -400,7 +394,6 @@ pub fn send() -> Int uses { Async, Write, NonIdempotent } = no_write(f: fn() => 
         [
           "sim_write_rejected_without_nonidemp",
           `module App.NegSimNonIdemp
-level L1
 realm server
 import Core.Option
 import Std.HttpClient
@@ -422,7 +415,6 @@ pub fn send() -> Int uses { Async, Write, NonIdempotent } = idemp_only(f: fn() =
         [
           "opaque_server_handle_unforgeable",
           `module App.NegForgeServer
-level L1
 realm server
 import Std.Server
 pub fn bad() -> Std.Server.ServerHandle = Std.Server.ServerHandle { id: 1 }
@@ -431,7 +423,6 @@ pub fn bad() -> Std.Server.ServerHandle = Std.Server.ServerHandle { id: 1 }
         [
           "raw_send_idempotent_write_without_opkey",
           `module App.NegRawRetry
-level L1
 realm server
 import Std.HttpClient
 import Core.Bytes
@@ -445,7 +436,6 @@ pub fn bad() -> Int uses { Async, Write, Host } = with_layer(Std.HttpClient.Live
         [
           "sync_on_teardown_missing_scope",
           `module App.NegSyncTeardown
-level L1
 realm server
 import Std.Server
 pub fn bad() -> Int uses { Async } = {
@@ -460,7 +450,6 @@ pub fn bad() -> Int uses { Async } = {
         [
           "sync_on_telemetry_flush_missing_scope",
           `module App.NegSyncFlush
-level L1
 realm server
 import Std.Server
 pub fn bad() -> Int uses { Async } = {
@@ -488,7 +477,6 @@ pub fn bad() -> Int uses { Async } = {
         p05Pos,
         "src/App/PosExcl.tt",
         `module App.PosExcl
-level L1
 realm server
 import Core.Option
 import Std.HttpClient
@@ -534,7 +522,6 @@ pub fn ok_idemp() -> Int uses { Async, Write } = guard_idemp(f: fn() => with_lay
       appProj,
       "src/App/Harness.tt",
       `module App.Harness
-level L1
 realm server
 
 import Core.Bytes
@@ -789,20 +776,40 @@ pub fn live_retry(url: Text, allowed: Array(Text)) -> Outcome(Std.HttpClient.Cli
   ).await
 }
 
+pub fn shared_breaker() -> Std.HttpClient.Breaker
+= Std.HttpClient.new_breaker(cfg: Std.CircuitBreaker.config(failure_threshold: 2, cooldown_ms: 1000, max_probes: 1, success_threshold: 1))
+
+pub fn lower_threshold(b: Std.HttpClient.Breaker) -> Bool
+= Std.HttpClient.reconfigure_breaker(b, cfg: Std.CircuitBreaker.config(failure_threshold: 1, cooldown_ms: 1000, max_probes: 1, success_threshold: 1))
+
+pub fn shared_call(b: Std.HttpClient.Breaker, now: Int) -> Bool
+  uses { Async }
+= with_layer(
+  Std.HttpClient.SimHttpClient,
+  fn() => {
+    let (state, _) = Std.HttpClient.get_with_breaker(url: "https://api.example.com/cb", config: Std.HttpClient.default_config(), schedule: Std.Schedule.max_attempts(limit: 0), breaker: b, now_ms: now, jitter_permille: 1000).await
+    Std.CircuitBreaker.is_open(state)
+  },
+).await
+
+pub fn cancel_call(b: Std.HttpClient.Breaker, now: Int) -> Bool
+  uses { Async }
+= Scope.timeout(20, fn() => shared_call(b: b, now: now).await).await
+
 pub fn sim_breaker_sequence(url: Text) -> (Bool, Bool, Bool, Bool)
   uses { Async }
 = {
   let bcfg = Std.CircuitBreaker.config(failure_threshold: 2, cooldown_ms: 1000, max_probes: 1, success_threshold: 1)
-  let s0 = Std.CircuitBreaker.init(cfg: bcfg)
+  let breaker = Std.HttpClient.new_breaker(cfg: bcfg)
   let cfg = Std.HttpClient.default_config()
   let no_retry = Std.Schedule.max_attempts(limit: 0)
   with_layer(
     Std.HttpClient.SimHttpClient,
     fn() => {
-      let (s1, _r1) = Std.HttpClient.get_with_breaker(url: url, config: cfg, schedule: no_retry, breaker_cfg: bcfg, breaker_state: s0, now_ms: 1000, jitter_permille: 1000).await
-      let (s2, _r2) = Std.HttpClient.get_with_breaker(url: url, config: cfg, schedule: no_retry, breaker_cfg: bcfg, breaker_state: s1, now_ms: 1010, jitter_permille: 1000).await
+      let (_s1, _r1) = Std.HttpClient.get_with_breaker(url: url, config: cfg, schedule: no_retry, breaker: breaker, now_ms: 1000, jitter_permille: 1000).await
+      let (s2, _r2) = Std.HttpClient.get_with_breaker(url: url, config: cfg, schedule: no_retry, breaker: breaker, now_ms: 1010, jitter_permille: 1000).await
       let opened = Std.CircuitBreaker.is_open(s2)
-      let (s3, r3) = Std.HttpClient.get_with_breaker(url: url, config: cfg, schedule: no_retry, breaker_cfg: bcfg, breaker_state: s2, now_ms: 1500, jitter_permille: 1000).await
+      let (_s3, r3) = Std.HttpClient.get_with_breaker(url: url, config: cfg, schedule: no_retry, breaker: breaker, now_ms: 1500, jitter_permille: 1000).await
       let rejected_open = match r3 {
         Ok(_) => false,
         Fail(err) => match err {
@@ -816,7 +823,7 @@ pub fn sim_breaker_sequence(url: Text) -> (Bool, Bool, Bool, Bool)
           | Std.HttpClient.ClientError.InvalidConfig(_) => false,
         },
       }
-      let (s4, r4) = Std.HttpClient.get_with_breaker(url: url, config: cfg, schedule: no_retry, breaker_cfg: bcfg, breaker_state: s3, now_ms: 2500, jitter_permille: 1000).await
+      let (s4, r4) = Std.HttpClient.get_with_breaker(url: url, config: cfg, schedule: no_retry, breaker: breaker, now_ms: 2500, jitter_permille: 1000).await
       let recovered_ok = match r4 {
         Ok(resp) => resp.status == 200,
         Fail(_err) => false,
@@ -1015,6 +1022,7 @@ pub fn taut_server_finalizer_owner(is_flush: Bool, timeout_ms: Int) -> Int
 pub fn sim_retry_elapsed_then_attempts(
   url: Text,
   is_post_keyed: Bool,
+  now_ms: Int,
 ) -> Outcome(Std.HttpClient.ClientResponse, Std.HttpClient.ClientError)
   uses { Async, Write, NonIdempotent }
 = {
@@ -1044,9 +1052,9 @@ pub fn sim_retry_elapsed_then_attempts(
         idempotency_key: Core.Option.Option.Some(key),
         config: cfg,
       }
-      Std.HttpClient.request_with_retry(req: req, schedule: sched, now_ms: 1_700_000_000_000, jitter_permille: 1000).await
+      Std.HttpClient.request_with_retry(req: req, schedule: sched, now_ms: now_ms, jitter_permille: 1000).await
     } else {
-      Std.HttpClient.get_with_retry(url: url, config: cfg, schedule: sched, now_ms: 1_700_000_000_000, jitter_permille: 1000).await
+      Std.HttpClient.get_with_retry(url: url, config: cfg, schedule: sched, now_ms: now_ms, jitter_permille: 1000).await
     },
   ).await
 }
@@ -1168,7 +1176,7 @@ pub fn live_scope_timeout(url: Text, allowed: Array(Text)) -> Outcome(Std.HttpCl
     const asyncRt = await import(pathToFileURL(join(appOut, "_taut_async.mjs")).href);
     const httpClientRt = await import(pathToFileURL(join(appOut, "_taut_http_client.mjs")).href);
     const serverRt = await import(pathToFileURL(join(appOut, "_taut_server.mjs")).href);
-    const runAsync = asyncRt.runAsync as <T>(fn: (ctx: unknown) => Promise<T>) => Promise<T>;
+    const runAsync = asyncRt.runAsync as <T>(fn: (ctx: unknown) => T) => Promise<Awaited<T>>;
 
     // -------------------------------------------------------------------------
     // §1. SSRF Blocking Matrix + Opt-In Loopback Allowlist on Real HTTP Server
@@ -1658,27 +1666,29 @@ pub fn live_scope_timeout(url: Text, allowed: Array(Text)) -> Outcome(Std.HttpCl
         // (10ms max_elapsed phase followed by max_attempts(1); two 503s at 5ms each then 200 -> succeeds with 200 at 15ms;
         //  two 503s at 10ms each then 200 -> stops at second 503 at 20ms!)
         for (const isPostKeyed of [false, true]) {
-          for (const [delay, expStatus, expCalls, expClk] of [
-            [5, 200, 3, 15],
-            [10, 503, 2, 20],
+          for (const [delay, expStatus, expCalls, expClk, now] of [
+            [5, 200, 3, 15, 1_700_000_000_000],
+            [10, 503, 2, 20, 1_700_000_000_000],
+            [5, 200, 3, 15, Number.MAX_SAFE_INTEGER],
           ] as const) {
             httpClientRt.resetSimClient();
             let schedCalls = 0;
             httpClientRt.setSimClientHandler(() => ({
               ok: true,
               status: ++schedCalls < 3 ? 503 : 200,
+              headers: now === Number.MAX_SAFE_INTEGER ? [["retry-after", "0"]] : [],
               bodyText: "ok",
               delayMs: delay,
             }));
             const rSched = await runAsync((ctx) =>
-              fn("sim_retry_elapsed_then_attempts")(ctx, "https://example.org", isPostKeyed),
+              fn("sim_retry_elapsed_then_attempts")(ctx, "https://example.org", isPostKeyed, now),
             );
             check(
               rSched.ok === true &&
                 rSched.value.status === expStatus &&
                 schedCalls === expCalls &&
                 httpClientRt.simClock(0) === expClk,
-              `§2 Astra M4 schedhttp (post=${isPostKeyed}, delay=${delay}): expected status=${expStatus} calls=${expCalls} clk=${expClk}, got status=${rSched.value?.status} calls=${schedCalls} clk=${httpClientRt.simClock(0)}`,
+              `§2 Astra M4 schedhttp (post=${isPostKeyed}, delay=${delay}, now=${now}): expected status=${expStatus} calls=${expCalls} clk=${expClk}, got status=${rSched.value?.status} calls=${schedCalls} clk=${httpClientRt.simClock(0)}`,
             );
           }
         }
@@ -1783,6 +1793,40 @@ pub fn live_scope_timeout(url: Text, allowed: Array(Text)) -> Outcome(Std.HttpCl
         );
         check(opened && rejectedOpen && recoveredOk && closedAgain, "§2 CircuitBreaker open -> reject -> cooldown probe -> closed");
         check(cbCalls === 3, `§2 CircuitOpen must short-circuit without calling handler (expected 3 calls, got ${cbCalls})`);
+
+        const breaker = fn("shared_breaker")();
+        const call = (now: number, name = "shared_call") => runAsync(ctx => fn(name)(ctx, breaker, now));
+        let arrivals = 0;
+        let unblock!: () => void;
+        const pause = new Promise<void>(resolve => { unblock = resolve; });
+        httpClientRt.setSimClientHandler(async () => {
+          arrivals++;
+          await pause;
+          return { ok: true, status: 503, headers: [], body: "fail" };
+        });
+        const both = [call(1000), call(1000)];
+        await new Promise(resolve => setTimeout(resolve, 10));
+        check(arrivals === 2 && !fn("lower_threshold")(breaker), "overlapping calls must reserve before I/O and pin their configuration");
+        unblock();
+        const outcomes = await Promise.all(both);
+        check(outcomes.includes(true), "two overlapping failures must open the shared breaker");
+        await call(1100);
+        check(arrivals === 2, "open circuit must reject before I/O");
+        httpClientRt.setSimClientHandler(async () => {
+          arrivals++;
+          await new Promise(resolve => setTimeout(resolve, 60));
+          return { ok: true, status: 200, headers: [], body: "ok" };
+        });
+        let cancelled = false;
+        try { await call(4000, "cancel_call"); } catch { cancelled = true; }
+        check(cancelled && arrivals === 3, "a cancelled half-open probe must have entered the client");
+        await Promise.all([call(5000), call(5000)]);
+        check(arrivals === 4, "only one half-open probe enters after cancellation");
+        check(fn("lower_threshold")(breaker), "valid quiescent reconfiguration");
+        const changed = fn("shared_breaker")();
+        httpClientRt.setSimClientHandler(() => ({ ok: true, status: 503, headers: [], body: "fail" }));
+        await runAsync(ctx => fn("shared_call")(ctx, changed, 100));
+        check(!fn("lower_threshold")(changed), "existing failures must satisfy the new configuration");
       } finally {
         httpClientRt.resetSimClient();
       }
@@ -1951,7 +1995,7 @@ pub fn live_scope_timeout(url: Text, allowed: Array(Text)) -> Outcome(Std.HttpCl
         repHungTd.ok === true &&
           repHungTd.exitCode === 0 &&
           repHungTd.teardownErrors === 1 &&
-          flushRanAfterHungTd === true &&
+          Boolean(flushRanAfterHungTd) &&
           dtTd < 500,
         `§3 hung teardown hook must time out cleanly & run telemetry flush: ${JSON.stringify(repHungTd)} dt=${dtTd}ms flush=${flushRanAfterHungTd}`,
       );
@@ -2032,7 +2076,7 @@ pub fn live_scope_timeout(url: Text, allowed: Array(Text)) -> Outcome(Std.HttpCl
       check(wRes.status === 200 && (await wRes.text()) === "waitUntil", "§4 Workers defer routes to waitUntil");
       check(waitUntilPromises.length === 1, "§4 executionCtx.waitUntil called once");
       await Promise.all(waitUntilPromises);
-      check(workersDeferredRan === true, "§4 waitUntil background promise completed");
+      check(Boolean(workersDeferredRan), "§4 waitUntil background promise completed");
 
       // Error containment inside waitUntil task (must never produce unhandled rejection)
       const errPromises: Promise<unknown>[] = [];
@@ -2051,7 +2095,7 @@ pub fn live_scope_timeout(url: Text, allowed: Array(Text)) -> Outcome(Std.HttpCl
         nodeDeferredDone = true;
       });
       const rep = await lc.shutdown();
-      check(rep.ok === true && rep.exitCode === 0 && nodeDeferredDone === true, "§4 shutdown awaits Node/Bun deferred tasks");
+      check(rep.ok === true && rep.exitCode === 0 && Boolean(nodeDeferredDone), "§4 shutdown awaits Node/Bun deferred tasks");
 
       // /healthz & /readyz via wrapFetch
       const lc2 = serverRt.createServerLifecycle();

@@ -8,6 +8,7 @@
  *   node compiler/tests/diff_gate1_cli_cost.ts [--bin <path-to-tautc>]
  */
 
+import { scenarioReport } from "./rulesV1.ts";
 import { countTestZ3 as countZombieZ3 } from "./helpers/process_leaks.ts";
 import { spawnSync } from "node:child_process";
 import {
@@ -26,6 +27,8 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(__dirname, "../..");
+// The binary may live outside the repository, where it cannot find the library by itself.
+process.env.TAUT_STD_DIR ??= resolve(REPO_ROOT, "std");
 const COMPILER_DIR = resolve(REPO_ROOT, "compiler");
 
 let passed = 0;
@@ -150,7 +153,6 @@ interface CostJson {
   modules: Array<{
     module: string;
     realm: string;
-    level: string;
     raw_bytes: number;
     gzip_bytes: number;
     facade_raw_bytes: number;
@@ -195,11 +197,11 @@ async function main(): Promise<void> {
       const initHelp = runBin(bin, ["init", "--help"]);
       check(
         help.status === 0 &&
-          help.stdout.includes("--template <core|async|ui|spa|fullstack>") &&
+          help.stdout.includes("--template <core|rules|async|ui|spa|fullstack>") &&
           help.stdout.includes("--spa") &&
           help.stdout.includes("--cost") &&
           initHelp.status === 0 &&
-          initHelp.stdout.includes("--template <core|async|ui|spa|fullstack>"),
+          initHelp.stdout.includes("--template <core|rules|async|ui|spa|fullstack>"),
         `--help / init --help must advertise --template spa, --spa, and --cost`,
       );
 
@@ -245,13 +247,15 @@ async function main(): Promise<void> {
       const chkRes = runBin(bin, ["check"], spaDir);
       check(chkRes.status === 0, `spa tautc check failed: ${chkRes.stdout}\n${chkRes.stderr}`);
 
+      check(runBin(bin, ["lock"], spaDir).status === 0, `spa tautc lock failed`);
       const verRes = runBin(bin, ["verify", "--ci"], spaDir);
       check(verRes.status === 0, `spa tautc verify --ci failed: ${verRes.stdout}\n${verRes.stderr}`);
 
       const tstRes = runBin(bin, ["test", "--runtime", runtimeFlag, "--no-cache", "--json"], spaDir);
       check(tstRes.status === 0, `spa tautc test (${runtimeFlag}) failed: ${tstRes.stdout}\n${tstRes.stderr}`);
-      const tstJson = JSON.parse(tstRes.stdout.trim()) as { ok: boolean; total: number; passed: number; failed: number };
-      check(tstJson.ok && tstJson.total >= 1 && tstJson.passed >= 1 && tstJson.failed === 0, `spa test JSON unexpected: ${tstRes.stdout}`);
+      const tstJson = scenarioReport(tstRes.stdout);
+      const tstRules = JSON.parse(tstRes.stdout.trim()).rules as Array<{ status: string }>;
+      check(tstJson.ok && tstJson.failed === 0 && tstRules.length >= 1 && tstRules.every((r) => r.status === "Tested"), `spa test JSON unexpected: ${tstRes.stdout}`);
 
       // Build `--spa --opt --out dist` vs `--no-opt` comparison
       const distUnopt = join(spaDir, "dist_unopt");
@@ -343,11 +347,11 @@ async function main(): Promise<void> {
       const badImpDir = join(tmp, "bad_server_import");
       writeFiles(badImpDir, {
         "taut.toml": `[package]\nname = "bad_imp"\nversion = "0.1.0"\n`,
-        "src/Bad/Secret.tt": `module Bad.Secret\nlevel L1\nrealm server\npub fn db_secret() -> Int = 42\n`,
-        "src/Bad/Client.tt": `module Bad.Client\nlevel L1\nrealm client\nimport Bad.Secret\npub fn leaked() -> Int = Bad.Secret.db_secret()\n`,
+        "src/Bad/Secret.tt": `module Bad.Secret\nrealm server\npub fn db_secret() -> Int = 42\n`,
+        "src/Bad/Client.tt": `module Bad.Client\nrealm client\nimport Bad.Secret\npub fn leaked() -> Int = Bad.Secret.db_secret()\n`,
       });
       const rBadImp = runBin(bin, ["build", "--spa", "--no-verified", "--json", badImpDir, "--out", join(badImpDir, "dist")]);
-      check(rBadImp.status === 1 && rBadImp.stdout.includes("SpaServerRealmImport"), `client importing realm server must fail with SpaServerRealmImport: ${rBadImp.stdout}\n${rBadImp.stderr}`);
+      check(rBadImp.status === 1 && rBadImp.stdout.includes("RealmViolation"), `client importing realm server must fail with RealmViolation: ${rBadImp.stdout}\n${rBadImp.stderr}`);
 
       // 2b. Server-only project -> REJECTED!
       const srvOnlyDir = join(tmp, "server_only");
@@ -359,7 +363,7 @@ async function main(): Promise<void> {
       const mixedDir = join(tmp, "mixed_repo");
       check(runBin(bin, ["init", mixedDir, "--template", "spa", "--name", "mixed_spa"]).status === 0, `init mixed_spa failed`);
       writeFiles(mixedDir, {
-        "src/MixedSpa/ServerOnly.tt": `module MixedSpa.ServerOnly\nlevel L1\nrealm server\npub fn admin_secret() -> Text = "top-secret"\n`,
+        "src/MixedSpa/ServerOnly.tt": `module MixedSpa.ServerOnly\nrealm server\npub fn admin_secret() -> Text = "top-secret"\n`,
       });
       const mixedDist = join(mixedDir, "dist");
       const rMixed = runBin(bin, ["build", "--spa", "--opt", "--out", mixedDist, "--json"], mixedDir);
@@ -377,6 +381,7 @@ async function main(): Promise<void> {
       check(uiSrc.includes("ui_msg:") && uiSrc.includes("server_msg: Never") && !uiSrc.toLowerCase().includes("react"), `ui template must be split-channel native-first and zero-React`);
       check(runBin(bin, ["fmt", "--check", "src"], uiDir).status === 0, `ui template must be fmt --check clean`);
       check(runBin(bin, ["check"], uiDir).status === 0, `ui template check failed`);
+      check(runBin(bin, ["lock"], uiDir).status === 0, `ui template lock failed`);
       check(runBin(bin, ["verify", "--ci"], uiDir).status === 0, `ui template verify --ci failed`);
     }
 
@@ -451,7 +456,6 @@ async function main(): Promise<void> {
       writeFiles(complexDir, {
         "taut.toml": `[package]\nname = "cost_complex"\nversion = "0.1.0"\n`,
         "src/Demo/Api.tt": `module Demo.Api
-level L1
 realm client
 
 pub fn load_count() -> Int
@@ -459,7 +463,6 @@ pub fn load_count() -> Int
 = 7
 `,
         "src/Demo/Views.tt": `module Demo.Views
-level L1
 realm client
 
 pub type UiMsg = | Click
@@ -492,7 +495,6 @@ pub view eager_view(n: Int) -> View(UiMsg) content { Flow, Phrasing, Interactive
 }
 `,
         "src/Demo/Entry.tt": `module Demo.Entry
-level L1
 realm client
 
 import Demo.Api

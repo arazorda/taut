@@ -6,7 +6,6 @@
 --   2. `FileKv`: `RootDir`-jailed file-backed KV over `TautOs.Fs` (works with
 --      both `LiveFs` on real disk and `SimFs` in deterministic simulation!).
 module TautOs.Kv
-level L1
 realm server
 
 import Core.Array
@@ -76,11 +75,20 @@ fn compute_expiry(
 ) -> Outcome(Core.Option.Option(Int), KvError)
 = match ttl_ms {
   Core.Option.Option.None => Ok(Core.Option.Option.None),
-  Core.Option.Option.Some(ttl) => if ttl <= 0 {
+  Core.Option.Option.Some(ttl) => if ttl <= 0 || now_ms > 9_007_199_254_740_991 - ttl {
     Fail(KvError.InvalidTtl(ttl))
   } else {
     Ok(Core.Option.Option.Some(now_ms + ttl))
   },
+}
+
+fn next_version(
+  _ current: Int,
+) -> Outcome(Int, KvError)
+= if current == 9_007_199_254_740_991 {
+  Fail(KvError.StorageError("version exhausted"))
+} else {
+  Ok(current + 1)
 }
 
 fn is_expired(
@@ -171,10 +179,14 @@ fn mem_set_op(
             e.version
           },
         }
-        let next_ver = prev_ver + 1
-        let next_entry = KvEntry { value: value, version: next_ver, expires_at_ms: exp }
-        Ref.set(store, mem_upsert(recs: recs, key: key, entry: next_entry))
-        Ok(next_ver)
+        match next_version(prev_ver) {
+          Fail(e) => Fail(e),
+          Ok(next_ver) => {
+            let next_entry = KvEntry { value: value, version: next_ver, expires_at_ms: exp }
+            Ref.set(store, mem_upsert(recs: recs, key: key, entry: next_entry))
+            Ok(next_ver)
+          },
+        }
       },
     }
   },
@@ -232,10 +244,14 @@ fn mem_cas_op(
           }
           Ok(CasResult.Conflict { current_version: cur_ver })
         } else {
-          let next_ver = cur_ver + 1
-          let next_entry = KvEntry { value: new_value, version: next_ver, expires_at_ms: exp }
-          Ref.set(store, mem_upsert(recs: recs, key: key, entry: next_entry))
-          Ok(CasResult.Swapped { new_version: next_ver })
+          match next_version(cur_ver) {
+            Fail(e) => Fail(e),
+            Ok(next_ver) => {
+              let next_entry = KvEntry { value: new_value, version: next_ver, expires_at_ms: exp }
+              Ref.set(store, mem_upsert(recs: recs, key: key, entry: next_entry))
+              Ok(CasResult.Swapped { new_version: next_ver })
+            },
+          }
         }
       },
     }
@@ -413,12 +429,16 @@ pub fn file_set(
             Core.Option.Option.None => 0,
             Core.Option.Option.Some(e) => e.version,
           }
-          let next_ver = prev_ver + 1
-          let next_entry = KvEntry { value: value, version: next_ver, expires_at_ms: exp }
-          let rel = key_to_rel_path(key)
-          match TautOs.Fs.write_text(root: root, rel_path: rel, content: serialize_entry(next_entry)) {
-            Fail(err) => Fail(fs_err_to_kv(err)),
-            Ok(_) => Ok(next_ver),
+          match next_version(prev_ver) {
+            Fail(e) => Fail(e),
+            Ok(next_ver) => {
+              let next_entry = KvEntry { value: value, version: next_ver, expires_at_ms: exp }
+              let rel = key_to_rel_path(key)
+              match TautOs.Fs.write_text(root: root, rel_path: rel, content: serialize_entry(next_entry)) {
+                Fail(err) => Fail(fs_err_to_kv(err)),
+                Ok(_) => Ok(next_ver),
+              }
+            },
           }
         },
       },
@@ -475,12 +495,16 @@ pub fn file_cas(
           if cur_ver != expected_version {
             Ok(CasResult.Conflict { current_version: cur_ver })
           } else {
-            let next_ver = cur_ver + 1
-            let next_entry = KvEntry { value: new_value, version: next_ver, expires_at_ms: exp }
-            let rel = key_to_rel_path(key)
-            match TautOs.Fs.write_text(root: root, rel_path: rel, content: serialize_entry(next_entry)) {
-              Fail(err) => Fail(fs_err_to_kv(err)),
-              Ok(_) => Ok(CasResult.Swapped { new_version: next_ver }),
+            match next_version(cur_ver) {
+              Fail(e) => Fail(e),
+              Ok(next_ver) => {
+                let next_entry = KvEntry { value: new_value, version: next_ver, expires_at_ms: exp }
+                let rel = key_to_rel_path(key)
+                match TautOs.Fs.write_text(root: root, rel_path: rel, content: serialize_entry(next_entry)) {
+                  Fail(err) => Fail(fs_err_to_kv(err)),
+                  Ok(_) => Ok(CasResult.Swapped { new_version: next_ver }),
+                }
+              },
             }
           }
         },

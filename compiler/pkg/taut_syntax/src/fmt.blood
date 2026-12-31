@@ -3,7 +3,7 @@ namespace taut_syntax
 // Zero-option, deterministic, diff-stable Taut v3.3 formatter (`taut fmt`).
 // Always emits mandatory trailing commas on multiline delimited lists,
 // pipe-prefixed ADT/error variants, and canonical `\\` multiline strings.
-// Note: comment preservation is deferred (lexer currently discards `--` comments).
+// Comments are recovered from token gaps after formatting.
 
 struct Fmt {
     out: std.bytes.Bytes,
@@ -1352,13 +1352,6 @@ fn fmt_decl(mut f: Fmt, ast: Ast, d: TopDecl) {
                 fmt_str(mut f, "decreases ")
                 fmt_expr(mut f, ast, x.decreases)
             }
-            let ui: u32 = 0u32
-            while ui < x.unspecified.len {
-                fmt_nl_indent(mut f)
-                fmt_str(mut f, "unspecified ")
-                fmt_ident(mut f, ast, ast.id_pool[(x.unspecified.start + ui).to_u64()])
-                ui = ui + 1u32
-            }
             if x.remote_meta != NO_ID {
                 let rm: view RemoteFnMeta = ast.remote_metas[x.remote_meta.to_u64()]
                 if rm.has_http {
@@ -1868,12 +1861,14 @@ fn fmt_decl(mut f: Fmt, ast: Ast, d: TopDecl) {
 
 /// Formats a parsed Taut v3.3 module `Ast` into canonical, idempotent source text.
 pub fn format_module(ast: Ast) -> str {
+    let layout = SourceLayout { rule_slots: Vec.new() }
+    format_decls(ast, "", layout)
+}
+
+fn format_decls(ast: Ast, src: view str, layout: SourceLayout) -> str {
     let f = fmt_new()
     fmt_str(mut f, "module ")
     fmt_path(mut f, ast, ast.header.name)
-    fmt_nl(mut f)
-    fmt_str(mut f, "level ")
-    fmt_str(mut f, AssuranceLevel.as_str(ast.header.level))
     if ast.header.has_realm {
         fmt_nl(mut f)
         fmt_str(mut f, "realm ")
@@ -1894,8 +1889,18 @@ pub fn format_module(ast: Ast) -> str {
     }
 
     let j: u64 = 0u64
-    while j < ast.decls.len() {
+    let ri = 0u64
+    while j < ast.decls.len() || ri < layout.rule_slots.len() {
         fmt_nl(mut f)
+        if ri < layout.rule_slots.len() && layout.rule_slots[ri] == j {
+            // Preserve the original predicate and comments. The parsed
+            // expressions may already contain lowered capture/outcome nodes.
+            let sp = ast.rules[ri].span
+            fmt_str(mut f, src[sp.start.to_u64()..sp.end.to_u64()])
+            fmt_nl(mut f)
+            ri = ri + 1u64
+            continue
+        }
         let d: view TopDecl = ast.decls[j]
         fmt_decl(mut f, ast, d)
         fmt_nl(mut f)
@@ -1953,20 +1958,23 @@ struct RawComment {
 /// Extracts `--` comments strictly from inter-token byte gaps `[prev_end .. next_start]`
 /// of `tokenize(src)`, keeping ALL non-`Eof` tokens (incl. `,`, `|`, `}`) for exact 1-to-1
 /// two-pointer alignment. `--` inside `"..."` or `\\...` literals can never be touched.
-fn extract_comments_from_gaps(src: view str, ts: TokenStream) -> (Vec<RawComment>, Vec<Token>) {
+fn extract_comments_from_gaps(src: view str, ts: TokenStream, preserved: Vec<RuleDecl>) -> (Vec<RawComment>, Vec<Token>) {
     let comments: Vec<RawComment> = Vec.new()
     let sig_toks: Vec<Token> = Vec.with_capacity(ts.tokens.len())
     let b: [u8] = src
     let prev_end: u64 = 0u64
     let prev_has_tok: bool = false
     let last_sig: u64 = NO_SIG
+    let ri = 0u64
 
     let ti: u64 = 0u64
     while ti < ts.tokens.len() {
         let tk: Token = ts.tokens[ti]
         let gap_end: u64 = tk.start.to_u64()
         let next_sig: u64 = sig_toks.len()
-        if gap_end > prev_end {
+        while ri < preserved.len() && preserved[ri].span.end <= tk.start { ri = ri + 1u64 }
+        let copied = ri < preserved.len() && preserved[ri].span.start < tk.start
+        if !copied && gap_end > prev_end {
             let seen_nl: bool = false
             let i: u64 = prev_end
             while i < gap_end {
@@ -2283,14 +2291,6 @@ fn can_end_prev_clause(k: TokenKind) -> bool {
     }
 }
 
-fn is_unspecified_clause(toks: Vec<Token>, src: view str, i: u64, lo: u64, hi: u64, w: view str) -> bool {
-    w == "unspecified"
-        && i > lo
-        && can_end_prev_clause(toks[i - 1u64].kind)
-        && i + 1u64 < hi
-        && toks[i + 1u64].kind == TokenKind.Ident
-}
-
 fn has_top_level_contract(toks: Vec<Token>, src: view str, lo: u64, hi: u64) -> bool {
     let body_lo: u64 = skip_leading_attrs(toks, lo, hi)
     let is_for: bool = is_foreign_decl(toks, lo, hi)
@@ -2323,9 +2323,7 @@ fn has_top_level_contract(toks: Vec<Token>, src: view str, lo: u64, hi: u64) -> 
                     | TokenKind.KwDecreases | TokenKind.KwInvariant => return true,
                     TokenKind.Ident => {
                         let w: view str = tok_text(tk, src)
-                        if !is_for && seen_arrow && is_unspecified_clause(toks, src, i, body_lo, hi, w) {
-                            return true
-                        } else if is_rem && seen_arrow && i > body_lo
+                        if is_rem && seen_arrow && i > body_lo
                             && can_end_prev_clause(toks[i - 1u64].kind)
                             && is_remote_clause_kw(w) {
                             return true
@@ -2366,7 +2364,6 @@ fn split_contract_blocks(toks: Vec<Token>, src: view str, lo: u64, hi: u64) -> V
     let seen_arrow: bool = false
     let in_fn_ty: bool = false
     let skip_foreign_arg: bool = false
-    let skip_unspec_name: bool = false
     let cur_lo: u64 = lo
     let cur_key: str = "c:0:0"
     let c_req: u32 = 0u32
@@ -2375,7 +2372,6 @@ fn split_contract_blocks(toks: Vec<Token>, src: view str, lo: u64, hi: u64) -> V
     let c_fai: u32 = 0u32
     let c_dec: u32 = 0u32
     let c_inv: u32 = 0u32
-    let c_uns: u32 = 0u32
 
     let i: u64 = body_lo
     while i < hi {
@@ -2386,36 +2382,30 @@ fn split_contract_blocks(toks: Vec<Token>, src: view str, lo: u64, hi: u64) -> V
             if tk.kind == TokenKind.Arrow {
                 seen_arrow = true
                 skip_foreign_arg = false
-                skip_unspec_name = false
             } else if tk.kind == TokenKind.KwFn && i > body_lo
                 && (toks[i - 1u64].kind == TokenKind.Arrow || toks[i - 1u64].kind == TokenKind.Colon) {
                 in_fn_ty = true
                 skip_foreign_arg = false
-                skip_unspec_name = false
             } else {
                 match tk.kind {
                     TokenKind.KwWhere => {
                         in_fn_ty = false
                         skip_foreign_arg = false
-                        skip_unspec_name = false
                     },
                     TokenKind.KwRequires => {
                         in_fn_ty = false
                         skip_foreign_arg = false
-                        skip_unspec_name = false
                         new_key = "c:1:${c_req}"
                         c_req = c_req + 1u32
                     },
                     TokenKind.KwEnsures => {
                         in_fn_ty = false
                         skip_foreign_arg = false
-                        skip_unspec_name = false
                         new_key = "c:2:${c_ens}"
                         c_ens = c_ens + 1u32
                     },
                     TokenKind.KwUses => {
                         skip_foreign_arg = false
-                        skip_unspec_name = false
                         if !in_fn_ty {
                             new_key = "c:3:${c_use}"
                             c_use = c_use + 1u32
@@ -2423,7 +2413,6 @@ fn split_contract_blocks(toks: Vec<Token>, src: view str, lo: u64, hi: u64) -> V
                     },
                     TokenKind.KwFails => {
                         skip_foreign_arg = false
-                        skip_unspec_name = false
                         if !in_fn_ty {
                             new_key = "c:4:${c_fai}"
                             c_fai = c_fai + 1u32
@@ -2432,14 +2421,12 @@ fn split_contract_blocks(toks: Vec<Token>, src: view str, lo: u64, hi: u64) -> V
                     TokenKind.KwDecreases => {
                         in_fn_ty = false
                         skip_foreign_arg = false
-                        skip_unspec_name = false
                         new_key = "c:5:${c_dec}"
                         c_dec = c_dec + 1u32
                     },
                     TokenKind.KwInvariant => {
                         in_fn_ty = false
                         skip_foreign_arg = false
-                        skip_unspec_name = false
                         new_key = "c:6:${c_inv}"
                         c_inv = c_inv + 1u32
                     },
@@ -2447,13 +2434,6 @@ fn split_contract_blocks(toks: Vec<Token>, src: view str, lo: u64, hi: u64) -> V
                         let w: view str = tok_text(tk, src)
                         if skip_foreign_arg {
                             skip_foreign_arg = false
-                        } else if skip_unspec_name {
-                            skip_unspec_name = false
-                        } else if !is_for && seen_arrow && is_unspecified_clause(toks, src, i, body_lo, hi, w) {
-                            in_fn_ty = false
-                            new_key = "c:8:${c_uns}"
-                            c_uns = c_uns + 1u32
-                            skip_unspec_name = true
                         } else if is_rem && seen_arrow && i > body_lo
                             && can_end_prev_clause(toks[i - 1u64].kind)
                             && is_remote_clause_kw(w) {
@@ -2471,13 +2451,11 @@ fn split_contract_blocks(toks: Vec<Token>, src: view str, lo: u64, hi: u64) -> V
                     TokenKind.Eq => {
                         in_fn_ty = false
                         skip_foreign_arg = false
-                        skip_unspec_name = false
                         new_key = "c:7:0"
                         is_body_eq = true
                     },
                     _ => {
                         skip_foreign_arg = false
-                        skip_unspec_name = false
                     },
                 }
             }
@@ -2494,7 +2472,6 @@ fn split_contract_blocks(toks: Vec<Token>, src: view str, lo: u64, hi: u64) -> V
             }
         } else {
             skip_foreign_arg = false
-            skip_unspec_name = false
         }
         match tk.kind {
             TokenKind.LParen => { p_depth = p_depth + 1i32 },
@@ -2826,7 +2803,8 @@ fn verify_strings_preserved(src_strings: Vec<str>, candidate: view str) -> bool 
         if !strings_equal_multiset(src_strings, res_ts.strings) {
             return false
         }
-        let _ = parse_module(candidate, false)?
+        let layout = SourceLayout { rule_slots: Vec.new() }
+        let _ = parse_source_decls(candidate, false, RuleMode.Preview, true, mut layout)?
         true
     } catch {
         SyntaxDiag { .. } => false,
@@ -2840,16 +2818,19 @@ fn verify_strings_preserved(src_strings: Vec<str>, candidate: view str) -> bool 
 /// 4. Strict O(N) `Map` string-multiset invariant against original `src` on every file
 ///    (falling back to `src.to_owned()` if it ever fails).
 pub fn format_source(src: view str) -> str fails { SyntaxDiag } {
-    let ast: Ast = parse_module(src, false)?
-    let formatted: str = format_module(ast)
-    let src_ts: TokenStream = tokenize(src)?
+    // Like stdin and LSP buffers, a single source may have no manifest.
+    // Parse declarations before proof lowering.
+    let layout = SourceLayout { rule_slots: Vec.new() }
+    let parsed = parse_source_decls(src, false, RuleMode.Preview, true, mut layout)?
+    let formatted = format_decls(parsed.ast, src, layout)
+    let src_ts = parsed.ts
     let src_strings: Vec<str> = Vec.with_capacity(src_ts.strings.len())
     let ss0: u64 = 0u64
     while ss0 < src_ts.strings.len() {
         src_strings.push(src_ts.strings[ss0].clone())
         ss0 = ss0 + 1u64
     }
-    let (comments, src_toks) = extract_comments_from_gaps(src, src_ts)
+    let (comments, src_toks) = extract_comments_from_gaps(src, src_ts, parsed.ast.rules)
     if comments.len() == 0u64 {
         return if verify_strings_preserved(src_strings, formatted) { formatted } else { src.to_owned() }
     }
@@ -2871,7 +2852,7 @@ pub fn format_source(src: view str) -> str fails { SyntaxDiag } {
     let fmt_ts_opt: Option<TokenStream> = try { Option.Some(tokenize(formatted)?) } catch { SyntaxDiag { .. } => Option.None }
     match fmt_ts_opt {
         .Some(fmt_ts) => {
-            let (_, fmt_toks) = extract_comments_from_gaps(formatted, fmt_ts)
+            let (_, fmt_toks) = extract_comments_from_gaps(formatted, fmt_ts, Vec.new())
             let src_decls: Vec<(u64, u64)> = split_decl_ranges(src_toks, src)
             let fmt_decls: Vec<(u64, u64)> = split_decl_ranges(fmt_toks, formatted)
             let same_decls: bool = src_decls.len() == fmt_decls.len() && src_decls.len() > 0u64

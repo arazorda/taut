@@ -147,7 +147,6 @@ function countChromiumByPid(pid: number): number {
 // Shared Taut Domain Model & State Machine (`FuzzSuite.Model`)
 // =============================================================================
 const MODEL_SOURCE = `module FuzzSuite.Main
-level L1
 realm client
 
 import Core.Array

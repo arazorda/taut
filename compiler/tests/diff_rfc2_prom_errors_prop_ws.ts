@@ -6,7 +6,7 @@
  *   §1. Package hygiene across `taut-prom`, `taut-errors`, `taut-prop`, `taut-ws`:
  *       - 0 npm dependencies (`0` `package.json`/`node_modules`)
  *       - `tautc fmt --check`, `tautc check`, `tautc verify --ci --no-cache --json`
- *       - 100% bare Z3 `Proved` (0 `ProvedModulo`, 0 unproven) across all 4 L3 modules
+ *       - 100% bare Z3 `Proved` (0 `ProvedModulo`, 0 unproven) across all 4 modules
  *       - Consumer `taut.toml [dependencies]` build/verify + `realm client` static rejection
  *         of server-only `TautErrors.Policy`
  *   §2. `packages/taut-prom`:
@@ -63,6 +63,7 @@ import {
 } from "../../std/runtime/_taut_services.mjs";
 
 import {
+  type StdMetricsSnapshot,
   CONTENT_TYPE_OPENMETRICS,
   CONTENT_TYPE_PROMETHEUS,
   authorizeScrapeRequest,
@@ -297,7 +298,6 @@ interface VerifyJson {
   allProved: boolean;
   modules: Array<{
     module: string;
-    level: string;
     allProved: boolean;
     functions: Array<{
       fnName: string;
@@ -319,10 +319,10 @@ async function main(): Promise<void> {
   // ===========================================================================
   {
     const pkgs = [
-      { dir: PKG_PROM, name: "taut-prom", mod: "TautProm.Policy", expectedFns: 7, expectedVcs: 37 },
-      { dir: PKG_ERRORS, name: "taut-errors", mod: "TautErrors.Policy", expectedFns: 6, expectedVcs: 26 },
-      { dir: PKG_PROP, name: "taut-prop", mod: "TautProp.Policy", expectedFns: 5, expectedVcs: 32 },
-      { dir: PKG_WS, name: "taut-ws", mod: "TautWs.Protocol", expectedFns: 10, expectedVcs: 44 },
+      { dir: PKG_PROM, name: "taut-prom", mod: "TautProm.Policy", expectedFns: 7, expectedVcs: 34 },
+      { dir: PKG_ERRORS, name: "taut-errors", mod: "TautErrors.Policy", expectedFns: 6, expectedVcs: 22 },
+      { dir: PKG_PROP, name: "taut-prop", mod: "TautProp.Policy", expectedFns: 5, expectedVcs: 30 },
+      { dir: PKG_WS, name: "taut-ws", mod: "TautWs.Protocol", expectedFns: 10, expectedVcs: 37 },
     ];
 
     let totalFns = 0;
@@ -343,10 +343,9 @@ async function main(): Promise<void> {
 
       const verRes = runTautc(bin, pinnedStd, ["verify", "--ci", "--no-cache", "--json", p.dir]);
       check(verRes.status === 0, `§1 ${p.name} verify --ci failed:\n${verRes.stdout}\n${verRes.stderr}`);
-      const rep = JSON.parse(verRes.stdout.trim()) as VerifyJson;
+      const rep = JSON.parse(verRes.stdout.trim()).report as VerifyJson;
       check(rep.allProved === true, `§1 ${p.name} allProved must be true`);
       check(rep.modules.length === 1 && rep.modules[0].module === p.mod, `§1 ${p.name} expected module ${p.mod}`);
-      check(rep.modules[0].level === "L3", `§1 ${p.name} module must be level L3`);
 
       let fns = 0;
       let vcs = 0;
@@ -362,7 +361,7 @@ async function main(): Promise<void> {
       check(vcs === p.expectedVcs, `§1 ${p.name} expected ${p.expectedVcs} VCs, got ${vcs}`);
       check(nonBare === 0, `§1 ${p.name} must be 100% bare Proved (0 ProvedModulo), got ${nonBare}`);
     }
-    console.log(`  §1 Z3 L3 summary: 4 modules, ${totalFns} fns, ${totalVcs} VCs (100% bare Proved)`);
+    console.log(`  §1 Z3 summary: 4 modules, ${totalFns} fns, ${totalVcs} VCs (100% bare Proved)`);
 
     // Consumer server project importing ALL 4 packages via `taut.toml [dependencies]`
     const srvProj = mkTmp("taut_prom_ws_consumer_srv_");
@@ -379,7 +378,6 @@ taut-prop = { path = "${PKG_PROP}", version = "0.1.0" }
 taut-ws = { path = "${PKG_WS}", version = "0.1.0" }
 `,
       "src/App/ServerGate.tt": `module App.ServerGate
-level L3
 realm server
 
 import TautProm.Policy
@@ -387,12 +385,7 @@ import TautErrors.Policy
 import TautProp.Policy
 import TautWs.Protocol
 
-@complete
 export fn verify_all_policies() -> Bool
-  ensures match outcome {
-    Ok(ok) => ok == true,
-    Fail(_) => false,
-  }
 = {
   let pc = TautProm.Policy.default_config()
   let p_denied = TautProm.Policy.authorize_scrape(cfg: pc, method: "GET", path: "/metrics", has_valid_bearer: false, request_port: 8080) == TautProm.Policy.ScrapeGateDecision.DenyDisabled
@@ -404,8 +397,11 @@ export fn verify_all_policies() -> Bool
   let w_bad_close = !TautWs.Protocol.is_sendable_close_code(code: 1006)
   p_denied && ec.server_only_sourcemaps && e_sens && ph && w_no_mem && w_bad_close
 }
+
+summary rule "server policies" for verify_all_policies { result }
 `,
     });
+    check(runTautc(bin, pinnedStd, ["lock", "--contracts", srvProj]).status === 0, "lock server rules");
     const srvVer = runTautc(bin, pinnedStd, ["verify", "--ci", "--no-cache", "--json", srvProj]);
     check(srvVer.status === 0, `§1 consumer server verify --ci failed:\n${srvVer.stdout}\n${srvVer.stderr}`);
     const srvOut = mkTmp("taut_prom_ws_consumer_out_");
@@ -431,7 +427,6 @@ edition = "2026"
 taut-errors = { path = "${PKG_ERRORS}", version = "0.1.0" }
 `,
       "src/Client/Leak.tt": `module Client.Leak
-level L1
 realm client
 
 import TautErrors.Policy
@@ -469,7 +464,9 @@ pub fn bad() -> Bool
     sim_metrics_histogram_observe("db_query_ms", 42, [{ key: "op", value: "select" }]);
     sim_metrics_histogram_observe("db_query_ms", 250, [{ key: "op", value: "select" }]); // > 100 (+Inf only)
 
-    const snap = getSimMetrics();
+    const snapshot = getSimMetrics();
+    check(snapshot !== null && typeof snapshot === "object" && "counters" in snapshot, "Expected metric counters");
+    const snap = snapshot as StdMetricsSnapshot;
     const reg = createPromRegistry({
       metricsSource: () => snap,
       help: {
@@ -750,9 +747,9 @@ version = "0.1.0"
 edition = "2026"
 `,
       "src/App/Faulty.tt": `module App.Faulty
-level L1
 realm server
 
+-- line 4 padding comment
 -- line 5 padding comment
 -- line 6 padding comment
 export fn explode_on_zero(
@@ -1084,7 +1081,6 @@ version = "0.1.0"
 edition = "2026"
 `,
       "src/App/Orders.tt": `module App.Orders
-level L3
 realm shared
 
 pub struct BoundedRange {
@@ -1093,22 +1089,20 @@ pub struct BoundedRange {
 }
   invariant 0 <= self.lo && self.lo <= self.hi && self.hi <= 500
 
--- Deliberately buggy L3 function whose Z3 counterexample finds the exact
+-- Deliberately buggy function whose Z3 counterexample finds the exact
 -- boundary defect (amount == 1337) so we can feed real tautc verify --json
 -- witnesses straight into taut-prop!
 pub fn discount_buggy(
   amount: Int,
 ) -> Int
   requires 0 <= amount && amount <= 5000
-  ensures match outcome {
-    Ok(d) => d >= 0,
-    Fail(_) => false,
-  }
 = if amount == 1337 {
   -1
 } else {
   amount / 10
 }
+
+summary rule "nonnegative discount" for discount_buggy { result >= 0 }
 
 pub fn decode_range_ok(
   raw: Text,
@@ -1121,7 +1115,7 @@ pub fn decode_range_ok(
     //    witness via `z3 -in -smt2` packaged into `tautc verify --json` / `--witnesses` format!
     const z3Ver = runTautc(bin, pinnedStd, ["verify", "--no-cache", "--json", propProj]);
     check(z3Ver.status === 1, "§4 buggy function fails Z3 verification (Refuted)");
-    const verifyReport = JSON.parse(z3Ver.stdout.trim()) as VerifyJson;
+    const verifyReport = JSON.parse(z3Ver.stdout.trim()).report as VerifyJson;
     check(
       verifyReport.modules[0]?.functions[0]?.status === "Refuted",
       "§4 real tautc verify --json reported discount_buggy Refuted",
@@ -1210,7 +1204,6 @@ version = "0.1.0"
 edition = "2026"
 `,
       "src/App/RangeMod.tt": `module App.RangeMod
-level L1
 realm shared
 
 pub struct BoundedRange {
@@ -1236,14 +1229,14 @@ pub fn range_schema_ok(
       _tautSchema: "App.RangeMod.BoundedRange",
       _mode: "wire",
       _decode(raw: unknown) {
-        if (!raw || typeof raw !== "object") return { ok: false, errors: [{ kind: "TypeMismatch" }] };
+        if (!raw || typeof raw !== "object") return { ok: false as const, errors: [{ kind: "TypeMismatch" }] };
         const o = raw as Record<string, unknown>;
-        if (typeof o.lo !== "number" || typeof o.hi !== "number") return { ok: false, errors: [{ kind: "TypeMismatch" }] };
-        if (!(0 <= o.lo && o.lo <= o.hi && o.hi <= 500)) return { ok: false, errors: [{ kind: "InvariantViolation" }] };
-        return { ok: true, value: Object.freeze({ lo: o.lo, hi: o.hi }) };
+        if (typeof o.lo !== "number" || typeof o.hi !== "number") return { ok: false as const, errors: [{ kind: "TypeMismatch" }] };
+        if (!(0 <= o.lo && o.lo <= o.hi && o.hi <= 500)) return { ok: false as const, errors: [{ kind: "InvariantViolation" }] };
+        return { ok: true as const, value: Object.freeze({ lo: o.lo, hi: o.hi }) };
       },
       _encode(val: { lo: number; hi: number }) {
-        return { ok: true, value: { lo: val.lo, hi: val.hi } };
+        return { ok: true as const, value: { lo: val.lo, hi: val.hi } };
       },
     });
     const rangeArb = arbitraryFromSchema(
@@ -1286,31 +1279,31 @@ pub fn range_schema_ok(
     const inMsgSchema = Object.freeze({
       _tautSchema: "Chat.InMsg",
       _decode(raw: unknown) {
-        if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { ok: false, errors: ["ExpectedObject"] };
+        if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { ok: false as const, errors: ["ExpectedObject"] };
         const o = raw as Record<string, unknown>;
         if (o.kind === "echo" && typeof o.text === "string" && typeof o.seq === "number" && Number.isSafeInteger(o.seq)) {
-          return { ok: true, value: { kind: "echo" as const, text: o.text, seq: o.seq } };
+          return { ok: true as const, value: { kind: "echo" as const, text: o.text, seq: o.seq } };
         }
-        return { ok: false, errors: ["InvalidInMsg"] };
+        return { ok: false as const, errors: ["InvalidInMsg"] };
       },
       _encode(val: { kind: "echo"; text: string; seq: number }) {
-        if (val?.kind === "echo" && typeof val.text === "string") return { ok: true, value: val };
-        return { ok: false, errors: ["InvalidInMsg"] };
+        if (val?.kind === "echo" && typeof val.text === "string") return { ok: true as const, value: val };
+        return { ok: false as const, errors: ["InvalidInMsg"] };
       },
     });
     const outMsgSchema = Object.freeze({
       _tautSchema: "Chat.OutMsg",
       _decode(raw: unknown) {
-        if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { ok: false, errors: ["ExpectedObject"] };
+        if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { ok: false as const, errors: ["ExpectedObject"] };
         const o = raw as Record<string, unknown>;
         if (o.kind === "reply" && typeof o.text === "string" && typeof o.seq === "number" && typeof o.user === "string") {
-          return { ok: true, value: { kind: "reply" as const, text: o.text, seq: o.seq, user: o.user } };
+          return { ok: true as const, value: { kind: "reply" as const, text: o.text, seq: o.seq, user: o.user } };
         }
-        return { ok: false, errors: ["InvalidOutMsg"] };
+        return { ok: false as const, errors: ["InvalidOutMsg"] };
       },
       _encode(val: { kind: "reply"; text: string; seq: number; user: string }) {
-        if (val?.kind === "reply" && typeof val.text === "string") return { ok: true, value: val };
-        return { ok: false, errors: ["InvalidOutMsg"] };
+        if (val?.kind === "reply" && typeof val.text === "string") return { ok: true as const, value: val };
+        return { ok: false as const, errors: ["InvalidOutMsg"] };
       },
     });
 
@@ -1663,7 +1656,7 @@ pub fn range_schema_ok(
 
       // (c) Real localhost RFC 6455 server + paused TCP peer socket: 10,000 sends with maxOutboundQueue=2 MUST hit FailedFull!
       {
-        let burstResult: { accepted: number; failedFull: number } | null = null;
+        let burstResult = null as { accepted: number; failedFull: number } | null;
         const bpSrv = await startScopedWsServer({
           host: "127.0.0.1",
           port: 0,
@@ -1862,15 +1855,15 @@ pub fn range_schema_ok(
       const attachmentSchema = Object.freeze({
         _tautSchema: "DoChat.Attachment",
         _decode(raw: unknown) {
-          if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { ok: false, errors: ["ExpectedObject"] };
+          if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { ok: false as const, errors: ["ExpectedObject"] };
           const o = raw as Record<string, unknown>;
           if (typeof o.room === "string" && typeof o.user === "string" && typeof o.count === "number" && Number.isSafeInteger(o.count) && o.count >= 0) {
-            return { ok: true, value: { room: o.room, user: o.user, count: o.count } };
+            return { ok: true as const, value: { room: o.room, user: o.user, count: o.count } };
           }
-          return { ok: false, errors: ["InvalidAttachment"] };
+          return { ok: false as const, errors: ["InvalidAttachment"] };
         },
         _encode(v: { room: string; user: string; count: number }) {
-          return { ok: true, value: v };
+          return { ok: true as const, value: v };
         },
       });
 

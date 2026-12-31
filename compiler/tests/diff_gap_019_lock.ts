@@ -1,6 +1,6 @@
 /**
  * Regression Suite for GAP-019 (`tautc lock --contracts` resolving `[dependencies]` in `taut.toml`,
- * honoring `--locked`/`--update-lock`, and handling mixed `L3` + `L1` projects cleanly).
+ * honoring `--locked`/`--update-lock`, and handling mixed-realm projects cleanly).
  *
  * Dual-runtime safe on BOTH Bun (JSC) and Node (V8), `zombieZ3=0`:
  *   bun run compiler/tests/diff_gap_019_lock.ts --bin <path-to-tautc>
@@ -147,8 +147,6 @@ interface ContractLockCliJson {
   status: string;
   path?: string;
   hash?: string;
-  existing_hash?: string;
-  all_proved?: boolean;
   error?: string;
 }
 
@@ -159,12 +157,10 @@ interface ContractLockfileJson {
     string,
     {
       moduleName: string;
-      level: string;
       functions: Record<
         string,
         {
           name: string;
-          evidence: string;
           contractHash: string;
         }
       >;
@@ -208,7 +204,7 @@ function main(): void {
 
     // =========================================================================
     // §1. GAP-019 Core: Real `[dependencies]` (`taut-otel` importing `Otel.Server`
-    //     + `Otel.Policy`) + mixed `L3` + `L1` modules, write, deterministic hash,
+    //     + `Otel.Policy`) + mixed-realm modules, write, deterministic hash,
     //     `--check` pass, and `--check` fail after tampering!
     // =========================================================================
     {
@@ -220,33 +216,35 @@ function main(): void {
       writeFiles(depDir, {
         "taut.toml": `[package]\nname = "dep_math"\nversion = "0.1.0"\n`,
         "src/DepMath/Core.tt": `module DepMath.Core
-level L3
 realm shared
 
-@complete
 pub export fn safe_inc(x: Int) -> Int
   uses {}
   requires x >= 0 && x <= 1000
-  ensures outcome == Ok(x + 1)
 = x + 1
+
+summary rule "safe inc" for safe_inc {
+  result == x + 1
+}
 `,
       });
 
       const appCoreV1 = `module App.Core
-level L3
 realm shared
 
 import DepMath.Core
 import Otel.Policy
 
-@complete
 pub export fn batch_plus_one(x: Int) -> Int
   uses {}
   requires x >= 0 && x <= 100
-  ensures outcome == Ok(x + 65)
 = {
   let cfg = Otel.Policy.default_relay_config()
   DepMath.Core.safe_inc(x: x) + cfg.max_batch_items
+}
+
+summary rule "batch plus one" for batch_plus_one {
+  result == x + 65
 }
 `;
       writeFiles(appDir, {
@@ -261,7 +259,6 @@ taut-otel = { path = "${relOtel}", version = "0.1.0" }
 `,
         "src/App/Core.tt": appCoreV1,
         "src/App/Server.tt": `module App.Server
-level L1
 realm server
 
 import App.Core
@@ -289,7 +286,7 @@ pub fn handle_metric(x: Int, d: Int) -> Int = {
       );
       const j1 = parseJson<ContractLockCliJson>(w1.stdout, "§1a write json");
       check(
-        j1.ok === true && j1.status === "written" && j1.all_proved === true && typeof j1.hash === "string" && /^[0-9a-f]{64}$/.test(j1.hash),
+        j1.ok === true && j1.status === "written" && !("all_proved" in j1) && typeof j1.hash === "string" && /^[0-9a-f]{64}$/.test(j1.hash),
         `§1a unexpected lock write json: ${w1.stdout}`,
       );
       const lockPath = join(appDir, "taut.contracts.lock");
@@ -304,34 +301,15 @@ pub fn handle_metric(x: Int, d: Int) -> Int = {
         JSON.stringify(modNames) === JSON.stringify(sortedNames),
         `§1a lockfile modules must be sorted deterministically: ${JSON.stringify(modNames)}`,
       );
-      const mAppCore = lockParsed.modules["App.Core"];
-      const mAppServer = lockParsed.modules["App.Server"];
-      const mDepMath = lockParsed.modules["DepMath.Core"];
-      const mOtelServer = lockParsed.modules["Otel.Server"];
-      check(
-        mAppCore !== undefined &&
-          mAppCore.level === "L3" &&
-          mAppCore.functions["batch_plus_one"]?.evidence === "Proved",
-        `§1a App.Core must be L3 Proved in lockfile: ${JSON.stringify(mAppCore)}`,
-      );
-      check(
-        mAppServer !== undefined &&
-          mAppServer.level === "L1" &&
-          mAppServer.functions["handle_metric"]?.evidence === "Unchecked",
-        `§1a App.Server must be L1 Unchecked in lockfile: ${JSON.stringify(mAppServer)}`,
-      );
-      check(
-        mDepMath !== undefined &&
-          mDepMath.level === "L3" &&
-          mDepMath.functions["safe_inc"]?.evidence === "Proved",
-        `§1a DepMath.Core dep module must be L3 Proved in lockfile: ${JSON.stringify(mDepMath)}`,
-      );
-      check(
-        mOtelServer !== undefined &&
-          mOtelServer.level === "L3" &&
-          mOtelServer.functions["default_config"]?.evidence === "Proved",
-        `§1a Otel.Server dep module must be L3 Proved in lockfile: ${JSON.stringify(mOtelServer)}`,
-      );
+      for (const [moduleName, name] of [
+        ["App.Core", "batch_plus_one"], ["App.Server", "handle_metric"],
+        ["DepMath.Core", "safe_inc"], ["Otel.Server", "default_config"],
+      ]) {
+        const mod = lockParsed.modules[moduleName];
+        const fn = mod?.functions[name];
+        check(mod !== undefined && !("level" in mod) && fn !== undefined && !Object.keys(fn).some((key) => /evidence|status|proved/i.test(key)) && /^[a-f0-9]{64}$/.test(fn.contractHash),
+          `${moduleName}.${name} must lock the contract independently of proof results`);
+      }
 
       // 1b. Repeated write is byte-identical with identical hash
       const w2 = runTautc(bin, ["lock", "--contracts", "--json", appDir]);
@@ -356,7 +334,7 @@ pub fn handle_metric(x: Int, d: Int) -> Int = {
       const cOut = runTautc(bin, ["lock", "--contracts", "--check", "--out", customOut, appDir]);
       check(cOut.status === 0, `§1d --check --out failed: ${cOut.stderr}`);
 
-      // 1e. Tamper root L3 module -> `--check` MUST fail with drift (exit 1)
+      // 1e. Tamper root module -> `--check` MUST fail with drift (exit 1)
       writeFileSync(
         join(appDir, "src/App/Core.tt"),
         appCoreV1.replace("requires x >= 0 && x <= 100", "requires x >= 0 && x <= 200"),
@@ -366,7 +344,7 @@ pub fn handle_metric(x: Int, d: Int) -> Int = {
       check(cDriftRoot.status === 1, `§1e root tamper --check must exit 1, got ${cDriftRoot.status}`);
       const jDriftRoot = parseJson<ContractLockCliJson>(cDriftRoot.stdout, "§1e root drift");
       check(
-        jDriftRoot.ok === false && jDriftRoot.status === "drift" && jDriftRoot.hash !== jDriftRoot.existing_hash,
+        jDriftRoot.ok === false && jDriftRoot.error?.includes("policy drift") === true,
         `§1e expected drift JSON: ${cDriftRoot.stdout}`,
       );
       // Restore root
@@ -380,14 +358,14 @@ pub fn handle_metric(x: Int, d: Int) -> Int = {
       const cDriftDep = runTautc(bin, ["lock", "--contracts", "--check", "--json", appDir]);
       check(cDriftDep.status === 1, `§1f dep tamper --check must exit 1, got ${cDriftDep.status}`);
       const jDriftDep = parseJson<ContractLockCliJson>(cDriftDep.stdout, "§1f dep drift");
-      check(jDriftDep.ok === false && jDriftDep.status === "drift", `§1f expected drift JSON: ${cDriftDep.stdout}`);
+      check(jDriftDep.ok === false && jDriftDep.error?.includes("policy drift") === true, `§1f expected drift JSON: ${cDriftDep.stdout}`);
       writeFileSync(depPath, depOrig, "utf8");
 
       // 1g. Tamper lockfile directly -> `--check` fails with drift / invalid
       writeFileSync(customOut, lockTxt1.replace('"Proved"', '"Unchecked"'), "utf8");
       const cTamperFile = runTautc(bin, ["lock", "--contracts", "--check", "--json", "--out", customOut, appDir]);
       check(
-        cTamperFile.status === 1 && cTamperFile.stdout.includes('"status":"drift"'),
+        cTamperFile.status === 1 && cTamperFile.stdout.includes("policy drift"),
         `§1g tampered lockfile must report drift: ${cTamperFile.stdout} ${cTamperFile.stderr}`,
       );
     }
@@ -404,41 +382,47 @@ pub fn handle_metric(x: Int, d: Int) -> Int = {
       writeFiles(pkgB, {
         "taut.toml": `[package]\nname = "pkg_b"\nversion = "0.1.0"\n`,
         "src/PkgB/Base.tt": `module PkgB.Base
-level L3
 realm shared
 
 pub fn base() -> Int
   uses {}
-  ensures outcome == Ok(40)
 = 40
+
+summary rule "base" for base {
+  result == 40
+}
 `,
       });
       writeFiles(pkgA, {
         "taut.toml": `[package]\nname = "pkg_a"\nversion = "0.1.0"\n\n[dependencies]\npkg_b = { path = "../pkg_b" }\n`,
         "src/PkgA/Mid.tt": `module PkgA.Mid
-level L3
 realm shared
 
 import PkgB.Base
 
 pub fn mid() -> Int
   uses {}
-  ensures outcome == Ok(42)
 = PkgB.Base.base() + 2
+
+summary rule "mid" for mid {
+  result == 42
+}
 `,
       });
       writeFiles(appDir, {
         "taut.toml": `[package]\nname = "locked_contracts_app"\nversion = "0.1.0"\n\n[dependencies]\npkg_a = { path = "../pkg_a" }\n`,
         "src/App/Main.tt": `module App.Main
-level L3
 realm shared
 
 import PkgA.Mid
 
 pub export fn run() -> Int
   uses {}
-  ensures outcome == Ok(42)
 = PkgA.Mid.mid()
+
+summary rule "run" for run {
+  result == 42
+}
 `,
       });
 
@@ -469,14 +453,16 @@ pub export fn run() -> Int
       writeFileSync(
         join(pkgB, "src/PkgB/Base.tt"),
         `module PkgB.Base
-level L3
 realm shared
 
 -- updated comment
 pub fn base() -> Int
   uses {}
-  ensures outcome == Ok(40)
 = 40
+
+summary rule "base" for base {
+  result == 40
+}
 `,
         "utf8",
       );
@@ -503,7 +489,6 @@ pub fn base() -> Int
       writeFiles(depDir, {
         "taut.toml": `[package]\nname = "dep_l1"\nversion = "0.1.0"\n`,
         "src/DepL1/Util.tt": `module DepL1.Util
-level L1
 realm shared
 
 pub fn raw_div(a: Int, b: Int) -> Int = a / b
@@ -512,7 +497,6 @@ pub fn raw_div(a: Int, b: Int) -> Int = a / b
       writeFiles(appDir, {
         "taut.toml": `[package]\nname = "app_l1"\nversion = "0.1.0"\n\n[dependencies]\ndep_l1 = { path = "../dep_l1" }\n`,
         "src/AppL1/Entry.tt": `module AppL1.Entry
-level L1
 realm shared
 
 import DepL1.Util
@@ -521,11 +505,11 @@ pub fn run(x: Int) -> Int = DepL1.Util.raw_div(a: 100, b: x)
 `,
       });
       const rW = runTautc(bin, ["lock", "--contracts", "--json", appDir]);
-      check(rW.status === 0, `§3 pure L1 project with deps lock --contracts must exit 0: ${rW.stdout}\n${rW.stderr}`);
+      check(rW.status === 0, `§3 pure project with deps lock --contracts must exit 0: ${rW.stdout}\n${rW.stderr}`);
       const jW = parseJson<ContractLockCliJson>(rW.stdout, "§3 write json");
-      check(jW.ok === true && jW.status === "written" && jW.all_proved === true, `§3 unexpected json: ${rW.stdout}`);
+      check(jW.ok === true && jW.status === "written" && !("all_proved" in jW), `§3 unexpected json: ${rW.stdout}`);
       const rC = runTautc(bin, ["lock", "--contracts", "--check", appDir]);
-      check(rC.status === 0, `§3 pure L1 project --check must exit 0: ${rC.stderr}`);
+      check(rC.status === 0, `§3 pure project --check must exit 0: ${rC.stderr}`);
     }
 
     // =========================================================================
@@ -535,13 +519,13 @@ pub fn run(x: Int) -> Int = DepL1.Util.raw_div(a: 100, b: x)
       const badProj = mkTmp("taut_gap019_missing_dep_");
       writeFiles(badProj, {
         "taut.toml": `[package]\nname = "bad_dep"\nversion = "0.1.0"\n\n[dependencies]\nmissing = { path = "../does_not_exist" }\n`,
-        "src/Bad/Main.tt": `module Bad.Main\nlevel L3\nrealm shared\npub fn ok() -> Int = 1\n`,
+        "src/Bad/Main.tt": `module Bad.Main\nrealm shared\npub fn ok() -> Int = 1\n`,
       });
       const rBad = runTautc(bin, ["lock", "--contracts", "--json", badProj]);
       check(rBad.status === 1, `§4 missing dep must exit 1, got ${rBad.status}`);
       check(!existsSync(join(badProj, "taut.contracts.lock")), "§4 missing dep must NOT write taut.contracts.lock");
       const jBad = parseJson<ContractLockCliJson>(rBad.stdout, "§4 error json");
-      check(jBad.ok === false && jBad.status === "error", `§4 expected error json: ${rBad.stdout}`);
+      check(jBad.ok === false && jBad.error?.includes("missing") === true, `§4 expected error json: ${rBad.stdout}`);
     }
   } finally {
     for (const d of tmpDirs) {

@@ -124,7 +124,6 @@ async function main(): Promise<void> {
       proj,
       "src/HeroPage.tt",
       `module HeroPage
-level L1
 realm shared
 
 pub struct State { count: Int }
@@ -178,7 +177,6 @@ test "greet_works" = {
       proj,
       "src/ClientApp.tt",
       `module ClientApp
-level L1
 realm client
 import HeroPage
 
@@ -217,7 +215,6 @@ pub export widget CounterWidget {
       proj,
       "src/Api/Shared.tt",
       `module Api.Shared
-level L1
 realm shared
 
 pub struct Principal { id: Text }
@@ -253,7 +250,6 @@ pub remote fn legacy_ping(x: Int) -> Int
       proj,
       "src/Api/Srv.tt",
       `module Api.Srv
-level L1
 realm server
 import Api.Shared
 
@@ -502,7 +498,6 @@ void [
       coreImportProj,
       "src/UseCore.tt",
       `module UseCore
-level L1
 realm shared
 
 import Core.Array

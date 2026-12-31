@@ -100,7 +100,6 @@ public data. They support GET and implicit HEAD, with no auth or request body.
 
 ```taut
 module Pages
-level L1
 realm server
 import Std.HttpServer
 

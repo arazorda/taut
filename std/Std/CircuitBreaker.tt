@@ -1,11 +1,10 @@
 -- Taut Standard Library — Std.CircuitBreaker (RFC-0002 §6 P4)
--- Pure L3, realm shared epoch-fenced circuit breaker state machine.
+-- Pure realm shared epoch-fenced circuit breaker state machine.
 -- Every admitted probe carries an epoch token (`ProbeToken { epoch }`) so stale
 -- delayed outcomes from an earlier `HalfOpen` epoch can NEVER close a newly
 -- reopened circuit, and cancelled probes release their in-flight slot without
 -- counting as downstream failures.
 module Std.CircuitBreaker
-level L3
 realm shared
 
 import Core.Int
@@ -48,25 +47,12 @@ pub fn config(
   requires 1 <= cooldown_ms && cooldown_ms <= 315_576_000_000_000
   requires 1 <= max_probes && max_probes <= 1_000_000
   requires 1 <= success_threshold && success_threshold <= 1_000_000
-  ensures match outcome {
-    Ok(c) => c.failure_threshold == failure_threshold && c.cooldown_ms == cooldown_ms && c.max_probes == max_probes && c.success_threshold == success_threshold,
-    Fail(_) => false,
-  }
 = Config { failure_threshold: failure_threshold, cooldown_ms: cooldown_ms, max_probes: max_probes, success_threshold: success_threshold }
 
 -- Returns the monotonic epoch fence of `state`.
-@complete
 pub fn current_epoch(
   _ state: State,
 ) -> Int
-  ensures match outcome {
-    Ok(e) => match state {
-      State.Closed { epoch, .. } => e == epoch,
-      State.Open { epoch, .. } => e == epoch,
-      State.HalfOpen { epoch, .. } => e == epoch,
-    },
-    Fail(_) => false,
-  }
 = match state {
   State.Closed { epoch, .. } => epoch,
   State.Open { epoch, .. } => epoch,
@@ -88,10 +74,6 @@ pub fn valid_state(
 pub fn init(
   cfg: Config,
 ) -> State
-  ensures match outcome {
-    Ok(s) => valid_state(s, cfg: cfg) && s == State.Closed { epoch: 0, consecutive_failures: 0 },
-    Fail(_) => false,
-  }
 = {
   let _ = cfg
   State.Closed { epoch: 0, consecutive_failures: 0 }
@@ -103,7 +85,7 @@ pub fn init(
 -- Decides whether a request at monotonic timestamp `now_ms` may proceed.
 --   - `Closed`: always admits with current epoch token.
 --   - `Open`: strictly rejects while `now_ms - opened_at_ms < cfg.cooldown_ms`;
---     once cooldown has elapsed, transitions to `HalfOpen` in `epoch + 1` with
+--     after cooldown, reserves an epoch for completion before entering `HalfOpen` in `epoch + 1` with
 --     `in_flight_probes == 1`.
 --   - `HalfOpen`: admits iff `in_flight_probes < cfg.max_probes`, preserving
 --     `0 <= in_flight_probes <= cfg.max_probes`.
@@ -115,34 +97,9 @@ pub fn allow(
   requires valid_state(state, cfg: cfg)
   requires 0 <= now_ms && now_ms <= 315_576_000_000_000
   requires current_epoch(state) < 9_007_199_254_740_000
-  ensures match outcome {
-    Ok((next, dec)) => valid_state(next, cfg: cfg) && current_epoch(next) >= current_epoch(state) && (match next {
-      State.HalfOpen { in_flight_probes, .. } => 0 <= in_flight_probes && in_flight_probes <= cfg.max_probes,
-      State.Closed { .. } | State.Open { .. } => true,
-    }) && (match dec {
-      AllowDecision.Admit(tok) => tok.epoch == current_epoch(next),
-      AllowDecision.Reject => next == state,
-    }) && match state {
-      State.Open { opened_at_ms, .. } => if now_ms < opened_at_ms || now_ms - opened_at_ms < cfg.cooldown_ms {
-        dec == AllowDecision.Reject && next == state
-      } else {
-        match next {
-          State.HalfOpen { epoch, in_flight_probes, successes } => epoch == current_epoch(state) + 1 && in_flight_probes == 1 && successes == 0 && dec == AllowDecision.Admit(ProbeToken { epoch: epoch }),
-          State.Closed { .. } | State.Open { .. } => false,
-        }
-      },
-      State.Closed { epoch, .. } => next == state && dec == AllowDecision.Admit(ProbeToken { epoch: epoch }),
-      State.HalfOpen { epoch, in_flight_probes, successes } => if in_flight_probes < cfg.max_probes {
-        next == State.HalfOpen { epoch: epoch, in_flight_probes: in_flight_probes + 1, successes: successes } && dec == AllowDecision.Admit(ProbeToken { epoch: epoch })
-      } else {
-        next == state && dec == AllowDecision.Reject
-      },
-    },
-    Fail(_) => false,
-  }
 = match state {
   State.Closed { epoch, .. } => (state, AllowDecision.Admit(ProbeToken { epoch: epoch })),
-  State.Open { epoch, opened_at_ms } => if now_ms < opened_at_ms || now_ms - opened_at_ms < cfg.cooldown_ms {
+  State.Open { epoch, opened_at_ms } => if epoch == 9_007_199_254_739_999 || now_ms < opened_at_ms || now_ms - opened_at_ms < cfg.cooldown_ms {
     (state, AllowDecision.Reject)
   } else {
     let next_epoch = epoch + 1
@@ -169,33 +126,6 @@ pub fn on_success(
 ) -> State
   requires valid_state(state, cfg: cfg)
   requires current_epoch(state) < 9_007_199_254_740_000
-  ensures match outcome {
-    Ok(next) => valid_state(next, cfg: cfg) && current_epoch(next) >= current_epoch(state) && (token.epoch == current_epoch(state) || next == state) && (match next {
-      State.HalfOpen { in_flight_probes, .. } => 0 <= in_flight_probes && in_flight_probes <= cfg.max_probes,
-      State.Closed { .. } | State.Open { .. } => true,
-    }) && (if token.epoch != current_epoch(state) {
-      next == state
-    } else {
-      match state {
-        State.Closed { epoch, .. } => next == State.Closed { epoch: epoch, consecutive_failures: 0 },
-        State.Open { .. } => next == state,
-        State.HalfOpen { epoch, in_flight_probes, successes } => if successes + 1 >= cfg.success_threshold {
-          next == State.Closed { epoch: epoch + 1, consecutive_failures: 0 }
-        } else {
-          next == State.HalfOpen {
-            epoch: epoch,
-            in_flight_probes: if in_flight_probes > 0 {
-              in_flight_probes - 1
-            } else {
-              0
-            },
-            successes: successes + 1,
-          }
-        },
-      }
-    }),
-    Fail(_) => false,
-  }
 = if token.epoch != current_epoch(state) {
   state
 } else {
@@ -232,22 +162,6 @@ pub fn on_failure(
   requires valid_state(state, cfg: cfg)
   requires 0 <= now_ms && now_ms <= 315_576_000_000_000
   requires current_epoch(state) < 9_007_199_254_740_000
-  ensures match outcome {
-    Ok(next) => valid_state(next, cfg: cfg) && current_epoch(next) >= current_epoch(state) && (token.epoch == current_epoch(state) || next == state) && (if token.epoch != current_epoch(state) {
-      next == state
-    } else {
-      match state {
-        State.Closed { epoch, consecutive_failures } => if consecutive_failures + 1 >= cfg.failure_threshold {
-          next == State.Open { epoch: epoch + 1, opened_at_ms: now_ms }
-        } else {
-          next == State.Closed { epoch: epoch, consecutive_failures: consecutive_failures + 1 }
-        },
-        State.Open { .. } => next == state,
-        State.HalfOpen { epoch, .. } => next == State.Open { epoch: epoch + 1, opened_at_ms: now_ms },
-      }
-    }),
-    Fail(_) => false,
-  }
 = if token.epoch != current_epoch(state) {
   state
 } else {
@@ -275,26 +189,6 @@ pub fn on_cancel(
     State.HalfOpen { in_flight_probes, .. } => in_flight_probes >= 0,
     State.Closed { .. } | State.Open { .. } => true,
   }
-  ensures match outcome {
-    Ok(next) => current_epoch(next) == current_epoch(state) && (token.epoch == current_epoch(state) || next == state) && match state {
-      State.Closed { .. } => next == state,
-      State.Open { .. } => next == state,
-      State.HalfOpen { epoch, in_flight_probes, successes } => if token.epoch == epoch {
-        next == State.HalfOpen {
-          epoch: epoch,
-          in_flight_probes: if in_flight_probes > 0 {
-            in_flight_probes - 1
-          } else {
-            0
-          },
-          successes: successes,
-        }
-      } else {
-        next == state
-      },
-    },
-    Fail(_) => false,
-  }
 = if token.epoch != current_epoch(state) {
   state
 } else {
@@ -315,49 +209,25 @@ pub fn on_cancel(
 -- ---------------------------------------------------------------------------
 -- Pure Inspection Helpers
 -- ---------------------------------------------------------------------------
-@complete
 pub fn is_closed(
   _ state: State,
 ) -> Bool
-  ensures match outcome {
-    Ok(b) => match state {
-      State.Closed { .. } => b == true,
-      State.Open { .. } | State.HalfOpen { .. } => b == false,
-    },
-    Fail(_) => false,
-  }
 = match state {
   State.Closed { .. } => true,
   State.Open { .. } | State.HalfOpen { .. } => false,
 }
 
-@complete
 pub fn is_open(
   _ state: State,
 ) -> Bool
-  ensures match outcome {
-    Ok(b) => match state {
-      State.Open { .. } => b == true,
-      State.Closed { .. } | State.HalfOpen { .. } => b == false,
-    },
-    Fail(_) => false,
-  }
 = match state {
   State.Open { .. } => true,
   State.Closed { .. } | State.HalfOpen { .. } => false,
 }
 
-@complete
 pub fn is_half_open(
   _ state: State,
 ) -> Bool
-  ensures match outcome {
-    Ok(b) => match state {
-      State.HalfOpen { .. } => b == true,
-      State.Closed { .. } | State.Open { .. } => b == false,
-    },
-    Fail(_) => false,
-  }
 = match state {
   State.HalfOpen { .. } => true,
   State.Closed { .. } | State.Open { .. } => false,
@@ -372,19 +242,6 @@ pub fn remaining_cooldown_ms(
 ) -> Int
   requires valid_state(state, cfg: cfg)
   requires 0 <= now_ms && now_ms <= 315_576_000_000_000
-  ensures match outcome {
-    Ok(rem) => 0 <= rem && rem <= cfg.cooldown_ms && match state {
-      State.Closed { .. } | State.HalfOpen { .. } => rem == 0,
-      State.Open { opened_at_ms, .. } => if now_ms <= opened_at_ms {
-        rem == cfg.cooldown_ms
-      } else if now_ms - opened_at_ms >= cfg.cooldown_ms {
-        rem == 0
-      } else {
-        rem == cfg.cooldown_ms - (now_ms - opened_at_ms) && rem > 0
-      },
-    },
-    Fail(_) => false,
-  }
 = match state {
   State.Closed { .. } | State.HalfOpen { .. } => 0,
   State.Open { opened_at_ms, .. } => if now_ms <= opened_at_ms {
@@ -397,4 +254,123 @@ pub fn remaining_cooldown_ms(
       cfg.cooldown_ms - elapsed
     }
   },
+}
+
+summary rule "init" for init {
+  valid_state(result, cfg: cfg) && result == State.Closed { epoch: 0, consecutive_failures: 0 }
+}
+
+summary rule "allow" for allow {
+  match outcome {
+    Ok((next, dec)) => valid_state(next, cfg: cfg) && current_epoch(next) >= current_epoch(state) && (match next {
+      State.HalfOpen { in_flight_probes, .. } => 0 <= in_flight_probes && in_flight_probes <= cfg.max_probes,
+      State.Closed { .. } | State.Open { .. } => true,
+    }) && (match dec {
+      AllowDecision.Admit(tok) => tok.epoch == current_epoch(next) && tok.epoch < 9_007_199_254_740_000,
+      AllowDecision.Reject => next == state,
+    }) && match state {
+      State.Open { opened_at_ms, .. } => if current_epoch(state) == 9_007_199_254_739_999 || now_ms < opened_at_ms || now_ms - opened_at_ms < cfg.cooldown_ms {
+        dec == AllowDecision.Reject && next == state
+      } else {
+        match next {
+          State.HalfOpen { epoch, in_flight_probes, successes } => epoch == current_epoch(state) + 1 && in_flight_probes == 1 && successes == 0 && dec == AllowDecision.Admit(ProbeToken { epoch: epoch }),
+          State.Closed { .. } | State.Open { .. } => false,
+        }
+      },
+      State.Closed { epoch, .. } => next == state && dec == AllowDecision.Admit(ProbeToken { epoch: epoch }),
+      State.HalfOpen { epoch, in_flight_probes, successes } => if in_flight_probes < cfg.max_probes {
+        next == State.HalfOpen { epoch: epoch, in_flight_probes: in_flight_probes + 1, successes: successes } && dec == AllowDecision.Admit(ProbeToken { epoch: epoch })
+      } else {
+        next == state && dec == AllowDecision.Reject
+      },
+    },
+    Fail(_) => false,
+  }
+}
+
+summary rule "on success" for on_success {
+  valid_state(result, cfg: cfg) && current_epoch(result) >= current_epoch(state) && (token.epoch == current_epoch(state) || result == state) && (match result {
+      State.HalfOpen { in_flight_probes, .. } => 0 <= in_flight_probes && in_flight_probes <= cfg.max_probes,
+      State.Closed { .. } | State.Open { .. } => true,
+    }) && (if token.epoch != current_epoch(state) {
+      result == state
+    } else {
+      match state {
+        State.Closed { epoch, .. } => result == State.Closed { epoch: epoch, consecutive_failures: 0 },
+        State.Open { .. } => result == state,
+        State.HalfOpen { epoch, in_flight_probes, successes } => if successes + 1 >= cfg.success_threshold {
+          result == State.Closed { epoch: epoch + 1, consecutive_failures: 0 }
+        } else {
+          result == State.HalfOpen {
+            epoch: epoch,
+            in_flight_probes: if in_flight_probes > 0 {
+              in_flight_probes - 1
+            } else {
+              0
+            },
+            successes: successes + 1,
+          }
+        },
+      }
+    })
+}
+
+summary rule "on failure" for on_failure {
+  valid_state(result, cfg: cfg) && current_epoch(result) >= current_epoch(state) && (token.epoch == current_epoch(state) || result == state) && (if token.epoch != current_epoch(state) {
+      result == state
+    } else {
+      match state {
+        State.Closed { epoch, consecutive_failures } => if consecutive_failures + 1 >= cfg.failure_threshold {
+          result == State.Open { epoch: epoch + 1, opened_at_ms: now_ms }
+        } else {
+          result == State.Closed { epoch: epoch, consecutive_failures: consecutive_failures + 1 }
+        },
+        State.Open { .. } => result == state,
+        State.HalfOpen { epoch, .. } => result == State.Open { epoch: epoch + 1, opened_at_ms: now_ms },
+      }
+    })
+}
+
+summary rule "on cancel" for on_cancel {
+  current_epoch(result) == current_epoch(state) && (token.epoch == current_epoch(state) || result == state) && match state {
+      State.Closed { .. } => result == state,
+      State.Open { .. } => result == state,
+      State.HalfOpen { epoch, in_flight_probes, successes } => if token.epoch == epoch {
+        result == State.HalfOpen {
+          epoch: epoch,
+          in_flight_probes: if in_flight_probes > 0 {
+            in_flight_probes - 1
+          } else {
+            0
+          },
+          successes: successes,
+        }
+      } else {
+        result == state
+      },
+    }
+}
+
+summary rule "remaining cooldown ms" for remaining_cooldown_ms {
+  0 <= result && result <= cfg.cooldown_ms && match state {
+      State.Closed { .. } | State.HalfOpen { .. } => result == 0,
+      State.Open { opened_at_ms, .. } => if now_ms <= opened_at_ms {
+        result == cfg.cooldown_ms
+      } else if now_ms - opened_at_ms >= cfg.cooldown_ms {
+        result == 0
+      } else {
+        result == cfg.cooldown_ms - (now_ms - opened_at_ms) && result > 0
+      },
+    }
+}
+
+rule "an admitted probe can settle" for state: State, cfg: Config, now: Int
+  when valid_state(state, cfg: cfg) && 0 <= now && now <= 315_576_000_000_000 && current_epoch(state) < 9_007_199_254_740_000 {
+  let (next, dec) = allow(state, cfg: cfg, now_ms: now)
+  match dec {
+    AllowDecision.Reject => next == state,
+    AllowDecision.Admit(t) => valid_state(on_success(next, cfg: cfg, token: t), cfg: cfg) &&
+      valid_state(on_failure(next, cfg: cfg, token: t, now_ms: now), cfg: cfg) &&
+      valid_state(on_cancel(next, token: t), cfg: cfg),
+  }
 }

@@ -10,8 +10,11 @@
  *   TAUTC_BIN=<path> bun run compiler/tests/diff_phase3b.ts [--runtime bun|node]
  */
 
+import { countTestZ3 } from "./helpers/process_leaks.ts";
+import { MAX_UI_GZ_BYTES, MAX_RPC_GZ_BYTES } from "./helpers/runtime_budgets.ts";
+import { lockContracts } from "./rulesV1.ts";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -20,8 +23,6 @@ import { gzipSync } from "node:zlib";
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const CHECKOUT_UI_DIR = resolve(__dirname, "phase3b_cores/checkout_ui");
 const SHADCN_DIR = resolve(__dirname, "phase3b_cores/shadcn_wrappers");
-const MAX_UI_GZ_BYTES = 5632; // 5.5 KiB (Gate 0 P0-3 6-step/keyedList + P0-6 HTML5/SVG registry; native _taut_dom.mjs has separate <= 3.5 KiB cap)
-const MAX_RPC_GZ_BYTES = 4096; // 4.0 KiB (Gate 0 P0-7a bounded lexeme-preserving JSON parser)
 
 interface CmdResult {
   status: number | null;
@@ -81,18 +82,6 @@ function writeProjFile(root: string, rel: string, content: string): void {
   writeFileSync(p, content, "utf8");
 }
 
-function countZombieZ3(): number {
-  const r = spawnSync("ps", ["-eo", "pid,ppid,comm"], { encoding: "utf8" });
-  if (r.status !== 0) return 0;
-  let count = 0;
-  for (const line of (r.stdout ?? "").split("\n")) {
-    const m = line.trim().match(/^(\d+)\s+(\d+)\s+(.+)$/);
-    if (!m) continue;
-    if (m[3].trim() === "z3" && Number(m[2]) === process.pid) count++;
-  }
-  return count;
-}
-
 function isSyntaxDiag(code: string): boolean {
   return /^(Unexpected|Unterminated|InvalidToken|Expected|Bad|MissingToken|TrailingComma)/.test(code);
 }
@@ -132,89 +121,89 @@ async function runSuite(): Promise<void> {
     {
       const negCases: Array<[string, string, string]> = [
         // HTML5 Content Model
-        ["cm_btn_in_btn", `module Neg.BtnBtn\nlevel L1\nrealm shared\npub type M = | Go\npub view v() -> View(M) content { Flow, Phrasing, Interactive } = {\n  button(kind: Button, on_click: Go) {\n    button(kind: Button, on_click: Go) { "x" }\n  }\n}\n`, "ViewContentModelViolation"],
-        ["cm_a_in_btn", `module Neg.ABtn\nlevel L1\nrealm shared\npub type M = | Go\npub view v() -> View(M) content { Flow, Phrasing, Interactive } = {\n  button(kind: Button, on_click: Go) {\n    a(href: Url.parse_literal("https://example.com")) { "x" }\n  }\n}\n`, "ViewContentModelViolation"],
-        ["cm_a_in_a", `module Neg.AA\nlevel L1\nrealm shared\npub type M = | Go\npub view v() -> View(M) content { Flow, Phrasing, Interactive } = {\n  a(href: Url.parse_literal("https://example.com")) {\n    a(href: Url.parse_literal("https://example.com/2")) { "x" }\n  }\n}\n`, "ViewContentModelViolation"],
-        ["cm_btn_in_a", `module Neg.BtnA\nlevel L1\nrealm shared\npub type M = | Go\npub view v() -> View(M) content { Flow, Phrasing, Interactive } = {\n  a(href: Url.parse_literal("https://example.com")) {\n    button(kind: Button, on_click: Go) { "x" }\n  }\n}\n`, "ViewContentModelViolation"],
-        ["cm_div_in_p", `module Neg.DivP\nlevel L1\nrealm shared\npub type M = | Go\npub view v() -> View(M) content { Flow } = {\n  p() { div() { "x" } }\n}\n`, "ViewContentModelViolation"],
-        ["cm_p_a_div", `module Neg.PADiv\nlevel L1\nrealm shared\npub type M = | Go\npub view v() -> View(M) content { Flow, Phrasing, Interactive } = {\n  p() {\n    a(href: Url.parse_literal("https://example.com")) {\n      div() { "x" }\n    }\n  }\n}\n`, "ViewContentModelViolation"],
-        ["cm_form_in_form", `module Neg.FormForm\nlevel L1\nrealm shared\npub type M = | Go\npub view v() -> View(M) content { Flow, Form } = {\n  form() { form() { "x" } }\n}\n`, "ViewContentModelViolation"],
-        ["cm_label_in_label", `module Neg.LabelLabel\nlevel L1\nrealm shared\npub type M = | Go\npub view v() -> View(M) content { Flow, Phrasing, Label } = {\n  label() { label() { "x" } }\n}\n`, "ViewContentModelViolation"],
-        ["cm_div_in_ul", `module Neg.DivUl\nlevel L1\nrealm shared\npub type M = | Go\npub view v() -> View(M) content { Flow } = {\n  ul() { div() { "x" } }\n}\n`, "ViewContentModelViolation"],
-        ["cm_li_in_div", `module Neg.LiDiv\nlevel L1\nrealm shared\npub type M = | Go\npub view v() -> View(M) content { Flow } = {\n  div() { li() { "x" } }\n}\n`, "ViewContentModelViolation"],
-        ["cm_div_in_table", `module Neg.DivTable\nlevel L1\nrealm shared\npub type M = | Go\npub view v() -> View(M) content { Flow } = {\n  table() { div() { "x" } }\n}\n`, "ViewContentModelViolation"],
-        ["cm_flow_ret_btn", `module Neg.FlowRetBtn\nlevel L1\nrealm shared\npub type M = | Go\npub view v() -> View(M) content { Flow } = {\n  button(kind: Button, on_click: Go) { "x" }\n}\n`, "ViewContentModelViolation"],
-        ["cm_flow_ret_div_btn", `module Neg.FlowRetDivBtn\nlevel L1\nrealm shared\npub type M = | Go\npub view v() -> View(M) content { Flow } = {\n  div() { button(kind: Button, on_click: Go) { "x" } }\n}\n`, "ViewContentModelViolation"],
-        ["cm_frag_btn_in_btn", `module Neg.FragBtnBtn\nlevel L1\nrealm shared\npub type M = | Go\npub view act() -> View(M) content { Flow, Phrasing, Interactive } = {\n  button(kind: Button, on_click: Go) { "inner" }\n}\npub view v() -> View(M) content { Flow, Phrasing, Interactive } = {\n  button(kind: Button, on_click: Go) {\n    View.fragment([text("x"), act()])\n  }\n}\n`, "ViewContentModelViolation"],
-        ["cm_if_btn_in_btn", `module Neg.IfBtnBtn\nlevel L1\nrealm shared\npub type M = | Go\npub view act() -> View(M) content { Flow, Phrasing, Interactive } = {\n  button(kind: Button, on_click: Go) { "inner" }\n}\npub view v(c: Bool) -> View(M) content { Flow, Phrasing, Interactive } = {\n  button(kind: Button, on_click: Go) {\n    if c { text("x") } else { act() }\n  }\n}\n`, "ViewContentModelViolation"],
-        ["cm_fc_inter_in_btn", `module Neg.FcInterBtn\nlevel L1\nrealm shared\npub type M = | Go\npub foreign component Inter() -> View(M) content { Flow, Interactive }\npub view v() -> View(M) content { Flow, Phrasing, Interactive } = {\n  button(kind: Button, on_click: Go) {\n    Inter()\n  }\n}\n`, "ViewContentModelViolation"],
-        ["cm_unknown_elem", `module Neg.UnknownEl\nlevel L1\nrealm shared\npub type M = | Go\npub view v() -> View(M) content { Flow } = {\n  bogus_elem() { "x" }\n}\n`, "UnknownViewElement"],
+        ["cm_btn_in_btn", `module Neg.BtnBtn\nrealm shared\npub type M = | Go\npub view v() -> View(M) content { Flow, Phrasing, Interactive } = {\n  button(kind: Button, on_click: Go) {\n    button(kind: Button, on_click: Go) { "x" }\n  }\n}\n`, "ViewContentModelViolation"],
+        ["cm_a_in_btn", `module Neg.ABtn\nrealm shared\npub type M = | Go\npub view v() -> View(M) content { Flow, Phrasing, Interactive } = {\n  button(kind: Button, on_click: Go) {\n    a(href: Url.parse_literal("https://example.com")) { "x" }\n  }\n}\n`, "ViewContentModelViolation"],
+        ["cm_a_in_a", `module Neg.AA\nrealm shared\npub type M = | Go\npub view v() -> View(M) content { Flow, Phrasing, Interactive } = {\n  a(href: Url.parse_literal("https://example.com")) {\n    a(href: Url.parse_literal("https://example.com/2")) { "x" }\n  }\n}\n`, "ViewContentModelViolation"],
+        ["cm_btn_in_a", `module Neg.BtnA\nrealm shared\npub type M = | Go\npub view v() -> View(M) content { Flow, Phrasing, Interactive } = {\n  a(href: Url.parse_literal("https://example.com")) {\n    button(kind: Button, on_click: Go) { "x" }\n  }\n}\n`, "ViewContentModelViolation"],
+        ["cm_div_in_p", `module Neg.DivP\nrealm shared\npub type M = | Go\npub view v() -> View(M) content { Flow } = {\n  p() { div() { "x" } }\n}\n`, "ViewContentModelViolation"],
+        ["cm_p_a_div", `module Neg.PADiv\nrealm shared\npub type M = | Go\npub view v() -> View(M) content { Flow, Phrasing, Interactive } = {\n  p() {\n    a(href: Url.parse_literal("https://example.com")) {\n      div() { "x" }\n    }\n  }\n}\n`, "ViewContentModelViolation"],
+        ["cm_form_in_form", `module Neg.FormForm\nrealm shared\npub type M = | Go\npub view v() -> View(M) content { Flow, Form } = {\n  form() { form() { "x" } }\n}\n`, "ViewContentModelViolation"],
+        ["cm_label_in_label", `module Neg.LabelLabel\nrealm shared\npub type M = | Go\npub view v() -> View(M) content { Flow, Phrasing, Label } = {\n  label() { label() { "x" } }\n}\n`, "ViewContentModelViolation"],
+        ["cm_div_in_ul", `module Neg.DivUl\nrealm shared\npub type M = | Go\npub view v() -> View(M) content { Flow } = {\n  ul() { div() { "x" } }\n}\n`, "ViewContentModelViolation"],
+        ["cm_li_in_div", `module Neg.LiDiv\nrealm shared\npub type M = | Go\npub view v() -> View(M) content { Flow } = {\n  div() { li() { "x" } }\n}\n`, "ViewContentModelViolation"],
+        ["cm_div_in_table", `module Neg.DivTable\nrealm shared\npub type M = | Go\npub view v() -> View(M) content { Flow } = {\n  table() { div() { "x" } }\n}\n`, "ViewContentModelViolation"],
+        ["cm_flow_ret_btn", `module Neg.FlowRetBtn\nrealm shared\npub type M = | Go\npub view v() -> View(M) content { Flow } = {\n  button(kind: Button, on_click: Go) { "x" }\n}\n`, "ViewContentModelViolation"],
+        ["cm_flow_ret_div_btn", `module Neg.FlowRetDivBtn\nrealm shared\npub type M = | Go\npub view v() -> View(M) content { Flow } = {\n  div() { button(kind: Button, on_click: Go) { "x" } }\n}\n`, "ViewContentModelViolation"],
+        ["cm_frag_btn_in_btn", `module Neg.FragBtnBtn\nrealm shared\npub type M = | Go\npub view act() -> View(M) content { Flow, Phrasing, Interactive } = {\n  button(kind: Button, on_click: Go) { "inner" }\n}\npub view v() -> View(M) content { Flow, Phrasing, Interactive } = {\n  button(kind: Button, on_click: Go) {\n    View.fragment([text("x"), act()])\n  }\n}\n`, "ViewContentModelViolation"],
+        ["cm_if_btn_in_btn", `module Neg.IfBtnBtn\nrealm shared\npub type M = | Go\npub view act() -> View(M) content { Flow, Phrasing, Interactive } = {\n  button(kind: Button, on_click: Go) { "inner" }\n}\npub view v(c: Bool) -> View(M) content { Flow, Phrasing, Interactive } = {\n  button(kind: Button, on_click: Go) {\n    if c { text("x") } else { act() }\n  }\n}\n`, "ViewContentModelViolation"],
+        ["cm_fc_inter_in_btn", `module Neg.FcInterBtn\nrealm shared\npub type M = | Go\npub foreign component Inter() -> View(M) content { Flow, Interactive }\npub view v() -> View(M) content { Flow, Phrasing, Interactive } = {\n  button(kind: Button, on_click: Go) {\n    Inter()\n  }\n}\n`, "ViewContentModelViolation"],
+        ["cm_unknown_elem", `module Neg.UnknownEl\nrealm shared\npub type M = | Go\npub view v() -> View(M) content { Flow } = {\n  bogus_elem() { "x" }\n}\n`, "UnknownViewElement"],
 
         // XSS & A11y
-        ["xss_href_text", `module Neg.HrefText\nlevel L1\nrealm shared\npub type M = | Go\npub view v(u: Text) -> View(M) content { Flow, Phrasing, Interactive } = {\n  a(href: u) { "x" }\n}\n`, "ViewXssForbidden"],
-        ["xss_src_text", `module Neg.SrcText\nlevel L1\nrealm shared\npub type M = | Go\npub view v(u: Text) -> View(M) content { Flow, Phrasing, Embedded } = {\n  img(alt: Decorative, src: u)\n}\n`, "ViewXssForbidden"],
-        ["xss_class_text", `module Neg.ClassText\nlevel L1\nrealm shared\npub type M = | Go\npub view v(c: Text) -> View(M) content { Flow } = {\n  div(class: c) { "x" }\n}\n`, "TypeMismatch"],
-        ["xss_dangerously_html", `module Neg.DangerHtml\nlevel L1\nrealm shared\npub type M = | Go\npub view v() -> View(M) content { Flow } = {\n  div(dangerously_set_inner_html: "<b>x</b>") { "x" }\n}\n`, "ViewXssForbidden"],
-        ["xss_outer_html", `module Neg.OuterHtml\nlevel L1\nrealm shared\npub type M = | Go\npub view v() -> View(M) content { Flow } = {\n  div(outerHTML: "<b>x</b>") { "x" }\n}\n`, "ViewXssForbidden"],
-        ["xss_form_action", `module Neg.FormAction\nlevel L1\nrealm shared\npub type M = | Go\npub view v() -> View(M) content { Flow, Phrasing, Interactive } = {\n  button(kind: Submit, formAction: "javascript:alert(1)") { "x" }\n}\n`, "ViewXssForbidden"],
-        ["xss_srcset", `module Neg.SrcSet\nlevel L1\nrealm shared\npub type M = | Go\npub view v() -> View(M) content { Flow, Phrasing, Embedded } = {\n  img(alt: Decorative, srcset: "javascript:alert(1)")\n}\n`, "ViewXssForbidden"],
-        ["a11y_btn_no_kind", `module Neg.BtnNoKind\nlevel L1\nrealm shared\npub type M = | Go\npub view v() -> View(M) content { Flow, Phrasing, Interactive } = {\n  button(on_click: Go) { "x" }\n}\n`, "MissingButtonKind"],
-        ["a11y_img_no_alt", `module Neg.ImgNoAlt\nlevel L1\nrealm shared\npub type M = | Go\npub view v() -> View(M) content { Flow, Phrasing, Embedded } = {\n  img(src: Url.parse_literal("https://example.com/a.png"))\n}\n`, "MissingImgAlt"],
-        ["a11y_div_onclick", `module Neg.DivClick\nlevel L1\nrealm shared\npub type M = | Go\npub view v() -> View(M) content { Flow } = {\n  div(on_click: Go) { "x" }\n}\n`, "InvalidEventTarget"],
-        ["a11y_span_onclick", `module Neg.SpanClick\nlevel L1\nrealm shared\npub type M = | Go\npub view v() -> View(M) content { Flow, Phrasing } = {\n  span(on_click: Go) { "x" }\n}\n`, "InvalidEventTarget"],
-        ["a11y_p_onclick", `module Neg.PClick\nlevel L1\nrealm shared\npub type M = | Go\npub view v() -> View(M) content { Flow } = {\n  p(on_click: Go) { "x" }\n}\n`, "InvalidEventTarget"],
-        ["a11y_for_no_key", `module Neg.ForNoKey\nlevel L1\nrealm shared\npub type M = | Go\npub view v(xs: Array(Int)) -> View(M) content { Flow } = {\n  ul() {\n    for x in xs {\n      li() { text("item") }\n    }\n  }\n}\n`, "MissingForKey"],
-        ["state_direct_view", `module Neg.StateView\nlevel L1\nrealm shared\npub type M = | Go\npub type C = | NoCmd\npub fn init() -> (View(M), Array(C)) = (View.empty, [])\npub fn upd(s: View(M), m: M) -> (View(M), Array(C)) = (s, [])\npub export machine Bad {\n  state: View(M),\n  msg: M,\n  cmd: C,\n  init: init,\n  update: upd,\n}\n`, "ViewInStateForbidden"],
-        ["state_nested_view", `module Neg.StateNestedView\nlevel L1\nrealm shared\npub type M = | Go\npub type C = | NoCmd\npub struct Wrap {\n  v: View(M),\n}\npub fn init() -> (Wrap, Array(C)) = (Wrap { v: View.empty }, [])\npub fn upd(s: Wrap, m: M) -> (Wrap, Array(C)) = (s, [])\npub export machine Bad {\n  state: Wrap,\n  msg: M,\n  cmd: C,\n  init: init,\n  update: upd,\n}\n`, "ViewInStateForbidden"],
-        ["view_impure_async", `module Neg.ViewAsync\nlevel L1\nrealm shared\npub type M = | Go\npub fn eff() -> Text uses { Async } = "x"\npub view v() -> View(M) content { Flow, Phrasing } = {\n  text(eff())\n}\n`, "ViewPurityViolation"],
-        ["view_impure_fails", `module Neg.ViewFails\nlevel L1\nrealm shared\npub type M = | Go\npub error Boom = | Bad\npub fn eff() -> Text fails Boom = fail Boom.Bad\npub view v() -> View(M) content { Flow, Phrasing } = {\n  text(eff())\n}\n`, "ViewPurityViolation"],
+        ["xss_href_text", `module Neg.HrefText\nrealm shared\npub type M = | Go\npub view v(u: Text) -> View(M) content { Flow, Phrasing, Interactive } = {\n  a(href: u) { "x" }\n}\n`, "ViewXssForbidden"],
+        ["xss_src_text", `module Neg.SrcText\nrealm shared\npub type M = | Go\npub view v(u: Text) -> View(M) content { Flow, Phrasing, Embedded } = {\n  img(alt: Decorative, src: u)\n}\n`, "ViewXssForbidden"],
+        ["xss_class_text", `module Neg.ClassText\nrealm shared\npub type M = | Go\npub view v(c: Text) -> View(M) content { Flow } = {\n  div(class: c) { "x" }\n}\n`, "TypeMismatch"],
+        ["xss_dangerously_html", `module Neg.DangerHtml\nrealm shared\npub type M = | Go\npub view v() -> View(M) content { Flow } = {\n  div(dangerously_set_inner_html: "<b>x</b>") { "x" }\n}\n`, "ViewXssForbidden"],
+        ["xss_outer_html", `module Neg.OuterHtml\nrealm shared\npub type M = | Go\npub view v() -> View(M) content { Flow } = {\n  div(outerHTML: "<b>x</b>") { "x" }\n}\n`, "ViewXssForbidden"],
+        ["xss_form_action", `module Neg.FormAction\nrealm shared\npub type M = | Go\npub view v() -> View(M) content { Flow, Phrasing, Interactive } = {\n  button(kind: Submit, formAction: "javascript:alert(1)") { "x" }\n}\n`, "ViewXssForbidden"],
+        ["xss_srcset", `module Neg.SrcSet\nrealm shared\npub type M = | Go\npub view v() -> View(M) content { Flow, Phrasing, Embedded } = {\n  img(alt: Decorative, srcset: "javascript:alert(1)")\n}\n`, "ViewXssForbidden"],
+        ["a11y_btn_no_kind", `module Neg.BtnNoKind\nrealm shared\npub type M = | Go\npub view v() -> View(M) content { Flow, Phrasing, Interactive } = {\n  button(on_click: Go) { "x" }\n}\n`, "MissingButtonKind"],
+        ["a11y_img_no_alt", `module Neg.ImgNoAlt\nrealm shared\npub type M = | Go\npub view v() -> View(M) content { Flow, Phrasing, Embedded } = {\n  img(src: Url.parse_literal("https://example.com/a.png"))\n}\n`, "MissingImgAlt"],
+        ["a11y_div_onclick", `module Neg.DivClick\nrealm shared\npub type M = | Go\npub view v() -> View(M) content { Flow } = {\n  div(on_click: Go) { "x" }\n}\n`, "InvalidEventTarget"],
+        ["a11y_span_onclick", `module Neg.SpanClick\nrealm shared\npub type M = | Go\npub view v() -> View(M) content { Flow, Phrasing } = {\n  span(on_click: Go) { "x" }\n}\n`, "InvalidEventTarget"],
+        ["a11y_p_onclick", `module Neg.PClick\nrealm shared\npub type M = | Go\npub view v() -> View(M) content { Flow } = {\n  p(on_click: Go) { "x" }\n}\n`, "InvalidEventTarget"],
+        ["a11y_for_no_key", `module Neg.ForNoKey\nrealm shared\npub type M = | Go\npub view v(xs: Array(Int)) -> View(M) content { Flow } = {\n  ul() {\n    for x in xs {\n      li() { text("item") }\n    }\n  }\n}\n`, "MissingForKey"],
+        ["state_direct_view", `module Neg.StateView\nrealm shared\npub type M = | Go\npub type C = | NoCmd\npub fn init() -> (View(M), Array(C)) = (View.empty, [])\npub fn upd(s: View(M), m: M) -> (View(M), Array(C)) = (s, [])\npub export machine Bad {\n  state: View(M),\n  msg: M,\n  cmd: C,\n  init: init,\n  update: upd,\n}\n`, "ViewInStateForbidden"],
+        ["state_nested_view", `module Neg.StateNestedView\nrealm shared\npub type M = | Go\npub type C = | NoCmd\npub struct Wrap {\n  v: View(M),\n}\npub fn init() -> (Wrap, Array(C)) = (Wrap { v: View.empty }, [])\npub fn upd(s: Wrap, m: M) -> (Wrap, Array(C)) = (s, [])\npub export machine Bad {\n  state: Wrap,\n  msg: M,\n  cmd: C,\n  init: init,\n  update: upd,\n}\n`, "ViewInStateForbidden"],
+        ["view_impure_async", `module Neg.ViewAsync\nrealm shared\npub type M = | Go\npub fn eff() -> Text uses { Async } = "x"\npub view v() -> View(M) content { Flow, Phrasing } = {\n  text(eff())\n}\n`, "ViewPurityViolation"],
+        ["view_impure_fails", `module Neg.ViewFails\nrealm shared\npub type M = | Go\npub error Boom = | Bad\npub fn eff() -> Text fails Boom = fail Boom.Bad\npub view v() -> View(M) content { Flow, Phrasing } = {\n  text(eff())\n}\n`, "ViewPurityViolation"],
 
         // ForeignComponent / remote fn / load / perform
-        ["fc_prop_ref", `module Neg.FcRef\nlevel L1\nrealm shared\npub type M = | Go\npub foreign component Bad(r: Ref(Int)) -> View(M) content { Flow }\n`, "ViewXssForbidden"],
-        ["fc_prop_adt_ref", `module Neg.FcAdtRef\nlevel L1\nrealm shared\npub type M = | Go\npub type Wrap = | W(Ref(Int))\npub foreign component Bad(w: Wrap) -> View(M) content { Flow }\n`, "ViewXssForbidden"],
-        ["fc_prop_opaque_scope", `module Neg.FcOpaqueScope\nlevel L1\nrealm shared\npub type M = | Go\nopaque type Cap = Scope\npub foreign component Bad(c: Cap) -> View(M) content { Flow }\n`, "ViewXssForbidden"],
-        ["remote_stub_in_server", `module Neg.RemStubSrv\nlevel L1\nrealm server\npub remote fn ping(n: Int) -> Int\n`, "RemoteFnRealmViolation"],
-        ["remote_stub_in_client", `module Neg.RemStubCli\nlevel L1\nrealm client\npub remote fn ping(n: Int) -> Int\n`, "RemoteFnRealmViolation"],
-        ["remote_body_in_shared", `module Neg.RemBodySh\nlevel L1\nrealm shared\npub remote fn ping(n: Int) -> Int = n\n`, "RemoteFnRealmViolation"],
-        ["remote_body_in_client", `module Neg.RemBodyCli\nlevel L1\nrealm client\npub remote fn ping(n: Int) -> Int = n\n`, "RemoteFnRealmViolation"],
-        ["remote_wire_secret_ret", `module Neg.RemSecret\nlevel L1\nrealm shared\npub remote fn leak() -> Secret(Text)\n`, "SecretExposureForbidden"],
-        ["remote_wire_fn_param", `module Neg.RemFnParam\nlevel L1\nrealm shared\npub remote fn bad(f: fn(Int) -> Int) -> Int\n`, "WireIncompatible"],
-        ["remote_wire_view_ret", `module Neg.RemViewRet\nlevel L1\nrealm shared\npub type M = | Go\npub remote fn bad() -> View(M)\n`, "WireIncompatible"],
-        ["remote_wire_fails_secret", `module Neg.RemFailSecret\nlevel L1\nrealm shared\npub error Bad = | Leak(Secret(Text))\npub remote fn bad() -> Int fails Bad\n`, "SecretExposureForbidden"],
-        ["load_write_forbidden", `module Neg.LoadWrite\nlevel L1\nrealm client\npub fn load(k: Int) -> Int uses { Async, Write } = k\n`, "LoadEffectForbidden"],
-        ["load_nonidem_forbidden", `module Neg.LoadNonIdem\nlevel L1\nrealm client\npub fn load(k: Int) -> Int uses { Async, NonIdempotent } = k\n`, "LoadEffectForbidden"],
-        ["load_fails_forbidden", `module Neg.LoadFails\nlevel L1\nrealm client\npub error E = | Bad\npub fn load(k: Int) -> Int fails E uses { Async } = fail E.Bad\n`, "LoadOutwardFailsForbidden"],
-        ["perform_fails_forbidden", `module Neg.PerformFails\nlevel L1\nrealm client\npub error E = | Bad\npub fn perform(k: Int) -> Int fails E uses { Async, Write } = fail E.Bad\n`, "PerformOutwardFailsForbidden"],
+        ["fc_prop_ref", `module Neg.FcRef\nrealm shared\npub type M = | Go\npub foreign component Bad(r: Ref(Int)) -> View(M) content { Flow }\n`, "ViewXssForbidden"],
+        ["fc_prop_adt_ref", `module Neg.FcAdtRef\nrealm shared\npub type M = | Go\npub type Wrap = | W(Ref(Int))\npub foreign component Bad(w: Wrap) -> View(M) content { Flow }\n`, "ViewXssForbidden"],
+        ["fc_prop_opaque_scope", `module Neg.FcOpaqueScope\nrealm shared\npub type M = | Go\nopaque type Cap = Scope\npub foreign component Bad(c: Cap) -> View(M) content { Flow }\n`, "ViewXssForbidden"],
+        ["remote_stub_in_server", `module Neg.RemStubSrv\nrealm server\npub remote fn ping(n: Int) -> Int\n`, "RemoteFnRealmViolation"],
+        ["remote_stub_in_client", `module Neg.RemStubCli\nrealm client\npub remote fn ping(n: Int) -> Int\n`, "RemoteFnRealmViolation"],
+        ["remote_body_in_shared", `module Neg.RemBodySh\nrealm shared\npub remote fn ping(n: Int) -> Int = n\n`, "RemoteFnRealmViolation"],
+        ["remote_body_in_client", `module Neg.RemBodyCli\nrealm client\npub remote fn ping(n: Int) -> Int = n\n`, "RemoteFnRealmViolation"],
+        ["remote_wire_secret_ret", `module Neg.RemSecret\nrealm shared\npub remote fn leak() -> Secret(Text)\n`, "SecretExposureForbidden"],
+        ["remote_wire_fn_param", `module Neg.RemFnParam\nrealm shared\npub remote fn bad(f: fn(Int) -> Int) -> Int\n`, "WireIncompatible"],
+        ["remote_wire_view_ret", `module Neg.RemViewRet\nrealm shared\npub type M = | Go\npub remote fn bad() -> View(M)\n`, "WireIncompatible"],
+        ["remote_wire_fails_secret", `module Neg.RemFailSecret\nrealm shared\npub error Bad = | Leak(Secret(Text))\npub remote fn bad() -> Int fails Bad\n`, "SecretExposureForbidden"],
+        ["load_write_forbidden", `module Neg.LoadWrite\nrealm client\npub fn load(k: Int) -> Int uses { Async, Write } = k\n`, "LoadEffectForbidden"],
+        ["load_nonidem_forbidden", `module Neg.LoadNonIdem\nrealm client\npub fn load(k: Int) -> Int uses { Async, NonIdempotent } = k\n`, "LoadEffectForbidden"],
+        ["load_fails_forbidden", `module Neg.LoadFails\nrealm client\npub error E = | Bad\npub fn load(k: Int) -> Int fails E uses { Async } = fail E.Bad\n`, "LoadOutwardFailsForbidden"],
+        ["perform_fails_forbidden", `module Neg.PerformFails\nrealm client\npub error E = | Bad\npub fn perform(k: Int) -> Int fails E uses { Async, Write } = fail E.Bad\n`, "PerformOutwardFailsForbidden"],
 
         // Commit 135 — Content-model subset smuggling
-        ["c135_p_helper_flow_phrasing", `module Neg.C135PFlow\nlevel L1\nrealm shared\npub type M = | Go\npub view h() -> View(M) content { Flow, Phrasing } = { div() { "x" } }\npub view v() -> View(M) content { Flow } = {\n  p() { h() }\n}\n`, "ViewContentModelViolation"],
-        ["c135_p_frag_div_text", `module Neg.C135PFragDiv\nlevel L1\nrealm shared\npub type M = | Go\npub view dv() -> View(M) content { Flow } = { div() { "x" } }\npub view v() -> View(M) content { Flow } = {\n  p() { View.fragment([dv(), text("x")]) }\n}\n`, "ViewContentModelViolation"],
-        ["c135_btn_card_btn", `module Neg.C135BtnCardBtn\nlevel L1\nrealm shared\npub type M = | Go\npub view card(children: View(M)) -> View(M) content { Flow, Phrasing, Interactive } = {\n  div() { children }\n}\npub view v() -> View(M) content { Flow, Phrasing, Interactive } = {\n  button(kind: Button, on_click: Go) {\n    card() { button(kind: Button, on_click: Go) { "x" } }\n  }\n}\n`, "ViewContentModelViolation"],
-        ["c135_ul_helper_li_flow", `module Neg.C135UlHelper\nlevel L1\nrealm shared\npub type M = | Go\npub view h() -> View(M) content { Flow, ListItem } = { li() { "x" } }\npub view v() -> View(M) content { Flow } = {\n  ul() { h() }\n}\n`, "ViewContentModelViolation"],
-        ["c135_div_smuggle_li", `module Neg.C135DivSmuggleLi\nlevel L1\nrealm shared\npub type M = | Go\npub view smuggle() -> View(M) content { ListItem } = { li() { "x" } }\npub view v() -> View(M) content { Flow } = {\n  div() { smuggle() }\n}\n`, "ViewContentModelViolation"],
-        ["c135_tbody_tbody", `module Neg.C135TbodyTbody\nlevel L1\nrealm shared\npub type M = | Go\npub view v() -> View(M) content { Flow } = {\n  table() { tbody() { tbody() { tr() { td() { "x" } } } } }\n}\n`, "ViewContentModelViolation"],
-        ["c135_unannotated_fc_in_p", `module Neg.C135FcInP\nlevel L1\nrealm shared\npub type M = | Go\npub foreign component Unann() -> View(M)\npub view v() -> View(M) content { Flow } = {\n  p() { Unann() }\n}\n`, "ViewContentModelViolation"],
+        ["c135_p_helper_flow_phrasing", `module Neg.C135PFlow\nrealm shared\npub type M = | Go\npub view h() -> View(M) content { Flow, Phrasing } = { div() { "x" } }\npub view v() -> View(M) content { Flow } = {\n  p() { h() }\n}\n`, "ViewContentModelViolation"],
+        ["c135_p_frag_div_text", `module Neg.C135PFragDiv\nrealm shared\npub type M = | Go\npub view dv() -> View(M) content { Flow } = { div() { "x" } }\npub view v() -> View(M) content { Flow } = {\n  p() { View.fragment([dv(), text("x")]) }\n}\n`, "ViewContentModelViolation"],
+        ["c135_btn_card_btn", `module Neg.C135BtnCardBtn\nrealm shared\npub type M = | Go\npub view card(children: View(M)) -> View(M) content { Flow, Phrasing, Interactive } = {\n  div() { children }\n}\npub view v() -> View(M) content { Flow, Phrasing, Interactive } = {\n  button(kind: Button, on_click: Go) {\n    card() { button(kind: Button, on_click: Go) { "x" } }\n  }\n}\n`, "ViewContentModelViolation"],
+        ["c135_ul_helper_li_flow", `module Neg.C135UlHelper\nrealm shared\npub type M = | Go\npub view h() -> View(M) content { Flow, ListItem } = { li() { "x" } }\npub view v() -> View(M) content { Flow } = {\n  ul() { h() }\n}\n`, "ViewContentModelViolation"],
+        ["c135_div_smuggle_li", `module Neg.C135DivSmuggleLi\nrealm shared\npub type M = | Go\npub view smuggle() -> View(M) content { ListItem } = { li() { "x" } }\npub view v() -> View(M) content { Flow } = {\n  div() { smuggle() }\n}\n`, "ViewContentModelViolation"],
+        ["c135_tbody_tbody", `module Neg.C135TbodyTbody\nrealm shared\npub type M = | Go\npub view v() -> View(M) content { Flow } = {\n  table() { tbody() { tbody() { tr() { td() { "x" } } } } }\n}\n`, "ViewContentModelViolation"],
+        ["c135_unannotated_fc_in_p", `module Neg.C135FcInP\nrealm shared\npub type M = | Go\npub foreign component Unann() -> View(M)\npub view v() -> View(M) content { Flow } = {\n  p() { Unann() }\n}\n`, "ViewContentModelViolation"],
 
         // Commit 135 — Exhaustiveness, Secret, case-insensitive XSS, a11y, args, trailing block, ssr, realm
-        ["c135_non_exhaustive_match_view", `module Neg.C135NonExh\nlevel L1\nrealm shared\npub type M = | Go\npub view v(flag: Bool) -> View(M) content { Flow, Phrasing } = {\n  match flag {\n    true => text("yes"),\n  }\n}\n`, "NonExhaustiveMatch"],
-        ["c135_secret_html_attr", `module Neg.C135SecretAttr\nlevel L1\nrealm shared\npub type M = | Go\npub view v(tok: Secret(Text)) -> View(M) content { Flow } = {\n  div(id: tok) { "x" }\n}\n`, "SecretExposureForbidden"],
-        ["c135_case_formaction", `module Neg.C135FormAction\nlevel L1\nrealm shared\npub type M = | Go\npub view v() -> View(M) content { Flow, Phrasing, Interactive } = {\n  button(kind: Submit, formaction: "javascript:alert(1)") { "x" }\n}\n`, "ViewXssForbidden"],
-        ["c135_case_srcdoc", `module Neg.C135SrcDoc\nlevel L1\nrealm shared\npub type M = | Go\npub view v() -> View(M) content { Flow } = {\n  div(srcdoc: "<b>x</b>") { "x" }\n}\n`, "ViewXssForbidden"],
-        ["c135_case_srcset", `module Neg.C135SrcSet\nlevel L1\nrealm shared\npub type M = | Go\npub view v() -> View(M) content { Flow, Phrasing, Embedded } = {\n  img(alt: Decorative, srcSet: "a.png 1x")\n}\n`, "ViewXssForbidden"],
-        ["c135_case_href", `module Neg.C135HrefCase\nlevel L1\nrealm shared\npub type M = | Go\npub view v(u: Text) -> View(M) content { Flow, Phrasing, Interactive } = {\n  a(hREF: u) { "x" }\n}\n`, "ViewXssForbidden"],
-        ["c135_case_classname", `module Neg.C135ClassName\nlevel L1\nrealm shared\npub type M = | Go\npub view v(c: Text) -> View(M) content { Flow } = {\n  div(className: c) { "x" }\n}\n`, "TypeMismatch"],
-        ["c135_style_attr", `module Neg.C135Style\nlevel L1\nrealm shared\npub type M = | Go\npub view v() -> View(M) content { Flow } = {\n  div(style: "color:red") { "x" }\n}\n`, "ViewXssForbidden"],
-        ["c135_empty_img_alt_desc", `module Neg.C135EmptyAlt\nlevel L1\nrealm shared\npub type M = | Go\npub view v() -> View(M) content { Flow, Phrasing, Embedded } = {\n  img(alt: Description(""), src: Url.parse_literal("https://example.com/a.png"))\n}\n`, "EmptyImgAltDescription"],
-        ["c135_dup_named_arg", `module Neg.C135DupArg\nlevel L1\nrealm shared\npub type M = | Go\npub view h(a: Int) -> View(M) content { Flow, Phrasing } = { text("x") }\npub view v() -> View(M) content { Flow, Phrasing } = {\n  h(a: 1, a: 2)\n}\n`, "ArgumentOrderOrLabelMismatch"],
-        ["c135_dup_html_attr", `module Neg.C135DupHtml\nlevel L1\nrealm shared\npub type M = | Go\npub view v() -> View(M) content { Flow } = {\n  div(id: "a", id: "b") { "x" }\n}\n`, "ArgumentOrderOrLabelMismatch"],
-        ["c135_dup_html_attr_case", `module Neg.C135DupHtmlCase\nlevel L1\nrealm shared\npub type M = | Go\npub view v() -> View(M) content { Flow } = {\n  div(class: ClassList.of("a"), cLASS: ClassList.of("b")) { "x" }\n}\n`, "ArgumentOrderOrLabelMismatch"],
-        ["c135_trailing_block_user_view", `module Neg.C135TrailUser\nlevel L1\nrealm shared\npub type M = | Go\npub view leaf() -> View(M) content { Flow, Phrasing } = { text("ok") }\npub view v() -> View(M) content { Flow, Phrasing } = {\n  leaf() { text("nope") }\n}\n`, "TrailingBlockOutsideView"],
-        ["c135_onchange_wrong_type", `module Neg.C135OnChangeTy\nlevel L1\nrealm shared\npub type M = | Num(Int)\npub view v() -> View(M) content { Flow, Phrasing, Interactive } = {\n  input(kind: "text", on_change: fn(n: Int) => M.Num(n))\n}\n`, "TypeMismatch"],
+        ["c135_non_exhaustive_match_view", `module Neg.C135NonExh\nrealm shared\npub type M = | Go\npub view v(flag: Bool) -> View(M) content { Flow, Phrasing } = {\n  match flag {\n    true => text("yes"),\n  }\n}\n`, "NonExhaustiveMatch"],
+        ["c135_secret_html_attr", `module Neg.C135SecretAttr\nrealm shared\npub type M = | Go\npub view v(tok: Secret(Text)) -> View(M) content { Flow } = {\n  div(id: tok) { "x" }\n}\n`, "SecretExposureForbidden"],
+        ["c135_case_formaction", `module Neg.C135FormAction\nrealm shared\npub type M = | Go\npub view v() -> View(M) content { Flow, Phrasing, Interactive } = {\n  button(kind: Submit, formaction: "javascript:alert(1)") { "x" }\n}\n`, "ViewXssForbidden"],
+        ["c135_case_srcdoc", `module Neg.C135SrcDoc\nrealm shared\npub type M = | Go\npub view v() -> View(M) content { Flow } = {\n  div(srcdoc: "<b>x</b>") { "x" }\n}\n`, "ViewXssForbidden"],
+        ["c135_case_srcset", `module Neg.C135SrcSet\nrealm shared\npub type M = | Go\npub view v() -> View(M) content { Flow, Phrasing, Embedded } = {\n  img(alt: Decorative, srcSet: "a.png 1x")\n}\n`, "ViewXssForbidden"],
+        ["c135_case_href", `module Neg.C135HrefCase\nrealm shared\npub type M = | Go\npub view v(u: Text) -> View(M) content { Flow, Phrasing, Interactive } = {\n  a(hREF: u) { "x" }\n}\n`, "ViewXssForbidden"],
+        ["c135_case_classname", `module Neg.C135ClassName\nrealm shared\npub type M = | Go\npub view v(c: Text) -> View(M) content { Flow } = {\n  div(className: c) { "x" }\n}\n`, "TypeMismatch"],
+        ["c135_style_attr", `module Neg.C135Style\nrealm shared\npub type M = | Go\npub view v() -> View(M) content { Flow } = {\n  div(style: "color:red") { "x" }\n}\n`, "ViewXssForbidden"],
+        ["c135_empty_img_alt_desc", `module Neg.C135EmptyAlt\nrealm shared\npub type M = | Go\npub view v() -> View(M) content { Flow, Phrasing, Embedded } = {\n  img(alt: Description(""), src: Url.parse_literal("https://example.com/a.png"))\n}\n`, "EmptyImgAltDescription"],
+        ["c135_dup_named_arg", `module Neg.C135DupArg\nrealm shared\npub type M = | Go\npub view h(a: Int) -> View(M) content { Flow, Phrasing } = { text("x") }\npub view v() -> View(M) content { Flow, Phrasing } = {\n  h(a: 1, a: 2)\n}\n`, "ArgumentOrderOrLabelMismatch"],
+        ["c135_dup_html_attr", `module Neg.C135DupHtml\nrealm shared\npub type M = | Go\npub view v() -> View(M) content { Flow } = {\n  div(id: "a", id: "b") { "x" }\n}\n`, "ArgumentOrderOrLabelMismatch"],
+        ["c135_dup_html_attr_case", `module Neg.C135DupHtmlCase\nrealm shared\npub type M = | Go\npub view v() -> View(M) content { Flow } = {\n  div(class: ClassList.of("a"), cLASS: ClassList.of("b")) { "x" }\n}\n`, "ArgumentOrderOrLabelMismatch"],
+        ["c135_trailing_block_user_view", `module Neg.C135TrailUser\nrealm shared\npub type M = | Go\npub view leaf() -> View(M) content { Flow, Phrasing } = { text("ok") }\npub view v() -> View(M) content { Flow, Phrasing } = {\n  leaf() { text("nope") }\n}\n`, "TrailingBlockOutsideView"],
+        ["c135_onchange_wrong_type", `module Neg.C135OnChangeTy\nrealm shared\npub type M = | Num(Int)\npub view v() -> View(M) content { Flow, Phrasing, Interactive } = {\n  input(kind: "text", on_change: fn(n: Int) => M.Num(n))\n}\n`, "TypeMismatch"],
 
         // Commit 135 — remote fn forward-declared error Secret, Schema, generic
-        ["c135_remote_fwd_err_secret", `module Neg.C135FwdErr\nlevel L1\nrealm shared\npub remote fn bad() -> Int fails Problem\npub error Problem = | Invalid(Secret(Text))\n`, "SecretExposureForbidden"],
-        ["c135_remote_schema", `module Neg.C135RemSchema\nlevel L1\nrealm shared\npub remote fn bad(s: Schema(Int, Int, Int)) -> Int\n`, "WireIncompatible"],
-        ["c135_remote_generic", `module Neg.C135RemGen\nlevel L1\nrealm shared\npub remote fn bad(x: a) -> a\n`, "WireIncompatible"],
+        ["c135_remote_fwd_err_secret", `module Neg.C135FwdErr\nrealm shared\npub remote fn bad() -> Int fails Problem\npub error Problem = | Invalid(Secret(Text))\n`, "SecretExposureForbidden"],
+        ["c135_remote_schema", `module Neg.C135RemSchema\nrealm shared\npub remote fn bad(s: Schema(Int, Int, Int)) -> Int\n`, "WireIncompatible"],
+        ["c135_remote_generic", `module Neg.C135RemGen\nrealm shared\npub remote fn bad(x: a) -> a\n`, "WireIncompatible"],
       ];
 
       // Note: accept actual diagnostic code matching expectedSub (and guard against syntax errors!)
@@ -236,7 +225,7 @@ async function runSuite(): Promise<void> {
       const tbRes = runBin(
         bin,
         ["__diff-typecheck", "--stdin"],
-        `module Neg.TrailingOutside\nlevel L1\nrealm shared\npub fn f(x: Int) -> Int = x\npub fn bad() -> Int = f(1) { 2 }\n`,
+        `module Neg.TrailingOutside\nrealm shared\npub fn f(x: Int) -> Int = x\npub fn bad() -> Int = f(1) { 2 }\n`,
       );
       const tbJ = JSON.parse(tbRes.stdout) as { ok: boolean; diagnostics: Array<{ code: string }> };
       check(!tbJ.ok && tbJ.diagnostics.some((d) => d.code.includes("TrailingBlockOutsideView")), `trailing block outside view failed: ${JSON.stringify(tbJ.diagnostics)}`);
@@ -247,31 +236,31 @@ async function runSuite(): Promise<void> {
         const mmBase = mkTmp("taut_p3b_c135_mm_");
         // ssr false in realm server
         const ssrProj = join(mmBase, "ssr");
-        writeProjFile(ssrProj, "src/Srv.tt", `module Srv\nlevel L1\nrealm server\npub type M = | Go\npub foreign component NoSsr() -> View(M) from "./x.mjs" content { Flow } ssr false\npub view v() -> View(M) content { Flow } = { NoSsr() }\n`);
+        writeProjFile(ssrProj, "src/Srv.tt", `module Srv\nrealm server\npub type M = | Go\npub foreign component NoSsr() -> View(M) from "./x.mjs" content { Flow } ssr false\npub view v() -> View(M) content { Flow } = { NoSsr() }\n`);
         const ssrR = runBin(bin, ["__diff-typecheck", ssrProj]);
         const ssrJ = JSON.parse(ssrR.stdout) as { ok: boolean; diagnostics: Array<{ code: string }> };
         check(!ssrJ.ok && !ssrJ.diagnostics.some((d) => isSyntaxDiag(d.code)), `ssr false in realm server should be rejected: ${ssrR.stdout}`);
 
         // cross-realm ServerMsg.Settled in shared view
         const xrProj = join(mmBase, "xr");
-        writeProjFile(xrProj, "src/SrvOnly.tt", `module SrvOnly\nlevel L1\nrealm server\npub type ServerMsg = | Settled\n`);
-        writeProjFile(xrProj, "src/Sh.tt", `module Sh\nlevel L1\nrealm shared\nimport SrvOnly\npub view v() -> View(SrvOnly.ServerMsg) content { Flow, Phrasing, Interactive } = {\n  button(kind: Button, on_click: SrvOnly.ServerMsg.Settled) { "x" }\n}\n`);
+        writeProjFile(xrProj, "src/SrvOnly.tt", `module SrvOnly\nrealm server\npub type ServerMsg = | Settled\n`);
+        writeProjFile(xrProj, "src/Sh.tt", `module Sh\nrealm shared\nimport SrvOnly\npub view v() -> View(SrvOnly.ServerMsg) content { Flow, Phrasing, Interactive } = {\n  button(kind: Button, on_click: SrvOnly.ServerMsg.Settled) { "x" }\n}\n`);
         const xrR = runBin(bin, ["__diff-typecheck", xrProj]);
         const xrJ = JSON.parse(xrR.stdout) as { ok: boolean; diagnostics: Array<{ code: string }> };
         check(!xrJ.ok && xrJ.diagnostics.some((d) => d.code.includes("RealmViolation")), `cross-realm ServerMsg in shared view should fail RealmViolation/CrossRealmViolation: ${xrR.stdout}`);
 
         // RemoteContractMismatch
         const rcmProj = join(mmBase, "rcm");
-        writeProjFile(rcmProj, "src/Api.tt", `module Api\nlevel L1\nrealm shared\npub remote fn ping(x: Int) -> Int\n`);
-        writeProjFile(rcmProj, "src/Srv.tt", `module Srv\nlevel L1\nrealm server\nimport Api\npub remote fn ping(x: Text) -> Int = 1\n`);
+        writeProjFile(rcmProj, "src/Api.tt", `module Api\nrealm shared\npub remote fn ping(x: Int) -> Int\n`);
+        writeProjFile(rcmProj, "src/Srv.tt", `module Srv\nrealm server\nimport Api\npub remote fn ping(x: Text) -> Int = 1\n`);
         const rcmR = runBin(bin, ["__diff-typecheck", rcmProj]);
         const rcmJ = JSON.parse(rcmR.stdout) as { ok: boolean; diagnostics: Array<{ code: string }> };
         check(!rcmJ.ok && rcmJ.diagnostics.some((d) => d.code.includes("RemoteContractMismatch")), `expected RemoteContractMismatch: ${rcmR.stdout}`);
 
         // MissingRemoteImpl
         const mriProj = join(mmBase, "mri");
-        writeProjFile(mriProj, "src/Api.tt", `module Api\nlevel L1\nrealm shared\npub remote fn ping(x: Int) -> Int\n`);
-        writeProjFile(mriProj, "src/Srv.tt", `module Srv\nlevel L1\nrealm server\nimport Api\npub fn helper() -> Int = 1\n`);
+        writeProjFile(mriProj, "src/Api.tt", `module Api\nrealm shared\npub remote fn ping(x: Int) -> Int\n`);
+        writeProjFile(mriProj, "src/Srv.tt", `module Srv\nrealm server\nimport Api\npub fn helper() -> Int = 1\n`);
         const mriR = runBin(bin, ["__diff-typecheck", mriProj]);
         const mriJ = JSON.parse(mriR.stdout) as { ok: boolean; diagnostics: Array<{ code: string }> };
         check(!mriJ.ok && mriJ.diagnostics.some((d) => d.code.includes("MissingRemoteImpl")), `expected MissingRemoteImpl: ${mriR.stdout}`);
@@ -280,7 +269,7 @@ async function runSuite(): Promise<void> {
         const polyR = runBin(
           bin,
           ["__diff-typecheck", "--stdin"],
-          `module Pos.C135Poly\nlevel L1\nrealm shared\npub type Msg = | Email(Text) | Submit\npub view badge(lbl: Text) -> View(m) content { Flow, Phrasing } = { span() { text(lbl) } }\npub view form_v() -> View(Msg) content { Flow, Phrasing, Interactive } = {\n  div() {\n    badge(lbl: "new")\n    input(kind: "email", on_change: Email)\n  }\n}\n`,
+          `module Pos.C135Poly\nrealm shared\npub type Msg = | Email(Text) | Submit\npub view badge(lbl: Text) -> View(m) content { Flow, Phrasing } = { span() { text(lbl) } }\npub view form_v() -> View(Msg) content { Flow, Phrasing, Interactive } = {\n  div() {\n    badge(lbl: "new")\n    input(kind: "email", on_change: Email)\n  }\n}\n`,
         );
         const polyJ = JSON.parse(polyR.stdout) as { ok: boolean; diagnostics: Array<{ code: string; message: string }> };
         check(polyJ.ok, `polymorphic View(m) + ctor ref on_change: Email should pass: ${polyR.stdout}`);
@@ -290,45 +279,45 @@ async function runSuite(): Promise<void> {
         const c136 = mkTmp("taut_p3b_c136_tc_");
         // AmbiguousRemoteContract
         const ambP = join(c136, "amb");
-        writeProjFile(ambP, "src/AccountsApi.tt", `module AccountsApi\nlevel L1\nrealm shared\npub remote fn del(id: Int) -> Text\n`);
-        writeProjFile(ambP, "src/OrdersApi.tt", `module OrdersApi\nlevel L1\nrealm shared\npub remote fn del(id: Int) -> Text\n`);
-        writeProjFile(ambP, "src/OrdersSrv.tt", `module OrdersSrv\nlevel L1\nrealm server\nimport AccountsApi\nimport OrdersApi\npub remote fn del(id: Int) -> Text = "ok"\n`);
+        writeProjFile(ambP, "src/AccountsApi.tt", `module AccountsApi\nrealm shared\npub remote fn del(id: Int) -> Text\n`);
+        writeProjFile(ambP, "src/OrdersApi.tt", `module OrdersApi\nrealm shared\npub remote fn del(id: Int) -> Text\n`);
+        writeProjFile(ambP, "src/OrdersSrv.tt", `module OrdersSrv\nrealm server\nimport AccountsApi\nimport OrdersApi\npub remote fn del(id: Int) -> Text = "ok"\n`);
         const ambR = runBin(bin, ["__diff-typecheck", ambP]);
         const ambJ = JSON.parse(ambR.stdout) as { ok: boolean; diagnostics: Array<{ code: string; line: number }> };
         check(!ambJ.ok && ambJ.diagnostics.some((d) => d.code.includes("AmbiguousRemoteContract") && d.line > 0), `expected AmbiguousRemoteContract with non-0:0 line: ${ambR.stdout}`);
 
         // DuplicateRemoteImpl
         const dupP = join(c136, "dup");
-        writeProjFile(dupP, "src/SharedApi.tt", `module SharedApi\nlevel L1\nrealm shared\npub remote fn go(id: Int) -> Int\n`);
-        writeProjFile(dupP, "src/SrvA.tt", `module SrvA\nlevel L1\nrealm server\nimport SharedApi\npub remote fn go(id: Int) -> Int = id\n`);
-        writeProjFile(dupP, "src/SrvB.tt", `module SrvB\nlevel L1\nrealm server\nimport SharedApi\npub remote fn go(id: Int) -> Int = id + 1\n`);
+        writeProjFile(dupP, "src/SharedApi.tt", `module SharedApi\nrealm shared\npub remote fn go(id: Int) -> Int\n`);
+        writeProjFile(dupP, "src/SrvA.tt", `module SrvA\nrealm server\nimport SharedApi\npub remote fn go(id: Int) -> Int = id\n`);
+        writeProjFile(dupP, "src/SrvB.tt", `module SrvB\nrealm server\nimport SharedApi\npub remote fn go(id: Int) -> Int = id + 1\n`);
         const dupR = runBin(bin, ["__diff-typecheck", dupP]);
         const dupJ = JSON.parse(dupR.stdout) as { ok: boolean; diagnostics: Array<{ code: string; line: number }> };
         check(!dupJ.ok && dupJ.diagnostics.some((d) => d.code.includes("DuplicateRemoteImpl") && d.line > 0), `expected DuplicateRemoteImpl with non-0:0 line: ${dupR.stdout}`);
 
         // MissingRemoteImpl (must report non-0:0 span on stub)
         const misP = join(c136, "mis");
-        writeProjFile(misP, "src/ApiM.tt", `module ApiM\nlevel L1\nrealm shared\npub remote fn missing_fn(id: Int) -> Int\n`);
-        writeProjFile(misP, "src/SrvM.tt", `module SrvM\nlevel L1\nrealm server\nimport ApiM\npub fn h() -> Int = 1\n`);
+        writeProjFile(misP, "src/ApiM.tt", `module ApiM\nrealm shared\npub remote fn missing_fn(id: Int) -> Int\n`);
+        writeProjFile(misP, "src/SrvM.tt", `module SrvM\nrealm server\nimport ApiM\npub fn h() -> Int = 1\n`);
         const misR = runBin(bin, ["__diff-typecheck", misP]);
         const misJ = JSON.parse(misR.stdout) as { ok: boolean; diagnostics: Array<{ code: string; line: number }> };
         check(!misJ.ok && misJ.diagnostics.some((d) => d.code.includes("MissingRemoteImpl") && d.line > 0), `expected MissingRemoteImpl with non-0:0 line: ${misR.stdout}`);
 
         // Disambiguated S1/S2 (B2): S1 imports A & B (different param types) and implements A.submit(Int); S2 implements B.submit(Text)
         const b2P = join(c136, "b2");
-        writeProjFile(b2P, "src/ApiA.tt", `module ApiA\nlevel L1\nrealm shared\npub remote fn submit(x: Int) -> Int\n`);
-        writeProjFile(b2P, "src/ApiB.tt", `module ApiB\nlevel L1\nrealm shared\npub struct Tag { s: Text }\npub remote fn submit(x: Text) -> Text\n`);
-        writeProjFile(b2P, "src/Srv1.tt", `module Srv1\nlevel L1\nrealm server\nimport ApiA\nimport ApiB\npub remote fn submit(x: Int) -> Int = x\n`);
-        writeProjFile(b2P, "src/Srv2.tt", `module Srv2\nlevel L1\nrealm server\nimport ApiB\npub remote fn submit(x: Text) -> Text = x\n`);
+        writeProjFile(b2P, "src/ApiA.tt", `module ApiA\nrealm shared\npub remote fn submit(x: Int) -> Int\n`);
+        writeProjFile(b2P, "src/ApiB.tt", `module ApiB\nrealm shared\npub struct Tag { s: Text }\npub remote fn submit(x: Text) -> Text\n`);
+        writeProjFile(b2P, "src/Srv1.tt", `module Srv1\nrealm server\nimport ApiA\nimport ApiB\npub remote fn submit(x: Int) -> Int = x\n`);
+        writeProjFile(b2P, "src/Srv2.tt", `module Srv2\nrealm server\nimport ApiB\npub remote fn submit(x: Text) -> Text = x\n`);
         const b2R = runBin(bin, ["__diff-typecheck", b2P]);
         const b2J = JSON.parse(b2R.stdout) as { ok: boolean };
         check(b2J.ok, `disambiguated S1/S2 (B2) should pass: ${b2R.stdout}`);
 
         // No global bare-name fallback: SrvNoImp does NOT import ApiX
         const nbfP = join(c136, "nbf");
-        writeProjFile(nbfP, "src/ApiX.tt", `module ApiX\nlevel L1\nrealm shared\npub remote fn ping(x: Int) -> Int\n`);
-        writeProjFile(nbfP, "src/SrvUnrel.tt", `module SrvUnrel\nlevel L1\nrealm server\npub remote fn ping(x: Int) -> Int = x\n`);
-        writeProjFile(nbfP, "src/SrvImp.tt", `module SrvImp\nlevel L1\nrealm server\nimport ApiX\npub fn unused() -> Int = 0\n`);
+        writeProjFile(nbfP, "src/ApiX.tt", `module ApiX\nrealm shared\npub remote fn ping(x: Int) -> Int\n`);
+        writeProjFile(nbfP, "src/SrvUnrel.tt", `module SrvUnrel\nrealm server\npub remote fn ping(x: Int) -> Int = x\n`);
+        writeProjFile(nbfP, "src/SrvImp.tt", `module SrvImp\nrealm server\nimport ApiX\npub fn unused() -> Int = 0\n`);
         const nbfR = runBin(bin, ["__diff-typecheck", nbfP]);
         const nbfJ = JSON.parse(nbfR.stdout) as { ok: boolean; diagnostics: Array<{ code: string }> };
         check(!nbfJ.ok && nbfJ.diagnostics.some((d) => d.code.includes("MissingRemoteImpl")), `no global bare-name fallback: expected MissingRemoteImpl: ${nbfR.stdout}`);
@@ -337,7 +326,7 @@ async function runSuite(): Promise<void> {
         const pWrapR = runBin(
           bin,
           ["__diff-typecheck", "--stdin"],
-          `module Neg.C136PolyWrap\nlevel L1\nrealm shared\npub type M = | Go\npub view wrap(x: View(m)) -> View(m) content { Flow } = { div() { x } }\npub view li_v() -> View(M) content { ListItem } = { li() { "x" } }\npub view bad() -> View(M) content { Flow } = { wrap(x: li_v()) }\n`,
+          `module Neg.C136PolyWrap\nrealm shared\npub type M = | Go\npub view wrap(x: View(m)) -> View(m) content { Flow } = { div() { x } }\npub view li_v() -> View(M) content { ListItem } = { li() { "x" } }\npub view bad() -> View(M) content { Flow } = { wrap(x: li_v()) }\n`,
         );
         const pWrapJ = JSON.parse(pWrapR.stdout) as { ok: boolean; diagnostics: Array<{ code: string }> };
         check(!pWrapJ.ok && pWrapJ.diagnostics.some((d) => d.code.includes("ViewContentModelViolation")), `polymorphic wrap(x: View(m)) must reject ListItem: ${pWrapR.stdout}`);
@@ -346,15 +335,15 @@ async function runSuite(): Promise<void> {
         const genBadR = runBin(
           bin,
           ["__diff-typecheck", "--stdin"],
-          `module Neg.C136BoxRef\nlevel L1\nrealm shared\npub struct Box(a) { val: a }\npub remote fn bad(b: Box(Ref(Int))) -> Int\n`,
+          `module Neg.C136BoxRef\nrealm shared\npub struct Box(a) { val: a }\npub remote fn bad(b: Box(Ref(Int))) -> Int\n`,
         );
         const genBadJ = JSON.parse(genBadR.stdout) as { ok: boolean; diagnostics: Array<{ code: string }> };
         check(!genBadJ.ok && genBadJ.diagnostics.some((d) => d.code.includes("WireIncompatible")), `Box(Ref(Int)) must fail WireIncompatible: ${genBadR.stdout}`);
 
         // HTML event target restriction: form(on_change) & div(on_change) -> InvalidEventTarget; 0-arg on_change: fn() => Go accepted
         for (const [elNm, src] of [
-          ["form", `module Neg.C136FormCh\nlevel L1\nrealm shared\npub type M = | Go\npub view v() -> View(M) content { Flow, Form } = { form(on_change: Go) { "x" } }\n`],
-          ["div", `module Neg.C136DivCh\nlevel L1\nrealm shared\npub type M = | Go\npub view v() -> View(M) content { Flow } = { div(on_change: Go) { "x" } }\n`],
+          ["form", `module Neg.C136FormCh\nrealm shared\npub type M = | Go\npub view v() -> View(M) content { Flow, Form } = { form(on_change: Go) { "x" } }\n`],
+          ["div", `module Neg.C136DivCh\nrealm shared\npub type M = | Go\npub view v() -> View(M) content { Flow } = { div(on_change: Go) { "x" } }\n`],
         ] as Array<[string, string]>) {
           const er = runBin(bin, ["__diff-typecheck", "--stdin"], src);
           const ej = JSON.parse(er.stdout) as { ok: boolean; diagnostics: Array<{ code: string }> };
@@ -363,7 +352,7 @@ async function runSuite(): Promise<void> {
         const zArgR = runBin(
           bin,
           ["__diff-typecheck", "--stdin"],
-          `module Pos.C136ZeroArg\nlevel L1\nrealm shared\npub type M = | Go\npub view v() -> View(M) content { Flow, Phrasing, Interactive } = { input(kind: "text", on_change: fn() => M.Go) }\n`,
+          `module Pos.C136ZeroArg\nrealm shared\npub type M = | Go\npub view v() -> View(M) content { Flow, Phrasing, Interactive } = { input(kind: "text", on_change: fn() => M.Go) }\n`,
         );
         check((JSON.parse(zArgR.stdout) as { ok: boolean }).ok, `0-arg on_change: fn() => Go should pass: ${zArgR.stdout}`);
       }
@@ -390,7 +379,6 @@ async function runSuite(): Promise<void> {
         uiProj,
         "src/UiDemo.tt",
         `module UiDemo
-level L1
 realm shared
 import Core.Array
 
@@ -694,7 +682,6 @@ pub export fn pass_alt(a: ImgAlt) -> ImgAlt = a
           c136Ui,
           "src/C136Ui.tt",
           `module C136Ui
-level L1
 realm shared
 import Core.Array
 
@@ -813,7 +800,7 @@ pub view raw_ta() -> View(Msg) content { Flow, Phrasing, Interactive } = {
       {
         const plProj = mkTmp("taut_p3b_c138_pl_");
         const plOut = join(plProj, "out");
-        writeProjFile(plProj, "src/PubLetUi.tt", `module PubLetUi\nlevel L1\nrealm shared\npub let home: Url = Url.parse_literal("https://example.com")\npub let k: ClassList = ClassList.from(["body"])\n`);
+        writeProjFile(plProj, "src/PubLetUi.tt", `module PubLetUi\nrealm shared\npub let home: Url = Url.parse_literal("https://example.com")\npub let k: ClassList = ClassList.from(["body"])\n`);
         const bpl = runBin(bin, ["build", "--js", plProj, "--out", plOut]);
         check(bpl.status === 0, `PubLetUi build failed: ${bpl.stdout}\n${bpl.stderr}`);
         check(existsSync(join(plOut, "_taut_ui.mjs")), "standalone pub let Url/ClassList must emit _taut_ui.mjs");
@@ -822,7 +809,7 @@ pub view raw_ta() -> View(Msg) content { Flow, Phrasing, Interactive } = {
 
         const pvProj = mkTmp("taut_p3b_c138_pv_");
         const pvOut = join(pvProj, "out");
-        writeProjFile(pvProj, "src/PubLetV.tt", `module PubLetV\nlevel L1\nrealm shared\npub type Msg = | Go\npub let cached_v: View(Msg) = View.empty\n`);
+        writeProjFile(pvProj, "src/PubLetV.tt", `module PubLetV\nrealm shared\npub type Msg = | Go\npub let cached_v: View(Msg) = View.empty\n`);
         const bpv = runBin(bin, ["build", "--js", pvProj, "--out", pvOut]);
         check(bpv.status === 0, `PubLetV build failed: ${bpv.stdout}\n${bpv.stderr}`);
         check(existsSync(join(pvOut, "_taut_ui.mjs")), "standalone pub let View(Msg) must emit _taut_ui.mjs");
@@ -835,7 +822,6 @@ pub view raw_ta() -> View(Msg) content { Flow, Phrasing, Interactive } = {
           mProj,
           "src/DemoMach.tt",
           `module DemoMach
-level L1
 realm shared
 import Core.Array
 
@@ -877,7 +863,6 @@ pub export machine Demo {
         rpcProj,
         "src/OrdersRpc.tt",
         `module OrdersRpc
-level L1
 realm shared
 
 pub domain Qty = Int in 1..=100
@@ -894,7 +879,6 @@ pub remote fn place_order(req: Req, n: Int) -> Price fails OrderErr uses { Async
         rpcProj,
         "src/OrdersServer.tt",
         `module OrdersServer
-level L1
 realm server
 import OrdersRpc
 
@@ -909,7 +893,6 @@ pub remote fn place_order(req: OrdersRpc.Req, n: Int) -> OrdersRpc.Price fails O
         rpcProj,
         "src/OrdersClient.tt",
         `module OrdersClient
-level L1
 realm client
 import OrdersRpc
 
@@ -949,8 +932,8 @@ pub export fn catch_place(req: OrdersRpc.Req, n: Int) -> Int uses { Async, Write
       {
         const gRpc = mkTmp("taut_p3b_c136_grpc_");
         const gOut = join(gRpc, "out");
-        writeProjFile(gRpc, "src/GenApi.tt", `module GenApi\nlevel L1\nrealm shared\npub struct Box(a) { val: a }\npub type Choice(a) = | Pick(a) | Empty\npub remote fn echo_box(b: Box(Int), c: Choice(Int)) -> Int uses { Async }\n`);
-        writeProjFile(gRpc, "src/GenSrv.tt", `module GenSrv\nlevel L1\nrealm server\nimport GenApi\npub remote fn echo_box(b: GenApi.Box(Int), c: GenApi.Choice(Int)) -> Int uses { Async } = {\n  match c {\n    Pick(v) => b.val + v,\n    Empty => b.val,\n  }\n}\n`);
+        writeProjFile(gRpc, "src/GenApi.tt", `module GenApi\nrealm shared\npub struct Box(a) { val: a }\npub type Choice(a) = | Pick(a) | Empty\npub remote fn echo_box(b: Box(Int), c: Choice(Int)) -> Int uses { Async }\n`);
+        writeProjFile(gRpc, "src/GenSrv.tt", `module GenSrv\nrealm server\nimport GenApi\npub remote fn echo_box(b: GenApi.Box(Int), c: GenApi.Choice(Int)) -> Int uses { Async } = {\n  match c {\n    Pick(v) => b.val + v,\n    Empty => b.val,\n  }\n}\n`);
         const bg = runBin(bin, ["build", "--js", gRpc, "--out", gOut]);
         check(bg.status === 0, `concrete generic RPC build failed: ${bg.stdout}\n${bg.stderr}`);
         const gm = await import(pathToFileURL(join(gOut, "GenSrv.mjs")).href);
@@ -966,7 +949,6 @@ pub export fn catch_place(req: OrdersRpc.Req, n: Int) -> Int uses { Async, Write
           bin,
           ["__diff-typecheck", "--stdin"],
           `module RecOk
-level L1
 realm shared
 pub type List(a) = | Nil | Cons(a, List(a))
 pub struct Wrap { items: List(Int) }
@@ -984,7 +966,6 @@ pub remote fn f_list(x: List(Int), w: Wrap, n: Node(Int), ma: MutA(Int)) -> List
           bin,
           ["__diff-typecheck", "--stdin"],
           `module RecNonReg
-level L1
 realm shared
 pub type Nest(a) = | Done | More(Nest(Array(a)))
 pub remote fn f_nr(x: Nest(Int)) -> Int uses { Async }
@@ -998,7 +979,6 @@ pub remote fn f_nr(x: Nest(Int)) -> Int uses { Async }
           bin,
           ["__diff-typecheck", "--stdin"],
           `module RecSec
-level L1
 realm shared
 pub type List(a) = | Nil | Cons(a, List(a))
 pub remote fn f_sec(x: List(Secret(Text))) -> Int uses { Async }
@@ -1010,8 +990,8 @@ pub remote fn f_sec(x: List(Secret(Text))) -> Int uses { Async }
         // Server-only capability (`pub cap Db in realm server`) allowed on server remote fn impl; extra NonIdempotent rejected
         const capOkP = join(r137, "cap_ok");
         const capOkOut = join(capOkP, "out");
-        writeProjFile(capOkP, "src/Api.tt", `module Api\nlevel L1\nrealm shared\npub remote fn save(n: Int) -> Int uses { Async, Write }\n`);
-        writeProjFile(capOkP, "src/Srv.tt", `module Srv\nlevel L1\nrealm server\nimport Api\nimport Api\npub cap Db in realm server\npub remote fn save(n: Int) -> Int uses { Async, Write, Db } = n + 1\n`);
+        writeProjFile(capOkP, "src/Api.tt", `module Api\nrealm shared\npub remote fn save(n: Int) -> Int uses { Async, Write }\n`);
+        writeProjFile(capOkP, "src/Srv.tt", `module Srv\nrealm server\nimport Api\nimport Api\npub cap Db in realm server\npub remote fn save(n: Int) -> Int uses { Async, Write, Db } = n + 1\n`);
         const capBuild = runBin(bin, ["build", "--js", capOkP, "--out", capOkOut]);
         check(capBuild.status === 0, `server-only cap + duplicate import Api build failed: ${capBuild.stdout}\n${capBuild.stderr}`);
         const capMod = await import(pathToFileURL(join(capOkOut, "Srv.mjs")).href);
@@ -1019,8 +999,8 @@ pub remote fn f_sec(x: List(Secret(Text))) -> Int uses { Async }
         check(capRes.ok === true && capRes.value === 42, `server-only cap + duplicate import Api run failed: ${JSON.stringify(capRes)}`);
 
         const capBadP = join(r137, "cap_bad");
-        writeProjFile(capBadP, "src/Api.tt", `module Api\nlevel L1\nrealm shared\npub remote fn save(n: Int) -> Int uses { Async, Write }\n`);
-        writeProjFile(capBadP, "src/Srv.tt", `module Srv\nlevel L1\nrealm server\nimport Api\npub remote fn save(n: Int) -> Int uses { Async, Write, NonIdempotent } = n\n`);
+        writeProjFile(capBadP, "src/Api.tt", `module Api\nrealm shared\npub remote fn save(n: Int) -> Int uses { Async, Write }\n`);
+        writeProjFile(capBadP, "src/Srv.tt", `module Srv\nrealm server\nimport Api\npub remote fn save(n: Int) -> Int uses { Async, Write, NonIdempotent } = n\n`);
         const capBadR = runBin(bin, ["__diff-typecheck", capBadP]);
         const capBadJ = JSON.parse(capBadR.stdout) as { ok: boolean; diagnostics: Array<{ code: string }> };
         check(!capBadJ.ok && capBadJ.diagnostics.some((d) => d.code.includes("RemoteContractMismatch")), `extra NonIdempotent not on stub must fail RemoteContractMismatch: ${capBadR.stdout}`);
@@ -1029,14 +1009,14 @@ pub remote fn f_sec(x: List(Secret(Text))) -> Int uses { Async }
         // implicit-realm pub cap MyDb inside realm server, Clock shadow rejection,
         // branching non-regular generic fast abort, and 75-deep plain struct chain
         const biP = join(r137, "builtin_caps");
-        writeProjFile(biP, "src/Api.tt", `module Api\nlevel L1\nrealm shared\npub remote fn store(n: Int) -> Int uses { Async, Write }\n`);
-        writeProjFile(biP, "src/Srv.tt", `module Srv\nlevel L1\nrealm server\nimport Api\npub cap MyDb\npub remote fn store(n: Int) -> Int uses { Async, Write, Db, Fs, Env, MyDb } = n\n`);
+        writeProjFile(biP, "src/Api.tt", `module Api\nrealm shared\npub remote fn store(n: Int) -> Int uses { Async, Write }\n`);
+        writeProjFile(biP, "src/Srv.tt", `module Srv\nrealm server\nimport Api\npub cap MyDb\npub remote fn store(n: Int) -> Int uses { Async, Write, Db, Fs, Env, MyDb } = n\n`);
         const biR = runBin(bin, ["__diff-typecheck", biP]);
         check((JSON.parse(biR.stdout) as { ok: boolean }).ok, `built-in Db/Fs/Env + implicit MyDb should pass: ${biR.stdout}`);
 
         const clkP = join(r137, "clock_shadow");
-        writeProjFile(clkP, "src/Api.tt", `module Api\nlevel L1\nrealm shared\npub remote fn tick(n: Int) -> Int uses { Async }\n`);
-        writeProjFile(clkP, "src/Srv.tt", `module Srv\nlevel L1\nrealm server\nimport Api\npub cap Clock in realm server\npub remote fn tick(n: Int) -> Int uses { Async, Clock } = n\n`);
+        writeProjFile(clkP, "src/Api.tt", `module Api\nrealm shared\npub remote fn tick(n: Int) -> Int uses { Async }\n`);
+        writeProjFile(clkP, "src/Srv.tt", `module Srv\nrealm server\nimport Api\npub cap Clock in realm server\npub remote fn tick(n: Int) -> Int uses { Async, Clock } = n\n`);
         const clkR = runBin(bin, ["__diff-typecheck", clkP]);
         const clkJ = JSON.parse(clkR.stdout) as { ok: boolean; diagnostics: Array<{ code: string }> };
         check(!clkJ.ok && clkJ.diagnostics.some((d) => d.code.includes("RemoteContractMismatch")), `local pub cap Clock shadow must fail RemoteContractMismatch: ${clkR.stdout}`);
@@ -1045,7 +1025,7 @@ pub remote fn f_sec(x: List(Secret(Text))) -> Int uses { Async }
         const brR = runBin(
           bin,
           ["__diff-typecheck", "--stdin"],
-          `module BranchNR\nlevel L1\nrealm shared\npub type Opt(a) = | None | Some(a)\npub type Nest(a) = | Done | More(Nest(Array(a)), Nest(Opt(a)))\npub remote fn f_bnr(x: Nest(Int)) -> Int uses { Async }\n`,
+          `module BranchNR\nrealm shared\npub type Opt(a) = | None | Some(a)\npub type Nest(a) = | Done | More(Nest(Array(a)), Nest(Opt(a)))\npub remote fn f_bnr(x: Nest(Int)) -> Int uses { Async }\n`,
         );
         const brMs = Date.now() - brT0;
         const brJ = JSON.parse(brR.stdout) as { ok: boolean; diagnostics: Array<{ code: string }> };
@@ -1058,7 +1038,7 @@ pub remote fn f_sec(x: List(Secret(Text))) -> Int uses { Async }
         const deepR = runBin(
           bin,
           ["__diff-typecheck", "--stdin"],
-          `module DeepPlain\nlevel L1\nrealm shared\n${deepDecls.join("\n")}\npub remote fn f_dp(x: S74) -> Int uses { Async }\n`,
+          `module DeepPlain\nrealm shared\n${deepDecls.join("\n")}\npub remote fn f_dp(x: S74) -> Int uses { Async }\n`,
         );
         check((JSON.parse(deepR.stdout) as { ok: boolean }).ok, `75-deep plain non-generic struct chain must pass: ${deepR.stdout}`);
 
@@ -1068,7 +1048,7 @@ pub remote fn f_sec(x: List(Secret(Text))) -> Int uses { Async }
         const pktR = runBin(
           bin,
           ["__diff-typecheck", "--stdin"],
-          `module WidePacket\nlevel L1\nrealm shared\npub struct Packet { ${pktFields.join(", ")} }\npub remote fn send_pkt(p: Packet) -> Int uses { Async }\n`,
+          `module WidePacket\nrealm shared\npub struct Packet { ${pktFields.join(", ")} }\npub remote fn send_pkt(p: Packet) -> Int uses { Async }\n`,
         );
         check((JSON.parse(pktR.stdout) as { ok: boolean }).ok, `1,050-field Packet struct must pass wire check: ${pktR.stdout}`);
 
@@ -1076,7 +1056,6 @@ pub remote fn f_sec(x: List(Secret(Text))) -> Int uses { Async }
           bin,
           ["__diff-typecheck", "--stdin"],
           `module AcyclicGen
-level L1
 realm shared
 pub type Opt(a) = | None | Some(a)
 pub type Pair(a, b) = | Mk(a, b)
@@ -1098,7 +1077,7 @@ pub remote fn f_ac(x: L0(Int)) -> Int uses { Async }
             lines.push(`pub type L${i}(a) = | V${i}(Pair(L${i + 1}(Array(a)), L${i + 1}(Opt(a))))`);
           }
           lines.push(`pub remote fn f_ac(x: L0(Int)) -> Int uses { Async }`);
-          return `module Acyc${n}\nlevel L1\nrealm shared\n${lines.join("\n")}\n`;
+          return `module Acyc${n}\nrealm shared\n${lines.join("\n")}\n`;
         };
         const ac12R = runBin(bin, ["__diff-typecheck", "--stdin"], makeAcyc(12));
         check((JSON.parse(ac12R.stdout) as { ok: boolean }).ok, `12-level acyclic generic expansion must pass wire check: ${ac12R.stdout}`);
@@ -1198,7 +1177,7 @@ pub remote fn f_ac(x: L0(Int)) -> Int uses { Async }
       writeProjFile(
         syncProj,
         "src/Pure.tt",
-        `module Pure\nlevel L1\nrealm shared\npub export fn a() -> Text = "from './_taut_ui.mjs'"\npub export fn b() -> Text = "from './_taut_rpc.mjs'"\npub export fn c() -> Text = "_ui_mapView(_ui_urlVal(_ui_classList("\n`,
+        `module Pure\nrealm shared\npub export fn a() -> Text = "from './_taut_ui.mjs'"\npub export fn b() -> Text = "from './_taut_rpc.mjs'"\npub export fn c() -> Text = "_ui_mapView(_ui_urlVal(_ui_classList("\n`,
       );
       check(runBin(bin, ["build", "--js", syncProj, "--out", syncOut]).status === 0, "sync cold build failed");
       for (const f of ["_taut_ui.mjs", "_taut_ui.d.ts", "_taut_ui.d.mts", "_taut_rpc.mjs", "_taut_rpc.d.ts", "_taut_rpc.d.mts", "_taut_async.mjs"]) {
@@ -1216,7 +1195,7 @@ pub remote fn f_ac(x: L0(Int)) -> Int uses { Async }
       writeProjFile(
         asyncProj,
         "src/AsyncOnly.tt",
-        `module AsyncOnly\nlevel L1\nrealm server\npub export fn run() -> Int uses { Async } = with_scope(fn(s) => 1).await\n`,
+        `module AsyncOnly\nrealm server\npub export fn run() -> Int uses { Async } = with_scope(fn(s) => 1).await\n`,
       );
       check(runBin(bin, ["build", "--js", asyncProj, "--out", asyncOut]).status === 0, "async cold build failed");
       check(existsSync(join(asyncOut, "_taut_async.mjs")), "async build must emit _taut_async.mjs");
@@ -1230,7 +1209,7 @@ pub remote fn f_ac(x: L0(Int)) -> Int uses { Async }
       writeProjFile(
         uiRpcProj,
         "src/UiBoth.tt",
-        `module UiBoth\nlevel L1\nrealm shared\npub type M = | Go\npub view v() -> View(M) content { Flow, Phrasing } = { text("ok") }\npub remote fn ping(x: Int) -> Int\n`,
+        `module UiBoth\nrealm shared\npub type M = | Go\npub view v() -> View(M) content { Flow, Phrasing } = { text("ok") }\npub remote fn ping(x: Int) -> Int\n`,
       );
       check(runBin(bin, ["build", "--js", uiRpcProj, "--out", uiRpcOut]).status === 0, "UI+RPC cold build failed");
       check(runBin(bin, ["build", "--js", uiRpcProj, "--out", uiRpcOut]).status === 0, "UI+RPC warm build failed");
@@ -1246,11 +1225,11 @@ pub remote fn f_ac(x: L0(Int)) -> Int uses { Async }
       const reProj = mkTmp("taut_p3b_reorder_");
       const reOut = join(reProj, "out");
       const reCleanOut = join(reProj, "clean");
-      writeProjFile(reProj, "src/Pair.tt", `module Pair\nlevel L1\nrealm shared\npub type M = | Ok\npub view pair(a: Text, b: Text) -> View(M) content { Flow, Phrasing } = {\n  div() {\n    text(a)\n    text(b)\n  }\n}\n`);
-      writeProjFile(reProj, "src/Caller.tt", `module Caller\nlevel L1\nrealm shared\nimport Pair\npub view call_p() -> View(Pair.M) content { Flow, Phrasing } = {\n  Pair.pair(a: "A", b: "B")\n}\n`);
+      writeProjFile(reProj, "src/Pair.tt", `module Pair\nrealm shared\npub type M = | Ok\npub view pair(a: Text, b: Text) -> View(M) content { Flow, Phrasing } = {\n  div() {\n    text(a)\n    text(b)\n  }\n}\n`);
+      writeProjFile(reProj, "src/Caller.tt", `module Caller\nrealm shared\nimport Pair\npub view call_p() -> View(Pair.M) content { Flow, Phrasing } = {\n  Pair.pair(a: "A", b: "B")\n}\n`);
       const reCold = runBin(bin, ["build", "--js", reProj, "--out", reOut]);
       check(reCold.status === 0, `reorder cold build failed: ${reCold.stdout}\n${reCold.stderr}`);
-      writeProjFile(reProj, "src/Pair.tt", `module Pair\nlevel L1\nrealm shared\npub type M = | Ok\npub view pair(b: Text, a: Text) -> View(M) content { Flow, Phrasing } = {\n  div() {\n    text(a)\n    text(b)\n  }\n}\n`);
+      writeProjFile(reProj, "src/Pair.tt", `module Pair\nrealm shared\npub type M = | Ok\npub view pair(b: Text, a: Text) -> View(M) content { Flow, Phrasing } = {\n  div() {\n    text(a)\n    text(b)\n  }\n}\n`);
       const reWarm = runBin(bin, ["build", "--js", reProj, "--out", reOut]);
       check(reWarm.status === 0, `reorder warm build failed: ${reWarm.stdout}\n${reWarm.stderr}`);
       const reClean = runBin(bin, ["build", "--js", "--no-cache", reProj, "--out", reCleanOut]);
@@ -1265,7 +1244,7 @@ pub remote fn f_ac(x: L0(Int)) -> Int uses { Async }
       // Commit 135 — UI-type-only ButtonKind emits 0 B _taut_ui.mjs and passes tsc --strict
       const bkProj = mkTmp("taut_p3b_bkonly_");
       const bkOut = join(bkProj, "out");
-      writeProjFile(bkProj, "src/BkOnly.tt", `module BkOnly\nlevel L1\nrealm shared\npub export fn id_bk(k: ButtonKind) -> ButtonKind = k\n`);
+      writeProjFile(bkProj, "src/BkOnly.tt", `module BkOnly\nrealm shared\npub export fn id_bk(k: ButtonKind) -> ButtonKind = k\n`);
       check(runBin(bin, ["build", "--js", bkProj, "--out", bkOut]).status === 0, "BkOnly build failed");
       check(!existsSync(join(bkOut, "_taut_ui.mjs")), "UI-type-only ButtonKind must emit 0 B _taut_ui.mjs");
       check(existsSync(join(bkOut, "_taut_ui.d.ts")), "UI-type-only ButtonKind must emit _taut_ui.d.ts");
@@ -1278,7 +1257,7 @@ pub remote fn f_ac(x: L0(Int)) -> Int uses { Async }
       const stRes = runBin(
         bin,
         ["build", "--js", "--stdin", "--out", stOut],
-        `module StdinBoth\nlevel L1\nrealm shared\npub type M = | Go\npub view v() -> View(M) content { Flow, Phrasing } = { text("ok") }\npub remote fn ping(x: Int) -> Int\n`,
+        `module StdinBoth\nrealm shared\npub type M = | Go\npub view v() -> View(M) content { Flow, Phrasing } = { text("ok") }\npub remote fn ping(x: Int) -> Int\n`,
       );
       check(stRes.status === 0, `build --js --stdin failed: ${stRes.stdout}\n${stRes.stderr}`);
       for (const f of ["_taut_ui.mjs", "_taut_ui.d.ts", "_taut_ui.d.mts", "_taut_rpc.mjs", "_taut_rpc.d.ts", "_taut_rpc.d.mts"]) {
@@ -1290,7 +1269,7 @@ pub remote fn f_ac(x: L0(Int)) -> Int uses { Async }
       const stBkRes = runBin(
         bin,
         ["build", "--js", "--stdin", "--out", stBkOut],
-        `module StdinBkOnly\nlevel L1\nrealm shared\npub export fn id_bk(k: ButtonKind) -> ButtonKind = k\n`,
+        `module StdinBkOnly\nrealm shared\npub export fn id_bk(k: ButtonKind) -> ButtonKind = k\n`,
       );
       check(stBkRes.status === 0, `build --js --stdin ButtonKind-only failed: ${stBkRes.stdout}\n${stBkRes.stderr}`);
       check(!existsSync(join(stBkOut, "_taut_ui.mjs")), "stdin ButtonKind-only must emit 0 B _taut_ui.mjs");
@@ -1307,12 +1286,12 @@ pub remote fn f_ac(x: L0(Int)) -> Int uses { Async }
       writeProjFile(
         tsProj,
         "src/SharedApi.tt",
-        `module SharedApi\nlevel L1\nrealm shared\npub type Msg = | Go\npub foreign component Badge(label: Text, on_click: Msg) -> View(Msg) from "./badge.mjs" content { Flow, Phrasing }\npub view card(title: Text) -> View(Msg) content { Flow, Phrasing, Interactive } = {\n  div() { Badge(label: title, on_click: Msg.Go) }\n}\npub remote fn echo_n(n: Int) -> Int\n`,
+        `module SharedApi\nrealm shared\npub type Msg = | Go\npub foreign component Badge(label: Text, on_click: Msg) -> View(Msg) from "./badge.mjs" content { Flow, Phrasing }\npub view card(title: Text) -> View(Msg) content { Flow, Phrasing, Interactive } = {\n  div() { Badge(label: title, on_click: Msg.Go) }\n}\npub remote fn echo_n(n: Int) -> Int\n`,
       );
       writeProjFile(
         tsProj,
         "src/ServerApi.tt",
-        `module ServerApi\nlevel L1\nrealm server\npub remote fn echo_n(n: Int) -> Int = n\n`,
+        `module ServerApi\nrealm server\npub remote fn echo_n(n: Int) -> Int = n\n`,
       );
       const bts = runBin(bin, ["build", "--js", tsProj, "--out", tsOut]);
       check(bts.status === 0, `tsProj build failed: ${bts.stdout}\n${bts.stderr}`);
@@ -1392,7 +1371,6 @@ void [alt, bk, html, echo_n_handler];
       const baseProj = join(cliDir, "base");
       const curProj = join(cliDir, "cur");
       const baseMod = `module AuditUi
-level L1
 realm server
 pub type S = | Ready | Done
 pub type M = | Go | Stop
@@ -1405,8 +1383,9 @@ pub view screen(s: S) -> View(M) content { Flow, Phrasing, Interactive } = {
 }
 pub remote fn charge(n: Int) -> Int uses { Async, Write } = n
 `;
+      const realmMod = "module AuditRealm\nrealm server\npub fn id(x: Int) -> Int = x\n";
       writeProjFile(baseProj, "src/AuditUi.tt", baseMod);
-      writeProjFile(curProj, "src/AuditUi.tt", baseMod);
+      writeProjFile(baseProj, "src/AuditRealm.tt", realmMod);
 
       // query --lowered (both flag orders + --json)
       const q1 = runBin(bin, ["query", "--lowered", "screen", "--json", baseProj]);
@@ -1428,26 +1407,26 @@ pub remote fn charge(n: Int) -> Int uses { Async, Write } = n
       check(runBin(bin, ["lock", "--check", baseProj]).status === 0, "lock --check baseline failed");
 
       // Mutate: realm server->shared, retains false->true, remote fn changed, view trigger Go->Stop
+      writeProjFile(curProj, "src/AuditRealm.tt", realmMod.replace("realm server", "realm shared"));
       const curMod = baseMod
-        .replace("realm server", "realm shared")
         .replace("retains false", "retains true")
         .replace("on_click: Go", "on_click: Stop")
         .replace("pub remote fn charge(n: Int) -> Int uses { Async, Write } = n", "pub remote fn charge(n: Int, x: Int) -> Int uses { Async, Write } = n + x");
       writeProjFile(curProj, "src/AuditUi.tt", curMod);
       const ad = runBin(bin, ["audit", "--diff", baseProj, "--json", curProj]);
-      check(ad.status === 0, `audit --diff failed: ${ad.stdout}\n${ad.stderr}`);
-      const adJ = JSON.parse(ad.stdout) as { auto_approved?: boolean; findings?: Array<{ kind: string }>; diff?: Array<{ kind: string }> };
-      const list = adJ.diff ?? adJ.findings ?? [];
-      const kinds = new Set(list.map((f) => f.kind));
+      check(ad.status === 1, `audit --diff must need review: ${ad.stdout}\n${ad.stderr}`);
+      const adJ = JSON.parse(ad.stdout) as { findings: Array<{ kind: string }> };
+      const kinds = new Set(adJ.findings.map((f) => f.kind));
       for (const ek of ["RemoteSurfaceChanged", "RealmExposure", "TrustIncreased", "ViewBehaviorChanged"]) {
         check(kinds.has(ek), `audit --diff missing '${ek}': ${ad.stdout}`);
       }
       // Also verify Html.trusted emits TrustIncreased
       const trustedProj = join(cliDir, "trusted");
-      writeProjFile(trustedProj, "src/AuditUi.tt", baseMod.replace('"Pay"', 'Html.trusted("<b>Pay</b>")'));
+      writeProjFile(trustedProj, "src/AuditRealm.tt", realmMod);
+      writeProjFile(trustedProj, "src/AuditUi.tt", baseMod + 'pub fn pay_label() -> Int = {\n  let _ = Html.trusted("<b>Pay</b>")\n  1\n}\n');
       const adt = runBin(bin, ["audit", "--diff", baseProj, "--json", trustedProj]);
-      const adtJ = JSON.parse(adt.stdout) as { diff?: Array<{ kind: string }>; findings?: Array<{ kind: string }> };
-      check((adtJ.diff ?? adtJ.findings ?? []).some((f) => f.kind === "TrustIncreased"), `Html.trusted did not emit TrustIncreased: ${adt.stdout}`);
+      const adtJ = JSON.parse(adt.stdout) as { findings: Array<{ kind: string }> };
+      check(adtJ.findings.some((f) => f.kind === "TrustIncreased"), `Html.trusted did not emit TrustIncreased: ${adt.stdout}`);
 
       // lock --check must catch mutation against base lockfile
       writeFileSync(join(curProj, "taut.contracts.lock"), readFileSync(join(baseProj, "taut.contracts.lock")));
@@ -1466,20 +1445,20 @@ pub remote fn charge(n: Int) -> Int uses { Async, Write } = n
         check(br.status === 1 && !(JSON.parse(br.stdout) as { ok: boolean }).ok, `import-jsx ${nm} must exit 1 ok:false: ${br.stdout}`);
       }
 
-      // Commit 135 — audit --diff --z3 & single-file .tt on L3 view mutation -> BLOCKED (rc=1) + lock --check catches view body & Html.trusted
+      // Commit 135 — audit --diff & single-file .tt on L3 view mutation -> ReviewRequired (rc=1) + lock --check catches view body & Html.trusted
       const l3BaseFile = join(cliDir, "L3ViewBase.tt");
       const l3BtnFile = join(cliDir, "L3ViewBtn.tt");
       const l3TrustFile = join(cliDir, "L3ViewTrust.tt");
-      const l3BaseSrc = `module L3V\nlevel L3\nrealm client\npub type M = | Pay | Cancel\npub fn add(x: Int) -> Int\n  requires x >= 0\n  requires x < 100\n  ensures match outcome { Ok(r) => r == x + 1, Fail(_) => false }\n= x + 1\npub view screen() -> View(M) content { Flow, Phrasing, Interactive } = {\n  button(kind: Button, on_click: Pay) { "Pay" }\n}\n`;
+      const l3BaseSrc = `module L3V\nrealm client\npub type M = | Pay | Cancel\npub fn add(x: Int) -> Int\n  requires x >= 0\n  requires x < 100\n= x + 1\npub view screen() -> View(M) content { Flow, Phrasing, Interactive } = {\n  button(kind: Button, on_click: Pay) { "Pay" }\n}\n\nsummary rule "add" for add {\n  result == x + 1\n}\n`;
       writeFileSync(l3BaseFile, l3BaseSrc);
       writeFileSync(l3BtnFile, l3BaseSrc.replace("on_click: Pay", "on_click: Cancel").replace('"Pay"', '"Cancel"'));
-      writeFileSync(l3TrustFile, l3BaseSrc.replace('"Pay"', 'Html.trusted("<b>Pay</b>")'));
-      const l3d1 = runBin(bin, ["audit", "--diff", l3BaseFile, "--z3", "--json", l3BtnFile]);
-      const l3d1J = JSON.parse(l3d1.stdout) as { verdict: string; structural_diff?: Array<{ kind: string }> };
-      check(l3d1.status === 1 && l3d1J.verdict === "BLOCKED" && (l3d1J.structural_diff ?? []).some((f) => f.kind === "ViewBehaviorChanged"), `audit --diff --z3 L3 view btn mutation must be BLOCKED: ${l3d1.stdout}`);
+      writeFileSync(l3TrustFile, l3BaseSrc.replace('"Pay"', 'text(Html.trusted("<b>Pay</b>"))'));
+      const l3d1 = runBin(bin, ["audit", "--diff", l3BaseFile, "--json", l3BtnFile]);
+      const l3d1J = JSON.parse(l3d1.stdout) as { verdict: string; findings: Array<{ kind: string }> };
+      check(l3d1.status === 1 && l3d1J.verdict === "ReviewRequired" && l3d1J.findings.some((f) => f.kind === "ViewBehaviorChanged"), `audit --diff L3 view btn mutation must need review: ${l3d1.stdout}`);
       const l3d2 = runBin(bin, ["audit", "--diff", l3BaseFile, "--json", l3TrustFile]);
-      const l3d2J = JSON.parse(l3d2.stdout) as { verdict: string; structural_diff?: Array<{ kind: string }> };
-      check(l3d2.status === 1 && l3d2J.verdict === "BLOCKED" && (l3d2J.structural_diff ?? []).some((f) => f.kind === "TrustIncreased"), `single-file audit --diff Html.trusted must be BLOCKED: ${l3d2.stdout}`);
+      const l3d2J = JSON.parse(l3d2.stdout) as { verdict: string; findings: Array<{ kind: string }> };
+      check(l3d2.status === 1 && l3d2J.verdict === "ReviewRequired" && l3d2J.findings.some((f) => f.kind === "TrustIncreased"), `single-file audit --diff Html.trusted must need review: ${l3d2.stdout}`);
       const l3LockPath = join(cliDir, "l3v.lock");
       check(runBin(bin, ["lock", "--out", l3LockPath, l3BaseFile]).status === 0, "l3v lock init failed");
       check(runBin(bin, ["lock", "--check", "--out", l3LockPath, l3BtnFile]).status === 1, "lock --check must fail on L3 view button/label mutation");
@@ -1488,19 +1467,21 @@ pub remote fn charge(n: Int) -> Int uses { Async, Write } = n
       // Commit 135 — ForeignComponent param change, added/removed pub view, helper arg / alt change, remote struct/error change, Ui.Primitives.Banner witness
       const c135B = join(cliDir, "c135b");
       const c135C = join(cliDir, "c135c");
-      const c135BaseSrc = `module Aud135\nlevel L1\nrealm shared\npub type M = | Go\npub struct RReq { id: Int }\npub error RErr = | Bad\npub foreign component W(a: Int) -> View(M) from "./w.mjs" content { Flow }\npub remote fn send(r: RReq) -> Int fails RErr uses { Async }\npub view helper(m: Int) -> View(M) content { Flow, Phrasing } = { text("h") }\npub view old_v() -> View(M) content { Flow } = { div() { "old" } }\npub view main_v() -> View(M) content { Flow, Phrasing, Embedded } = {\n  div() {\n    helper(m: 1)\n    img(alt: Description("logo"), src: Url.parse_literal("https://example.com/a.png"))\n    Ui.Primitives.Banner(title: "Hello")\n  }\n}\n`;
-      const c135CurSrc = `module Aud135\nlevel L1\nrealm shared\npub type M = | Go\npub struct RReq { id: Text }\npub error RErr = | Bad | Timeout\npub foreign component W(a: Int, b: Text) -> View(M) from "./w.mjs" content { Flow }\npub remote fn send(r: RReq) -> Int fails RErr uses { Async }\npub view helper(m: Int) -> View(M) content { Flow, Phrasing } = { text("h") }\npub view new_v() -> View(M) content { Flow } = { div() { "new" } }\npub view main_v() -> View(M) content { Flow, Phrasing, Embedded } = {\n  div() {\n    helper(m: 2)\n    img(alt: Decorative, src: Url.parse_literal("https://example.com/a.png"))\n    Ui.Primitives.Banner(title: "Hello")\n  }\n}\n`;
+      const c135BaseSrc = `module Aud135\nrealm shared\npub type M = | Go\npub struct RReq { id: Int }\npub error RErr = | Bad\npub foreign component W(a: Int) -> View(M) from "./w.mjs" content { Flow }\npub remote fn send(r: RReq) -> Int fails RErr uses { Async }\npub view helper(m: Int) -> View(M) content { Flow, Phrasing } = { text("h") }\npub view old_v() -> View(M) content { Flow } = { div() { "old" } }\npub view main_v() -> View(M) content { Flow, Phrasing, Embedded } = {\n  div() {\n    helper(m: 1)\n    img(alt: Description("logo"), src: Url.parse_literal("https://example.com/a.png"))\n  }\n}\n`;
+      const c135CurSrc = `module Aud135\nrealm shared\npub type M = | Go\npub struct RReq { id: Text }\npub error RErr = | Bad | Timeout\npub foreign component W(a: Int, b: Text) -> View(M) from "./w.mjs" content { Flow }\npub remote fn send(r: RReq) -> Int fails RErr uses { Async }\npub view helper(m: Int) -> View(M) content { Flow, Phrasing } = { text("h") }\npub view new_v() -> View(M) content { Flow } = { div() { "new" } }\npub view main_v() -> View(M) content { Flow, Phrasing, Embedded } = {\n  div() {\n    helper(m: 2)\n    img(alt: Decorative, src: Url.parse_literal("https://example.com/a.png"))\n  }\n}\n`;
       writeProjFile(c135B, "src/Aud135.tt", c135BaseSrc);
       writeProjFile(c135C, "src/Aud135.tt", c135CurSrc);
       const c135D = runBin(bin, ["audit", "--diff", c135B, "--json", c135C]);
-      const c135DJ = JSON.parse(c135D.stdout) as { diff: Array<{ kind: string; symbol: string; detail: string }> };
-      const c135Kinds = new Set(c135DJ.diff.map((f) => f.kind));
+      const c135DJ = JSON.parse(c135D.stdout) as { findings: Array<{ kind: string; symbol: string; detail: string }> };
+      const c135Kinds = new Set(c135DJ.findings.map((f) => f.kind));
       check(c135Kinds.has("TrustIncreased"), `expected TrustIncreased for FC param change: ${c135D.stdout}`);
       check(c135Kinds.has("RemoteSurfaceChanged"), `expected RemoteSurfaceChanged for remote struct/error change: ${c135D.stdout}`);
-      check(c135DJ.diff.some((f) => f.kind === "ViewBehaviorChanged" && f.detail.includes("added pub view")), `expected added pub view: ${c135D.stdout}`);
-      check(c135DJ.diff.some((f) => f.kind === "ViewBehaviorChanged" && f.detail.includes("removed pub view")), `expected removed pub view: ${c135D.stdout}`);
-      check(c135DJ.diff.some((f) => f.kind === "ViewBehaviorChanged" && f.symbol === "main_v"), `expected main_v ViewBehaviorChanged: ${c135D.stdout}`);
-      const c135W = runBin(bin, ["audit", "--witnesses", "--json", c135B]);
+      check(c135DJ.findings.some((f) => f.kind === "ViewBehaviorChanged" && f.detail.includes("added pub view")), `expected added pub view: ${c135D.stdout}`);
+      check(c135DJ.findings.some((f) => f.kind === "ViewBehaviorChanged" && f.detail.includes("removed pub view")), `expected removed pub view: ${c135D.stdout}`);
+      check(c135DJ.findings.some((f) => f.kind === "ViewBehaviorChanged" && f.symbol === "main_v"), `expected main_v ViewBehaviorChanged: ${c135D.stdout}`);
+      const c135Wit = join(cliDir, "c135wit");
+      writeProjFile(c135Wit, "src/Aud135.tt", c135BaseSrc.replace("    helper(m: 1)\n", `    helper(m: 1)\n    Ui.Primitives.Banner(title: "Hello")\n`));
+      const c135W = runBin(bin, ["audit", "--witnesses", "--json", c135Wit]);
       const c135WJ = JSON.parse(c135W.stdout) as { views: Array<{ rows: Array<{ element: string }> }> };
       check(c135WJ.views.some((v) => v.rows.some((r) => r.element === "foreign:Banner")), `expected foreign:Banner witness: ${c135W.stdout}`);
 
@@ -1515,37 +1496,37 @@ pub remote fn charge(n: Int) -> Int uses { Async, Write } = n
       const nestBase = join(cliDir, "NestBase.tt");
       const nestMut = join(cliDir, "NestMut.tt");
       const nestLock = join(cliDir, "nest.lock");
-      writeFileSync(nestBase, `module NestL\nlevel L3\nrealm client\npub type M = | A | B\npub view s() -> View(M) content { Flow, Phrasing, Interactive } = {\n  div() { div() { button(kind: Button, on_click: A) { "Pay" } } }\n}\n`);
-      writeFileSync(nestMut, `module NestL\nlevel L3\nrealm client\npub type M = | A | B\npub view s() -> View(M) content { Flow, Phrasing, Interactive } = {\n  div() { div() { button(kind: Button, on_click: B) { "Refund" } } }\n}\n`);
+      writeFileSync(nestBase, `module NestL\nrealm client\npub type M = | A | B\npub view s() -> View(M) content { Flow, Phrasing, Interactive } = {\n  div() { div() { button(kind: Button, on_click: A) { "Pay" } } }\n}\n`);
+      writeFileSync(nestMut, `module NestL\nrealm client\npub type M = | A | B\npub view s() -> View(M) content { Flow, Phrasing, Interactive } = {\n  div() { div() { button(kind: Button, on_click: B) { "Refund" } } }\n}\n`);
       check(runBin(bin, ["lock", "--out", nestLock, nestBase]).status === 0, "nest lock init failed");
       check(runBin(bin, ["lock", "--check", "--out", nestLock, nestMut]).status === 1, "lock --check must catch nested button label/trigger inside div");
 
-      const deepWrap = (inner: string) => `module Deep32\nlevel L1\nrealm client\npub type M = | Go\npub view c(m: Int) -> View(M) content { Flow, Phrasing } = { text("ok") }\npub view d() -> View(M) content { Flow } = {\n${"div() { ".repeat(32)}${inner}${" }".repeat(32)}\n}\n`;
+      const deepWrap = (inner: string) => `module Deep32\nrealm client\npub type M = | Go\npub view c(m: Int) -> View(M) content { Flow, Phrasing } = { text("ok") }\npub view d() -> View(M) content { Flow } = {\n${"div() { ".repeat(32)}${inner}${" }".repeat(32)}\n}\n`;
       const d32B = join(cliDir, "Deep32B.tt");
       const d32C = join(cliDir, "Deep32C.tt");
       writeFileSync(d32B, deepWrap("c(m: 1)"));
       writeFileSync(d32C, deepWrap("c(m: 2)"));
       const d32R = runBin(bin, ["audit", "--diff", d32B, "--json", d32C]);
-      const d32J = JSON.parse(d32R.stdout) as { verdict: string; structural_diff?: Array<{ kind: string }> };
-      check(d32R.status === 1 && d32J.verdict === "BLOCKED" && (d32J.structural_diff ?? []).some((f) => f.kind === "ViewBehaviorChanged"), `deep 32-div audit --diff must catch ViewBehaviorChanged: ${d32R.stdout}`);
+      const d32J = JSON.parse(d32R.stdout) as { verdict: string; findings: Array<{ kind: string }> };
+      check(d32R.status === 0 && d32J.verdict === "PolicyUnchanged" && d32J.findings.some((f) => f.kind === "ViewBehaviorChanged"), `deep 32-div audit --diff must report ViewBehaviorChanged without a policy change: ${d32R.stdout}`);
 
-      // Commit 136 — audit --diff --z3 returns rc=0 AUTO-APPROVED on Z3-proved Equivalent requires reorder & shrunk fails
+      // A changed signature needs review, even when its preconditions are only reordered and its failures shrink.
       const eqReqB = join(cliDir, "EqReqB.tt");
       const eqReqC = join(cliDir, "EqReqC.tt");
-      writeFileSync(eqReqB, `module EqR\nlevel L3\nrealm server\npub error E1 = | A\npub error E2 = | B\npub fn f(x: Int) -> Int\n  requires x >= 0\n  requires x <= 10\n  fails { E1, E2 }\n  ensures match outcome { Ok(r) => r == x, Fail(_) => false }\n= x\n`);
-      writeFileSync(eqReqC, `module EqR\nlevel L3\nrealm server\npub error E1 = | A\npub error E2 = | B\npub fn f(x: Int) -> Int\n  requires x <= 10\n  requires x >= 0\n  fails { E1 }\n  ensures match outcome { Ok(r) => r == x, Fail(_) => false }\n= x\n`);
-      const eqR = runBin(bin, ["audit", "--diff", eqReqB, "--z3", "--json", eqReqC]);
+      writeFileSync(eqReqB, `module EqR\nrealm server\npub error E1 = | A\npub error E2 = | B\npub fn f(x: Int) -> Int\n  requires x >= 0\n  requires x <= 10\n  fails { E1, E2 }\n= x\n\nsummary rule "f" for f {\n  match outcome { Ok(r) => r == x, Fail(_) => false }\n}\n`);
+      writeFileSync(eqReqC, `module EqR\nrealm server\npub error E1 = | A\npub error E2 = | B\npub fn f(x: Int) -> Int\n  requires x <= 10\n  requires x >= 0\n  fails { E1 }\n= x\n\nsummary rule "f" for f {\n  match outcome { Ok(r) => r == x, Fail(_) => false }\n}\n`);
+      const eqR = runBin(bin, ["audit", "--diff", eqReqB, "--json", eqReqC]);
       const eqJ = JSON.parse(eqR.stdout) as { verdict: string };
-      check(eqR.status === 0 && eqJ.verdict === "AUTO-APPROVED", `Z3-proved Equivalent requires reorder + shrunk fails must AUTO-APPROVE: rc=${eqR.status} ${eqR.stdout}`);
+      check(eqR.status === 1 && eqJ.verdict === "ReviewRequired", `reordered requires + shrunk fails must need review: rc=${eqR.status} ${eqR.stdout}`);
 
-      // Commit 137 — L3 pub fn -> pub spec fn must return BLOCKED (rc=1) under audit --diff --z3
+      // Commit 137 — L3 pub fn -> pub spec fn must need review (rc=1) under audit --diff
       const spB = join(cliDir, "SpecModB.tt");
       const spC = join(cliDir, "SpecModC.tt");
-      writeFileSync(spB, `module SpM\nlevel L3\nrealm server\npub fn calc(x: Int) -> Int\n  requires x >= 0\n  requires x <= 100\n  ensures match outcome { Ok(r) => r == x, Fail(_) => false }\n= x\n`);
-      writeFileSync(spC, `module SpM\nlevel L3\nrealm server\npub spec fn calc(x: Int) -> Int\n  requires x >= 0\n  requires x <= 100\n  ensures match outcome { Ok(r) => r == x, Fail(_) => false }\n= x\n`);
-      const spmR = runBin(bin, ["audit", "--diff", spB, "--z3", "--json", spC]);
+      writeFileSync(spB, `module SpM\nrealm server\npub fn calc(x: Int) -> Int\n  requires x >= 0\n  requires x <= 100\n= x\n\nsummary rule "calc" for calc {\n  result == x\n}\n`);
+      writeFileSync(spC, `module SpM\nrealm server\npub spec fn calc(x: Int) -> Int\n  requires x >= 0\n  requires x <= 100\n  ensures match outcome { Ok(r) => r == x, Fail(_) => false }\n= x\n`);
+      const spmR = runBin(bin, ["audit", "--diff", spB, "--json", spC]);
       const spmJ = JSON.parse(spmR.stdout) as { verdict: string };
-      check(spmR.status === 1 && spmJ.verdict === "BLOCKED", `pub fn -> pub spec fn must be BLOCKED: rc=${spmR.status} ${spmR.stdout}`);
+      check(spmR.status === 1 && spmJ.verdict === "ReviewRequired", `pub fn -> pub spec fn must need review: rc=${spmR.status} ${spmR.stdout}`);
       console.log(`  [§6] CLI tooling (import-jsx, query --lowered, audit --witnesses/--diff/--z3, lock --check): OK`);
     }
 
@@ -1557,9 +1538,22 @@ pub remote fn charge(n: Int) -> Int uses { Async, Write } = n
       check(existsSync(SHADCN_DIR), `Missing showcase directory: ${SHADCN_DIR}`);
 
       // checkout_ui: verify --ci L3 Proved + build --js + audit --witnesses + query --lowered + tsc --strict
-      const cv = runBin(bin, ["verify", "--ci", "--json", join(CHECKOUT_UI_DIR, "src/Checkout/Machine.tt")]);
+      const checkoutProj = mkTmp("taut_checkout_ui_");
+      cpSync(CHECKOUT_UI_DIR, checkoutProj, { recursive: true });
+      lockContracts(bin, checkoutProj);
+      const cv = runBin(bin, ["verify", "--ci", "--json", checkoutProj]);
       check(cv.status === 0, `checkout_ui verify --ci failed: ${cv.stdout}\n${cv.stderr}`);
-      check(cv.stdout.includes("Proved") && !cv.stdout.includes('"Unknown"') && !cv.stdout.includes('"Refuted"'), `Checkout.Machine must be 100% Proved: ${cv.stdout}`);
+      const cvJ = JSON.parse(cv.stdout) as {
+        rules: Array<{ status: string }>;
+        report: { modules: Array<{ module: string; allProved: boolean; functions: Array<{ status: string }> }> };
+      };
+      const cvM = cvJ.report.modules.find((m) => m.module === "Checkout.Machine");
+      check(
+        cvJ.rules.length === 5 && cvJ.rules.every((r) => r.status === "Proved") &&
+          cvM?.allProved === true && cvM.functions.length === 5 && cvM.functions.every((f) => f.status === "Proved") &&
+          !cv.stdout.includes('"Refuted"'),
+        `Checkout.Machine must be 100% Proved: ${cv.stdout}`,
+      );
 
       const coOut = join(mkTmp("taut_p3b_co_"), "out");
       check(runBin(bin, ["build", "--js", CHECKOUT_UI_DIR, "--out", coOut]).status === 0, `checkout_ui build --js failed`);
@@ -1615,7 +1609,7 @@ pub remote fn charge(n: Int) -> Int uses { Async, Write } = n
       } catch (e: any) {
         badViewErr = e;
       }
-      check(badViewErr instanceof TypeError && badViewErr.boundaryError?.kind === "Taut.Boundary.TypeMismatch", `bad wire arg to checkout_view should throw TypeError with Taut.Boundary.TypeMismatch, got ${String(badViewErr)}`);
+      check(badViewErr instanceof TypeError && "boundaryError" in badViewErr && (badViewErr.boundaryError as { kind?: string })?.kind === "Taut.Boundary.TypeMismatch", `bad wire arg to checkout_view should throw TypeError with Taut.Boundary.TypeMismatch, got ${String(badViewErr)}`);
 
       // Unmodified direct JSON transport dispatching by canonical Checkout.Api.submit_payment
       const coSrv = await import(pathToFileURL(join(coOut, "Checkout.Server.mjs")).href);
@@ -1665,7 +1659,7 @@ pub remote fn charge(n: Int) -> Int uses { Async, Write } = n
       console.log(`  [§7] showcases checkout_ui + shadcn_wrappers (10 <= 30 LOC): OK`);
     }
 
-    const z3Left = countZombieZ3();
+    const z3Left = countTestZ3();
     check(z3Left === 0, `lingering zombie z3 processes: ${z3Left}`);
     console.log(`PASS diff_phase3b (${runtimeFlag}): ${checks}/${checks} checks, zombieZ3=${z3Left}`);
   } finally {

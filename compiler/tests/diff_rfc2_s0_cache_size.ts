@@ -281,19 +281,19 @@ async function main(): Promise<void> {
           writeFileRel(
             p50,
             `src/App/M${tag}.tt`,
-            `module App.M${tag}\nlevel L1\nrealm shared\n\npub domain Small = Int in 0..=1000\n\npub export fn val00(x: Int) -> Int = x + 1\n`,
+            `module App.M${tag}\nrealm shared\n\npub domain Small = Int in 0..=1000\n\npub export fn val00(x: Int) -> Int = x + 1\n`,
           );
         } else if (i === 10) {
           writeFileRel(
             p50,
             `src/App/M${tag}.tt`,
-            `module App.M${tag}\nlevel L1\nrealm shared\nimport App.M00\n\npub domain Mid = Int in 0..=500\n\npub export fn val10(x: Int) -> Int = App.M00.val00(x: x) + 10\n`,
+            `module App.M${tag}\nrealm shared\nimport App.M00\n\npub domain Mid = Int in 0..=500\n\npub export fn val10(x: Int) -> Int = App.M00.val00(x: x) + 10\n`,
           );
         } else if (i === 48) {
           writeFileRel(
             p50,
             `src/App/M${tag}.tt`,
-            `module App.M${tag}\nlevel L1\nrealm shared\nimport App.M10\n\npub export fn val48(x: Int) -> Int = App.M10.val10(x: x) + 48\n`,
+            `module App.M${tag}\nrealm shared\nimport App.M10\n\npub export fn val48(x: Int) -> Int = App.M10.val10(x: x) + 48\n`,
           );
         } else {
           const prevTag = String(i - 1).padStart(2, "0");
@@ -307,13 +307,12 @@ async function main(): Promise<void> {
           writeFileRel(
             p50,
             `src/App/M${tag}.tt`,
-            `module App.M${tag}\nlevel L1\nrealm shared\n${usePrev}\npub export fn val${tag}(x: Int) -> Int = ${body}\n`,
+            `module App.M${tag}\nrealm shared\n${usePrev}\npub export fn val${tag}(x: Int) -> Int = ${body}\n`,
           );
         }
       }
 
       const m49Base = (delta: number, useSize: boolean): string => `module App.M49
-level L1
 realm shared
 import Std.Clock
 import Core.Map
@@ -394,7 +393,7 @@ pub export fn run_step(x: Int) -> Int = with_layer(Std.Clock.SimClock, fn() => {
       writeFileRel(
         p50,
         "src/App/M10.tt",
-        `module App.M10\nlevel L1\nrealm shared\nimport App.M00\n\npub domain Mid = Int in 0..=600\n\npub export fn val10(x: Int) -> Int = App.M00.val00(x: x) + 10\n`,
+        `module App.M10\nrealm shared\nimport App.M00\n\npub domain Mid = Int in 0..=600\n\npub export fn val10(x: Int) -> Int = App.M00.val00(x: x) + 10\n`,
       );
       const bDom = runBuild(bin, ["build", "--js", "--cache-dir", cache50, "--out", out50, "--json", p50]);
       check(bDom.json.cache_enabled === true, `§2 domain edit must enable cache`);
@@ -432,7 +431,6 @@ pub export fn run_step(x: Int) -> Int = with_layer(Std.Clock.SimClock, fn() => {
         depDir,
         "src/Dep/Calc.tt",
         `module Dep.Calc
-level L1
 realm shared
 import Core.Map
 import Core.Option
@@ -458,7 +456,6 @@ pub fn compute(a: Int) -> Int = {
         appDir,
         "src/App/Main.tt",
         `module App.Main
-level L1
 realm shared
 import Dep.Calc
 import Std.Clock
@@ -486,7 +483,6 @@ pub export fn total(x: Int) -> Int = with_layer(Std.Clock.SimClock, fn() => {
         depDir,
         "src/Dep/Calc.tt",
         `module Dep.Calc
-level L1
 realm shared
 import Core.Map
 import Core.Option
@@ -524,7 +520,6 @@ pub fn compute(a: Int) -> Int = {
         depDir,
         "src/Dep/Calc.tt",
         `module Dep.Calc
-level L1
 realm shared
 import Core.Map
 import Core.Option
@@ -555,7 +550,6 @@ pub fn compute(a: Int) -> Int = {
         appDir,
         "src/App/Main.tt",
         `module App.Main
-level L1
 realm shared
 import Dep.Calc
 import Std.Clock
@@ -596,7 +590,7 @@ pub export fn total(x: Int) -> Int = with_layer(Std.Clock.SimClock, fn() => {
       writeFileRel(
         projStd,
         "src/App/S.tt",
-        `module App.S\nlevel L1\nrealm shared\nimport Std.Clock\n\npub export fn ping() -> Text = with_layer(Std.Clock.SimClock, fn() => Std.Clock.now_iso_utc())\n`,
+        `module App.S\nrealm shared\nimport Std.Clock\n\npub export fn ping() -> Text = with_layer(Std.Clock.SimClock, fn() => Std.Clock.now_iso_utc())\n`,
       );
 
       const b1 = runBuild(bin, [
@@ -682,12 +676,12 @@ pub export fn total(x: Int) -> Int = with_layer(Std.Clock.SimClock, fn() => {
       writeFileRel(
         pDel,
         "src/Base.tt",
-        `module Base\nlevel L1\nrealm shared\nimport Core.Option\n\npub export fn has_val(x: Core.Option.Option(Int)) -> Bool = Core.Option.is_some(x)\n`,
+        `module Base\nrealm shared\nimport Core.Option\n\npub export fn has_val(x: Core.Option.Option(Int)) -> Bool = Core.Option.is_some(x)\n`,
       );
       writeFileRel(
         pDel,
         "src/Extra.tt",
-        `module Extra\nlevel L1\nrealm shared\nimport Core.Option\n\npub export fn unwrap_or(x: Core.Option.Option(Int)) -> Int = Core.Option.with_default(x, default: 42)\n`,
+        `module Extra\nrealm shared\nimport Core.Option\n\npub export fn unwrap_or(x: Core.Option.Option(Int)) -> Int = Core.Option.with_default(x, default: 42)\n`,
       );
 
       // Build 1 (cold) + Build 2 (warm no-op)

@@ -10,7 +10,7 @@
  *   2. Solid-Style Fine-Grained Signals baseline (`createSignal` + `createEffect` + `createSelector` + keyed `<template>`)
  *   3. Hand-Written Vanilla DOM baseline (`<template>` + direct slots + `Map<id, RowEntry>`)
  *
- * Workloads (warmup + median of 9 measured runs each; every workload published honestly):
+ * Workloads (warmup + median of 31 measured runs in strict mode, 9 locally; every workload published honestly):
  *   1. `create_1000`         — Create 1,000 rows
  *   2. `replace_1000`        — Replace 1,000 rows
  *   3. `partial_update_10th` — Update every 10th row in 1,000 rows
@@ -27,7 +27,7 @@
  *                             - select_10000 patches <= 2 rows without re-evaluating unaffected rows
  *                             - geometric-mean aggregate <= 1.15x Solid-style AND <= 1.50x Vanilla DOM
  *                             - drag_60hz_frames >= 99% frames <= 16.7 ms
- *   --runs <N>              Measured runs per workload (default: 9, minimum: 7)
+ *   --runs <N>              Measured runs per workload (default: 31 strict, 9 otherwise, minimum: 7)
  *
  * Dual-engine verified on BOTH Bun (1.4.5) and Node (v26.15.1):
  *   bun run compiler/tests/bench_gate3_dom.ts --bin <path-to-tautc> [--strict-gate3]
@@ -67,7 +67,9 @@ function parseRunsArg(): number {
     const v = Number(process.argv[idx + 1]);
     if (Number.isFinite(v) && v >= 7) return Math.floor(v);
   }
-  return 9;
+  // Fix the sample count before observing any timings. A few slow
+  // frames can move the nine-run median across the 1.15 release limit.
+  return STRICT_GATE3 ? 31 : 9;
 }
 
 const MEASURED_RUNS = parseRunsArg();
@@ -185,7 +187,6 @@ function geomean(ratios: number[]): number {
 // Compiled via `tautc build --spa --opt --no-sourcemap`!
 // =============================================================================
 const TAUT_BENCH_SOURCE = `module BenchSuite.TableApp
-level L1
 realm client
 
 import Core.Array

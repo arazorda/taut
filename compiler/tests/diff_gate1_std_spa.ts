@@ -6,13 +6,15 @@
  *     `SimHttp` (`uses {}`), typed `get`/`post`/`put`/`patch`/`delete` + `encode_json`)
  *   - `Std.Host.ClientHttp.LiveHttp` (`realm client`, `uses { Host }`)
  *   - `Std.Host.ServerHttp.LiveHttp` (`realm server`, `uses { Host }`)
- *   - `Std.Ui.{Router,Form,Gesture,Surface,Storage}` (all 5 pure L3 `realm shared` modules)
+ *   - `Std.Ui.{Router,Form,Gesture,Surface,Storage}` (all 5 pure `realm shared` modules)
  *
  * Runs cleanly under BOTH Bun (JSC) and Node (V8):
  *   bun run compiler/tests/diff_gate1_std_spa.ts --bin <path-to-tautc>
  *   node compiler/tests/diff_gate1_std_spa.ts --bin <path-to-tautc>
  */
 
+import type { BodyEvidence, RuleEvidence } from "./helpers/verification_coverage.ts";
+import { lockContracts } from "./rulesV1.ts";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
@@ -91,6 +93,50 @@ function runBin(bin: string, args: string[], cwd?: string): CmdResult {
     maxBuffer: 64 * 1024 * 1024,
   });
   return { status: r.status, stdout: r.stdout ?? "", stderr: r.stderr ?? "" };
+}
+
+// Check what the verifier proved. Reusing type evidence may legitimately
+// change how many times the same integer bound is emitted.
+function checkUiProofs(section: string, run: CmdResult, expected: string[]) {
+  assert(run.status === 0, `${section} verification failed: ${run.stdout}\n${run.stderr}`);
+  const { rules, safety, report } = JSON.parse(run.stdout) as {
+    rules: RuleEvidence[];
+    safety: BodyEvidence[];
+    report: {
+      allProved: boolean;
+      z3Version: string;
+      zombieZ3?: number;
+      modules: Array<{
+        module: string;
+        functions: Array<{
+          fnName: string;
+          status: string;
+          assumedDeps: string[];
+          vcs: Array<{ kind: string; passed: boolean }>;
+        }>;
+      }>;
+    };
+  };
+  check(report.allProved && report.z3Version.includes("Z3"), `${section} expected all proofs with Z3`);
+  check((report.zombieZ3 ?? 0) === 0, `${section} left a Z3 process`);
+  for (const label of expected) {
+    check(rules.some(r => r.label === label), `${section} missing rule "${label}"`);
+  }
+  for (const r of rules) {
+    check(r.status === "Proved" && r.admitted > 0, `${section} ${r.module} "${r.label}" got ${r.status} with ${r.admitted} witnesses`);
+  }
+  const safe = new Set(safety.filter(b => b.status === "ProvedSafe").map(b => b.function));
+  const conditions = new Map<string, Set<string>>();
+  for (const m of report.modules) {
+    for (const fn of m.functions) {
+      const name = `${m.module}.${fn.fnName}`;
+      check(fn.status === "Proved" && fn.assumedDeps.length === 0, `${section} ${name} got ${fn.status} assuming [${fn.assumedDeps}]`);
+      check(fn.vcs.every(vc => vc.passed), `${section} ${name} has failed conditions`);
+      if (!fn.fnName.startsWith("rule: ")) check(safe.has(name), `${section} ${name} missing unconditional body proof`);
+      conditions.set(name, new Set(fn.vcs.map(vc => vc.kind)));
+    }
+  }
+  return { bodies: safe.size, rules: rules.length, conditions };
 }
 
 function writeProjFile(root: string, rel: string, content: string): void {
@@ -419,17 +465,17 @@ async function main(): Promise<void> {
     // §1. Formatting (`tautc fmt --check`) & Parsing on All 8 Track 2 Files
     // -------------------------------------------------------------------------
     {
-      const track2Files: Array<[string, string, string, string]> = [
-        ["Std/Http.tt", "Std.Http", "level L1", "realm shared"],
-        ["Std/Ui/Router.tt", "Std.Ui.Router", "level L3", "realm shared"],
-        ["Std/Ui/Form.tt", "Std.Ui.Form", "level L3", "realm shared"],
-        ["Std/Ui/Gesture.tt", "Std.Ui.Gesture", "level L3", "realm shared"],
-        ["Std/Ui/Surface.tt", "Std.Ui.Surface", "level L3", "realm shared"],
-        ["Std/Ui/Storage.tt", "Std.Ui.Storage", "level L3", "realm shared"],
-        ["Std/Host/ClientHttp.tt", "Std.Host.ClientHttp", "level L1", "realm client"],
-        ["Std/Host/ServerHttp.tt", "Std.Host.ServerHttp", "level L1", "realm server"],
+      const track2Files: Array<[string, string, string]> = [
+        ["Std/Http.tt", "Std.Http", "realm shared"],
+        ["Std/Ui/Router.tt", "Std.Ui.Router", "realm shared"],
+        ["Std/Ui/Form.tt", "Std.Ui.Form", "realm shared"],
+        ["Std/Ui/Gesture.tt", "Std.Ui.Gesture", "realm shared"],
+        ["Std/Ui/Surface.tt", "Std.Ui.Surface", "realm shared"],
+        ["Std/Ui/Storage.tt", "Std.Ui.Storage", "realm shared"],
+        ["Std/Host/ClientHttp.tt", "Std.Host.ClientHttp", "realm client"],
+        ["Std/Host/ServerHttp.tt", "Std.Host.ServerHttp", "realm server"],
       ];
-      for (const [rel, expectedMod, expectedLevel, expectedRealm] of track2Files) {
+      for (const [rel, expectedMod, expectedRealm] of track2Files) {
         const abs = join(STD_DIR, rel);
         check(existsSync(abs), `§1 missing ${rel}`);
         const fmt = runBin(bin, ["fmt", "--check", abs]);
@@ -438,7 +484,6 @@ async function main(): Promise<void> {
         check(parsed.status === 0, `§1 parse failed for ${rel}: ${parsed.stdout}\n${parsed.stderr}`);
         const src = readFileSync(abs, "utf8");
         check(src.includes(`module ${expectedMod}`), `§1 ${rel} must declare module ${expectedMod}`);
-        check(src.includes(expectedLevel), `§1 ${rel} must declare ${expectedLevel}`);
         check(src.includes(expectedRealm), `§1 ${rel} must declare ${expectedRealm}`);
       }
       check(
@@ -479,7 +524,6 @@ async function main(): Promise<void> {
         "client_live_http_cannot_discharge_host",
         "src/Ui/BadPureHttp.tt",
         `module Ui.BadPureHttp
-level L1
 realm client
 import Core.Option
 import Std.Host.ClientHttp
@@ -504,7 +548,6 @@ pub fn illegal_no_host() -> Outcome(Int, Std.Http.HttpError(Text))
         "server_live_http_cannot_discharge_host",
         "src/Srv/BadPureHttp.tt",
         `module Srv.BadPureHttp
-level L1
 realm server
 import Core.Option
 import Std.Host.ServerHttp
@@ -529,7 +572,6 @@ pub fn illegal_no_host() -> Outcome(Int, Std.Http.HttpError(Text))
         "client_cannot_import_server_live_http",
         "src/Ui/BadServerHttp.tt",
         `module Ui.BadServerHttp
-level L1
 realm client
 import Core.Option
 import Std.Host.ServerHttp
@@ -554,7 +596,6 @@ pub fn bad() -> Outcome(Int, Std.Http.HttpError(Text))
         "server_cannot_import_client_live_http",
         "src/Srv/BadClientHttp.tt",
         `module Srv.BadClientHttp
-level L1
 realm server
 import Core.Option
 import Std.Host.ClientHttp
@@ -579,7 +620,6 @@ pub fn bad() -> Outcome(Int, Std.Http.HttpError(Text))
         "http_get_requires_async_and_client",
         "src/Ui/BadHttpEffects.tt",
         `module Ui.BadHttpEffects
-level L1
 realm client
 import Core.Option
 import Std.Http
@@ -599,7 +639,7 @@ pub fn bad() -> Outcome(Int, Std.Http.HttpError(Text))
     }
 
     // -------------------------------------------------------------------------
-    // §3. L3 Z3 Verification (`tautc verify --ci --json`) on All 5 `Std.Ui.*`
+    // §3. Z3 verification (`tautc verify --ci --json`) on All 5 `Std.Ui.*`
     //     Modules (`0` Unproven VCs, `zombieZ3=0`)
     // -------------------------------------------------------------------------
     {
@@ -611,51 +651,25 @@ pub fn bad() -> Outcome(Int, Std.Http.HttpError(Text))
           .replaceAll("@transparent\n", "");
         writeProjFile(vCoreProj, `src/VerifyUi/${m}.tt`, src);
       }
-      // Storage core (non-nested functions + OutboxEntry/VersionedEnvelope/migrate_check)
-      const storageRaw = readFileSync(join(STD_DIR, "Std/Ui/Storage.tt"), "utf8");
-      const storageCore = storageRaw
-        .replaceAll("module Std.Ui.", "module VerifyUi.")
-        .replace(/pub struct LocalState[\s\S]*?-- True iff browser storage/, "-- True iff browser storage");
+      const storageCore = readFileSync(join(STD_DIR, "Std/Ui/Storage.tt"), "utf8")
+        .replaceAll("module Std.Ui.", "module VerifyUi.");
       writeProjFile(vCoreProj, "src/VerifyUi/Storage.tt", storageCore);
 
+      lockContracts(bin, vCoreProj, ["--std-dir", pinCiStd]);
       const vCore = runBin(bin, ["--std-dir", pinCiStd, "verify", "--ci", "--json", vCoreProj]);
-      check(vCore.status === 0, `§3a verify --ci on 5 Std.Ui.* modules must exit 0: ${vCore.stdout}\n${vCore.stderr}`);
-      const vCoreJson = JSON.parse(vCore.stdout.trim()) as {
-        allProved: boolean;
-        z3Version: string;
-        zombieZ3?: number;
-        modules: Array<{
-          module: string;
-          allProved: boolean;
-          functions: Array<{ fnName: string; status: string; vcs: Array<{ passed: boolean }> }>;
-        }>;
-      };
-      check(vCoreJson.allProved === true, `§3a expected allProved=true, got ${vCoreJson.allProved}`);
-      check(vCoreJson.z3Version.includes("Z3"), `§3a expected real Z3, got ${vCoreJson.z3Version}`);
-      check((vCoreJson.zombieZ3 ?? 0) === 0, `§3a expected zombieZ3=0, got ${vCoreJson.zombieZ3}`);
+      const core = checkUiProofs("§3a", vCore, [
+        "reset", "error count", "edit model", "commit model", "html input type", "clamp drag offset",
+        "classify settle", "request nav", "settle nav", "cancel nav", "migrate check", "increment attempts",
+        "acknowledged entries leave the outbox", "physical width px", "physical height px",
+      ]);
+      check(core.bodies >= 44, `§3a expected all 44 core bodies, got ${core.bodies}`);
 
-      let totalCoreFns = 0;
-      let totalCoreVcs = 0;
-      for (const m of vCoreJson.modules) {
-        check(m.allProved === true, `§3a module ${m.module} must be allProved=true`);
-        for (const fn of m.functions) {
-          totalCoreFns++;
-          totalCoreVcs += fn.vcs.length;
-          check(fn.status === "Proved", `§3a ${m.module}.${fn.fnName} must be Proved, got ${fn.status}`);
-          const failedVcs = fn.vcs.filter((v) => !v.passed);
-          check(failedVcs.length === 0, `§3a ${m.module}.${fn.fnName} has failed VCs`);
-        }
-      }
-      check(totalCoreFns >= 33 && totalCoreVcs >= 65, `§3a expected >=33 proved fns & >=65 VCs, got ${totalCoreFns}/${totalCoreVcs}`);
-
-      // 3b. Full `@complete` concrete L3 proofs for Held Navigation Generation Safety,
-      //     Monotonic `reset_rev` + `ModelField`, and `LocalState` Outbox invariants!
+      // 3b. Concrete navigation and storage types exercise constructor and array checks.
       const vLawsProj = mkTmp("taut_g1_verify_laws_");
       writeProjFile(
         vLawsProj,
         "src/VerifyLaws/RouterLaws.tt",
         `module VerifyLaws.RouterLaws
-level L3
 realm shared
 
 import Core.Option
@@ -679,54 +693,23 @@ pub type AppNavOutcome =
   | Failed(Int)
   | TimedOut
 
-@complete
 pub fn nav_initial(
   _ route: AppRoute,
 ) -> AppNavState
-  ensures match outcome {
-    Ok(s) => s.displayed == route && s.gen == 0 && match s.requested {
-      Core.Option.Option.None => true,
-      Core.Option.Option.Some(_r) => false,
-    },
-    Fail(_) => false,
-  }
 = AppNavState { displayed: route, requested: Core.Option.Option.None, gen: 0 }
 
-@complete
 pub fn nav_request(
   _ state: AppNavState,
   target: AppRoute,
 ) -> AppNavState
   requires state.gen < 9_007_199_254_740_991
-  ensures match outcome {
-    Ok(next) => next.displayed == state.displayed && next.gen == state.gen + 1 && next.gen > state.gen && match next.requested {
-      Core.Option.Option.Some(t) => t == target,
-      Core.Option.Option.None => false,
-    },
-    Fail(_) => false,
-  }
 = AppNavState { displayed: state.displayed, requested: Core.Option.Option.Some(target), gen: state.gen + 1 }
 
-@complete
 pub fn nav_settle(
   _ state: AppNavState,
   gen: Int,
   reply: AppNavOutcome,
 ) -> AppNavState
-  ensures match outcome {
-    Ok(next) => if gen != state.gen {
-      next == state
-    } else {
-      next.gen == state.gen && match next.requested {
-        Core.Option.Option.None => true,
-        Core.Option.Option.Some(_r) => false,
-      } && match reply {
-        AppNavOutcome.Succeeded(r) => next.displayed == r,
-        AppNavOutcome.Denied(_) | AppNavOutcome.Missing | AppNavOutcome.Failed(_) | AppNavOutcome.TimedOut => next.displayed == state.displayed,
-      }
-    },
-    Fail(_) => false,
-  }
 = if gen != state.gen {
   state
 } else {
@@ -735,6 +718,34 @@ pub fn nav_settle(
     AppNavOutcome.Denied(_) | AppNavOutcome.Missing | AppNavOutcome.Failed(_) | AppNavOutcome.TimedOut => AppNavState { displayed: state.displayed, requested: Core.Option.Option.None, gen: state.gen },
   }
 }
+
+summary rule "nav initial" for nav_initial {
+  result.displayed == route && result.gen == 0 && match result.requested {
+      Core.Option.Option.None => true,
+      Core.Option.Option.Some(_r) => false,
+    }
+}
+
+summary rule "nav request" for nav_request {
+  result.displayed == state.displayed && result.gen == state.gen + 1 && result.gen > state.gen && match result.requested {
+      Core.Option.Option.Some(t) => t == target,
+      Core.Option.Option.None => false,
+    }
+}
+
+summary rule "nav settle" for nav_settle {
+  if gen != state.gen {
+      result == state
+    } else {
+      result.gen == state.gen && match result.requested {
+        Core.Option.Option.None => true,
+        Core.Option.Option.Some(_r) => false,
+      } && match reply {
+        AppNavOutcome.Succeeded(r) => result.displayed == r,
+        AppNavOutcome.Denied(_) | AppNavOutcome.Missing | AppNavOutcome.Failed(_) | AppNavOutcome.TimedOut => result.displayed == state.displayed,
+      }
+    }
+}
 `,
       );
 
@@ -742,7 +753,6 @@ pub fn nav_settle(
         vLawsProj,
         "src/VerifyLaws/StorageLaws.tt",
         `module VerifyLaws.StorageLaws
-level L3
 realm shared
 
 import Core.Array
@@ -778,10 +788,6 @@ pub fn doc_initial(
   durability: DurabilityTier,
 ) -> DocLocalState
   requires schema_version >= 1
-  ensures match outcome {
-    Ok(s) => s.snapshot.schema_version == schema_version && Array.len(s.outbox) == 0,
-    Fail(_) => false,
-  }
 = DocLocalState { durability: durability, snapshot: DocEnvelope { schema_version: schema_version, body: body }, outbox: [] }
 
 pub fn doc_enqueue(
@@ -790,10 +796,6 @@ pub fn doc_enqueue(
   delta: Text,
 ) -> DocLocalState
   requires Array.len(state.outbox) < 1_000_000
-  ensures match outcome {
-    Ok(next) => next.snapshot.schema_version == state.snapshot.schema_version && Array.len(next.outbox) == Array.len(state.outbox) + 1,
-    Fail(_) => false,
-  }
 = DocLocalState {
   durability: state.durability,
   snapshot: state.snapshot,
@@ -804,10 +806,6 @@ pub fn doc_ack(
   _ state: DocLocalState,
   key: Std.Ui.OpKey.OpKey,
 ) -> DocLocalState
-  ensures match outcome {
-    Ok(next) => next.snapshot.schema_version == state.snapshot.schema_version && Array.len(next.outbox) <= Array.len(state.outbox),
-    Fail(_) => false,
-  }
 = DocLocalState {
   durability: state.durability,
   snapshot: state.snapshot,
@@ -818,62 +816,56 @@ pub fn doc_ack_through(
   _ state: DocLocalState,
   seq: Int,
 ) -> DocLocalState
-  ensures match outcome {
-    Ok(next) => next.snapshot.schema_version == state.snapshot.schema_version && Array.len(next.outbox) <= Array.len(state.outbox),
-    Fail(_) => false,
-  }
 = DocLocalState {
   durability: state.durability,
   snapshot: state.snapshot,
   outbox: Array.filter(state.outbox, fn(entry) => entry.key.seq > seq),
 }
 
-@complete
 pub fn doc_outbox_len(
   _ state: DocLocalState,
 ) -> Int
-  ensures match outcome {
-    Ok(n) => n == Array.len(state.outbox) && n >= 0,
-    Fail(_) => false,
-  }
 = Array.len(state.outbox)
+
+summary rule "doc initial" for doc_initial {
+  result.snapshot.schema_version == schema_version && Array.len(result.outbox) == 0
+}
+
+summary rule "doc enqueue" for doc_enqueue {
+  result.snapshot.schema_version == state.snapshot.schema_version && Array.len(result.outbox) == Array.len(state.outbox) + 1
+}
+
+summary rule "doc ack" for doc_ack {
+  result.snapshot.schema_version == state.snapshot.schema_version && Array.len(result.outbox) <= Array.len(state.outbox)
+}
+
+summary rule "doc ack through" for doc_ack_through {
+  result.snapshot.schema_version == state.snapshot.schema_version && Array.len(result.outbox) <= Array.len(state.outbox)
+}
+
+summary rule "doc outbox len" for doc_outbox_len {
+  result == Array.len(state.outbox) && result >= 0
+}
 `,
       );
 
+      lockContracts(bin, vLawsProj, ["--std-dir", pinCiStd]);
       const vLaws = runBin(bin, ["--std-dir", pinCiStd, "verify", "--ci", "--json", vLawsProj]);
-      const vLawsJson = JSON.parse(vLaws.stdout.trim()) as {
-        z3Version: string;
-        zombieZ3?: number;
-        modules: Array<{
-          module: string;
-          functions: Array<{ fnName: string; status: string; vcs: Array<{ passed: boolean }> }>;
-        }>;
-      };
-      check(vLawsJson.z3Version.includes("Z3"), `§3b expected real Z3, got ${vLawsJson.z3Version}`);
-      check((vLawsJson.zombieZ3 ?? 0) === 0, `§3b expected zombieZ3=0, got ${vLawsJson.zombieZ3}`);
-      let totalLawFns = 0;
-      let totalLawVcs = 0;
-      for (const m of vLawsJson.modules) {
-        for (const fn of m.functions) {
-          totalLawFns++;
-          totalLawVcs += fn.vcs.length;
-          check(
-            fn.status === "Proved" || fn.status === "ProvedModulo",
-            `§3b ${m.module}.${fn.fnName} must be Proved/ProvedModulo, got ${fn.status}`,
-          );
-          const failedVcs = fn.vcs.filter((v) => !v.passed);
-          check(failedVcs.length === 0, `§3b ${m.module}.${fn.fnName} has failed VCs`);
-        }
+      const laws = checkUiProofs("§3b", vLaws, [
+        "nav initial", "nav request", "nav settle", "doc initial", "doc enqueue", "doc ack", "doc ack through", "doc outbox len",
+      ]);
+      check(laws.bodies === 8 && laws.rules === 8, `§3b expected 8 law bodies and rules, got ${laws.bodies}/${laws.rules}`);
+      const enqueue = laws.conditions.get("VerifyLaws.StorageLaws.doc_enqueue");
+      for (const kind of ["IntOverflow", "StructInvariant", "ArrayMaxLen", "Ensures"]) {
+        check(enqueue?.has(kind), `§3b doc_enqueue missing ${kind}`);
       }
-      check(totalLawFns === 8 && totalLawVcs >= 28, `§3b expected 8 proved law fns & >=28 VCs, got ${totalLawFns}/${totalLawVcs}`);
 
-      // 3c. Direct caller L3 Z3 proof importing Std.Ui.{Router,Form,Gesture,Surface,Storage}
+      // 3c. Direct caller proofs importing Std.Ui.{Router,Form,Gesture,Surface,Storage}
       const vCallerProj = mkTmp("taut_g1_verify_caller_");
       writeProjFile(
         vCallerProj,
         "src/Ui/StdCallersProof.tt",
         `module Ui.StdCallersProof
-level L3
 realm shared
 
 import Std.Ui.Form
@@ -882,50 +874,28 @@ import Std.Ui.Router
 import Std.Ui.Storage
 import Std.Ui.Surface
 
-@complete
 pub fn clamp_slider(
   _ x: Int,
 ) -> Int
-  ensures match outcome {
-    Ok(v) => v >= -200 && v <= 200 && (if x < -200 {
-      v == -200
-    } else if x > 200 {
-      v == 200
-    } else {
-      v == x
-    }),
-    Fail(_) => false,
-  }
 = Std.Ui.Gesture.clamp_drag_offset(x, min_px: -200, max_px: 200)
 
-@complete
 pub fn reset_twice_strictly_increases(
   _ f: Std.Ui.Form.DraftField,
 ) -> Int
   requires f.reset_rev < 1_000_000
-  ensures match outcome {
-    Ok(rev) => rev == f.reset_rev + 2 && rev > f.reset_rev,
-    Fail(_) => false,
-  }
 = {
   let f1 = Std.Ui.Form.reset(f, next_initial: "a")
   let f2 = Std.Ui.Form.reset(f1, next_initial: "b")
   f2.reset_rev
 }
 
-@complete
 pub fn retina_width(
   _ w: Int,
 ) -> Int
   requires w >= 0
   requires w <= 10_000
-  ensures match outcome {
-    Ok(px) => px == w * 2 && px >= 0,
-    Fail(_) => false,
-  }
 = Std.Ui.Surface.physical_width_px(Std.Ui.Surface.frame_metrics(width: w, height: 100, dpr_x100: 200))
 
-@complete
 pub fn stale_reply_always_ignored(
   active_gen: Int,
   reply_gen: Int,
@@ -933,40 +903,57 @@ pub fn stale_reply_always_ignored(
 ) -> Bool
   requires active_gen >= 0
   requires reply_gen != active_gen
-  ensures match outcome {
-    Ok(ignored) => ignored == true,
-    Fail(_) => false,
-  }
 = match Std.Ui.Router.classify_settle(active_gen: active_gen, reply_gen: reply_gen, outcome_reply: reply) {
   Std.Ui.Router.SettleDecision.IgnoreSuperseded => true,
   Std.Ui.Router.SettleDecision.CommitRoute | Std.Ui.Router.SettleDecision.KeepDisplayedAndClear => false,
 }
 
-@complete
 pub fn downgrade_is_incompatible(
   stored: Int,
   current: Int,
 ) -> Bool
   requires stored > current
   requires current >= 1
-  ensures match outcome {
-    Ok(bad) => bad == true,
-    Fail(_) => false,
-  }
 = match Std.Ui.Storage.migrate_check(stored_version: stored, current_version: current) {
   Std.Ui.Storage.MigrationCheck.IncompatibleVersion => true,
   Std.Ui.Storage.MigrationCheck.SchemaMatch | Std.Ui.Storage.MigrationCheck.NeedsMigration => false,
 }
+
+summary rule "clamp slider" for clamp_slider {
+  result >= -200 && result <= 200 && (if x < -200 {
+      result == -200
+    } else if x > 200 {
+      result == 200
+    } else {
+      result == x
+    })
+}
+
+summary rule "reset twice strictly increases" for reset_twice_strictly_increases {
+  result == f.reset_rev + 2 && result > f.reset_rev
+}
+
+summary rule "retina width" for retina_width {
+  result == w * 2 && result >= 0
+}
+
+summary rule "stale reply always ignored" for stale_reply_always_ignored {
+  result == true
+}
+
+summary rule "downgrade is incompatible" for downgrade_is_incompatible {
+  result == true
+}
 `,
       );
       const vCaller = runBin(bin, ["--allow-unpinned-std", "--std-dir", stagedStd, "verify", "--json", vCallerProj]);
-      check(vCaller.status === 0, `§3c caller verify failed: ${vCaller.stdout}\n${vCaller.stderr}`);
-      const vCallerJson = JSON.parse(vCaller.stdout.trim()) as { allProved: boolean; zombieZ3?: number };
-      check(vCallerJson.allProved === true, "§3c caller allProved must be true");
-      check((vCallerJson.zombieZ3 ?? 0) === 0, "§3c caller zombieZ3 must be 0");
+      const callers = checkUiProofs("§3c", vCaller, [
+        "clamp slider", "reset twice strictly increases", "retina width", "stale reply always ignored", "downgrade is incompatible",
+      ]);
+      check(callers.bodies === 5 && callers.rules === 5, `§3c expected 5 caller bodies and rules, got ${callers.bodies}/${callers.rules}`);
 
       console.log(
-        `  [§3] Z3 verify --ci (${totalCoreFns} core fns/${totalCoreVcs} VCs + ${totalLawFns} law fns/${totalLawVcs} VCs + 5 caller proofs, 0 unproven, zombieZ3=0, ${engine}): OK`,
+        `  [§3] Z3 proved ${core.rules} core rules, ${laws.rules} concrete laws and ${callers.rules} caller rules (zombieZ3=0, ${engine}): OK`,
       );
     }
 
@@ -982,7 +969,6 @@ pub fn downgrade_is_incompatible(
         httpProj,
         "src/Shared/ApiTypes.tt",
         `module Shared.ApiTypes
-level L1
 realm shared
 
 pub struct TaskItem {
@@ -1000,7 +986,6 @@ pub type TaskApiErr =
         httpProj,
         "src/Client/HttpClientHarness.tt",
         `module Client.HttpClientHarness
-level L1
 realm client
 
 import Core.Option
@@ -1181,7 +1166,6 @@ pub export fn live_client_post(
         httpProj,
         "src/Server/HttpServerHarness.tt",
         `module Server.HttpServerHarness
-level L1
 realm server
 
 import Core.Option
@@ -1374,7 +1358,6 @@ pub export fn live_server_get(
         spaProj,
         "src/Ui/SpaModulesHarness.tt",
         `module Ui.SpaModulesHarness
-level L3
 realm client
 
 import Core.Array

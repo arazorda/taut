@@ -1,0 +1,80 @@
+namespace taut_driver
+
+// The solver supplies candidates only. Decode a complete tuple using
+// the checked parameter types, then let the interpreter decide the claim.
+fn model_candidate(rt: view taut_interp.Interp, mi: u64, fi: u32, model: view std.Map<str, str>) -> taut_interp.RuleModel {
+    let f = rt.modules[mi].fns[fi.to_u64()]
+    let terms: Vec<str> = Vec.new()
+    let i = 0u64
+    while i < f.params.len() {
+        let raw = match model.get_view_str("p_${taut_verify.smt_safe_id(f.params[i])}") {
+            .Some(v) => v.to_owned(),
+            .None => return taut_interp.RuleModel.empty(),
+        }
+        terms.push(raw)
+        i = i + 1u64
+    }
+    taut_interp.RuleModel { terms, bindings: model.to_owned() }
+}
+
+fn proof_candidate(rt: view taut_interp.Interp, mi: u64, fi: u32, f: view taut_verify.FnVerifyReport) -> taut_interp.RuleModel {
+    let i = 0u64
+    while i < f.vcs.len() {
+        if !f.vcs[i].passed && f.vcs[i].has_model {
+            return model_candidate(rt, mi, fi, f.vcs[i].model)
+        }
+        i = i + 1u64
+    }
+    model_candidate(rt, mi, fi, f.vacuity.model)
+}
+
+fn unchecked_rule() -> taut_interp.RuleRun {
+    taut_interp.RuleRun { states: 0u64, steps: 0u64, completed: 0u64, status: "Unchecked",
+        admitted: 0u64, rejected: 0u64, exhausted: false, inputs: "[]", detail: "", trap: "" }
+}
+
+// Validate all universal claims before publishing any observation. A
+// missing arm witness can invalidate an earlier declaration in source order.
+fn validate_witnesses(mut rt: taut_interp.Interp, rules: [Vec<taut_syntax.RuleDecl>],
+    mut proof: taut_verify.ProjectVerifyReport, deps: taut_verify.ProofDependencies,
+    package_name: view str, plan: taut_interp.RulePlan) -> Vec<Vec<taut_interp.RuleRun>> {
+    let results: Vec<Vec<taut_interp.RuleRun>> = Vec.new()
+    let changed = false
+    let mi = 0u64
+    while mi < rules.len() {
+        let row: Vec<taut_interp.RuleRun> = Vec.new()
+        let j = 0u64
+        while j < rules[mi].len() {
+            let rule = rules[mi][j]
+            row.push(unchecked_rule())
+            let idx = j
+            j = j + 1u64
+            if rule.closed || rule.sampled || rule.run.root.len() > 0u64 || mi >= proof.modules.len() { continue }
+            let name = if rule.subject.len() > 0u64 { rule.subject.clone() } else { "rule: ${rule.label}" }
+            let fi = match rt.modules[mi].find_fn(name) { .Some(v) => v, .None => continue }
+            let k = 0u64
+            while k < proof.modules[mi].functions.len() && proof.modules[mi].functions[k].fn_name != name { k = k + 1u64 }
+            if k == proof.modules[mi].functions.len() { continue }
+            let status = proof.modules[mi].functions[k].status
+            let proved = status is taut_verify.EvidenceStatus.Proved
+            if !proved && !(status is taut_verify.EvidenceStatus.Refuted) { continue }
+            let key = "${package_name}/${proof.modules[mi].module_name}/${rule.label}"
+            let args = proof_candidate(rt, mi, fi, proof.modules[mi].functions[k])
+            let run = taut_interp.execute_rule(mut rt, mi.to_u32(), fi, key, plan, proved, rule.coverage, args)
+            if proved && run.status != "Witness" {
+                proof.modules[mi].functions[k].status = if run.status == "Refuted" { taut_verify.EvidenceStatus.Refuted }
+                    else if run.status == "Vacuous" { taut_verify.EvidenceStatus.Vacuous } else { taut_verify.EvidenceStatus.Unknown }
+                changed = true
+            } else if !proved && run.status != "Refuted" {
+                run.detail = "Solver candidate could not be reproduced"
+                proof.modules[mi].functions[k].status = taut_verify.EvidenceStatus.Unknown
+                changed = true
+            }
+            row[idx] = run
+        }
+        results.push(row)
+        mi = mi + 1u64
+    }
+    if changed { taut_verify.recheck_dependencies(mut proof, deps) }
+    results
+}

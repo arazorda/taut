@@ -253,7 +253,6 @@ runtime_units = [
 ]
 `,
         "src/App/View.tt": `module App.View
-level L1
 realm client
 
 pub type Msg =
@@ -274,7 +273,6 @@ pub view hero(
 }
 `,
         "src/App/Api.tt": `module App.Api
-level L1
 realm shared
 
 pub error NotFound =
@@ -290,7 +288,6 @@ pub remote fn get_status(
   status { Missing: 404 }
 `,
         "src/App/Server.tt": `module App.Server
-level L1
 realm server
 
 import App.Api
@@ -452,7 +449,7 @@ pub remote fn get_status(
       const aliasProj = mkTmp("taut_p1_alias_");
       writeFiles(aliasProj, {
         "taut.toml": `[package]\nname = "alias-demo"\n[build]\nhost_runtime = ["router", "ssr"]\n`,
-        "src/Main.tt": `module Main\nlevel L1\nrealm shared\npub fn one() -> Int = 1\n`,
+        "src/Main.tt": `module Main\nrealm shared\npub fn one() -> Int = 1\n`,
       });
       const bAlias = runBin(bin, ["build", "--js", "--std-dir", STD_DIR, aliasProj]);
       check(bAlias.status === 0, `§3 host_runtime alias build failed: ${bAlias.stderr}`);
@@ -469,7 +466,7 @@ pub remote fn get_status(
         const badProj = mkTmp("taut_p1_bad_");
         writeFiles(badProj, {
           "taut.toml": tomlBody,
-          "src/Main.tt": `module Main\nlevel L1\nrealm shared\npub fn one() -> Int = 1\n`,
+          "src/Main.tt": `module Main\nrealm shared\npub fn one() -> Int = 1\n`,
         });
         const br = runBin(bin, ["build", "--js", "--std-dir", STD_DIR, badProj]);
         const msg = `${br.stdout}\n${br.stderr}`.toLowerCase();
@@ -489,7 +486,6 @@ pub remote fn get_status(
       const qProj = mkTmp("taut_p1_query_");
       writeFiles(qProj, {
         "src/Billing.tt": `module Billing
-level L2
 realm server
 
 pub error BadAmount =
@@ -502,7 +498,6 @@ pub fn compute_invoice_total(
 ) -> Int
   fails { BadAmount }
   requires subtotal_cents >= 0
-  ensures result >= 0
 = {
   if subtotal_cents < discount_cents {
     fail BadAmount.DiscountExceedsSubtotal { reason: "discount exceeds subtotal" }
@@ -522,6 +517,10 @@ pub view invoice_card(
     text(title)
     text(amount_label)
   }
+}
+
+summary rule "compute invoice total" for compute_invoice_total {
+  match outcome { Ok(v) => v >= tax_bps, Fail(_) => subtotal_cents < discount_cents }
 }
 `,
       });

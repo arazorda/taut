@@ -127,7 +127,7 @@ export function getActiveProcessCount() {
 // ---------------------------------------------------------------------------
 
 /**
- * Validates a relative path lexically (mirroring L3-proved `TautOs.Path.normalize_rel`).
+ * Validates a relative path lexically (mirroring `TautOs.Path.normalize_rel`).
  * Returns `{ ok: true, segments: string[], normalized: string }` or `{ ok: false, reason: string }`.
  */
 export function validateLexicalRelPath(relPath) {

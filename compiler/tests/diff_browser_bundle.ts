@@ -122,7 +122,7 @@ try {
       await browser.close();
       await server.close();
     }
-    const serve = createTautHttpServer({ staticDir: dir, spaFallback: "index.html" });
+    const serve = createTautHttpServer({ routes: [], staticDir: dir, spaFallback: "index.html" });
     const get = (enc: string, path = "/app.mjs", method = "GET", tag = "") =>
       serve(
         new Request("http://localhost" + path, {

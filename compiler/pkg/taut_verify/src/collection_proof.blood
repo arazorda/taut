@@ -1,0 +1,376 @@
+namespace taut_verify
+
+priv struct CollectionLaws {
+    map_laws: bool = false,
+    set_laws: bool = false,
+}
+
+priv fn check_collection_laws(
+    env: view taut_typecheck.TypeEnv,
+    asts: [taut_syntax.Ast], path_to_ast: view std.Map<str, u64>,
+) -> CollectionLaws {
+    // Check the typed standard-library bodies in this very project. A
+    // stub signature or a same-named user module supplies no evidence.
+    let num_mods = env.modules.len()
+    let laws = CollectionLaws {}
+    let law_index = 0u64
+    while law_index < num_mods {
+        let m = env.modules[law_index]
+        if m.is_std && (m.name == "Core.Map" || m.name == "Core.Set") {
+            match path_to_ast.get_view_str(m.path) {
+                .Some(idx) => {
+                    if m.name == "Core.Map" { laws.map_laws = check_map_laws(asts[idx]) }
+                    else { laws.set_laws = check_set_laws(asts[idx]) }
+                },
+                .None => {},
+            }
+        }
+        law_index = law_index + 1u64
+    }
+    laws.set_laws = laws.set_laws && laws.map_laws
+    laws
+}
+
+// Structural induction for the ordered tree fragment of Core.Map.
+// A tree variable denotes its entire in-order word of (key,value) pairs.
+// Rotations must preserve that word for *both* outcomes of each size
+// comparison. Thus no hypothesis about balance or a particular size ratio
+// is needed. An empty string is rejection, never the empty tree (Tip).
+priv struct TreeCase {
+    op: str,
+    shape: u32,
+    order: i32,
+    bindings: Vec<(str, str)>,
+}
+
+priv fn tree_binding(c: view TreeCase, name: view str) -> str {
+    let i = c.bindings.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if c.bindings[i].0 == name { return c.bindings[i].1.clone() }
+    }
+    ""
+}
+
+// One rotation examines the heavy child and possibly its inner child.
+// All unexamined children remain arbitrary, independent tree variables.
+priv fn tree_split(c: view TreeCase, t: view str) -> str {
+    if t == "M" && (c.op == "insert" || c.op == "get" || c.op == "contains" || c.op == "size") {
+        return if c.shape == 0u32 { "Tip" } else { "Bin" }
+    }
+    let left = c.op == "balance_l"
+    if !left && c.op != "balance_r" { return "" }
+    if (left && t == "L") || (!left && t == "R") {
+        return if c.shape == 0u32 { "Tip" } else { "Bin" }
+    }
+    if c.shape > 0u32 && ((left && t == "Lr") || (!left && t == "Rl")) {
+        return if c.shape == 1u32 { "Tip" } else { "Bin" }
+    }
+    ""
+}
+
+priv fn tree_word(c: view TreeCase, t: view str) -> str {
+    if t == "Tip" { return "" }
+    let split = tree_split(c, t)
+    if split == "Tip" { return "" }
+    if split == "Bin" {
+        let l = tree_word(c, "${t}l")
+        let r = tree_word(c, "${t}r")
+        return "${l}(k${t}:v${t})${r}"
+    }
+    if t.starts_with("[") || t.starts_with("(") { return t.to_owned() }
+    "[${t}]"
+}
+
+priv fn tree_node(c: view TreeCase, k: view str, v: view str, l: view str, r: view str) -> str {
+    let a = tree_word(c, l)
+    let b = tree_word(c, r)
+    "${a}(${k}:${v})${b}"
+}
+
+priv fn tree_size(t: view str) -> bool {
+    t == "sL" || t == "sR" || t == "sLl" || t == "sLr" || t == "sRl" || t == "sRr"
+}
+
+priv fn tree_binary(c: view TreeCase, op: taut_syntax.BinOp, l: view str, r: view str) -> str {
+    if l == "" || r == "" { return "" }
+    if l == "x" && r == "kM" {
+        if op is taut_syntax.BinOp.Lt { return if c.order < 0i32 { "true" } else { "false" } }
+        if op is taut_syntax.BinOp.Gt { return if c.order > 0i32 { "true" } else { "false" } }
+    }
+    if op is taut_syntax.BinOp.Add {
+        if l == "1" && r == "sL" { return "1+sL" }
+        if l == "1+sL" && r == "sR" { return "node-size" }
+    }
+    if op is taut_syntax.BinOp.LtEq && (l == "floor" || l == "ceil") && tree_size(r) { return "either" }
+    ""
+}
+
+priv fn tree_application(c: view TreeCase, name: view str, a: [str]) -> str {
+    // Only nonzero, literal divisors. The proof checks both branches,
+    // so it never has to assume which rotation a comparison chooses.
+    if name == "Int.div_euclid" && c.op.starts_with("balance_") && a.len() == 2u64 {
+        if tree_size(a[0u64]) && a[1u64] == "3" { return "floor" }
+        if a[0u64] == "negative-size" && a[1u64] == "2" { return "negative-ceil" }
+        return ""
+    }
+    if name == "size" && a.len() == 1u64 && (c.op == "mk_node" || c.op.starts_with("balance_")) {
+        return "s${a[0u64]}"
+    }
+    if name == "mk_node" && a.len() == 4u64 && c.op.starts_with("balance_") {
+        return tree_node(c, a[0u64], a[1u64], a[2u64], a[3u64])
+    }
+    if c.op == "insert" {
+        if name == "singleton" && a.len() == 2u64 { return tree_node(c, a[0u64], a[1u64], "Tip", "Tip") }
+        if (name == "balance_l" || name == "balance_r") && a.len() == 4u64 {
+            return tree_node(c, a[0u64], a[1u64], a[2u64], a[3u64])
+        }
+    }
+    if c.op == "get" && name == "Option.Option.Some" && a.len() == 1u64 { return "some:${a[0u64]}" }
+    // The IH applies only to a strict child and the original search key.
+    if name == c.op && a.len() >= 2u64 && a[1u64] == "x" && (a[0u64] == "Ml" || a[0u64] == "Mr") {
+        if name == "insert" && a.len() == 3u64 && a[2u64] == "y" { return "updated:${a[0u64]}" }
+        if (name == "get" || name == "contains") && a.len() == 2u64 { return "search:${a[0u64]}" }
+    }
+    if c.op == "set_empty" && name == "Map.empty" && a.len() == 0u64 { return "empty-map" }
+    if name == "Map.size" && a.len() == 1u64 && a[0u64] == "inner" { return "cardinality" }
+    if a.len() >= 2u64 && a[0u64] == "inner" && a[1u64] == "x" {
+        if name == "Map.contains" && a.len() == 2u64 { return "member" }
+        if name == "Map.insert" && a.len() == 3u64 && a[2u64] == "true" { return "union-singleton" }
+    }
+    ""
+}
+
+priv fn tree_match(ast: view taut_syntax.Ast, mut c: TreeCase, t: str, arms: taut_syntax.SliceRange) -> str {
+    let selected = tree_split(c, t)
+    if selected == "" || arms.len != 2u32 { return "" }
+    let i = 0u32
+    while i < arms.len {
+        let arm = ast.match_arms[(arms.start + i).to_u64()]
+        match ast.pats[arm.pat.to_u64()].kind {
+            taut_syntax.PatKind.Ctor { path, fields, .. } => {
+                if ast.path_str(path) == selected {
+                    let mark = c.bindings.len()
+                    let j = 0u32
+                    while j < fields.len {
+                        let f = ast.field_pats[(fields.start + j).to_u64()]
+                        let field = ast.idents[f.name.to_u64()].name
+                        let v = if field == "left" { "${t}l" } else if field == "right" { "${t}r" }
+                            else if field == "key" { "k${t}" } else if field == "value" { "v${t}" }
+                            else if field == "size" { "s${t}" } else { return "" }
+                        match ast.pats[f.pat.to_u64()].kind {
+                            taut_syntax.PatKind.Var { name } => c.bindings.push((ast.idents[name.to_u64()].name.clone(), v)),
+                            _ => return "",
+                        }
+                        j = j + 1u32
+                    }
+                    let res = tree_eval(ast, mut c, arm.body)
+                    c.bindings.truncate(mark)
+                    return res
+                }
+            },
+            _ => return "",
+        }
+        i = i + 1u32
+    }
+    ""
+}
+
+priv fn tree_eval(ast: view taut_syntax.Ast, mut c: TreeCase, id: u32) -> str {
+    if id == taut_syntax.NO_ID { return "" }
+    match ast.exprs[id.to_u64()].kind {
+        taut_syntax.ExprKind.Var { name } => tree_binding(c, ast.idents[name.to_u64()].name),
+        taut_syntax.ExprKind.PathExpr { path } => {
+            let p = ast.path_str(path)
+            if p == "Map.Tip" { "Tip" } else if p == "Option.Option.None" { "none" } else { tree_binding(c, p) }
+        },
+        taut_syntax.ExprKind.IntLit { raw } => raw.clone(),
+        taut_syntax.ExprKind.BoolLit { val } => if val { "true" } else { "false" },
+        taut_syntax.ExprKind.Paren { inner } => tree_eval(ast, mut c, inner),
+        taut_syntax.ExprKind.Field { target, field } => {
+            let t = tree_eval(ast, mut c, target)
+            if t == "set" && ast.idents[field.to_u64()].name == "inner" { "inner" } else { "" }
+        },
+        taut_syntax.ExprKind.Unary { op: taut_syntax.UnOp.Neg, operand } => {
+            let v = tree_eval(ast, mut c, operand)
+            if tree_size(v) { "negative-size" } else if v == "negative-ceil" { "ceil" } else { "" }
+        },
+        taut_syntax.ExprKind.Binary { op, left, right } => {
+            let l = tree_eval(ast, mut c, left)
+            let r = tree_eval(ast, mut c, right)
+            tree_binary(c, op, l, r)
+        },
+        taut_syntax.ExprKind.If { cond, then_blk, else_expr } => {
+            let b = tree_eval(ast, mut c, cond)
+            if b == "true" { return tree_eval(ast, mut c, then_blk) }
+            if b == "false" { return tree_eval(ast, mut c, else_expr) }
+            if b != "either" { return "" }
+            let a = tree_eval(ast, mut c, then_blk)
+            let d = tree_eval(ast, mut c, else_expr)
+            if a == d { a } else { "" }
+        },
+        taut_syntax.ExprKind.Match { scrutinee, arms } => {
+            let t = tree_eval(ast, mut c, scrutinee)
+            tree_match(ast, mut c, t, arms)
+        },
+        taut_syntax.ExprKind.Block { stmts, tail, .. } => {
+            let mark = c.bindings.len()
+            let i = 0u32
+            while i < stmts.len {
+                match ast.stmts[(stmts.start + i).to_u64()].kind {
+                    taut_syntax.StmtKind.Let { pat, value, ty } => {
+                        if ty != taut_syntax.NO_ID { return "" }
+                        let v = tree_eval(ast, mut c, value)
+                        // An unused construction could still overflow. Only
+                        // allow the rotation's reads of existing sizes.
+                        if !tree_size(v) { return "" }
+                        match ast.pats[pat.to_u64()].kind {
+                            taut_syntax.PatKind.Var { name } => c.bindings.push((ast.idents[name.to_u64()].name.clone(), v)),
+                            _ => return "",
+                        }
+                    },
+                    _ => return "",
+                }
+                i = i + 1u32
+            }
+            let result = tree_eval(ast, mut c, tail)
+            c.bindings.truncate(mark)
+            result
+        },
+        taut_syntax.ExprKind.Call { callee, args, trailing_block } => {
+            if trailing_block != taut_syntax.NO_ID { return "" }
+            let name = callee_name_str(ast, callee)
+            let vs: Vec<str> = Vec.new()
+            let i = 0u32
+            while i < args.len {
+                let arg = ast.call_args[(args.start + i).to_u64()]
+                let label = if arg.kind == 0u8 { "" } else { ast.idents[arg.label.to_u64()].name.clone() }
+                let pos = i + if name == "insert" || name == "get" || name == "contains" || name.starts_with("Map.") { 0u32 } else { 1u32 }
+                if name == "Int.div_euclid" {
+                    if label != (if i == 0u32 { "lhs" } else { "rhs" }) { return "" }
+                } else if label != "" && label != (if pos == 1u32 { "key" } else if pos == 2u32 { "value" } else if pos == 3u32 { "left" } else { "right" }) { return "" }
+                let v = tree_eval(ast, mut c, arg.value)
+                if v == "" { return "" }
+                vs.push(v)
+                i = i + 1u32
+            }
+            tree_application(c, name, vs.view_of())
+        },
+        taut_syntax.ExprKind.StructLit { path, fields, spread } => {
+            if spread != taut_syntax.NO_ID { return "" }
+            let vals: std.Map<str, str> = std.Map.new()
+            let i = 0u32
+            while i < fields.len {
+                let f = ast.field_inits[(fields.start + i).to_u64()]
+                let v = tree_eval(ast, mut c, f.value)
+                if v == "" { return "" }
+                vals.insert(ast.idents[f.name.to_u64()].name.clone(), v)
+                i = i + 1u32
+            }
+            if ast.path_str(path) == "Set" && fields.len == 1u32 {
+                return match vals.get_view_str("inner") {
+                    .Some(v) => if v == "union-singleton" { "set-insert" } else if v == "empty-map" { "empty-set" } else { "" },
+                    .None => "",
+                }
+            }
+            if ast.path_str(path) != "Map.Bin" || fields.len != 5u32 { return "" }
+            let sz = match vals.get_view_str("size") { .Some(v) => v.to_owned(), .None => return "" }
+            let l = match vals.get_view_str("left") { .Some(v) => v.to_owned(), .None => return "" }
+            let r = match vals.get_view_str("right") { .Some(v) => v.to_owned(), .None => return "" }
+            let k = match vals.get_view_str("key") { .Some(v) => v.to_owned(), .None => return "" }
+            let v = match vals.get_view_str("value") { .Some(v) => v.to_owned(), .None => return "" }
+            if (c.op == "singleton" && sz == "1" && l == "Tip" && r == "Tip")
+                || (c.op == "mk_node" && sz == "node-size" && l == "L" && r == "R")
+                || (c.op == "insert" && c.order == 0i32 && sz == "sM" && l == "Ml" && r == "Mr") {
+                return tree_node(c, k, v, l, r)
+            }
+            ""
+        },
+        _ => "",
+    }
+}
+
+// The order split is exhaustive for scalar Ord. A search on a strict
+// child denotes the same lookup in its interval. Inserting into that
+// child preserves its interval and changes exactly the requested key.
+// The expected words below are independent of how the code rotates.
+priv fn tree_case(ast: view taut_syntax.Ast, fd: view taut_syntax.FnDecl, op: view str, shape: u32, order: i32) -> bool {
+    let c = TreeCase { op: op.to_owned(), shape, order, bindings: Vec.new() }
+    let parameters = if op == "empty" || op == "set_empty" { "" } else if op == "singleton" { "key,value," }
+        else if op == "size" { "m," } else if op == "set_size" { "s," }
+        else if op.starts_with("set_") { "s,value," } else if op == "insert" { "m,key,value," }
+        else if op == "contains" || op == "get" { "m,key," } else { "key,value,left,right," }
+    let signature = ""
+    let i = 0u32
+    while i < fd.params.len {
+        let p = ast.fn_params[(fd.params.start + i).to_u64()]
+        let n = ast.idents[p.name.to_u64()].name
+        signature = "${signature}${n},"
+        if p.positional != (n == "m" || n == "s") { return false }
+        let term = if n == "key" { "x" } else if n == "value" { if op.starts_with("set_") { "x" } else { "y" } }
+            else if n == "m" { "M" } else if n == "left" { "L" } else if n == "right" { "R" }
+            else if n == "s" { "set" } else { return false }
+        c.bindings.push((n.clone(), term))
+        i = i + 1u32
+    }
+    if signature != parameters { return false }
+    let expected = if op == "empty" { "Tip" } else if op == "set_empty" { "empty-set" } else if op == "singleton" { "(x:y)" }
+        else if op == "size" { if shape == 0u32 { "0" } else { "sM" } }
+        else if op == "set_size" { "cardinality" }
+        else if op == "set_contains" { "member" }
+        else if op == "set_insert" { "set-insert" }
+        else if op == "get" || op == "contains" {
+            if shape == 0u32 { if op == "get" { "none" } else { "false" } }
+            else if order < 0i32 { "search:Ml" }
+            else if order > 0i32 { "search:Mr" }
+            else if op == "get" { "some:vM" } else { "true" }
+        } else if op == "insert" {
+            if shape == 0u32 { "(x:y)" }
+            else if order < 0i32 { "[updated:Ml](kM:vM)[Mr]" }
+            else if order > 0i32 { "[Ml](kM:vM)[updated:Mr]" }
+            else { "[Ml](x:y)[Mr]" }
+        } else { tree_node(c, "x", "y", "L", "R") }
+    tree_eval(ast, mut c, fd.body) == expected
+}
+
+priv fn tree_law(ast: view taut_syntax.Ast, name: view str, set: bool) -> bool {
+    let fd = match find_fn_decl_by_name(ast, name) { .Some(f) => f, .None => return false }
+    if fd.fails.len != 0u32 || fd.uses.len != 0u32 || fd.req_clauses.len != 0u32 || !(fd.modifier is taut_syntax.FnModifier.Fn) { return false }
+    if set { return tree_case(ast, fd, "set_${name}", 0u32, 0i32) }
+    if !tree_case(ast, fd, name, 0u32, 0i32) { return false }
+    if name == "empty" || name == "singleton" || name == "mk_node" { return true }
+    if !tree_case(ast, fd, name, 1u32, 0i32) { return false }
+    if name == "size" { return true }
+    if name.starts_with("balance_") { return tree_case(ast, fd, name, 2u32, 0i32) }
+    tree_case(ast, fd, name, 1u32, -1i32) && tree_case(ast, fd, name, 1u32, 1i32)
+}
+
+priv fn check_map_laws(ast: view taut_syntax.Ast) -> bool {
+    tree_law(ast, "empty", false) && tree_law(ast, "size", false) && tree_law(ast, "singleton", false) && tree_law(ast, "mk_node", false)
+        && tree_law(ast, "balance_l", false) && tree_law(ast, "balance_r", false)
+        && tree_law(ast, "get", false) && tree_law(ast, "contains", false) && tree_law(ast, "insert", false)
+}
+
+priv fn check_set_laws(ast: view taut_syntax.Ast) -> bool {
+    tree_law(ast, "empty", true) && tree_law(ast, "size", true) && tree_law(ast, "contains", true) && tree_law(ast, "insert", true)
+}
+
+// The encoding must reflect the same equality as the ordering. Never
+// apply the scalar proof to a generic key or a user-defined comparator.
+priv fn ordered_tree_key(env: view taut_typecheck.TypeEnv, key: taut_typecheck.TypeId) -> bool {
+    let base = key
+    match env.pool.kind(key) {
+        taut_typecheck.TypeKind.Opaque { def, args } => {
+            if args.len != 0u32 { return false }
+            match env.opaque_by_def.get_view(def.raw) {
+                .Some(i) => {
+                    if env.opaques[i.to_u64()].is_foreign { return false }
+                    base = env.opaques[i.to_u64()].base_ty
+                },
+                .None => return false,
+            }
+        },
+        _ => {},
+    }
+    env.pool.kind(base) is taut_typecheck.TypeKind.Int || env.pool.kind(base) is taut_typecheck.TypeKind.Text
+}

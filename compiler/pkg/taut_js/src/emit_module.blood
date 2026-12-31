@@ -373,7 +373,7 @@ fn emit_param_nominal_checks(
     mod_idx: u32,
     depth: u32,
 ) {
-    if depth > 4u32 || ty.raw == taut_typecheck.NO_TYPE || ctx.erase_proved_active() { return }
+    if depth > 4u32 || ty.raw == taut_typecheck.NO_TYPE { return }
     match env.pool.kind(ty) {
         taut_typecheck.TypeKind.Opaque { def, .. } => {
             match env.opaque_by_def.get_view(def.raw) {
@@ -992,7 +992,7 @@ fn emit_module_js_opt_sm_reach(
     let ctx: JsEmitCtx = JsEmitCtx.new(mname, env, ast, mod_idx.to_u32(), runtime_check_specs)
     ctx.compact_spa = !hydrate
     ctx.sim_runtime_import = sim_runtime_import
-    ctx.opt = opt.duplicate()
+    ctx.opt = opt.clone()
     ctx.expr_types = mod_expr_types.clone()
     ctx.expr_hint_only = mod_expr_hint_only.clone()
     ctx.expr_expected_tys = mod_expr_expected_tys.clone()
@@ -1469,6 +1469,10 @@ fn emit_module_js_opt_sm_reach(
     let fi: u64 = 0u64
     while fi < m.fn_ids.len() {
         let finfo: view taut_typecheck.FnInfo = env.fns[m.fn_ids[fi].to_u64()]
+        if finfo.is_spec && !env.contract_proof_calls.contains(finfo.def.raw) {
+            fi = fi + 1u64
+            continue
+        }
         if is_pruned_std_mod && !taut_typecheck.is_fn_reachable(reach, finfo.def) {
             fi = fi + 1u64
             continue
@@ -1568,7 +1572,6 @@ fn emit_module_js_opt_sm_reach(
                                 let ret_is_fop_s: bool = ty_may_be_thenable(env, finfo.ret_type, 0u32)
                                 let prev_in_async_s: bool = ctx.in_async_fn
                                 let prev_box_ret_s: bool = ctx.box_async_return
-                                let prev_bare_s: bool = ctx.cur_fn_bare_proved
                                 let prev_rs_in: bool = ctx.cur_in_row_spec
                                 let prev_rs_b: u8 = ctx.cur_row_bits
                                 ctx.cur_in_row_spec = true
@@ -1576,7 +1579,6 @@ fn emit_module_js_opt_sm_reach(
                                 ctx.in_async_fn = is_async_s
                                 ctx.box_async_return = is_async_s && ret_is_fop_s
                                 if is_async_s { ctx.uses_async_runtime = true }
-                                ctx.cur_fn_bare_proved = false
                                 internal_exports.push(spec_raw_sym.clone())
                                 if emit_sourcemap { ctx.sync_smap(); ctx.smap.record_span(fd.span, finfo.name) }
                                 ctx.emit_str(if is_async_s { "export async function " } else { "export function " })
@@ -1627,7 +1629,6 @@ fn emit_module_js_opt_sm_reach(
                                 ctx.cur_row_bits = prev_rs_b
                                 ctx.in_async_fn = prev_in_async_s
                                 ctx.box_async_return = prev_box_ret_s
-                                ctx.cur_fn_bare_proved = prev_bare_s
                                 rsi = rsi + 1u64
                             }
                             fi = fi + 1u64
@@ -1663,11 +1664,6 @@ fn emit_module_js_opt_sm_reach(
                         ctx.push_scope()
                         ctx.cur_fn_ret_ty = finfo.ret_type
                         ctx.cur_fn_has_fails = finfo.fails_defs.len() > 0u64
-                        let prev_bare_proved: bool = ctx.cur_fn_bare_proved
-                        ctx.cur_fn_bare_proved = !finfo.is_spec && !finfo.is_proof && !finfo.is_remote && opt.is_fn_bare_proved(mname, finfo.name)
-                        if ctx.cur_fn_bare_proved {
-                            ctx.erased_proved_fns.push("${mname}.${finfo.name}")
-                        }
                         let is_tail_rec: bool = !is_async_fn && expr_has_self_tail_call(ctx, fd.body, finfo.name)
                         let captures_lam: bool = is_tail_rec && expr_contains_lambda(ctx, fd.body)
                         let prev_loop_active: bool = ctx.loop_active
@@ -1910,7 +1906,6 @@ fn emit_module_js_opt_sm_reach(
                         ctx.emit_str("}\n")
                         ctx.in_async_fn = prev_in_async
                         ctx.box_async_return = prev_box_ret
-                        ctx.cur_fn_bare_proved = prev_bare_proved
 
                         // Exported / module-level entry:
                         // - `pub export fn` -> full hostile-JS dual-entry public facade emitted into `<Mod>.mjs`!
@@ -2014,7 +2009,6 @@ fn emit_module_js_opt_sm_reach(
                             exports.push(pub_sym)
                         }
                         if finfo.is_pub && finfo.uses_names.len() == 0u64 && finfo.fails_defs.len() == 0u64 {
-                            ctx.cur_fn_bare_proved = false
                             let _ = ensure_contract_fn_helper(mut ctx, m.fn_ids[fi])
                         }
                         if finfo.auth_verifier_policy_idx != taut_typecheck.NO_DEF {
@@ -2360,7 +2354,6 @@ fn emit_module_js_opt_sm_reach(
     }
 
     // Emit `machine` internal init/update wrappers (for `pub` & `export`) and public store facades (for `export`, SPEC §5.4 + RFC-0001 §4.1–4.2).
-    ctx.cur_fn_bare_proved = false
     let mi_mach: u64 = 0u64
     while mi_mach < m.machine_ids.len() {
         let minfo: view taut_typecheck.MachineInfo = env.machines[m.machine_ids[mi_mach].to_u64()]
@@ -2416,7 +2409,6 @@ fn emit_module_js_opt_sm_reach(
     }
 
     // Phase 3B.2: Emit `foreign component` wrappers, `view` declarations, and server RPC handler map.
-    ctx.cur_fn_bare_proved = false
     let fci_loop: u64 = 0u64
     while fci_loop < env.foreign_comps.len() {
         let fci = env.foreign_comps[fci_loop]
@@ -2520,9 +2512,6 @@ fn emit_module_js_opt_sm_reach(
     dom_pb(mut raw_int_bytes, ctx.out)
     let int_body_s: str = try { std.bytes.Bytes.into_str(move raw_int_bytes)? } catch { _ => "" }
     let extra_int_imps: std.bytes.Bytes = std.bytes.Bytes.new()
-    if ctx.erased_proved_fns.len() > 0u64 {
-        jw(mut extra_int_imps, format_erased_proved_header(opt, ctx.erased_proved_fns.view_of()))
-    }
     emit_used_runtime_imports_from(mut extra_int_imps, "../_runtime.mjs", int_body_s, false)
     let needs_async_rt: bool = ctx.uses_async_runtime || pub_ctx.uses_async_runtime
     if ctx.uses_async_runtime {
@@ -2898,7 +2887,7 @@ pub fn build_js_target(
         }
         let f: EmittedJsFile = emit_module_js_opt_sm_reach(
             env, mi, parsed_asts[ast_idx], mod_etys, mod_eho, mod_eexp, mod_try_errs,
-            runtime_check_specs, mpath, src_txt, sim_runtime_import, opt.duplicate(),
+            runtime_check_specs, mpath, src_txt, sim_runtime_import, opt,
             emit_sourcemap, true, reach, std_let_traps, hydrate,
         )
         if f.needs_async_runtime { any_async = true }

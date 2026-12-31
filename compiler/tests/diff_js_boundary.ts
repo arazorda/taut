@@ -39,6 +39,7 @@
  *   node compiler/tests/diff_js_boundary.ts <path-to-tautc> [--filter <substr>]
  */
 
+import { oracleInput } from "./oracleInput.ts";
 import { execFileSync, spawnSync } from "node:child_process";
 import {
   existsSync,
@@ -70,7 +71,7 @@ import { typecheckModule } from "../../phase0/0a-kernel/src/typecheck.ts";
 
 const THIS_DIR = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(THIS_DIR, "../..");
-const CORES_DIR = resolve(REPO_ROOT, "phase0/0b-verify/cores");
+const CORES_DIR = resolve(REPO_ROOT, "compiler/tests/cores");
 
 // =============================================================================
 // Minimal Assertion Helper (cross-runtime Bun + Node v26)
@@ -512,7 +513,7 @@ if (rTot.ok) {
       run: async (bin) => {
         // Ledger
         const led = await buildAndLoad(bin, ledgerSrc);
-        const ledChecked = typecheckModule(parseModule(ledgerSrc));
+        const ledChecked = typecheckModule(parseModule(oracleInput(ledgerSrc)));
         const transfer = led.mod.transfer as (f: unknown, t: unknown, a: unknown) => {
           ok: boolean;
           value?: unknown;
@@ -557,7 +558,7 @@ if (rTot.ok) {
 
         // Inventory
         const inv = await buildAndLoad(bin, invSrc);
-        const invChecked = typecheckModule(parseModule(invSrc));
+        const invChecked = typecheckModule(parseModule(oracleInput(invSrc)));
         const reserve = inv.mod.reserve as (r: unknown, v: unknown, q: unknown) => {
           ok: boolean;
           value?: unknown;
@@ -597,7 +598,7 @@ if (rTot.ok) {
 
         // Invoice + HalfEven ties + 500-item BigInt fallback
         const invoice = await buildAndLoad(bin, invoiceSrc);
-        const inv2Checked = typecheckModule(parseModule(invoiceSrc));
+        const inv2Checked = typecheckModule(parseModule(oracleInput(invoiceSrc)));
         const computeTotals = invoice.mod.compute_totals as (it: unknown, tr: unknown) => {
           ok: boolean;
           value?: unknown;
@@ -877,7 +878,6 @@ if (rTot.ok) {
       id: "attack/6-dag-node-and-depth-caps",
       run: async (bin) => {
         const src = `module Security.Dag
-level L0
 realm shared
 
 pub type Tree =
@@ -916,7 +916,6 @@ pub export fn count_root(t: Tree) -> Int uses {} = {
       id: "attack/7-copy-on-egress-and-deep-freeze",
       run: async (bin) => {
         const src = `module Security.Snapshot
-level L0
 realm shared
 
 pub struct Snapshot {
@@ -958,7 +957,6 @@ pub export fn make_snapshot(xs: Array(Int), label: Text) -> Snapshot uses {} = {
       id: "attack/8-thenable-mangling-and-proto-then",
       run: async (bin) => {
         const src = `module Security.Thenable
-level L0
 realm shared
 
 pub struct Step {
@@ -1016,7 +1014,6 @@ pub export fn advance(s: Step) -> Step uses {} = {
       id: "attack/9-secret-redaction",
       run: async (bin) => {
         const src = `module Security.Secrets
-level L0
 realm shared
 
 pub struct AuthReq {
@@ -1056,7 +1053,6 @@ pub export fn echo_secret(req: AuthReq) -> Secret(Text) uses {} = {
       id: "attack/10-neg-zero-nan-inf-string-byte-caps",
       run: async (bin) => {
         const src = `module Security.EdgeNums
-level L0
 realm shared
 
 pub export fn id_int(x: Int) -> Int uses {} = { x }
@@ -1117,7 +1113,6 @@ pub export fn two_texts(a: Text, b: Text) -> Int uses {} = { 1 }
       id: "regression/100k-list-iterative-egress",
       run: async (bin) => {
         const src = `module Hardening.List
-level L0
 realm shared
 
 pub type List =
@@ -1161,7 +1156,6 @@ pub export fn make_list(n: Int) -> List uses {} = {
         const b1 = await buildAndLoad(
           bin,
           `module Hardening.B1
-level L0
 realm shared
 
 pub export fn pair_a(x: ((Int, Int, Int), Int)) -> Int uses {} = { x.0.0 + x.0.1 + x.0.2 + x.1 }
@@ -1181,7 +1175,6 @@ pub export fn rec_b(x: { a_b: Int, c: Int }) -> Int uses {} = { x.a_b + x.c }
         const r1 = await buildAndLoad(
           bin,
           `module Freeze190.R1
-level L0
 realm shared
 
 pub struct Q { a: Int, b: Int } invariant self != Q { a: 0, b: 0 }
@@ -1196,7 +1189,6 @@ pub export fn f(q: Q) -> Int uses {} = { q.a + q.b }
         const r2 = await buildAndLoad(
           bin,
           `module Freeze190.R2
-level L0
 realm shared
 
 pub struct Row { a: Int, b: Int }
@@ -1215,7 +1207,6 @@ pub export fn f2(row: Row) -> Row uses {} requires row != Row { a: 0, b: 0 } = {
         const n3 = await buildAndLoad(
           bin,
           `module Hardening.N3
-level L0
 realm shared
 
 pub export fn guarded_add(a: Int, b: Int) -> Int
@@ -1234,7 +1225,6 @@ pub export fn guarded_add(a: Int, b: Int) -> Int
         const m6 = await buildAndLoad(
           bin,
           `module Hardening.M6
-level L0
 realm shared
 
 pub type Info =
@@ -1256,7 +1246,6 @@ pub export fn echo(i: Info) -> Info uses {} = { i }
         const m7 = await buildAndLoad(
           bin,
           `module Hardening.M7Del
-level L0
 realm shared
 
 pub export fn delete(x: Int) -> Int uses {} = { x - 1 }
@@ -1268,7 +1257,6 @@ pub export fn delete(x: Int) -> Int uses {} = { x - 1 }
         const n5 = await buildAndLoad(
           bin,
           `module Freeze190.N5
-level L0
 realm shared
 import Core.Array
 
@@ -1288,7 +1276,6 @@ pub export fn mk_s(x: Int) -> S uses {} = { S { constructor: x, ks: [S { constru
       id: "regression/big-domain-max-struct-inv-exact",
       run: async (bin) => {
         const okSrc = `module BigInv.Ok
-level L0
 realm shared
 
 pub domain B = Int in 0..=9_007_199_254_740_991
@@ -1303,7 +1290,6 @@ pub export fn mk(a: Int32) -> P = { P { a: a } }
         assertEq(rOk.value?.a, 7, "BigInv ok value");
 
         const badSrc = `module BigInv.Bad
-level L0
 realm shared
 
 pub domain B = Int in 0..=9_007_199_254_740_991
@@ -1331,7 +1317,7 @@ pub export fn check(p: P) -> Int32 = { p.a }
     {
       id: "nonreg-nestbox-roundtrip",
       run: async (bin) => {
-        const src = `module Boundary.NestBox\nlevel L1\nrealm shared\npub domain Qty = Int in 0..=100\npub struct Box(a) { v: a }\npub type NestBox(a) = | NB | NC(Box(a), NestBox((a, a)))\npub export fn id(x: NestBox(Qty)) -> NestBox(Qty) = { x }\n`;
+        const src = `module Boundary.NestBox\nrealm shared\npub domain Qty = Int in 0..=100\npub struct Box(a) { v: a }\npub type NestBox(a) = | NB | NC(Box(a), NestBox((a, a)))\npub export fn id(x: NestBox(Qty)) -> NestBox(Qty) = { x }\n`;
         const built = await buildAndLoad(bin, src, { checkDeterminism: true });
         const fn = built.mod.id as (x: unknown) => { ok: boolean; value?: unknown; error?: { kind: string } };
         const okRes = fn({ tag: "NC", values: [{ v: 5 }, { tag: "NC", values: [{ v: [1, 2] }, { tag: "NB" }] }] });
@@ -1343,7 +1329,7 @@ pub export fn check(p: P) -> Int32 = { p.a }
     {
       id: "nonreg-nestph-roundtrip",
       run: async (bin) => {
-        const src = `module Boundary.NestPh\nlevel L1\nrealm shared\npub domain Qty = Int in 0..=100\npub type Phantom(a) = | P1 | P2\npub type NestPh(a) = | Done(Phantom(a)) | More(NestPh((a, a)))\npub export fn id(x: NestPh(Qty)) -> NestPh(Qty) = { x }\n`;
+        const src = `module Boundary.NestPh\nrealm shared\npub domain Qty = Int in 0..=100\npub type Phantom(a) = | P1 | P2\npub type NestPh(a) = | Done(Phantom(a)) | More(NestPh((a, a)))\npub export fn id(x: NestPh(Qty)) -> NestPh(Qty) = { x }\n`;
         const built = await buildAndLoad(bin, src, { checkDeterminism: true });
         const fn = built.mod.id as (x: unknown) => { ok: boolean; value?: unknown; error?: { kind: string } };
         const okRes = fn({ tag: "More", value: { tag: "Done", value: "P2" } });
@@ -1356,7 +1342,7 @@ pub export fn check(p: P) -> Int32 = { p.a }
     {
       id: "c63-1-if-match-inv-facade",
       run: async (bin) => {
-        const src = `module Boundary.C631\nlevel L1\nrealm shared\nimport Core.Text\npub domain Even = Int in 0..=100\n  invariant if (self % 2) == 0 { true } else { false }\npub opaque type Tok = Text\n  invariant match Text.is_empty(self) { true => false, false => true, }\npub struct Pos { x: Int }\n  invariant if self.x > 0 { true } else { false }\npub export fn takeEven(e: Even) -> Even = { e }\npub export fn takeTok(t: Tok) -> Tok = { t }\npub export fn takePos(p: Pos) -> Pos = { p }\n`;
+        const src = `module Boundary.C631\nrealm shared\nimport Core.Text\npub domain Even = Int in 0..=100\n  invariant if (self % 2) == 0 { true } else { false }\npub opaque type Tok = Text\n  invariant match Text.is_empty(self) { true => false, false => true, }\npub struct Pos { x: Int }\n  invariant if self.x > 0 { true } else { false }\npub export fn takeEven(e: Even) -> Even = { e }\npub export fn takeTok(t: Tok) -> Tok = { t }\npub export fn takePos(p: Pos) -> Pos = { p }\n`;
         const built = await buildAndLoad(bin, src, { checkDeterminism: true });
         const takeEven = built.mod.takeEven as (x: number) => { ok: boolean };
         const takeTok = built.mod.takeTok as (x: string) => { ok: boolean };
@@ -1376,9 +1362,9 @@ pub export fn check(p: P) -> Int32 = { p.a }
         tempDirs.push(proj);
         mkdirSync(join(proj, "src"), { recursive: true });
         writeFileSync(join(proj, "taut.toml"), `[package]\nname = "c643"\nversion = "0.1.0"\n`);
-        writeFileSync(join(proj, "src/ModA.tt"), `module ModA\nlevel L1\nrealm shared\npub domain Even = Int in 0..=100\n  invariant if (self % 2) == 0 { true } else { false }\npub struct Pos { x: Int }\n  invariant if self.x > 0 { true } else { false }\npub struct PlainSt { v: Int }\n`);
-        writeFileSync(join(proj, "src/ModB.tt"), `module ModB\nlevel L1\nrealm shared\nimport ModA\npub struct WrapDom { e: ModA.Even }\npub struct WrapSt { p: ModA.Pos, pl: ModA.PlainSt }\n`);
-        writeFileSync(join(proj, "src/ModC.tt"), `module ModC\nlevel L1\nrealm shared\nimport ModB\npub export fn takeDom(w: ModB.WrapDom) -> ModB.WrapDom = { w }\npub export fn takeSt(w: ModB.WrapSt) -> ModB.WrapSt = { w }\npub export fn bump(w: ModB.WrapSt) -> Int = { w.p.x + w.pl.v }\n`);
+        writeFileSync(join(proj, "src/ModA.tt"), `module ModA\nrealm shared\npub domain Even = Int in 0..=100\n  invariant if (self % 2) == 0 { true } else { false }\npub struct Pos { x: Int }\n  invariant if self.x > 0 { true } else { false }\npub struct PlainSt { v: Int }\n`);
+        writeFileSync(join(proj, "src/ModB.tt"), `module ModB\nrealm shared\nimport ModA\npub struct WrapDom { e: ModA.Even }\npub struct WrapSt { p: ModA.Pos, pl: ModA.PlainSt }\n`);
+        writeFileSync(join(proj, "src/ModC.tt"), `module ModC\nrealm shared\nimport ModB\npub export fn takeDom(w: ModB.WrapDom) -> ModB.WrapDom = { w }\npub export fn takeSt(w: ModB.WrapSt) -> ModB.WrapSt = { w }\npub export fn bump(w: ModB.WrapSt) -> Int = { w.p.x + w.pl.v }\n`);
         const outDir = join(proj, "out");
         const br = spawnSync(bin, ["build", "--js", "--out", outDir, proj], { encoding: "utf8" });
         assert(br.signal === null && br.status === 0, `c64-3 build failed: ${(br.stderr || br.stdout).slice(0, 300)}`);

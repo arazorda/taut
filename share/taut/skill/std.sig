@@ -396,6 +396,7 @@ Std.Http.post :: pub fn post(url: Text, headers: Array((Text, Text)), body: Core
 Std.Http.put :: pub fn put(url: Text, headers: Array((Text, Text)), body: Core.Option.Option(Text), idempotency_key: Core.Option.Option(Std.Ui.OpKey.OpKey), timeout_ms: Int, decode: Schema(a, rd, re), status_err: fn(Int) -> Core.Opti...
 Std.Http.request_json :: pub fn request_json(method: HttpMethod, url: Text, headers: Array((Text, Text)), body: Core.Option.Option(Text), idempotency_key: Core.Option.Option(Std.Ui.OpKey.OpKey), timeout_ms: Int, decode: Schema(a, rd, re), sta...
 Std.Http.request_raw :: pub fn request_raw(method: HttpMethod, url: Text, headers: Array((Text, Text)), body: Core.Option.Option(Text), idempotency_key: Core.Option.Option(Std.Ui.OpKey.OpKey), timeout_ms: Int) -> Outcome(HttpResponse, HttpEr...
+Std.HttpClient.Breaker :: pub opaque type Breaker = Ref(BreakerData)
 Std.HttpClient.ClientConfig :: pub struct ClientConfig { attempt_timeout_ms: Int, total_deadline_ms: Int, max_response_bytes: Int, allow_private_ips: Bool, allowed_hosts: Array(Text), max_redirects: Int, trace_propagation: TracePropagation, }
 Std.HttpClient.ClientError :: pub type ClientError = | SsrfBlocked(Text) | Transport(Text) | Timeout | Aborted(Text) | ResponseTooLarge { max_bytes: Int, seen_bytes: Int } | CircuitOpen { retry_after_ms: Int } | RedirectBlocked(Text) | InvalidConf...
 Std.HttpClient.ClientRequest :: pub struct ClientRequest { method: HttpMethod, url: Text, headers: Array((Text, Text)), body: Core.Option.Option(Core.Bytes.Bytes), traceparent: Core.Option.Option(Text), idempotency_key: Core.Option.Option(Std.Ui.OpK...
@@ -410,22 +411,25 @@ Std.HttpClient.SimHttpClient :: pub layer SimHttpClient provides { OutboundHttp 
 Std.HttpClient.StreamMeta :: pub struct StreamMeta { status: Int, headers: Array((Text, Text)), final_url: Text, total_bytes: Int, }
 Std.HttpClient.TracePropagation :: pub type TracePropagation = | SameOrigin(Text) | Allowlist(Array(Text)) | Disabled
 Std.HttpClient.TracedHttpClient :: pub layer TracedHttpClient(origin_policy: TracePropagation) provides { OutboundHttp } uses { OutboundHttp, Std.Trace.Trace } =
+Std.HttpClient.breaker_snapshot :: pub fn breaker_snapshot(_ breaker: Breaker) -> Std.CircuitBreaker.State
 Std.HttpClient.default_config :: pub fn default_config() -> ClientConfig
 Std.HttpClient.find_header :: pub fn find_header(headers: Array((Text, Text)), name: Text) -> Core.Option.Option(Text)
 Std.HttpClient.get :: pub fn get(url: Text, config: ClientConfig) -> Outcome(ClientResponse, ClientError) uses { OutboundHttp, Async }
 Std.HttpClient.get_stream :: pub fn get_stream(url: Text, config: ClientConfig, on_chunk: fn(Core.Bytes.Bytes) -> Unit) -> Outcome(StreamMeta, ClientError) uses { OutboundHttp, Async }
-Std.HttpClient.get_with_breaker :: pub fn get_with_breaker(url: Text, config: ClientConfig, schedule: Std.Schedule.Schedule, breaker_cfg: Std.CircuitBreaker.Config, breaker_state: Std.CircuitBreaker.State, now_ms: Int, jitter_permille: Int) -> (Std.Cir...
+Std.HttpClient.get_with_breaker :: pub fn get_with_breaker(url: Text, config: ClientConfig, schedule: Std.Schedule.Schedule, breaker: Breaker, now_ms: Int, jitter_permille: Int) -> (Std.CircuitBreaker.State, Outcome(ClientResponse, ClientError)) uses {...
 Std.HttpClient.get_with_retry :: pub fn get_with_retry(url: Text, config: ClientConfig, schedule: Std.Schedule.Schedule, now_ms: Int, jitter_permille: Int) -> Outcome(ClientResponse, ClientError) uses { OutboundHttp, Async }
 Std.HttpClient.head :: pub fn head(url: Text, config: ClientConfig) -> Outcome(ClientResponse, ClientError) uses { OutboundHttp, Async }
 Std.HttpClient.idempotency_key_header :: pub fn idempotency_key_header(key: Std.Ui.OpKey.OpKey) -> Text
 Std.HttpClient.is_retryable_method :: pub fn is_retryable_method(_ method: HttpMethod) -> Bool
 Std.HttpClient.is_retryable_status :: pub fn is_retryable_status(_ status: Int) -> Bool
 Std.HttpClient.is_valid_traceparent :: pub fn is_valid_traceparent(raw: Text) -> Bool
+Std.HttpClient.new_breaker :: pub fn new_breaker(cfg: Std.CircuitBreaker.Config) -> Breaker
 Std.HttpClient.parse_retry_after :: pub fn parse_retry_after(header_value: Text, now_ms: Int, max_wait_ms: Int) -> Core.Option.Option(Int)
+Std.HttpClient.reconfigure_breaker :: pub fn reconfigure_breaker(_ breaker: Breaker, cfg: Std.CircuitBreaker.Config) -> Bool
 Std.HttpClient.request :: pub fn request(req: ClientRequest) -> Outcome(ClientResponse, ClientError) uses { OutboundHttp, Async, Write, NonIdempotent }
 Std.HttpClient.request_idempotent_write :: pub fn request_idempotent_write(req: ClientRequest, idempotency_key: Std.Ui.OpKey.OpKey) -> Outcome(ClientResponse, ClientError) uses { OutboundHttp, Async, Write }
 Std.HttpClient.request_read :: pub fn request_read(method: ReadMethod, url: Text, headers: Array((Text, Text)), traceparent: Core.Option.Option(Text), config: ClientConfig) -> Outcome(ClientResponse, ClientError) uses { OutboundHttp, Async }
-Std.HttpClient.request_with_breaker :: pub fn request_with_breaker(req: ClientRequest, schedule: Std.Schedule.Schedule, breaker_cfg: Std.CircuitBreaker.Config, breaker_state: Std.CircuitBreaker.State, now_ms: Int, jitter_permille: Int) -> (Std.CircuitBreak...
+Std.HttpClient.request_with_breaker :: pub fn request_with_breaker(req: ClientRequest, schedule: Std.Schedule.Schedule, breaker: Breaker, now_ms: Int, jitter_permille: Int) -> (Std.CircuitBreaker.State, Outcome(ClientResponse, ClientError)) uses { Outbound...
 Std.HttpClient.request_with_retry :: pub fn request_with_retry(req: ClientRequest, schedule: Std.Schedule.Schedule, now_ms: Int, jitter_permille: Int) -> Outcome(ClientResponse, ClientError) uses { OutboundHttp, Async, Write, NonIdempotent }
 Std.HttpClient.request_write :: pub fn request_write(req: ClientRequest) -> Outcome(ClientResponse, ClientError) uses { OutboundHttp, Async, Write, NonIdempotent }
 Std.HttpClient.should_propagate_trace :: pub fn should_propagate_trace(policy: TracePropagation, target_url: Text) -> Bool
@@ -515,7 +519,7 @@ Std.Outbox.OutboxKey :: pub struct OutboxKey { tenant: Text, op_key: Text, event
 Std.Outbox.OutboxRecord :: pub struct OutboxRecord { id: Int, tenant: Text, op_key: Text, event_type: Text, event_seq: Int, payload_json: Text, trace_ctx: Core.Option.Option(Text), status: OutboxStatus, attempts: Int, max_retries: Int, lease_un...
 Std.Outbox.OutboxStatus :: pub type OutboxStatus = | Pending | Leased | Acked | DeadLettered
 Std.Outbox.compute_backoff_ms :: pub fn compute_backoff_ms(cfg: OutboxConfig, next_attempts: Int) -> Int
-Std.Outbox.decide_ack :: pub fn decide_ack(status: OutboxStatus, owner_worker: Text, caller_worker: Text, lease_until_ms: Int, now_ms: Int) -> AckDecision
+Std.Outbox.decide_ack :: pub fn decide_ack(status: OutboxStatus, owner_worker: Text, caller_worker: Text, current_token: Int, claim_token: Int, lease_until_ms: Int, now_ms: Int) -> AckDecision
 Std.Outbox.decide_claim :: pub fn decide_claim(status: OutboxStatus, lease_until_ms: Int, available_at_ms: Int, now_ms: Int, cfg: OutboxConfig) -> ClaimDecision
 Std.Outbox.decide_consumer_dedup :: pub fn decide_consumer_dedup(already_recorded: Bool) -> DedupDecision
 Std.Outbox.decide_failure :: pub fn decide_failure(cfg: OutboxConfig, status: OutboxStatus, attempts: Int, max_retries: Int, now_ms: Int) -> FailureDecision

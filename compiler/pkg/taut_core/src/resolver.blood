@@ -220,7 +220,7 @@ fn check_qualified_paths(
     entry: ParsedEntry,
     mod_index: Map<str, u64>,
     entries: Vec<ParsedEntry>,
-    multi_root: bool,
+    has_std_sources: bool,
     mut diags: Vec<ResolveDiag>,
 ) {
     let ast: view taut_syntax.Ast = entry.ast
@@ -297,7 +297,7 @@ fn check_qualified_paths(
         if matched_full_mod.is_some() {
             match matched_full_mod {
                 Option.Some(mname) => {
-                    if multi_root || !is_core_module(mname) {
+                    if has_std_sources || !is_core_module(mname) {
                         match mod_index.get_view_str(mname) {
                             Option.Some(tidx) => {
                                 let tgt: view ParsedEntry = entries[tidx]
@@ -353,7 +353,7 @@ fn check_qualified_paths(
                 } else if cands.len() == 1u64 {
                     let mname: view str = cands[0u64]
                     let sym: view str = ast.idents[(p.segs.start + 1u32).to_u64()].name
-                    if multi_root || !is_core_module(mname) {
+                    if has_std_sources || !is_core_module(mname) {
                         match mod_index.get_view(mname.to_owned()) {
                             Option.Some(tidx) => {
                                 let tgt: view ParsedEntry = entries[tidx]
@@ -432,7 +432,7 @@ fn check_qualified_paths(
                         if full_mod_hit.is_some() {
                             match full_mod_hit {
                                 Option.Some(mname) => {
-                                    if multi_root || !is_core_module(mname) {
+                                    if has_std_sources || !is_core_module(mname) {
                                         match mod_index.get_view_str(mname) {
                                             Option.Some(tidx) => {
                                                 let tgt: view ParsedEntry = entries[tidx]
@@ -482,7 +482,7 @@ fn check_qualified_paths(
                                             )
                                         } else if cands.len() == 1u64 {
                                             let mname: view str = cands[0u64]
-                                            if multi_root || !is_core_module(mname) {
+                                            if has_std_sources || !is_core_module(mname) {
                                                 let leaf_sym_b = std.bytes.Bytes.new()
                                                 let ri: u32 = 1u32
                                                 while ri < p.segs.len {
@@ -535,16 +535,26 @@ fn ingest_root_files(
     files: Vec<(str, str)>,
     is_std_root: bool,
     multi_root: bool,
+    mode: taut_syntax.RuleMode,
     mut entries: Vec<ParsedEntry>,
     mut mod_index: Map<str, u64>,
     mut diags: Vec<ResolveDiag>,
 ) {
+    let sources: Vec<str> = Vec.new()
     let fi: u64 = 0u64
     while fi < files.len() {
         let rel_path: str = normalize_rel_path(files[fi].0)
         let src: view str = files[fi].1
+        if mode == taut_syntax.RuleMode.Rules && sources.len() == 0u64 && src.contains("Snapshot") {
+            let i = 0u64
+            while i < files.len() { sources.push(files[i].1.clone()); i = i + 1u64 }
+        }
         let ast_opt: Option<taut_syntax.Ast> = try {
-            Option.Some(taut_syntax.parse_module(src, false)?)
+            if mode == taut_syntax.RuleMode.Preview {
+                Option.Some(taut_syntax.parse_rule_preview(src)?)
+            } else {
+                Option.Some(taut_syntax.parse_package_module(src, false, mode, sources.view_of())?)
+            }
         } catch {
             taut_syntax.SyntaxDiag { code, message, line, col, .. } => {
                 diags.push(ResolveDiag.new(
@@ -595,6 +605,7 @@ fn ingest_root_files(
         } else {
             expected_rel_path(mod_name)
         }
+        if mode == taut_syntax.RuleMode.Preview { rel_path = exp_path.clone() }
         if rel_path != exp_path {
             diags.push(ResolveDiag.new(
                 "ModulePathMismatch",
@@ -755,23 +766,27 @@ fn resolve_files_internal_with_deps(
     dep_roots: Vec<Vec<(str, str)>>,
     project_files: Vec<(str, str)>,
     multi_root: bool,
+    mode: taut_syntax.RuleMode,
 ) -> ModuleGraph {
     let diags: Vec<ResolveDiag> = Vec.new()
     let entries: Vec<ParsedEntry> = Vec.new()
     let mod_index: Map<str, u64> = Map.new()
 
+    // Dependency roots reserve standard names even when the reachable
+    // standard library consists only of compiler intrinsics.
+    let has_std_sources = std_files.len() > 0u64
     // Phase 1: deterministic ordered multi-root ingestion: [std, deps..., project].
     // `Core.*` and `Std.*` are reserved exclusively for the std root and cannot be shadowed
     // by either dependencies or project modules; duplicate modules across any roots fail cleanly.
     if multi_root {
-        ingest_root_files(std_files, true, true, mut entries, mut mod_index, mut diags)
+        ingest_root_files(std_files, true, true, taut_syntax.RuleMode.Rules, mut entries, mut mod_index, mut diags)
     }
     let dri: u64 = 0u64
     while dri < dep_roots.len() {
-        ingest_root_files(dep_roots[dri], false, multi_root, mut entries, mut mod_index, mut diags)
+        ingest_root_files(dep_roots[dri], false, multi_root, taut_syntax.RuleMode.Rules, mut entries, mut mod_index, mut diags)
         dri = dri + 1u64
     }
-    ingest_root_files(project_files, false, multi_root, mut entries, mut mod_index, mut diags)
+    ingest_root_files(project_files, false, multi_root, mode, mut entries, mut mod_index, mut diags)
 
     // Sort entry indices lexicographically by module name for deterministic output.
     let n: u64 = entries.len()
@@ -822,7 +837,7 @@ fn resolve_files_internal_with_deps(
             let imp: view str = m.imports[ii]
             let iline: u32 = m.import_lines[ii]
             let icol: u32 = m.import_cols[ii]
-            if !multi_root && is_core_module(imp) {
+            if !has_std_sources && is_core_module(imp) {
                 ii = ii + 1u64
                 continue
             }
@@ -898,7 +913,7 @@ fn resolve_files_internal_with_deps(
                         let ik: u64 = 0u64
                         while ik < m.imports.len() {
                             let imp_name: view str = m.imports[ik]
-                            if multi_root || !is_core_module(imp_name) {
+                            if has_std_sources || !is_core_module(imp_name) {
                                 let qual_ok: bool = qual_cap.len() == 0u64
                                     || imp_name == qual_cap
                                     || module_leaf_name(imp_name) == qual_cap
@@ -1001,7 +1016,7 @@ fn resolve_files_internal_with_deps(
             Option.Some(v) => v,
             Option.None => 0u64,
         }
-        check_qualified_paths(entries[orig_idx], mod_index, entries, multi_root, mut diags)
+        check_qualified_paths(entries[orig_idx], mod_index, entries, has_std_sources, mut diags)
         qi = qi + 1u64
     }
 
@@ -1037,7 +1052,6 @@ fn resolve_files_internal_with_deps(
             name: e.mod_name.clone(),
             path: e.rel_path.clone(),
             is_std: e.is_std,
-            level: e.ast.header.level,
             explicit_realm: e.explicit_realm,
             effective_realm: e.effective_realm,
             imports: imps_copy,
@@ -1053,9 +1067,19 @@ fn resolve_files_internal_with_deps(
     ModuleGraph { modules, parsed_asts, topo_order, diagnostics: diags }
 }
 
+pub fn resolve_rule_project(std_files: Vec<(str, str)>, deps: Vec<Vec<(str, str)>>, files: Vec<(str, str)>, mode: taut_syntax.RuleMode) -> ModuleGraph {
+    // Reserve Core.* and Std.* even when nothing imports the standard
+    // library. A project module under those names would inherit std trust.
+    resolve_files_internal_with_deps(std_files, deps, files, true, mode)
+}
+
+pub fn resolve_rule_files(files: Vec<(str, str)>, mode: taut_syntax.RuleMode) -> ModuleGraph {
+    resolve_files_internal_with_deps(Vec.new(), Vec.new(), files, false, mode)
+}
+
 /// Resolves an in-memory list of `(rel_path, source)` modules into a `ModuleGraph`.
 pub fn resolve_files(files: Vec<(str, str)>) -> ModuleGraph {
-    resolve_files_internal_with_deps(Vec.new(), Vec.new(), files, false)
+    resolve_files_internal_with_deps(Vec.new(), Vec.new(), files, false, taut_syntax.RuleMode.Rules)
 }
 
 /// Multi-root `[std, project]` in-memory resolver.
@@ -1065,7 +1089,7 @@ pub fn resolve_files_multi_root(
     std_files: Vec<(str, str)>,
     project_files: Vec<(str, str)>,
 ) -> ModuleGraph {
-    resolve_files_internal_with_deps(std_files, Vec.new(), project_files, true)
+    resolve_files_internal_with_deps(std_files, Vec.new(), project_files, true, taut_syntax.RuleMode.Rules)
 }
 
 /// Multi-root `[std, deps..., project]` in-memory resolver (Gate 0 P0-5c).
@@ -1077,7 +1101,7 @@ pub fn resolve_files_multi_root_with_deps(
     dep_roots: Vec<Vec<(str, str)>>,
     project_files: Vec<(str, str)>,
 ) -> ModuleGraph {
-    resolve_files_internal_with_deps(std_files, dep_roots, project_files, true)
+    resolve_files_internal_with_deps(std_files, dep_roots, project_files, true, taut_syntax.RuleMode.Rules)
 }
 
 /// Multi-root `[std, project]` resolver consuming an immutable verified `StdSnapshot` in memory
@@ -1087,7 +1111,7 @@ pub fn resolve_files_with_std(
     project_files: Vec<(str, str)>,
 ) -> ModuleGraph {
     let std_files: Vec<(str, str)> = StdSnapshot.tt_file_pairs(std_snap)
-    resolve_files_internal_with_deps(std_files, Vec.new(), project_files, true)
+    resolve_files_internal_with_deps(std_files, Vec.new(), project_files, true, taut_syntax.RuleMode.Rules)
 }
 
 /// Multi-root `[std, deps..., project]` resolver consuming an immutable verified `StdSnapshot`
@@ -1098,7 +1122,7 @@ pub fn resolve_files_with_std_and_deps(
     project_files: Vec<(str, str)>,
 ) -> ModuleGraph {
     let std_files: Vec<(str, str)> = StdSnapshot.tt_file_pairs(std_snap)
-    resolve_files_internal_with_deps(std_files, dep_roots, project_files, true)
+    resolve_files_internal_with_deps(std_files, dep_roots, project_files, true, taut_syntax.RuleMode.Rules)
 }
 
 /// Discovers all `<root>/src/**/*.tt` files and resolves them against an immutable verified
@@ -1181,8 +1205,6 @@ pub fn dump_resolve_json(graph: ModuleGraph) -> str {
         push_rjson_str(mut out, m.name)
         out.push_str(",\"path\":")
         push_rjson_str(mut out, m.path)
-        out.push_str(",\"level\":")
-        push_rjson_str(mut out, taut_syntax.AssuranceLevel.as_str(m.level))
         out.push_str(",\"realm\":")
         push_rjson_str(mut out, taut_syntax.Realm.as_str(m.effective_realm))
         out.push_str(",\"explicit_realm\":")

@@ -108,7 +108,6 @@ async function testSameModuleRoundTrips(bin: string, tmp: string): Promise<void>
     dir,
     "src/SameMod.tt",
     `module SameMod
-level L1
 realm shared
 import Core.Array
 import Core.Map
@@ -433,7 +432,6 @@ async function testCrossModuleAndLinkedRuntime(bin: string, tmp: string): Promis
   console.log(`[${ENGINE}] 2. Cross-module round-trips (plain multi-file, --link-runtime, & separate builds)`);
 
   const modASrc = `module Producer
-level L1
 realm shared
 
 pub struct Item {
@@ -454,7 +452,6 @@ pub export fn make_status(k: Int) -> Status uses {} =
 `;
 
   const modBSrc = `module Consumer
-level L1
 realm shared
 import Producer
 
@@ -511,7 +508,6 @@ pub export fn status_cents(st: Producer.Status) -> Int uses {} =
     sepA,
     "src/SepA.tt",
     `module SepA
-level L1
 realm shared
 pub struct Msg { id: Int, text: Text }
 pub type Tag = | One | Two(Int)
@@ -523,7 +519,6 @@ pub export fn emit_tag() -> Tag uses {} = Tag.Two(77)
     sepB,
     "src/SepB.tt",
     `module SepB
-level L1
 realm shared
 pub struct Msg { id: Int, text: Text }
 pub type Tag = | One | Two(Int)
@@ -558,7 +553,6 @@ async function testSpliitReproPatterns(bin: string, tmp: string): Promise<void> 
     dir,
     "src/Spliit/Balances.tt",
     `module Spliit.Balances
-level L1
 realm shared
 import Core.Array
 
@@ -593,7 +587,6 @@ pub export fn get_suggested_reimbursements(balances: Array(Balance)) -> Array(Re
     dir,
     "src/Spliit/Deletion.tt",
     `module Spliit.Deletion
-level L1
 realm shared
 
 pub type DeletionStatus =
@@ -682,7 +675,6 @@ async function testHttpAndRpcRoundTrip(bin: string, tmp: string): Promise<void> 
     dir,
     "src/GapApi.tt",
     `module GapApi
-level L1
 realm shared
 
 pub struct BodyArgs {
@@ -701,7 +693,6 @@ pub remote fn post_pair(a: Int, b: Text) -> BodyArgs
     dir,
     "src/GapServer.tt",
     `module GapServer
-level L1
 realm server
 import GapApi
 
@@ -752,7 +743,6 @@ async function testNegativeSecurityRejections(bin: string, tmp: string): Promise
     dir,
     "src/SecNeg.tt",
     `module SecNeg
-level L1
 realm shared
 
 pub struct Box {

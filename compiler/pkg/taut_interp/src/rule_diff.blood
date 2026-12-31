@@ -1,0 +1,138 @@
+namespace taut_interp
+
+// Execute each version in its own checked graph. Compare only first-order
+// public observations. Incomplete enumeration can find a difference, never
+// certify equivalence.
+struct Observations {
+    inputs: Vec<str>,
+    results: Vec<str>,
+    exhaustive: bool,
+}
+
+// Execute both generated cases and solver candidates through one
+// boundary. Invalid generated arguments are outside the declared domain.
+// A trap after admission must never be treated as a rejected argument.
+fn audit_outcome(mut rt: Interp, mi: u32, fi: u32, args: Vec<ValId>) -> str fails { InterpTrap } {
+    let admitted = run_case(mut rt, mi, fi, args.view_of(), true)?
+    if admitted != 1u8 { return "" }
+    rt.in_contract = false
+    let sig = rt.call_fn(mi, fi, args)?
+    if sig.kind > 1u8 { fail incomplete("No complete outcome") }
+    check_run_state(rt.vp, if sig.kind == 0u8 { sig.val } else { sig.err }, 0u32)?
+    dump_outcome_json(rt.vp, if sig.kind == 0u8 { Outcome.Ok { val: sig.val } } else { Outcome.Fail { err: sig.err } })
+}
+
+fn observe_version(mut rt: Interp, mi: u32, fi: u32) -> Observations fails { InterpTrap } {
+    reset_rule_case(mut rt, mi, fi)
+    let types = rt.modules[mi.to_u64()].fns[fi.to_u64()].param_tys.clone()
+    let exhaustive = true
+    let rows = try { run_product(mut rt, types.view_of(), 0u32)? }
+        catch { _ => { exhaustive = false; Vec.new() } }
+    let nv = rt.vp.vals.len()
+    let nf = rt.vp.fields.len()
+    let ni = rt.vp.id_pool.len()
+    let inputs: Vec<str> = Vec.new()
+    let results: Vec<str> = Vec.new()
+    let count = if exhaustive { rows.len() } else { 64u64 }
+    let state = rule_seed("audit", 0u64)
+    let n = 0u64
+    let size = 0u64
+    while n < count {
+        reset_case_frame(mut rt, mi, fi, nv, nf, ni)
+        let args = if exhaustive { rows[n].clone() } else { Vec.new() }
+        let i = 0u64
+        while i < types.len() {
+            if !exhaustive {
+                state = next_rule_word(state)
+                args.push(rule_value(mut rt, types[i], n, i, state, 0u32)?)
+            }
+            check_run_state(rt.vp, args[i], 0u32)?
+            i = i + 1u64
+        }
+        let input = show_rule_args(rt, args.view_of())
+        let result = audit_outcome(mut rt, mi, fi, args)?
+        size = size + input.len() + result.len()
+        if size > 4194304u64 { fail incomplete("Behavior comparison budget") }
+        inputs.push(input)
+        results.push(result)
+        n = n + 1u64
+    }
+    Observations { inputs, results, exhaustive }
+}
+
+fn audit_eligible(rt: Interp) -> bool {
+    let i = 0u64
+    while i < rt.env.fns.len() {
+        let f = rt.env.fns[i]
+        if !rt.env.modules[f.mod_idx.to_u64()].is_std && (f.is_foreign || f.is_remote || f.uses_names.len() > 0u64) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+pub fn compare_rule_versions(mut old: Interp, mut current: Interp) -> (str, str) {
+    if !audit_eligible(old) || !audit_eligible(current) { return ("Ineligible", "null") }
+    let complete = true
+    let compared = 0u64
+    let mi = 0u64
+    while mi < old.modules.len() {
+        if old.env.modules[mi].is_std { mi = mi + 1u64; continue }
+        let module_name = old.env.modules[mi].name.clone()
+        let mj = match current.mod_by_name.get_view_str(module_name) {
+            .Some(v) => v, .None => return ("Ineligible", "null"),
+        }
+        let fi = 0u64
+        while fi < old.modules[mi].fns.len() {
+            let f = old.modules[mi].fns[fi].clone()
+            fi = fi + 1u64
+            if (!f.is_pub && !f.is_export) || f.is_spec || f.is_proof { continue }
+            let fj = match current.modules[mj.to_u64()].find_fn(f.name) {
+                .Some(v) => v, .None => return ("Ineligible", "null"),
+            }
+            let a = try { observe_version(mut old, mi.to_u32(), (fi - 1u64).to_u32())? }
+                catch { _ => { complete = false; continue } }
+            let b = try { observe_version(mut current, mj, fj)? }
+                catch { _ => { complete = false; continue } }
+            if a.inputs.len() != b.inputs.len() { return ("Ineligible", "null") }
+            if !a.exhaustive || !b.exhaustive { complete = false }
+            let seen = false
+            let k = 0u64
+            while k < a.inputs.len() {
+                if a.inputs[k] != b.inputs[k] { return ("Ineligible", "null") }
+                if a.results[k] != b.results[k] {
+                    if a.results[k].len() == 0u64 || b.results[k].len() == 0u64 { return ("Ineligible", "null") }
+                    let witness = "{\"function\":\"${module_name}.${f.name}\",\"inputs\":${a.inputs[k]},\"before\":${a.results[k]},\"after\":${b.results[k]}}"
+                    return ("Different", witness)
+                }
+                if a.results[k].len() > 0u64 { seen = true }
+                k = k + 1u64
+            }
+            if !seen { complete = false }
+            compared = compared + 1u64
+        }
+        mi = mi + 1u64
+    }
+    (if !complete { "Unknown" } else if compared == 0u64 { "Ineligible" } else { "Equivalent" }, "null")
+}
+
+fn observe_candidate(mut rt: Interp, module_name: view str, name: view str, candidate: RuleModel) -> (str, str) fails { InterpTrap } {
+    let mi = match rt.mod_by_name.get_view_str(module_name) { .Some(v) => v, .None => fail incomplete("Missing module") }
+    let fi = match rt.modules[mi.to_u64()].find_fn(name) { .Some(v) => v, .None => fail incomplete("Missing function") }
+    reset_rule_case(mut rt, mi, fi)
+    let types = rt.modules[mi.to_u64()].fns[fi.to_u64()].param_tys.clone()
+    if types.len() != candidate.terms.len() { fail incomplete("Missing arguments") }
+    let args = decode_model_args(mut rt, candidate, types.view_of())?
+    let input = show_rule_args(rt, args.view_of())
+    let result = audit_outcome(mut rt, mi, fi, args)?
+    if result.len() == 0u64 { fail incomplete("Inadmissible input") }
+    (input, result)
+}
+
+pub fn replay_difference(mut old: Interp, mut current: Interp, module_name: view str, name: view str, candidate: RuleModel) -> (str, str) {
+    let (x, a) = try { observe_candidate(mut old, module_name, name, candidate)? } catch { _ => return ("Unknown", "null") }
+    let (y, b) = try { observe_candidate(mut current, module_name, name, candidate)? } catch { _ => return ("Unknown", "null") }
+    if x != y || a == b { return ("Unknown", "null") }
+    ("Different", "{\"function\":\"${module_name}.${name}\",\"inputs\":${x},\"before\":${a},\"after\":${b}}")
+}

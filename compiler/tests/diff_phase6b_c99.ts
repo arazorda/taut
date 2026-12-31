@@ -225,7 +225,6 @@ async function runSuite(): Promise<void> {
         dir,
         "src/GenStructs.tt",
         `module GenStructs
-level L1
 realm shared
 import Core.Array
 
@@ -315,7 +314,6 @@ pub export fn check_nonempty_text(b: NonEmptyBox(Text)) -> Int = Array.len(b.ite
         dir,
         "src/GenAdts.tt",
         `module GenAdts
-level L1
 realm shared
 
 pub type Opt(a) = | None | Some(a)
@@ -402,7 +400,6 @@ pub export fn opt_eq(a: Opt(Opt(Text)), b: Opt(Opt(Text))) -> Bool = a == b
         dir,
         "src/RecList.tt",
         `module RecList
-level L1
 realm shared
 
 pub type List(a) =
@@ -529,7 +526,6 @@ pub export fn shared_tail_sum(n: Int) -> Int = {
         dir,
         "src/RecTree.tt",
         `module RecTree
-level L1
 realm shared
 
 pub type Opt(a) = | None | Some(a)
@@ -703,7 +699,6 @@ pub export fn stress_zigzag_tree(n: Int) -> Int = {
         dir,
         "src/ArrSet.tt",
         `module ArrSet
-level L1
 realm shared
 import Core.Array
 
@@ -784,7 +779,6 @@ pub export fn set_rec_list(xs: Array(List(Int)), idx: Int, h: Int) -> Array(List
         dir,
         "src/MutRec.tt",
         `module MutRec
-level L1
 realm shared
 import Core.Array
 
@@ -862,7 +856,6 @@ pub export fn sum_pos_list(xs: List(Pos)) -> Int = match xs {
         dir,
         "src/DeepIndirect.tt",
         `module DeepIndirect
-level L1
 realm shared
 
 pub type Opt(a) = | None | Some(a)
@@ -950,14 +943,14 @@ pub export fn drop_arr_tree(n: Int) -> Int = {
     // =========================================================================
     {
       const refusals = [
-        { name: "async", src: `module RefAsync\nlevel L1\nrealm server\npub fn f() -> Int uses { Async } = 1\n` },
-        { name: "secret", src: `module RefSec\nlevel L1\nrealm shared\npub export fn f(s: Secret(Text)) -> Int = 0\n` },
-        { name: "bigint", src: `module RefBig\nlevel L1\nrealm shared\npub export fn f(x: BigInt) -> BigInt = x\n` },
-        { name: "decbig", src: `module RefDecB\nlevel L1\nrealm shared\npub export fn f(x: DecimalBig(2)) -> DecimalBig(2) = x\n` },
-        { name: "view", src: `module RefView\nlevel L1\nrealm shared\npub type M = | Go\npub view h() -> View(M) content { Flow } = { div() { "hi" } }\n` },
-        { name: "foreign", src: `module RefFor\nlevel L1\nrealm server\npub foreign fn Ext.ping() -> Int\n  via Sync\n` },
-        { name: "remote", src: `module RefRem\nlevel L1\nrealm server\npub remote fn ping() -> Int = 1\n` },
-        { name: "machine", src: `module RefMac\nlevel L1\nrealm client\npub fn init() -> (Int, Array(Int)) = (0, [])\npub fn update(s: Int, m: Int) -> (Int, Array(Int)) = (s, [])\npub export machine M { state: Int, msg: Int, cmd: Int, init: init, update: update }\n` },
+        { name: "async", src: `module RefAsync\nrealm server\npub fn f() -> Int uses { Async } = 1\n` },
+        { name: "secret", src: `module RefSec\nrealm shared\npub export fn f(s: Secret(Text)) -> Int = 0\n` },
+        { name: "bigint", src: `module RefBig\nrealm shared\npub export fn f(x: BigInt) -> BigInt = x\n` },
+        { name: "decbig", src: `module RefDecB\nrealm shared\npub export fn f(x: DecimalBig(2)) -> DecimalBig(2) = x\n` },
+        { name: "view", src: `module RefView\nrealm shared\npub type M = | Go\npub view h() -> View(M) content { Flow } = { div() { "hi" } }\n` },
+        { name: "foreign", src: `module RefFor\nrealm server\npub foreign fn Ext.ping() -> Int\n  via Sync\n` },
+        { name: "remote", src: `module RefRem\nrealm server\npub remote fn ping() -> Int = 1\n` },
+        { name: "machine", src: `module RefMac\nrealm client\npub fn init() -> (Int, Array(Int)) = (0, [])\npub fn update(s: Int, m: Int) -> (Int, Array(Int)) = (s, [])\npub export machine M { state: Int, msg: Int, cmd: Int, init: init, update: update }\n` },
       ];
       for (const rf of refusals) {
         const rd = join(tmp, `ref_${rf.name}`);

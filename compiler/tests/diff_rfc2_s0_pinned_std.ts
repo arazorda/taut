@@ -195,7 +195,7 @@ function testSection0PinIntegrity(): void {
   writeProjFile(
     tamperProj,
     "src/Main.tt",
-    `module Main\nlevel L1\nrealm server\nimport Std.Clock\npub fn t() -> Text uses { Std.Clock.Clock } = Std.Clock.now_iso_utc()\n`,
+    `module Main\nrealm server\nimport Std.Clock\npub fn t() -> Text uses { Std.Clock.Clock } = Std.Clock.now_iso_utc()\n`,
   );
   const tamperCheck = runCmd(BIN, ["--std-dir", tamperStd, "check", tamperProj]);
   const tamperOut = tamperCheck.stdout + "\n" + tamperCheck.stderr;
@@ -217,7 +217,6 @@ async function testSection1CoreModules(): Promise<void> {
     proj,
     "src/CoreCheck.tt",
     `module CoreCheck
-level L3
 realm shared
 
 import Core.Text
@@ -349,7 +348,6 @@ async function testSection2ServiceModules(): Promise<void> {
     proj,
     "src/ServiceCheck.tt",
     `module ServiceCheck
-level L1
 realm server
 
 import Core.Text
@@ -576,7 +574,6 @@ async function testSection3StreamModules(): Promise<void> {
     proj,
     "src/StreamCheck.tt",
     `module StreamCheck
-level L1
 realm shared
 
 import Core.Array
@@ -698,7 +695,6 @@ async function testSection4SqlHttpServerModules(): Promise<void> {
     proj,
     "src/PlatformCheck.tt",
     `module PlatformCheck
-level L1
 realm server
 
 import Core.Array
@@ -911,7 +907,6 @@ async function testSection5ClientRealmIsolation(): Promise<void> {
     posProj,
     "src/ClientApp.tt",
     `module ClientApp
-level L1
 realm client
 
 import Core.Array
@@ -1035,7 +1030,7 @@ pub export fn client_sim_smoke() -> Int
     writeProjFile(
       negProj,
       "src/BadClient.tt",
-      `module BadClient\nlevel L1\nrealm client\nimport ${item.mod}\npub fn noop() -> Int = 1\n`,
+      `module BadClient\nrealm client\nimport ${item.mod}\npub fn noop() -> Int = 1\n`,
     );
     const r = runTautcPinned(["check", negProj]);
     const out = r.stdout + "\n" + r.stderr;
@@ -1052,7 +1047,7 @@ pub export fn client_sim_smoke() -> Int
   writeProjFile(
     resProj,
     "src/Clock.tt",
-    `module Std.Clock\nlevel L1\nrealm shared\npub fn fake() -> Int = 42\n`,
+    `module Std.Clock\nrealm shared\npub fn fake() -> Int = 42\n`,
   );
   const resChk = runTautcPinned(["check", resProj]);
   const resOut = resChk.stdout + "\n" + resChk.stderr;

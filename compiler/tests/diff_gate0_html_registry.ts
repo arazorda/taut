@@ -90,7 +90,6 @@ async function runSuite(): Promise<void> {
       [
         "p0_6_table_direct_tr",
         `module Neg.TableTr
-level L1
 realm shared
 pub type M = | Go
 pub view v() -> View(M) content { Flow } = {
@@ -104,7 +103,6 @@ pub view v() -> View(M) content { Flow } = {
       [
         "p0_6_textarea_child_strong",
         `module Neg.TaStrong
-level L1
 realm shared
 pub type M = | Go
 pub view v() -> View(M) content { Flow, Phrasing, Interactive } = {
@@ -116,7 +114,6 @@ pub view v() -> View(M) content { Flow, Phrasing, Interactive } = {
       [
         "p0_6_textarea_child_span",
         `module Neg.TaSpan
-level L1
 realm shared
 pub type M = | Go
 pub view v() -> View(M) content { Flow, Phrasing, Interactive } = {
@@ -128,7 +125,6 @@ pub view v() -> View(M) content { Flow, Phrasing, Interactive } = {
       [
         "p0_6_option_child_strong",
         `module Neg.OptStrong
-level L1
 realm shared
 pub type M = | Go
 pub view v() -> View(M) content { Flow, Phrasing, Interactive } = {
@@ -142,7 +138,6 @@ pub view v() -> View(M) content { Flow, Phrasing, Interactive } = {
       [
         "p0_6_select_child_div",
         `module Neg.SelDiv
-level L1
 realm shared
 pub type M = | Go
 pub view v() -> View(M) content { Flow, Phrasing, Interactive } = {
@@ -156,7 +151,6 @@ pub view v() -> View(M) content { Flow, Phrasing, Interactive } = {
       [
         "p0_6_select_child_span",
         `module Neg.SelSpan
-level L1
 realm shared
 pub type M = | Go
 pub view v() -> View(M) content { Flow, Phrasing, Interactive } = {
@@ -170,7 +164,6 @@ pub view v() -> View(M) content { Flow, Phrasing, Interactive } = {
       [
         "p0_6_select_bare_text",
         `module Neg.SelText
-level L1
 realm shared
 pub type M = | Go
 pub view v() -> View(M) content { Flow, Phrasing, Interactive } = {
@@ -182,7 +175,6 @@ pub view v() -> View(M) content { Flow, Phrasing, Interactive } = {
       [
         "p0_6_optgroup_nested",
         `module Neg.OptGroupNest
-level L1
 realm shared
 pub type M = | Go
 pub view v() -> View(M) content { Flow, Phrasing, Interactive } = {
@@ -200,7 +192,6 @@ pub view v() -> View(M) content { Flow, Phrasing, Interactive } = {
       [
         "p0_6_summary_outside_details",
         `module Neg.SummaryOut
-level L1
 realm shared
 pub type M = | Go
 pub view v() -> View(M) content { Flow, Phrasing, Interactive } = {
@@ -212,7 +203,6 @@ pub view v() -> View(M) content { Flow, Phrasing, Interactive } = {
       [
         "p0_6_legend_outside_fieldset",
         `module Neg.LegendOut
-level L1
 realm shared
 pub type M = | Go
 pub view v() -> View(M) content { Flow, Phrasing } = {
@@ -224,7 +214,6 @@ pub view v() -> View(M) content { Flow, Phrasing } = {
       [
         "p0_6_picture_child_div",
         `module Neg.PictureDiv
-level L1
 realm shared
 pub type M = | Go
 pub view v() -> View(M) content { Flow, Phrasing, Embedded } = {
@@ -238,7 +227,6 @@ pub view v() -> View(M) content { Flow, Phrasing, Embedded } = {
       [
         "p0_6_typo_clas",
         `module Neg.TypoClas
-level L1
 realm shared
 pub type M = | Go
 pub view v() -> View(M) content { Flow } = {
@@ -250,7 +238,6 @@ pub view v() -> View(M) content { Flow } = {
       [
         "p0_6_typo_disbled",
         `module Neg.TypoDisbled
-level L1
 realm shared
 pub type M = | Go
 pub view v() -> View(M) content { Flow, Phrasing, Interactive } = {
@@ -262,7 +249,6 @@ pub view v() -> View(M) content { Flow, Phrasing, Interactive } = {
       [
         "p0_6_typo_aria_labl",
         `module Neg.TypoAria
-level L1
 realm shared
 pub type M = | Go
 pub view v() -> View(M) content { Flow } = {
@@ -274,7 +260,6 @@ pub view v() -> View(M) content { Flow } = {
       [
         "p0_6_form_action_raw_text",
         `module Neg.FormActText
-level L1
 realm shared
 pub type M = | Go
 pub view v(u: Text) -> View(M) content { Flow, Form } = {
@@ -286,7 +271,6 @@ pub view v(u: Text) -> View(M) content { Flow, Form } = {
       [
         "p0_6_form_method_delete",
         `module Neg.FormMethodDel
-level L1
 realm shared
 pub type M = | Go
 pub view v() -> View(M) content { Flow, Form } = {
@@ -298,7 +282,6 @@ pub view v() -> View(M) content { Flow, Form } = {
       [
         "p0_6_aria_live_invalid",
         `module Neg.AriaLiveBad
-level L1
 realm shared
 pub type M = | Go
 pub view v() -> View(M) content { Flow } = {
@@ -310,7 +293,6 @@ pub view v() -> View(M) content { Flow } = {
       [
         "p0_6_aria_live_dynamic",
         `module Neg.AriaLiveDyn
-level L1
 realm shared
 pub type M = | Go
 pub view v(s: Text) -> View(M) content { Flow } = {
@@ -322,7 +304,6 @@ pub view v(s: Text) -> View(M) content { Flow } = {
       [
         "p0_6_dialog_closedby_invalid",
         `module Neg.DialogClosedBy
-level L1
 realm shared
 pub type M = | Go
 pub view v() -> View(M) content { Flow } = {
@@ -334,7 +315,6 @@ pub view v() -> View(M) content { Flow } = {
       [
         "p0_6_popover_invalid",
         `module Neg.PopoverBad
-level L1
 realm shared
 pub type M = | Go
 pub view v() -> View(M) content { Flow } = {
@@ -346,7 +326,6 @@ pub view v() -> View(M) content { Flow } = {
       [
         "p0_6_popovertargetaction_invalid",
         `module Neg.PopoverActBad
-level L1
 realm shared
 pub type M = | Go
 pub view v() -> View(M) content { Flow, Phrasing, Interactive } = {
@@ -358,7 +337,6 @@ pub view v() -> View(M) content { Flow, Phrasing, Interactive } = {
       [
         "p0_6_commandfor_unknown_id",
         `module Neg.CmdForMissing
-level L1
 realm shared
 pub type M = | Go
 pub view v() -> View(M) content { Flow, Phrasing, Interactive } = {
@@ -373,7 +351,6 @@ pub view v() -> View(M) content { Flow, Phrasing, Interactive } = {
       [
         "p0_6_command_invalid_name",
         `module Neg.CmdBadName
-level L1
 realm shared
 pub type M = | Go
 pub view v() -> View(M) content { Flow, Phrasing, Interactive } = {
@@ -388,7 +365,6 @@ pub view v() -> View(M) content { Flow, Phrasing, Interactive } = {
       [
         "p0_6_canvas_neg_width",
         `module Neg.CanvasNeg
-level L1
 realm shared
 pub type M = | Go
 pub view v() -> View(M) content { Flow, Phrasing, Embedded } = {
@@ -400,7 +376,6 @@ pub view v() -> View(M) content { Flow, Phrasing, Embedded } = {
       [
         "p0_6_style_vars_raw_string",
         `module Neg.StyleVarsStr
-level L1
 realm shared
 pub type M = | Go
 pub view v() -> View(M) content { Flow } = {
@@ -414,7 +389,6 @@ pub view v() -> View(M) content { Flow } = {
       [
         "p0_6_svg_foreign_object",
         `module Neg.SvgForeignObj
-level L1
 realm shared
 pub type M = | Go
 pub view v() -> View(M) content { Flow, Phrasing, Embedded } = {
@@ -428,7 +402,6 @@ pub view v() -> View(M) content { Flow, Phrasing, Embedded } = {
       [
         "p0_6_svg_script",
         `module Neg.SvgScript
-level L1
 realm shared
 pub type M = | Go
 pub view v() -> View(M) content { Flow, Phrasing, Embedded } = {
@@ -442,7 +415,6 @@ pub view v() -> View(M) content { Flow, Phrasing, Embedded } = {
       [
         "p0_6_svg_style",
         `module Neg.SvgStyle
-level L1
 realm shared
 pub type M = | Go
 pub view v() -> View(M) content { Flow, Phrasing, Embedded } = {
@@ -456,7 +428,6 @@ pub view v() -> View(M) content { Flow, Phrasing, Embedded } = {
       [
         "p0_6_svg_animate",
         `module Neg.SvgAnimate
-level L1
 realm shared
 pub type M = | Go
 pub view v() -> View(M) content { Flow, Phrasing, Embedded } = {
@@ -470,7 +441,6 @@ pub view v() -> View(M) content { Flow, Phrasing, Embedded } = {
       [
         "p0_6_svg_external_href",
         `module Neg.SvgHref
-level L1
 realm shared
 pub type M = | Go
 pub view v() -> View(M) content { Flow, Phrasing, Embedded } = {
@@ -482,7 +452,6 @@ pub view v() -> View(M) content { Flow, Phrasing, Embedded } = {
       [
         "p0_6_svg_xlink_href",
         `module Neg.SvgXlinkHref
-level L1
 realm shared
 pub type M = | Go
 pub view v() -> View(M) content { Flow, Phrasing, Embedded } = {
@@ -496,7 +465,6 @@ pub view v() -> View(M) content { Flow, Phrasing, Embedded } = {
       [
         "p0_6_svg_html_child_div",
         `module Neg.SvgDiv
-level L1
 realm shared
 pub type M = | Go
 pub view v() -> View(M) content { Flow, Phrasing, Embedded } = {
@@ -510,7 +478,6 @@ pub view v() -> View(M) content { Flow, Phrasing, Embedded } = {
       [
         "p0_6_html_child_svg_path",
         `module Neg.DivPath
-level L1
 realm shared
 pub type M = | Go
 pub view v() -> View(M) content { Flow, Phrasing, Embedded } = {
@@ -524,7 +491,6 @@ pub view v() -> View(M) content { Flow, Phrasing, Embedded } = {
       [
         "p0_6_svg_typo_attr",
         `module Neg.SvgTypo
-level L1
 realm shared
 pub type M = | Go
 pub view v() -> View(M) content { Flow, Phrasing, Embedded } = {
@@ -540,7 +506,6 @@ pub view v() -> View(M) content { Flow, Phrasing, Embedded } = {
       [
         "p0_6_form_unlabelled_input",
         `module Neg.FormUnlabelledInput
-level L1
 realm shared
 pub type M = | Go
 pub view v() -> View(M) content { Flow, Phrasing, Interactive, Form } = {
@@ -554,7 +519,6 @@ pub view v() -> View(M) content { Flow, Phrasing, Interactive, Form } = {
       [
         "p0_6_form_unlabelled_textarea",
         `module Neg.FormUnlabelledTa
-level L1
 realm shared
 pub type M = | Go
 pub view v() -> View(M) content { Flow, Phrasing, Interactive, Form } = {
@@ -568,7 +532,6 @@ pub view v() -> View(M) content { Flow, Phrasing, Interactive, Form } = {
       [
         "p0_6_unlabelled_select",
         `module Neg.UnlabelledSelect
-level L1
 realm shared
 pub type M = | Go
 pub view v() -> View(M) content { Flow, Phrasing, Interactive } = {
@@ -601,7 +564,6 @@ pub view v() -> View(M) content { Flow, Phrasing, Interactive } = {
       const proj = mkTmp("taut_g0_html_reg_");
       const outDir = join(proj, "out");
       const src = `module RegistryShowcase
-level L1
 realm shared
 
 pub type Route = | Checkout | Receipt

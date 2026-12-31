@@ -125,7 +125,6 @@ async function main(): Promise<void> {
         pureProj,
         "src/App/PureZero.tt",
         `module App.PureZero
-level L3
 realm shared
 
 pub fn answer() -> Int = 42
@@ -181,7 +180,6 @@ pub fn identity(x: Int) -> Int = x
         proj,
         "src/App/Platform.tt",
         `module App.Platform
-level L1
 realm server
 
 import Core.Array
@@ -465,7 +463,6 @@ test "sidecar_test_cli_bytes_sync" = {
         incProj,
         "src/App/ModA.tt",
         `module App.ModA
-level L1
 realm server
 import Core.Bytes
 
@@ -476,7 +473,6 @@ pub export fn len_a(s: Text) -> Int = Core.Bytes.len(b: Core.Bytes.from_utf8(s: 
         incProj,
         "src/App/ModB.tt",
         `module App.ModB
-level L1
 realm server
 
 pub export fn val_b() -> Int = 100
@@ -532,7 +528,6 @@ pub export fn val_b() -> Int = 100
         incProj,
         "src/App/ModB.tt",
         `module App.ModB
-level L1
 realm server
 import Std.Server
 
@@ -655,8 +650,8 @@ pub export fn val_b() -> Int = {
       const outCold = join(litProj, "cold");
       const cacheDir = join(litProj, ".taut-cache");
 
-      writeProjFile(litProj, "src/A.tt", `module A\nlevel L1\nrealm server\npub export fn a() -> Text = "placeholder"\n`);
-      writeProjFile(litProj, "src/B.tt", `module B\nlevel L1\nrealm server\npub export fn b() -> Int = 1\n`);
+      writeProjFile(litProj, "src/A.tt", `module A\nrealm server\npub export fn a() -> Text = "placeholder"\n`);
+      writeProjFile(litProj, "src/B.tt", `module B\nrealm server\npub export fn b() -> Int = 1\n`);
 
       // Discover initial linked runtime filename for A+B without Core.Bytes
       const probe = runCmd(bin, [
@@ -676,7 +671,7 @@ pub export fn val_b() -> Int = {
       rmSync(outWarm, { recursive: true, force: true });
 
       // Now embed initialRt verbatim as a user string literal in A.tt and cold-build with cache
-      writeProjFile(litProj, "src/A.tt", `module A\nlevel L1\nrealm server\npub export fn a() -> Text = "${initialRt}"\n`);
+      writeProjFile(litProj, "src/A.tt", `module A\nrealm server\npub export fn a() -> Text = "${initialRt}"\n`);
       const b1 = runCmd(bin, [
         "build",
         "--js",
@@ -698,7 +693,7 @@ pub export fn val_b() -> Int = {
       writeProjFile(
         litProj,
         "src/B.tt",
-        `module B\nlevel L1\nrealm server\nimport Core.Bytes\npub export fn b() -> Int = Core.Bytes.len(b: Core.Bytes.from_utf8(s: "b"))\n`,
+        `module B\nrealm server\nimport Core.Bytes\npub export fn b() -> Int = Core.Bytes.len(b: Core.Bytes.from_utf8(s: "b"))\n`,
       );
       const b2 = runCmd(bin, [
         "build",

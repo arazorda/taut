@@ -5,12 +5,12 @@ RFC-0002 Stage 2 zero-dependency reference integration showing how a Taut Worksh
 ## Architecture
 
 - **[`taut.toml`](taut.toml)** — Depends on `../../packages/taut-otel` and `../../packages/taut-prom` via `[dependencies]`.
-- **[`src/WorkshopOtel/Policy.tt`](src/WorkshopOtel/Policy.tt)** (`level L3`, `realm server`) — Pure Z3-verified policy core proving:
+- **[`src/WorkshopOtel/Policy.tt`](src/WorkshopOtel/Policy.tt)** (`realm server`) — Pure Z3-verified policy core proving:
   - Exact Workshop OTLP relay allowlist (`/api/otlp/status`, `/api/otlp/v1/traces`, `/api/otlp/v1/logs`) via `Otel.Policy.classify_route`
   - Public SSE poll stream privacy rule (`should_emit_sse_traceparent == false`)
   - Fail-closed Prometheus `/metrics` authorization via `TautProm.Policy.authorize_scrape`
   - Compile-time-bounded finite poll machine transition counters via `Std.Durable.record_transition`
-- **[`src/WorkshopOtel/App.tt`](src/WorkshopOtel/App.tt)** (`level L1`, `realm server`) — Clean business logic (`uses { Db, Log, Metrics }` with **zero `Trace` pollution**) decorated at the composition root via:
+- **[`src/WorkshopOtel/App.tt`](src/WorkshopOtel/App.tt)** (`realm server`) — Clean business logic (`uses { Db, Log, Metrics }` with **zero `Trace` pollution**) decorated at the composition root via:
   - `Layer.decorate(Std.Sql.SimSql, Std.Sql.TracedDb)`
   - `Layer.decorate(Std.Log.SimLog, Std.Log.FilteredLog(Std.Log.LogLevel.Info))`
   - `Std.Metrics.counter_inc_static` + `Std.Durable.record_transition`

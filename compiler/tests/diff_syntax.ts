@@ -8,7 +8,7 @@
  *
  * Targets the exact CLI/JSON interface defined for `tautc` (`#274`):
  *   - `tautc __diff-parse [--collect-lints]` (reads 1 Taut module from stdin):
- *       ok:  {"ok":true,"module":"...","level":"L3","realm":"shared"|null,"imports":[...],"decls":[{"kind":"...","name":"..."},...],"lints":[{"code":"...","line":1,"col":1},...]}
+ *       ok:  {"ok":true,"module":"...","realm":"shared"|null,"imports":[...],"decls":[{"kind":"...","name":"..."},...],"lints":[{"code":"...","line":1,"col":1},...]}
  *       err: {"ok":false,"code":"...","line":1,"col":1,"message":"...","hint":null|"..."}
  *   - `tautc __diff-lex` (reads source from stdin):
  *       ok:  {"ok":true,"tokens":[{"kind":"KwModule","text":"module","line":1,"col":1},...]}
@@ -26,6 +26,7 @@
  *      multiline `\\` SQL, `fmt` idempotency + zero-lint + Phase-0A-equivalence check).
  */
 
+import { oracleInput } from "./oracleInput.ts";
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
@@ -36,8 +37,8 @@ import { parseModule, parseModuleWithLints } from "../../phase0/0a-kernel/src/pa
 
 const THIS_DIR = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(THIS_DIR, "../..");
-const CORES_DIR = resolve(REPO_ROOT, "phase0/0b-verify/cores");
-const PILOT_D_DIR = resolve(REPO_ROOT, "phase0/0d-audit-pilot/arms/arm_d_taut");
+const CORES_DIR = resolve(REPO_ROOT, "compiler/tests/cores");
+const PILOT_D_DIR = CORES_DIR;
 
 // =============================================================================
 // Types (exact match to `#274`)
@@ -57,7 +58,6 @@ interface LintEntry {
 interface ParseOkRes {
   ok: true;
   module: string;
-  level: string;
   realm: string | null;
   imports: string[];
   decls: DeclEntry[];
@@ -113,16 +113,16 @@ interface SyntaxCase {
 // Phase 0A Oracle Evaluators
 // =============================================================================
 
-function wrapModule(body: string, header = "module Test.Mod\nlevel L3\nrealm shared\n"): string {
+function wrapModule(body: string, header = "module Test.Mod\nrealm shared\n"): string {
   return `${header}\n${body}\n`;
 }
 
 function wrapExprFn(expr: string): string {
-  return `module Test.Expr\nlevel L3\nrealm shared\n\npub fn __expr() -> Int = {\n${expr}\n}\n`;
+  return `module Test.Expr\nrealm shared\n\npub fn __expr() -> Int = {\n${expr}\n}\n`;
 }
 
 function wrapExprView(expr: string): string {
-  return `module Test.ViewExpr\nlevel L1\nrealm client\n\npub view __expr() -> View(UiMsg) = {\n  main() {\n${expr}\n  }\n}\n`;
+  return `module Test.ViewExpr\nrealm client\n\npub view __expr() -> View(UiMsg) = {\n  main() {\n${expr}\n  }\n}\n`;
 }
 
 function declToEntry(d: TopDecl): DeclEntry {
@@ -152,13 +152,12 @@ function declToEntry(d: TopDecl): DeclEntry {
 function evalOracleParse(src: string, collectLints: boolean): DiffParseRes {
   try {
     const res = collectLints
-      ? parseModuleWithLints(src)
-      : { module: parseModule(src), lints: [] };
+      ? parseModuleWithLints(oracleInput(src))
+      : { module: parseModule(oracleInput(src)), lints: [] };
     const mod = res.module;
     return {
       ok: true,
       module: mod.header.name.segments.map((s) => s.name).join("."),
-      level: mod.header.level,
       realm: mod.header.realm,
       imports: mod.imports.map((imp) => imp.path.segments.map((s) => s.name).join(".")),
       decls: mod.decls.map(declToEntry),
@@ -271,7 +270,7 @@ function buildCases(): SyntaxCase[] {
   addOracle(
     "v33/crlf-and-comment",
     "v33-pos",
-    "module A.B\r\nlevel L2\r\n\r\n-- comment\r\npub let x: Int = 42\r\n",
+    "module A.B\r\n\r\n-- comment\r\npub let x: Int = 42\r\n",
     { collectLints: true, checkFmt: true, checkLex: true },
   );
 
@@ -320,7 +319,6 @@ pub fn component(component: Text) -> Text = { component }
     "v33/foreign-remote-view",
     "v33-pos",
     `module Shop.Checkout
-level L1
 realm shared
 
 foreign npm "radix" as Radix
@@ -585,13 +583,13 @@ pub fn f() -> Array(Int) = {
   // --- 6. Negative v3.3 Fixtures ---
   const modNeg: Array<[string, string]> = [
     ["neg/invalid-level", "module Demo\nlevel L9\n"],
-    ["neg/invalid-realm", "module Demo\nlevel L1\nrealm edge\n"],
-    ["neg/wildcard-import-dot-star", "module A\nlevel L1\nimport Core.*\n"],
-    ["neg/wildcard-import-parens", "module A\nlevel L1\nimport Core.Text.(*)\n"],
-    ["neg/wildcard-import-space-parens", "module A\nlevel L1\nimport Core.Text (*)\n"],
-    ["neg/import-alias", "module A\nlevel L1\nimport Core.Text as T\n"],
-    ["neg/barrel-pub-import", "module A\nlevel L1\npub import Core.Text\n"],
-    ["neg/barrel-pub-use", "module A\nlevel L1\npub use Core.Text\n"],
+    ["neg/invalid-realm", "module Demo\nrealm edge\n"],
+    ["neg/wildcard-import-dot-star", "module A\nimport Core.*\n"],
+    ["neg/wildcard-import-parens", "module A\nimport Core.Text.(*)\n"],
+    ["neg/wildcard-import-space-parens", "module A\nimport Core.Text (*)\n"],
+    ["neg/import-alias", "module A\nimport Core.Text as T\n"],
+    ["neg/barrel-pub-import", "module A\npub import Core.Text\n"],
+    ["neg/barrel-pub-use", "module A\npub use Core.Text\n"],
     ["neg/dup-fails-fn", wrapModule("pub fn f() -> Int fails E1 fails E2 = { 1 }")],
     ["neg/dup-uses-fn", wrapModule("pub fn f() -> Int uses { A } uses { B } = { 1 }")],
     ["neg/dup-decreases-fn", wrapModule("pub fn f(n: Int) -> Int decreases n decreases n = { n }")],
@@ -651,7 +649,6 @@ pub fn f() -> Array(Int) = {
     id: "l1/cap-realm-decl",
     group: "l1-pos",
     src: `module Infra.Caps
-level L1
 realm server
 
 pub cap DbRead in realm server
@@ -666,7 +663,6 @@ pub fn now_ms() -> Int
     expected: {
       ok: true,
       module: "Infra.Caps",
-      level: "L1",
       realm: "server",
       imports: [],
       decls: [
@@ -685,7 +681,6 @@ pub fn now_ms() -> Int
     id: "l1/foreign-npm-and-fn",
     group: "l1-pos",
     src: `module Gateway.Stripe
-level L1
 realm server
 
 foreign npm "stripe" as Stripe
@@ -696,7 +691,6 @@ foreign fn Stripe.charge(amount: Int) -> Int
     expected: {
       ok: true,
       module: "Gateway.Stripe",
-      level: "L1",
       realm: "server",
       imports: [],
       decls: [
@@ -714,7 +708,6 @@ foreign fn Stripe.charge(amount: Int) -> Int
     id: "l1/multiline-sql-and-cap",
     group: "l1-pos",
     src: `module Repo.Orders
-level L1
 realm server
 
 pub cap SqlExec in realm server
@@ -727,7 +720,6 @@ pub let query_open: Text =
     expected: {
       ok: true,
       module: "Repo.Orders",
-      level: "L1",
       realm: "server",
       imports: [],
       decls: [
@@ -806,7 +798,6 @@ pub fn add(_ a: Int, _ b: Int) -> Int = {
     id: "l1/cap-multi-realm",
     group: "l1-pos",
     src: `module Infra.MultiCap
-level L1
 realm client
 
 pub cap HostIntl in realm client | server
@@ -815,7 +806,6 @@ pub cap HostIntl in realm client | server
     expected: {
       ok: true,
       module: "Infra.MultiCap",
-      level: "L1",
       realm: "client",
       imports: [],
       decls: [{ kind: "CapDecl", name: "HostIntl" }],
@@ -905,10 +895,9 @@ function compareParse(expected: DiffParseRes, actual: DiffParseRes, strictCode: 
   if (expected.ok && actual.ok) {
     if (
       expected.module !== actual.module ||
-      expected.level !== actual.level ||
       expected.realm !== actual.realm
     ) {
-      return `header: expected ${JSON.stringify({ module: expected.module, level: expected.level, realm: expected.realm })}, got ${JSON.stringify({ module: actual.module, level: actual.level, realm: actual.realm })}`;
+      return `header: expected ${JSON.stringify({ module: expected.module, realm: expected.realm })}, got ${JSON.stringify({ module: actual.module, realm: actual.realm })}`;
     }
     if (JSON.stringify(expected.imports) !== JSON.stringify(actual.imports)) {
       return `imports: expected ${JSON.stringify(expected.imports)}, got ${JSON.stringify(actual.imports)}`;

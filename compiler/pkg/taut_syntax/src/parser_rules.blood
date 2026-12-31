@@ -1,0 +1,837 @@
+namespace taut_syntax
+
+fn outcome_mask(tag: view str) -> u64 {
+    if tag == "Ok" || tag == "Outcome.Ok" || tag == "Core.Outcome.Ok" { return 1u64 }
+    if tag == "Fail" || tag == "Outcome.Fail" || tag == "Core.Outcome.Fail" { return 2u64 }
+    0u64
+}
+
+fn pattern_outcomes(ast: view Ast, pat: u32) -> u64 {
+    match ast.pats[pat.to_u64()].kind {
+        PatKind.Ctor { path, .. } => outcome_mask(ast.path_str(path)),
+        PatKind.Or { alts } => {
+            let mask = 0u64
+            let i = 0u32
+            while i < alts.len { mask = mask | pattern_outcomes(ast, ast.id_pool[(alts.start + i).to_u64()]); i = i + 1u32 }
+            mask
+        },
+        _ => 0u64,
+    }
+}
+
+pub fn parse_rule_preview(src: view str) -> Ast fails { SyntaxDiag } {
+    parse_module_inner(src, false, RuleMode.Preview)?
+}
+
+@derive(Copy, Eq)
+pub enum RuleMode { Rules, Preview }
+
+pub fn parse_rule_module(src: view str, mode: RuleMode) -> Ast fails { SyntaxDiag } {
+    parse_module_inner(src, false, mode)?
+}
+
+fn parse_rule_label(mut p: Parser) -> str fails { SyntaxDiag } {
+    let tok = p_expect(mut p, TokenKind.StringLit, "rule label")?
+    let label = p.ts.strings[tok.aux.to_u64()].clone()
+    if label.trim().len() == 0u64 {
+        fail p_err_at(SyntaxCode.ExpectedToken, "Expected a nonempty rule label", tok)
+    }
+    label
+}
+
+// Materialize arguments in source order *outside* the capture when a
+// surrounding handler can receive a propagated argument failure. Only
+// the direct callee's outcome reaches the Ok/Fail match.
+fn lift_handled_arguments(mut p: Parser, target: u32, match_id: u64) {
+    let args = match p.ast.exprs[target.to_u64()].kind {
+        ExprKind.Call { args, .. } => args, _ => return,
+    }
+    let site = p.ast.exprs[target.to_u64()].span
+    let i = 0u64
+    while i < p.ast.exprs.len() {
+        let e = p.ast.exprs[i]
+        if e.span.start >= site.start && e.span.end <= site.end && e.kind is ExprKind.TryProp { .. } { break }
+        i = i + 1u64
+    }
+    if i == p.ast.exprs.len() { return }
+    let first = p.ast.stmts.len().to_u32()
+    let j = 0u32
+    while j < args.len {
+        let k = (args.start + j).to_u64()
+        let value = p.ast.call_args[k].value
+        let span = p.ast.exprs[value.to_u64()].span
+        let name = p.ast.idents.len().to_u32()
+        p.ast.idents.push(Ident { name: "argument:${target}:${j}", span })
+        let pat = p_add_pat(mut p, PatKind.Var { name }, span)
+        p.ast.stmts.push(StmtNode { kind: StmtKind.Let { pat, ty: NO_ID, value }, span })
+        let var = p_add_expr(mut p, ExprKind.Var { name }, span)
+        p.ast.call_args[k].value = var
+        j = j + 1u32
+    }
+    let tail = p.ast.exprs.len().to_u32()
+    let original = p.ast.exprs[match_id].clone()
+    p.ast.exprs.push(original)
+    let stmts = SliceRange { start: first, len: args.len }
+    p.ast.exprs[match_id].kind = ExprKind.Block { stmts, tail, is_view: false }
+}
+
+// Assign two coverage bits per capture, scoped to this declaration. Only
+// the direct target may return a typed failure. Operands remain ordinary
+// expressions and must satisfy their own preconditions.
+fn mark_captures(mut p: Parser, first: u64, start: Token) -> u64 fails { SyntaxDiag } {
+    let coverage = 0u64
+    let bit = 0u64
+    let i = first
+    while i < p.ast.exprs.len() {
+        match p.ast.exprs[i].kind {
+            ExprKind.Call { callee, args, .. } => {
+                let ident = match p.ast.exprs[callee.to_u64()].kind {
+                    ExprKind.Var { name } => name,
+                    _ => NO_ID,
+                }
+                if ident != NO_ID && p.ast.idents[ident.to_u64()].name == "capture" {
+                    if bit >= 64u64 || args.len != 1u32 {
+                        fail p_err_at(SyntaxCode.ExpectedToken, "Expected one direct call per capture (maximum 32 sites)", start)
+                    }
+                    let target = p.ast.call_args[args.start.to_u64()].value
+                    if !(p.ast.exprs[target.to_u64()].kind is ExprKind.Call { .. }) {
+                        fail p_err_at(SyntaxCode.ExpectedToken, "capture requires a direct fallible call", start)
+                    }
+                    let j = i + 1u64
+                    let match_id = 0u64
+                    let seen = 0u64
+                    while j < p.ast.exprs.len() {
+                        match p.ast.exprs[j].kind {
+                            ExprKind.Match { scrutinee, arms } => {
+                                if scrutinee.to_u64() == i && arms.len == 2u32 {
+                                    match_id = j
+                                    let k = 0u64
+                                    while k < 2u64 {
+                                        let arm = p.ast.match_arms[arms.start.to_u64() + k]
+                                        let tag = match p.ast.pats[arm.pat.to_u64()].kind {
+                                            PatKind.Ctor { path, .. } => p.ast.path_str(path),
+                                            _ => "",
+                                        }
+                                        let mask = outcome_mask(tag)
+                                        seen = seen | mask
+                                        let excluded = match p.ast.exprs[arm.body.to_u64()].kind {
+                                            ExprKind.BoolLit { val } => !val,
+                                            _ => false,
+                                        }
+                                        if !excluded { coverage = coverage | (mask << bit) }
+                                        k = k + 1u64
+                                    }
+                                    break
+                                }
+                            },
+                            _ => {},
+                        }
+                        j = j + 1u64
+                    }
+                    if seen != 3u64 {
+                        fail p_err_at(SyntaxCode.ExpectedToken, "Match capture immediately with separate Ok and Fail arms", start)
+                    }
+                    p.ast.captured_calls.push(target)
+                    lift_handled_arguments(mut p, target, match_id)
+                    p.ast.idents[ident.to_u64()].name = "capture:${bit}"
+                    bit = bit + 2u64
+                }
+            },
+            _ => {},
+        }
+        i = i + 1u64
+    }
+    coverage
+}
+
+// In a boolean rule an uncaught failure falsifies the claim. Lower the
+// propagation site itself so a surrounding capture cannot swallow it.
+// An explicit catch needs its own handler and is never rewritten this way.
+fn lower_rule_exits(mut p: Parser, first: u64, start: Token) fails { SyntaxDiag } {
+    let end = p.ast.exprs.len()
+    let protected: Vec<NodeSpan> = Vec.new()
+    let i = first
+    while i < end {
+        match p.ast.exprs[i].kind {
+            ExprKind.TryCatch { body, .. } => protected.push(p.ast.exprs[body.to_u64()].span),
+            _ => {},
+        }
+        i = i + 1u64
+    }
+    i = first
+    while i < end {
+        match p.ast.exprs[i].kind {
+            ExprKind.TryProp { target } => {
+                if !(p.ast.exprs[target.to_u64()].kind is ExprKind.Call { .. }) {
+                    fail p_err_at(SyntaxCode.ExpectedToken, "Rule propagation requires a direct call", start)
+                }
+                let span = p.ast.exprs[i].span
+                // Only the body of try is protected. A failure in its
+                // handler belongs to the enclosing expression.
+                let k = 0u64
+                while k < protected.len() {
+                    if protected[k].start <= span.start && span.end <= protected[k].end { break }
+                    k = k + 1u64
+                }
+                if k < protected.len() {
+                    p.ast.captured_calls.push(target)
+                    i = i + 1u64
+                    continue
+                }
+                let name = p.ast.idents.len().to_u32()
+                p.ast.idents.push(Ident { name: "capture:propagate", span })
+                let callee = p_add_expr(mut p, ExprKind.Var { name }, span)
+                let args = SliceRange { start: p.ast.call_args.len().to_u32(), len: 1u32 }
+                p.ast.call_args.push(CallArg { kind: 0u8, label: NO_ID, inv_params: SliceRange.empty(), value: target, span })
+                let scrutinee = p_add_expr(mut p, ExprKind.Call { callee, args, trailing_block: NO_ID }, span)
+                p.ast.captured_calls.push(target)
+                let result = p.ast.idents.len().to_u32()
+                p.ast.idents.push(Ident { name: "propagated:${i - first}", span })
+                let value = p_add_pat(mut p, PatKind.Var { name: result }, span)
+                let any = p_add_pat(mut p, PatKind.Wildcard, span)
+                let yes = p_add_expr(mut p, ExprKind.Var { name: result }, span)
+                let no = p_add_expr(mut p, ExprKind.Unreachable, span)
+                let arms = SliceRange { start: p.ast.match_arms.len().to_u32(), len: 2u32 }
+                outcome_arm(mut p, "Ok", value, yes, span)
+                outcome_arm(mut p, "Fail", any, no, span)
+                p.ast.exprs[i].kind = ExprKind.Match { scrutinee, arms }
+            },
+            _ => {},
+        }
+        i = i + 1u64
+    }
+}
+
+// Resolve local ground instances to ordinary proof-law calls. The label is
+// metadata, never an executable argument. Use the declaration's binders for
+// argument order and reject observations before proof search.
+fn resolve_rule_instances(mut p: Parser) fails { SyntaxDiag } {
+    let i = 0u64
+    while i < p.ast.exprs.len() {
+        match p.ast.exprs[i].kind {
+            ExprKind.Call { callee, args, .. } => {
+                let lemma = match p.ast.exprs[callee.to_u64()].kind {
+                    ExprKind.Var { name } => p.ast.idents[name.to_u64()].name == "use_lemma",
+                    _ => false,
+                }
+                if lemma && args.len == 1u32 {
+                    let inner = p.ast.call_args[args.start.to_u64()].value
+                    match p.ast.exprs[inner.to_u64()].kind {
+                        ExprKind.Call { callee: target, args: actual, .. } => {
+                            let id = match p.ast.exprs[target.to_u64()].kind {
+                                ExprKind.Var { name } => name,
+                                ExprKind.Field { field, .. } => field,
+                                _ => NO_ID,
+                            }
+                            if id != NO_ID && p.ast.idents[id.to_u64()].name == "rule" {
+                                resolve_rule_instance(mut p, inner, target, id, actual)?
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+            },
+            _ => {},
+        }
+        i = i + 1u64
+    }
+}
+
+fn resolve_rule_instance(mut p: Parser, inner: u32, target: u32, id: u32, actual: SliceRange) fails { SyntaxDiag } {
+    let tok = p_prev(p)
+    let inside = false
+    let ri = 0u64
+    let span = p.ast.exprs[inner.to_u64()].span
+    while ri < p.ast.rules.len() {
+        let r = p.ast.rules[ri]
+        if r.run.root.len() == 0u64 && r.span.start < span.start && span.end < r.span.end && !r.sampled && !r.closed {
+            inside = true
+        }
+        ri = ri + 1u64
+    }
+    if !inside || actual.len == 0u32 {
+        fail p_err_at(SyntaxCode.ExpectedToken, "A rule instance needs a literal label in a proof rule", tok)
+    }
+    let label_arg = p.ast.call_args[actual.start.to_u64()].value
+    let label = match p.ast.exprs[label_arg.to_u64()].kind {
+        ExprKind.StrLit { val } => val.clone(),
+        _ => fail p_err_at(SyntaxCode.ExpectedToken, "Expected a literal rule label", tok),
+    }
+    if p.ast.exprs[target.to_u64()].kind is ExprKind.Var {
+        let found = false
+        ri = 0u64
+        while ri < p.ast.rules.len() {
+            let r = p.ast.rules[ri]
+            if r.label == label && !r.sampled && !r.closed && r.subject.len() == 0u64 && r.run.root.len() == 0u64 {
+                if r.span.start <= span.start && span.end <= r.span.end {
+                    fail p_err_at(SyntaxCode.ExpectedToken, "A rule cannot instantiate itself", tok)
+                }
+                found = true
+            }
+            ri = ri + 1u64
+        }
+        if !found { fail p_err_at(SyntaxCode.ExpectedToken, "Expected a local proof rule '${label}'", tok) }
+    }
+    let args = SliceRange { start: actual.start + 1u32, len: actual.len - 1u32 }
+    let k = 0u32
+    while k < actual.len {
+        if p.ast.call_args[(actual.start + k).to_u64()].kind != 0u8 {
+            fail p_err_at(SyntaxCode.ExpectedToken, "Supply rule arguments in binder order", tok)
+        }
+        k = k + 1u32
+    }
+    p.ast.idents[id.to_u64()].name = "rule: ${label}"
+    p.ast.exprs[inner.to_u64()].kind = ExprKind.Call { callee: target, args, trailing_block: NO_ID }
+}
+
+fn reject_rule_assumptions(p: Parser, first: u64, start: Token) fails { SyntaxDiag } {
+    let i = first
+    while i < p.ast.exprs.len() {
+        if p.ast.exprs[i].kind is ExprKind.Assume {
+            fail p_err_at(SyntaxCode.ExpectedToken, "Rule evidence cannot use assume", start)
+        }
+        i = i + 1u64
+    }
+}
+
+fn parse_summary(mut p: Parser) fails { SyntaxDiag } {
+    let start = p_peek(p, 0i64)
+    let is_pub = p_match(mut p, TokenKind.KwPub)
+    let _ = p_expect_ctx(mut p, "summary")?
+    let _ = p_expect_ctx(mut p, "rule")?
+    let label = parse_rule_label(mut p)?
+    let _ = p_expect(mut p, TokenKind.KwFor, "'for'")?
+    let name = p_expect_ident(mut p, "local function name")?
+    let subject = p.ast.idents[name.to_u64()].name.clone()
+    p.in_contract = true
+    let first = p.ast.exprs.len()
+    let predicate = p_parse_block_expr(mut p, false)?
+    reject_rule_assumptions(p, first, start)?
+    p.in_contract = false
+    let span = NodeSpan.merge(NodeSpan.from_tok(start), p.ast.exprs[predicate.to_u64()].span)
+    p.ast.rules.push(RuleDecl { is_pub, run: RunSpec.empty(), name, label, subject, predicate, span,
+        origin: "", sampled: false, closed: false, coverage: 0u64 })
+}
+
+fn outcome_arm(mut p: Parser, tag: str, pat: u32, body: u32, span: NodeSpan) {
+    let path = p_push_row_path(mut p, tag, span)
+    let args = SliceRange { start: p.ast.id_pool.len().to_u32(), len: 1u32 }
+    p.ast.id_pool.push(pat)
+    let ctor = p_add_pat(mut p, PatKind.Ctor {
+        path, is_tuple: true, is_record: false, args, fields: SliceRange.empty(), has_rest: false,
+    }, span)
+    p.ast.match_arms.push(MatchArm { pat: ctor, body, span })
+}
+
+// Bind result at the actual return. This tree is used by both the existing
+// postcondition verifier and the interpreter, including every early exit.
+fn bind_summary(mut p: Parser, ri: u64, di: u64, fd: FnDecl) fails { SyntaxDiag } {
+    let span = p.ast.rules[ri].span
+    let claim = p.ast.rules[ri].predicate
+    let mut_fd = fd.clone()
+    let tok = p_prev(p)
+    if p.ast.rules[ri].is_pub && !fd.is_pub {
+        fail p_err_at(SyntaxCode.ExpectedToken, "A public summary requires a public function", tok)
+    }
+    if fd.modifier != FnModifier.Fn || fd.ens_clauses.len != 0u32 || fd.uses.len != 0u32 {
+        fail p_err_at(SyntaxCode.ExpectedToken, "A summary needs a pure local function without another summary", tok)
+    }
+    let i = 0u32
+    while i < fd.params.len {
+        let id = p.ast.fn_params[(fd.params.start + i).to_u64()].name
+        let param = p.ast.idents[id.to_u64()].name
+        if param == "outcome" || param == "result" {
+            fail p_err_at(SyntaxCode.ExpectedToken, "Summary parameter collides with result or outcome", tok)
+        }
+        i = i + 1u32
+    }
+    let clause = claim
+    let tail = match p.ast.exprs[claim.to_u64()].kind {
+        ExprKind.Block { tail, stmts, .. } => if stmts.len == 0u32 { tail } else { NO_ID },
+        _ => NO_ID,
+    }
+    // Only a leading, mandatory exit match establishes the coverage mask.
+    while tail != NO_ID {
+        match p.ast.exprs[tail.to_u64()].kind {
+            ExprKind.Paren { inner } => tail = inner,
+            ExprKind.Binary { op: BinOp.And, left, .. } => tail = left,
+            _ => break,
+        }
+    }
+    let exit_match = false
+    if tail != NO_ID {
+        match p.ast.exprs[tail.to_u64()].kind {
+            ExprKind.Match { scrutinee, .. } => {
+                match p.ast.exprs[scrutinee.to_u64()].kind {
+                    ExprKind.Var { name } => exit_match = p.ast.idents[name.to_u64()].name == "outcome",
+                    _ => {},
+                }
+            },
+            _ => {},
+        }
+    }
+    if fd.fails.len == 0u32 && !exit_match {
+        let result = p.ast.idents.len().to_u32()
+        p.ast.idents.push(Ident { name: "result", span })
+        let value = p_add_pat(mut p, PatKind.Var { name: result }, span)
+        let any = p_add_pat(mut p, PatKind.Wildcard, span)
+        let no = p_add_expr(mut p, ExprKind.BoolLit { val: false }, span)
+        let arms = SliceRange { start: p.ast.match_arms.len().to_u32(), len: 2u32 }
+        outcome_arm(mut p, "Ok", value, claim, span)
+        outcome_arm(mut p, "Fail", any, no, span)
+        let name = p.ast.idents.len().to_u32()
+        p.ast.idents.push(Ident { name: "outcome", span })
+        let scrutinee = p_add_expr(mut p, ExprKind.Var { name }, span)
+        clause = p_add_expr(mut p, ExprKind.Match { scrutinee, arms }, span)
+    } else {
+        let mut_seen = 0u64
+        if tail != NO_ID {
+            match p.ast.exprs[tail.to_u64()].kind {
+                ExprKind.Match { scrutinee, arms } => {
+                    if exit_match {
+                        let k = 0u64
+                        while k < arms.len.to_u64() {
+                            let arm = p.ast.match_arms[arms.start.to_u64() + k]
+                            let mask = pattern_outcomes(p.ast, arm.pat)
+                            mut_seen = mut_seen | mask
+                            let excluded = match p.ast.exprs[arm.body.to_u64()].kind {
+                                ExprKind.BoolLit { val } => !val,
+                                _ => false,
+                            }
+                            if !excluded { p.ast.rules[ri].coverage = p.ast.rules[ri].coverage | mask }
+                            k = k + 1u64
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+        if mut_seen != 3u64 { fail p_err_at(SyntaxCode.ExpectedToken, "Fallible summary must match outcome with Ok and Fail arms", tok) }
+    }
+    mut_fd.ens_clauses = SliceRange { start: p.ast.id_pool.len().to_u32(), len: 1u32 }
+    p.ast.id_pool.push(clause)
+    p.ast.decls[di] = TopDecl.Fn(mut_fd)
+}
+
+fn resolve_summaries(mut p: Parser) fails { SyntaxDiag } {
+    let ri = 0u64
+    while ri < p.ast.rules.len() {
+        let j = 0u64
+        while j < ri {
+            if p.ast.rules[ri].label == p.ast.rules[j].label {
+                fail p_err_at(SyntaxCode.ExpectedToken, "Duplicate rule label", p_prev(p))
+            }
+            j = j + 1u64
+        }
+        let subject = p.ast.rules[ri].subject.clone()
+        if subject.len() != 0u64 {
+            let di = 0u64
+            while di < p.ast.decls.len() {
+                match p.ast.decls[di] {
+                    TopDecl.Fn(fd) => {
+                        if p.ast.idents[fd.name.to_u64()].name == subject {
+                            bind_summary(mut p, ri, di, fd)?
+                            break
+                        }
+                    },
+                    _ => {},
+                }
+                di = di + 1u64
+            }
+            if di == p.ast.decls.len() {
+                fail p_err_at(SyntaxCode.ExpectedToken, "Unknown local summary target '${subject}'", p_prev(p))
+            }
+        }
+        ri = ri + 1u64
+    }
+}
+
+fn parse_run_rule(mut p: Parser, start: Token, label: str, origin: str, sampled: bool) fails { SyntaxDiag } {
+    let _ = p_advance(mut p)
+    let _ = p_advance(mut p)
+    let machine = if p_peek(p, 0i64).kind == TokenKind.Ident { p_expect_ident(mut p, "entry function")? }
+        else { p_expect_upper(mut p, "machine name")? }
+    let root = p.ast.idents[machine.to_u64()].name.clone()
+    while p_peek(p, 0i64).kind == TokenKind.Dot {
+        let _ = p_advance(mut p)
+        let next = if p_peek(p, 0i64).kind == TokenKind.Ident { p_expect_ident(mut p, "entry function")? }
+            else { p_expect_upper(mut p, "machine or module name")? }
+        root = "${root}.${p.ast.idents[next.to_u64()].name}"
+    }
+    let channel = ""
+    if p_is_ctx(p, "using", 0i64) {
+        let _ = p_advance(mut p)
+        let input = p_expect_ident(mut p, "machine channel")?
+        channel = p.ast.idents[input.to_u64()].name.clone()
+    }
+    let profile = ""
+    let goal = NO_ID
+    if p_is_ctx(p, "within", 0i64) {
+        if channel.len() != 0u64 { fail p_err_at(SyntaxCode.ExpectedToken, "A scoped run has no channel restriction", p_peek(p, 0i64)) }
+        let _ = p_advance(mut p)
+        let name = p_expect_ident(mut p, "profile name")?
+        profile = p.ast.idents[name.to_u64()].name.clone()
+    }
+    let first = p.ast.exprs.len()
+    p.in_contract = true
+    let guard = NO_ID
+    if p_is_ctx(p, "when", 0i64) {
+        let _ = p_advance(mut p)
+        p.head_kind = HEAD_IF
+        guard = p_parse_expr(mut p)?
+        p.head_kind = HEAD_NONE
+    }
+    let _ = p_expect(mut p, TokenKind.LBrace, "'{' before run predicate")?
+    let kind = ""
+    let bound = 0u64
+    let predicate = NO_ID
+    let target = ""
+    let tag = ""
+    if profile.len() != 0u64 && !p_is_ctx(p, "always", 0i64) {
+        if sampled { fail p_err_at(SyntaxCode.ExpectedToken, "Progress needs exhaustive checking", p_peek(p, 0i64)) }
+        kind = "leads_to"
+        predicate = p_parse_expr(mut p)?
+        if !p_is_ctx(p, "leads_to", 0i64) { fail p_err_at(SyntaxCode.ExpectedToken, "Expected leads_to", p_peek(p, 0i64)) }
+        let _ = p_advance(mut p)
+        goal = p_parse_expr(mut p)?
+    } else {
+        let op = p_expect_ident(mut p, "run predicate")?
+        kind = p.ast.idents[op.to_u64()].name.clone()
+    }
+    if kind == "leads_to" {
+        if goal == NO_ID { fail p_err_at(SyntaxCode.ExpectedToken, "Progress needs a profile", p_prev(p)) }
+    } else if kind == "always" {
+        predicate = p_parse_expr(mut p)?
+    } else if profile.len() != 0u64 {
+        fail p_err_at(SyntaxCode.ExpectedToken, "Expected a snapshot predicate", p_prev(p))
+    } else {
+        if kind == "at_most" {
+            let t = p_expect(mut p, TokenKind.IntLit, "nonnegative command limit")?
+            let raw = p_text(p, t)
+            let i = 0u64
+            while i < raw.len() {
+                let c = raw.byte(i)
+                if c != 95u8 {
+                    if c < 48u8 || c > 57u8 || bound > 900719925474099u64 {
+                        fail p_err_at(SyntaxCode.ExpectedToken, "Expected a decimal Int limit", t)
+                    }
+                    bound = bound * 10u64 + (c - 48u8).to_u64()
+                }
+                i = i + 1u64
+            }
+            if bound > 9007199254740991u64 { fail p_err_at(SyntaxCode.ExpectedToken, "Command limit exceeds Int", t) }
+        } else if kind != "never" && kind != "final" {
+            fail p_err_at(SyntaxCode.ExpectedToken, "Expected never, final or at_most in an unscoped run", p_prev(p))
+        }
+        let obs = p_expect_upper(mut p, "State or Cmd")?
+        target = p.ast.idents[obs.to_u64()].name.clone()
+        if (target != "State" && target != "Cmd") || (target == "State" && kind == "at_most") || (target == "Cmd" && kind == "final") {
+            fail p_err_at(SyntaxCode.ExpectedToken, "Invalid run predicate target", p_prev(p))
+        }
+        let _ = p_expect(mut p, TokenKind.Dot, "'.' before constructor")?
+        let ctor = p_expect_upper(mut p, "observed constructor")?
+        tag = p.ast.idents[ctor.to_u64()].name.clone()
+    }
+    reject_rule_assumptions(p, first, start)?
+    p.in_contract = false
+    let end = p_expect(mut p, TokenKind.RBrace, "'}' after run predicate")?
+    let span = NodeSpan.merge(NodeSpan.from_tok(start), NodeSpan.from_tok(end))
+    let run = RunSpec { profile, goal, guard, root, channel, kind, target, tag, bound }
+    p.ast.rules.push(RuleDecl { is_pub: false, name: NO_ID, label: label.clone(), origin: origin.clone(), sampled, coverage: 0u64,
+        subject: "", predicate, closed: false, span, run })
+}
+
+fn parse_rule(mut p: Parser) -> Option<TopDecl> fails { SyntaxDiag } {
+    let start = p_peek(p, 0i64)
+    let is_pub = p_match(mut p, TokenKind.KwPub)
+    let sampled = p_is_ctx(p, "check", 0i64)
+    if sampled { let _ = p_advance(mut p) }
+    let _ = p_expect_ctx(mut p, "rule")?
+    let label = parse_rule_label(mut p)?
+    let name = p.ast.idents.len().to_u32()
+    // The colon cannot occur in a source identifier, even in use_lemma.
+    p.ast.idents.push(Ident { name: "rule: ${label}", span: NodeSpan.from_tok(p_prev(p)) })
+    let origin = if p_is_ctx(p, "from", 0i64) {
+        let _ = p_advance(mut p)
+        parse_rule_label(mut p)?
+    } else { "" }
+    let first = p.ast.fn_params.len().to_u32()
+    let closed = !p_match(mut p, TokenKind.KwFor)
+    if is_pub && (sampled || closed || (p_is_ctx(p, "run", 0i64) && p_is_ctx(p, "of", 1i64))) {
+        fail p_err_at(SyntaxCode.ExpectedToken, "Only input proofs and summaries can be published", start)
+    }
+    if closed && sampled {
+        fail p_err_at(SyntaxCode.ExpectedToken, "check rule requires typed inputs", start)
+    }
+    if !closed {
+        if p_is_ctx(p, "run", 0i64) && p_is_ctx(p, "of", 1i64) {
+            parse_run_rule(mut p, start, label, origin, sampled)?
+            return .None
+        }
+        loop {
+            let tok = p_peek(p, 0i64)
+            let param = p_expect_ident(mut p, "rule input name")?
+            let _ = p_expect(mut p, TokenKind.Colon, "':' before rule input type")?
+            let ty = p_parse_type(mut p)?
+            let span = NodeSpan.merge(NodeSpan.from_tok(tok), p.ast.types[ty.to_u64()].span)
+            p.ast.fn_params.push(FnParam { name: param, positional: true, ty, span })
+            if !p_match(mut p, TokenKind.Comma) { break }
+        }
+    }
+    let params = SliceRange { start: first, len: p.ast.fn_params.len().to_u32() - first }
+    let req: Vec<u32> = Vec.new()
+    p.in_contract = true
+    let guard_start = p.ast.exprs.len()
+    if p_is_ctx(p, "when", 0i64) {
+        if closed { fail p_err_at(SyntaxCode.ExpectedToken, "when requires typed inputs", p_peek(p, 0i64)) }
+        let _ = p_advance(mut p)
+        p.head_kind = HEAD_IF
+        let guard = p_parse_expr(mut p)?
+        p.head_kind = HEAD_NONE
+        req.push(guard)
+    }
+    let first_expr = p.ast.exprs.len()
+    let claim = p_parse_block_expr(mut p, false)?
+    reject_rule_assumptions(p, guard_start, start)?
+    lower_rule_exits(mut p, guard_start, start)?
+    let coverage = mark_captures(mut p, first_expr, start)?
+    p.in_contract = false
+    let ens: Vec<u32> = Vec.new()
+    ens.push(claim)
+    let empty = SliceRange.empty()
+    let span = NodeSpan.merge(NodeSpan.from_tok(start), p.ast.exprs[claim.to_u64()].span)
+    p.ast.rules.push(RuleDecl { is_pub, run: RunSpec.empty(), name, label, origin, sampled, closed, coverage, span, subject: "", predicate: claim })
+    .Some(TopDecl.Fn(FnDecl {
+        attrs: empty, is_pub, is_export: false, modifier: FnModifier.ProofLaw,
+        name, params, ret_type: NO_ID, where_bounds: empty, fails_set: false,
+        fails: empty, has_uses: false, uses: empty,
+        req_clauses: p_push_id_slice(mut p, req), ens_clauses: p_push_id_slice(mut p, ens),
+        decreases: NO_ID, remote_meta: NO_ID, body: NO_ID,
+        span,
+    }))
+}
+
+// Snapshot is a verification-only parameter spelling. Resolve the entry
+// after collecting declarations, then use its actual state type node.
+// The rule checker independently verifies the entry and profile shape.
+fn snapshot_ident(mut p: Parser, name: view str, span: NodeSpan) -> u32 {
+    let i = p.ast.idents.len().to_u32()
+    p.ast.idents.push(Ident { name: name.to_owned(), span })
+    i
+}
+
+// The syntax pass supplies a type spelling for the executable projection.
+// A projected type uses ordinary qualified names, so visibility, imports,
+// realms and assignment to the actual checked snapshot are still enforced.
+struct SnapshotShape {
+    dispatch: bool,
+    state: str,
+    cmd: str,
+    machine: str,
+}
+
+fn snapshot_reference(ast: Ast, expr: u32) -> str {
+    let id = expr
+    let suffix = ""
+    while id != NO_ID {
+        match ast.exprs[id.to_u64()].kind {
+            .Var { name } => return "${ast.idents[name.to_u64()].name}${suffix}",
+            .PathExpr { path } => return "${ast.path_str(path)}${suffix}",
+            .Field { target, field } => { suffix = ".${ast.idents[field.to_u64()].name}${suffix}"; id = target },
+            .Paren { inner } => id = inner,
+            _ => break,
+        }
+    }
+    ""
+}
+
+// An exact import wins over a leaf qualifier. The type checker resolves
+// the original run independently and rejects ambiguous or missing imports.
+fn snapshot_path(ast: Ast, path: view str) -> str {
+    let dot = 0u64
+    while dot < path.len() && path.byte(dot) != 46u8 { dot = dot + 1u64 }
+    if dot == path.len() { return path.to_owned() }
+    let member: view str = path[(dot + 1u64)..path.len()]
+    if member.contains(".") { return path.to_owned() }
+    let prefix: view str = path[0u64..dot]
+    let result = path.to_owned()
+    let i = 0u64
+    while i < ast.imports.len() {
+        let name = ast.path_str(ast.imports[i].path)
+        if name == prefix { return path.to_owned() }
+        if name.ends_with(".${prefix}") { result = "${name}.${member}" }
+        i = i + 1u64
+    }
+    result
+}
+
+fn snapshot_source(ast: Ast, ty: u32, local: bool) -> str {
+    if ty == NO_ID { return "" }
+    let name = match ast.types[ty.to_u64()].kind {
+        .Named { path, args } => if args.len == 0u32 { ast.path_str(path) } else { "" },
+        _ => "",
+    }
+    if local || name.len() == 0u64 { return name }
+    if name.contains(".") { return snapshot_path(ast, name) }
+    let i = 0u64
+    while i < ast.decls.len() {
+        let id = match ast.decls[i] {
+            .Struct(d) => d.name, .Adt(d) => d.name, .Domain(d) => d.name, .Opaque(d) => d.name,
+            _ => NO_ID,
+        }
+        if id != NO_ID && ast.idents[id.to_u64()].name == name { return "${ast.path_str(ast.header.name)}.${name}" }
+        i = i + 1u64
+    }
+    name
+}
+
+fn snapshot_decl(ast: Ast, name: view str, local: bool, via_app: bool) -> SnapshotShape {
+    let i = 0u64
+    while i < ast.decls.len() {
+        match ast.decls[i] {
+            .Fn(f) => if !via_app && f.is_export && f.params.len > 0u32 && ast.idents[f.name.to_u64()].name == name {
+                let state = snapshot_source(ast, ast.fn_params[f.params.start.to_u64()].ty, local)
+                return SnapshotShape { dispatch: false, state, cmd: "", machine: "" }
+            },
+            .Machine(m) => if (m.is_export || via_app) && ast.idents[m.name.to_u64()].name == name {
+                let cmd = snapshot_source(ast, m.cmd_ty, local)
+                if cmd.len() == 0u64 { break }
+                return SnapshotShape { dispatch: false, state: snapshot_source(ast, m.state_ty, local), cmd, machine: "" }
+            },
+            .App(a) => if !via_app && a.is_export && ast.idents[a.name.to_u64()].name == name {
+                return SnapshotShape { dispatch: a.perform_expr != NO_ID, state: "", cmd: "", machine: snapshot_path(ast, snapshot_reference(ast, a.machine_expr)) }
+            },
+            _ => {},
+        }
+        i = i + 1u64
+    }
+    SnapshotShape { dispatch: false, state: "", cmd: "", machine: "" }
+}
+
+fn snapshot_shape(p: Parser, root: view str, sources: [str]) -> SnapshotShape fails { SyntaxDiag } {
+    let path = snapshot_path(p.ast, root)
+    let observer: str = p.ast.path_str(p.ast.header.name)
+    let owner: str = observer.clone()
+    let via_app = false
+    let dispatch = false
+    while true {
+        let i = path.len()
+        while i > 0u64 && path.byte(i - 1u64) != 46u8 { i = i - 1u64 }
+        if i > 0u64 { let prefix: view str = path[0u64..(i - 1u64)]; owner = prefix.to_owned() }
+        let name: str = path[i..path.len()]
+        let shape = SnapshotShape { dispatch: false, state: "", cmd: "", machine: "" }
+        if owner == observer {
+            shape = snapshot_decl(p.ast, name, true, via_app)
+        } else {
+            // This path runs only for a typed helper on a different root.
+            // Read declarations without recursively resolving its helpers.
+            let j = 0u64
+            while j < sources.len() {
+                let src: view str = sources[j]
+                j = j + 1u64
+                if !src.contains(name) { continue }
+                let peer = parse_module_decls(src, false, RuleMode.Rules)?
+                if peer.ast.path_str(peer.ast.header.name) != owner { continue }
+                shape = snapshot_decl(peer.ast, name, false, via_app)
+                break
+            }
+        }
+        if shape.state.len() > 0u64 { shape.dispatch = dispatch; return shape }
+        dispatch = shape.dispatch
+        if via_app || shape.machine.len() == 0u64 { break }
+        via_app = true
+        path = shape.machine.clone()
+    }
+    fail p_err_at(SyntaxCode.ExpectedToken, "Snapshot requires a resolved entry with named state and command types: '${root}'", p_prev(p))
+}
+
+fn snapshot_named(mut p: Parser, path: view str, span: NodeSpan) -> u32 {
+    let start = p.ast.idents.len().to_u32()
+    let from = 0u64
+    let i = 0u64
+    while i <= path.len() {
+        if i == path.len() || path.byte(i) == 46u8 {
+            let _ = snapshot_ident(mut p, path[from..i], span)
+            from = i + 1u64
+        }
+        i = i + 1u64
+    }
+    let len = p.ast.idents.len().to_u32() - start
+    let named = p_push_path(mut p, start, len, span)
+    p_add_type(mut p, TypeKind.Named { path: named, args: SliceRange { start: 0u32, len: 0u32 } }, span)
+}
+
+fn snapshot_param(mut p: Parser, ty: u32, arg: u32, sources: [str]) fails { SyntaxDiag } {
+    let root = match p.ast.types[arg.to_u64()].kind {
+        .Var { name } => p.ast.idents[name.to_u64()].name.clone(),
+        .Named { path, args } => if args.len == 0u32 { p.ast.path_str(path) } else { "" },
+        _ => "",
+    }
+    let span = p.ast.types[ty.to_u64()].span
+    let ri = 0u64
+    while ri < p.ast.rules.len() && p.ast.rules[ri].run.root != root { ri = ri + 1u64 }
+    if root.len() == 0u64 || ri == p.ast.rules.len() {
+        fail p_err_at(SyntaxCode.ExpectedToken, "Snapshot requires a local run of '${root}'", p_prev(p))
+    }
+    let shape = snapshot_shape(p, root, sources)?
+    let state = snapshot_named(mut p, shape.state, span)
+    if shape.cmd.len() == 0u64 {
+        p.ast.types[ty.to_u64()].kind = p.ast.types[state.to_u64()].kind.clone()
+        p.ast.snapshots.push((span, shape.state))
+        return
+    }
+    let cmd = snapshot_named(mut p, shape.cmd, span)
+    let arr = snapshot_ident(mut p, "Array", span)
+    let path = p_push_path(mut p, arr, 1u32, span)
+    let args = SliceRange { start: p.ast.type_args.len().to_u32(), len: 1u32 }
+    p.ast.type_args.push(TypeArg { is_int: false, int_raw: "", ty: cmd, span })
+    let cmds = p_add_type(mut p, TypeKind.Named { path, args }, span)
+    let a = snapshot_ident(mut p, "state", span)
+    let b = snapshot_ident(mut p, "cmds", span)
+    let fields = SliceRange { start: p.ast.field_decls.len().to_u32(), len: 2u32 }
+    p.ast.field_decls.push(FieldDecl { name: a, ty: state, span })
+    p.ast.field_decls.push(FieldDecl { name: b, ty: cmds, span })
+    let extra = ""
+    if shape.dispatch {
+        let pending = snapshot_ident(mut p, "pending", span)
+        let startup = snapshot_ident(mut p, "startup", span)
+        fields.len = 4u32
+        p.ast.field_decls.push(FieldDecl { name: pending, ty: cmds, span })
+        p.ast.field_decls.push(FieldDecl { name: startup, ty: cmds, span })
+        extra = ", pending: Array(${shape.cmd}), startup: Array(${shape.cmd})"
+    }
+    p.ast.types[ty.to_u64()].kind = TypeKind.Record { fields }
+    p.ast.snapshots.push((span, "{ state: ${shape.state}, cmds: Array(${shape.cmd})${extra} }"))
+}
+
+fn resolve_snapshots(mut p: Parser, sources: [str]) fails { SyntaxDiag } {
+    let i = 0u64
+    while i < p.ast.decls.len() {
+        match p.ast.decls[i] {
+            TopDecl.Fn(f) => {
+                if f.modifier == FnModifier.Spec {
+                    let j = 0u32
+                    while j < f.params.len {
+                        let ty = p.ast.fn_params[(f.params.start + j).to_u64()].ty
+                        j = j + 1u32
+                        if ty == NO_ID { continue }
+                        match p.ast.types[ty.to_u64()].kind {
+                            TypeKind.Named { path, args } => {
+                                if p.ast.path_str(path) == "Snapshot" {
+                                    if f.is_pub || args.len != 1u32 || p.ast.type_args[args.start.to_u64()].is_int {
+                                        fail p_err_at(SyntaxCode.ExpectedToken, "Use Snapshot(entry) in a private spec fn", p_prev(p))
+                                    }
+                                    let arg = p.ast.type_args[args.start.to_u64()].ty
+                                    snapshot_param(mut p, ty, arg, sources)?
+                                }
+                            },
+                            _ => {},
+                        }
+                    }
+                }
+            },
+            _ => {},
+        }
+        i = i + 1u64
+    }
+}

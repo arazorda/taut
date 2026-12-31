@@ -8,6 +8,7 @@
  *   node compiler/tests/diff_phase6c_services.ts --bin <path-to-tautc>
  */
 
+import { lockContracts } from "./rulesV1.ts";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
@@ -217,13 +218,15 @@ async function main(): Promise<void> {
         pureProj,
         "src/App/PureOnly.tt",
         `module App.PureOnly
-level L3
 realm shared
 pub export fn add(a: Int, b: Int) -> Int
   requires a >= -1000 && a <= 1000
   requires b >= -1000 && b <= 1000
-  ensures match outcome { Ok(r) => r == a + b, Fail(_) => false }
 = a + b
+
+summary rule "add" for add {
+  result == a + b
+}
 `,
       );
       const bp = runBin(bin, ["--std-dir", pinStd, "build", "--js", "--no-cache", pureProj, "--out", pureOut]);
@@ -239,7 +242,6 @@ pub export fn add(a: Int, b: Int) -> Int
         hostNegProj,
         "src/App/BadHost.tt",
         `module App.BadHost
-level L1
 realm server
 import P6cCore.Time
 import P6cStd.Clock
@@ -264,14 +266,16 @@ pub fn illegal_pure_live_clock() -> P6cCore.Time.Instant =
     // -------------------------------------------------------------------------
     {
       // 2a. Verify full `Core.Time` module under `tautc verify --ci` (Z3)
-      const timeFile = join(baseTmp, "VerifyTime.tt");
+      const timeProj = join(baseTmp, "verify_time");
       const timeSrc = readFileSync(join(STD_DIR, "Core/Time.tt"), "utf8").replace(
         /^module Core\.Time$/m,
         "module Verify.CoreTime",
       );
-      writeFileSync(timeFile, timeSrc, "utf8");
-      const vFull = runBin(bin, ["--std-dir", pinStd, "verify", "--ci", "--json", timeFile]);
-      const vFullJson = JSON.parse(vFull.stdout.trim()) as {
+      mkdirSync(join(timeProj, "src/Verify"), { recursive: true });
+      writeFileSync(join(timeProj, "src/Verify/CoreTime.tt"), timeSrc, "utf8");
+      lockContracts(bin, timeProj, ["--std-dir", pinStd]);
+      const vFull = runBin(bin, ["--std-dir", pinStd, "verify", "--ci", "--json", timeProj]);
+      const vFullJson = JSON.parse(vFull.stdout.trim()).report as {
         allProved: boolean;
         z3Version: string;
         modules: Array<{
@@ -328,11 +332,13 @@ pub fn illegal_pure_live_clock() -> P6cCore.Time.Instant =
       // 2b. Verify a pure L3 arithmetic/calendar slice extracted directly from Core.Time passes
       //     `tautc verify --ci` with exit code 0 and `allProved: true`!
       const pureTimeSlice = timeSrc.slice(0, timeSrc.indexOf("-- Pure Deterministic ISO-8601 UTC Formatting & Parsing"));
-      const sliceFile = join(baseTmp, "VerifyTimePure.tt");
-      writeFileSync(sliceFile, pureTimeSlice, "utf8");
-      const vSlice = runBin(bin, ["--std-dir", pinStd, "verify", "--ci", "--json", sliceFile]);
+      const sliceProj = join(baseTmp, "verify_time_pure");
+      mkdirSync(join(sliceProj, "src/Verify"), { recursive: true });
+      writeFileSync(join(sliceProj, "src/Verify/CoreTime.tt"), pureTimeSlice, "utf8");
+      lockContracts(bin, sliceProj, ["--std-dir", pinStd]);
+      const vSlice = runBin(bin, ["--std-dir", pinStd, "verify", "--ci", "--json", sliceProj]);
       check(vSlice.status === 0, `§2b Core.Time pure L3 arithmetic/calendar verify --ci must exit 0: ${vSlice.stdout}\n${vSlice.stderr}`);
-      const vSliceJson = JSON.parse(vSlice.stdout.trim()) as { allProved: boolean };
+      const vSliceJson = JSON.parse(vSlice.stdout.trim()).report as { allProved: boolean };
       check(vSliceJson.allProved === true, `§2b Core.Time pure L3 verify --ci must have allProved=true`);
 
       console.log(`  [§2] Core.Time Z3 verify --ci (${provedFns.size}/${fns.length} Proved, 0 failed VCs, pure slice allProved=true, ${engine}): OK`);
@@ -349,7 +355,6 @@ pub fn illegal_pure_live_clock() -> P6cCore.Time.Instant =
       proj,
       "src/App/ServicesHarness.tt",
       `module App.ServicesHarness
-level L1
 realm server
 
 import Core.Array
@@ -896,7 +901,6 @@ pub export fn crypto_verify_jwks(
         [
           "secret_in_logfield",
           `module App.NegLog
-level L1
 realm server
 import P6cStd.Log
 pub fn bad(s: Secret(Text)) -> Unit uses { P6cStd.Log.Log } =
@@ -906,7 +910,6 @@ pub fn bad(s: Secret(Text)) -> Unit uses { P6cStd.Log.Log } =
         [
           "secret_in_traceattr",
           `module App.NegTrace
-level L1
 realm server
 import P6cStd.Trace
 pub fn bad(s: Secret(Text)) -> P6cStd.Trace.SpanHandle uses { P6cStd.Trace.Trace } =
@@ -916,7 +919,6 @@ pub fn bad(s: Secret(Text)) -> P6cStd.Trace.SpanHandle uses { P6cStd.Trace.Trace
         [
           "secret_in_metriclabel",
           `module App.NegMetric
-level L1
 realm server
 import P6cStd.Metrics
 pub fn bad(s: Secret(Text)) -> P6cStd.Metrics.MetricLabel =
@@ -926,7 +928,6 @@ pub fn bad(s: Secret(Text)) -> P6cStd.Metrics.MetricLabel =
         [
           "secret_in_wire_schema",
           `module App.NegWire
-level L1
 realm server
 pub struct BadWire {
   tok: Secret(Text),
@@ -937,7 +938,6 @@ pub fn bad() -> Schema(BadWire) = BadWire.schema
         [
           "config_schema_in_json_decode",
           `module App.NegCfgJson
-level L1
 realm server
 pub struct Cfg {
   tok: Secret(Text),

@@ -149,7 +149,6 @@ async function main(): Promise<void> {
         chkProj,
         "src/App/UseSql.tt",
         `module App.UseSql
-level L1
 realm server
 import Std.Sql
 pub fn ping() -> Std.Sql.Sql(Std.Sql.SqlRead) = Std.Sql.read(sql: "SELECT 1", params: [])
@@ -165,12 +164,14 @@ pub fn ping() -> Std.Sql.Sql(Std.Sql.SqlRead) = Std.Sql.read(sql: "SELECT 1", pa
         pureProj,
         "src/App/Pure.tt",
         `module App.Pure
-level L3
 realm shared
 pub export fn sq(n: Int) -> Int
   requires n >= -1000 && n <= 1000
-  ensures match outcome { Ok(r) => r == n * n, Fail(_) => false }
 = n * n
+
+summary rule "sq" for sq {
+  result == n * n
+}
 `,
       );
       const bp = runBin(bin, ["--std-dir", pinStd, "build", "--js", "--no-cache", pureProj, "--out", pureOut]);
@@ -195,7 +196,6 @@ pub export fn sq(n: Int) -> Int
       expectCheckFail(
         "write-passed-to-all",
         `module App.Neg
-level L1
 realm server
 import Std.Sql
 pub struct Row { id: Int, }
@@ -209,7 +209,6 @@ pub fn bad() -> Array(Row) uses { Std.Sql.Db } fails Std.Sql.SqlError =
       expectCheckFail(
         "read-passed-to-execute",
         `module App.Neg
-level L1
 realm server
 import Std.Sql
 pub fn bad() -> Int uses { Std.Sql.Db, Write } fails Std.Sql.SqlError =
@@ -222,7 +221,6 @@ pub fn bad() -> Int uses { Std.Sql.Db, Write } fails Std.Sql.SqlError =
       expectCheckFail(
         "dynamic-text-in-read",
         `module App.Neg
-level L1
 realm server
 import Std.Sql
 pub fn bad(user_sql: Text) -> Std.Sql.Sql(Std.Sql.SqlRead) =
@@ -235,7 +233,6 @@ pub fn bad(user_sql: Text) -> Std.Sql.Sql(Std.Sql.SqlRead) =
       expectCheckFail(
         "dynamic-text-in-write",
         `module App.Neg
-level L1
 realm server
 import Std.Sql
 pub fn bad(user_sql: Text) -> Std.Sql.Sql(Std.Sql.SqlWrite) =
@@ -248,7 +245,6 @@ pub fn bad(user_sql: Text) -> Std.Sql.Sql(Std.Sql.SqlWrite) =
       expectCheckFail(
         "execute-without-write",
         `module App.Neg
-level L1
 realm server
 import Std.Sql
 pub fn bad() -> Int uses { Std.Sql.Db } fails Std.Sql.SqlError =
@@ -261,7 +257,6 @@ pub fn bad() -> Int uses { Std.Sql.Db } fails Std.Sql.SqlError =
       expectCheckFail(
         "migrate-without-write",
         `module App.Neg
-level L1
 realm server
 import Std.Sql
 pub fn bad() -> Unit uses { Std.Sql.Db } fails Std.Sql.SqlError =
@@ -274,7 +269,6 @@ pub fn bad() -> Unit uses { Std.Sql.Db } fails Std.Sql.SqlError =
       expectCheckFail(
         "std-private-db-raw-execute",
         `module App.Neg
-level L1
 realm server
 import Std.Sql
 pub fn bad() -> Unit uses { Std.Sql.Db, Write } = {
@@ -287,7 +281,6 @@ pub fn bad() -> Unit uses { Std.Sql.Db, Write } = {
       expectCheckFail(
         "std-private-db-internal-token-sealed",
         `module App.Neg
-level L1
 realm server
 import Std.Sql
 pub fn bad() -> Int uses { Std.Sql.Db } =
@@ -300,7 +293,6 @@ pub fn bad() -> Int uses { Std.Sql.Db } =
       expectCheckFail(
         "async-callback-in-transaction",
         `module App.Neg
-level L1
 realm server
 import Std.Sql
 pub fn bad() -> Int uses { Std.Sql.Db, Write, Async } fails Std.Sql.SqlError =
@@ -316,7 +308,6 @@ pub fn bad() -> Int uses { Std.Sql.Db, Write, Async } fails Std.Sql.SqlError =
       expectCheckFail(
         "async-callback-in-after-commit",
         `module App.Neg
-level L1
 realm server
 import Std.Sql
 pub fn bad() -> Int uses { Std.Sql.Db, Write, Async } fails Std.Sql.SqlError =
@@ -332,7 +323,6 @@ pub fn bad() -> Int uses { Std.Sql.Db, Write, Async } fails Std.Sql.SqlError =
       expectCheckFail(
         "overlapping-sqlerror-in-transaction",
         `module App.Neg
-level L1
 realm server
 import Std.Sql
 pub fn bad() -> Int uses { Std.Sql.Db, Write } fails Std.Sql.SqlError =
@@ -347,7 +337,6 @@ pub fn bad() -> Int uses { Std.Sql.Db, Write } fails Std.Sql.SqlError =
       expectCheckFail(
         "filedb-cannot-discharge-host",
         `module App.Neg
-level L1
 realm server
 import Std.Sql
 pub fn bad() -> Int fails Std.Sql.SqlError =
@@ -358,7 +347,6 @@ pub fn bad() -> Int fails Std.Sql.SqlError =
       expectCheckFail(
         "dodb-cannot-discharge-host",
         `module App.Neg
-level L1
 realm server
 import Std.Sql
 pub fn bad() -> Int fails Std.Sql.SqlError =
@@ -371,7 +359,6 @@ pub fn bad() -> Int fails Std.Sql.SqlError =
       expectCheckFail(
         "sql-opaque-forbidden-in-schema",
         `module App.Neg
-level L1
 realm server
 import Std.Sql
 pub struct BadWire { q: Std.Sql.Sql(Std.Sql.SqlRead), }
@@ -384,7 +371,6 @@ pub fn bad() -> Schema(BadWire, Schema.DecodeError, Schema.EncodeError) = BadWir
       expectCheckFail(
         "compile-time-sql-read-unclosed-quote",
         `module App.Neg
-level L1
 realm server
 import Std.Sql
 pub fn bad() -> Std.Sql.Sql(Std.Sql.SqlRead) =
@@ -395,7 +381,6 @@ pub fn bad() -> Std.Sql.Sql(Std.Sql.SqlRead) =
       expectCheckFail(
         "compile-time-sql-read-line-comment",
         `module App.Neg
-level L1
 realm server
 import Std.Sql
 pub fn bad() -> Std.Sql.Sql(Std.Sql.SqlRead) =
@@ -406,7 +391,6 @@ pub fn bad() -> Std.Sql.Sql(Std.Sql.SqlRead) =
       expectCheckFail(
         "compile-time-sql-read-semicolon",
         `module App.Neg
-level L1
 realm server
 import Std.Sql
 pub fn bad() -> Std.Sql.Sql(Std.Sql.SqlRead) =
@@ -417,7 +401,6 @@ pub fn bad() -> Std.Sql.Sql(Std.Sql.SqlRead) =
       expectCheckFail(
         "compile-time-sql-read-dml-keyword",
         `module App.Neg
-level L1
 realm server
 import Std.Sql
 pub fn bad() -> Std.Sql.Sql(Std.Sql.SqlRead) =
@@ -428,7 +411,6 @@ pub fn bad() -> Std.Sql.Sql(Std.Sql.SqlRead) =
       expectCheckFail(
         "compile-time-sql-read-pragma",
         `module App.Neg
-level L1
 realm server
 import Std.Sql
 pub fn bad() -> Std.Sql.Sql(Std.Sql.SqlRead) =
@@ -439,7 +421,6 @@ pub fn bad() -> Std.Sql.Sql(Std.Sql.SqlRead) =
       expectCheckFail(
         "compile-time-sql-read-side-effect-fn",
         `module App.Neg
-level L1
 realm server
 import Std.Sql
 pub fn bad() -> Std.Sql.Sql(Std.Sql.SqlRead) =
@@ -450,7 +431,6 @@ pub fn bad() -> Std.Sql.Sql(Std.Sql.SqlRead) =
       expectCheckFail(
         "compile-time-sql-all-non-select-standalone",
         `module App.Neg
-level L1
 realm server
 import Std.Sql
 pub struct Row { id: Int, }
@@ -464,7 +444,6 @@ pub fn bad() -> Array(Row) uses { Std.Sql.Db } fails Std.Sql.SqlError =
       expectCheckFail(
         "tx-escape-via-return",
         `module App.Neg
-level L1
 realm server
 import Std.Sql
 pub fn bad() -> Std.Sql.Tx(Std.Sql.TxScope) uses { Std.Sql.Db, Write } fails Std.Sql.SqlError =
@@ -475,7 +454,6 @@ pub fn bad() -> Std.Sql.Tx(Std.Sql.TxScope) uses { Std.Sql.Db, Write } fails Std
       expectCheckFail(
         "tx-escape-via-returned-closure",
         `module App.Neg
-level L1
 realm server
 import Std.Sql
 pub fn bad() -> (fn() -> Unit uses { Std.Sql.Db }) uses { Std.Sql.Db, Write } fails Std.Sql.SqlError =
@@ -486,7 +464,6 @@ pub fn bad() -> (fn() -> Unit uses { Std.Sql.Db }) uses { Std.Sql.Db, Write } fa
       expectCheckFail(
         "tx-escape-via-outer-ref",
         `module App.Neg
-level L1
 realm server
 import Std.Sql
 import Core.Option
@@ -504,7 +481,6 @@ pub fn bad() -> Unit uses { Std.Sql.Db, Write } fails Std.Sql.SqlError = {
       expectCheckFail(
         "tx-captured-in-after-commit",
         `module App.Neg
-level L1
 realm server
 import Std.Sql
 pub fn bad() -> Int uses { Std.Sql.Db, Write } fails Std.Sql.SqlError =
@@ -521,7 +497,6 @@ pub fn bad() -> Int uses { Std.Sql.Db, Write } fails Std.Sql.SqlError =
       expectCheckFail(
         "outer-tx-captured-in-nested-after-commit",
         `module App.Neg
-level L1
 realm server
 import Std.Sql
 pub fn bad() -> Int uses { Std.Sql.Db, Write } fails Std.Sql.SqlError =
@@ -557,7 +532,6 @@ pub fn bad() -> Int uses { Std.Sql.Db, Write } fails Std.Sql.SqlError =
       expectCheckFail(
         "pipe-sql-read-dml-smuggling",
         `module App.Neg
-level L1
 realm server
 import Std.Sql
 pub fn bad() -> Std.Sql.Sql(Std.Sql.SqlRead) =
@@ -568,7 +542,6 @@ pub fn bad() -> Std.Sql.Sql(Std.Sql.SqlRead) =
       expectCheckFail(
         "pipe-sql-write-unclosed-quote",
         `module App.Neg
-level L1
 realm server
 import Std.Sql
 pub fn bad() -> Std.Sql.Sql(Std.Sql.SqlWrite) =
@@ -579,7 +552,6 @@ pub fn bad() -> Std.Sql.Sql(Std.Sql.SqlWrite) =
       expectCheckFail(
         "pipe-sql-read-into-all-non-select",
         `module App.Neg
-level L1
 realm server
 import Std.Sql
 pub struct Row { id: Int, }
@@ -591,7 +563,6 @@ pub fn bad() -> Array(Row) uses { Std.Sql.Db } fails Std.Sql.SqlError =
       expectCheckFail(
         "direct-all-with-piped-sql-read-non-select",
         `module App.Neg
-level L1
 realm server
 import Std.Sql
 pub struct Row { id: Int, }
@@ -603,7 +574,6 @@ pub fn bad() -> Array(Row) uses { Std.Sql.Db } fails Std.Sql.SqlError =
       expectCheckFail(
         "pipe-after-commit-tx-capture",
         `module App.Neg
-level L1
 realm server
 import Std.Sql
 pub fn bad() -> Int uses { Std.Sql.Db, Write } fails Std.Sql.SqlError =
@@ -620,7 +590,6 @@ pub fn bad() -> Int uses { Std.Sql.Db, Write } fails Std.Sql.SqlError =
       expectCheckFail(
         "pipe-transaction-tx-return-escape",
         `module App.Neg
-level L1
 realm server
 import Std.Sql
 pub fn bad() -> Std.Sql.Tx(Std.Sql.TxScope) uses { Std.Sql.Db, Write } fails Std.Sql.SqlError =
@@ -631,7 +600,6 @@ pub fn bad() -> Std.Sql.Tx(Std.Sql.TxScope) uses { Std.Sql.Db, Write } fails Std
       expectCheckFail(
         "pipe-transaction-tx-outer-ref-escape",
         `module App.Neg
-level L1
 realm server
 import Std.Sql
 pub fn bad() -> Unit uses { Std.Sql.Db, Write } fails Std.Sql.SqlError = {
@@ -646,7 +614,6 @@ pub fn bad() -> Unit uses { Std.Sql.Db, Write } fails Std.Sql.SqlError = {
       expectCheckFail(
         "pipe-transaction-tx-closure-escape",
         `module App.Neg
-level L1
 realm server
 import Std.Sql
 pub fn bad() -> (fn() -> Unit) uses { Std.Sql.Db, Write } fails Std.Sql.SqlError =
@@ -789,7 +756,6 @@ pub fn bad() -> (fn() -> Unit) uses { Std.Sql.Db, Write } fails Std.Sql.SqlError
       appProj,
       "src/App/SqlApp.tt",
       `module App.SqlApp
-level L1
 realm server
 
 import Core.Array

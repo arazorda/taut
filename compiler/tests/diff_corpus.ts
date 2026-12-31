@@ -15,6 +15,7 @@
  *   node compiler/tests/diff_corpus.ts <path-to-tautc> [--limit N] [--json]
  */
 
+import { oracleInput, tautInput } from "./oracleInput.ts";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -36,6 +37,7 @@ const DEFAULT_WRAP_HEADER = "module Test.Mod\nlevel L3\nrealm shared\n";
 // Intentional Phase 1 extensions not accepted by frozen Phase 0A (keep minimal & explicit!).
 const PHASE1_EXT_ALLOWLIST = new Set<string>([
   "parser.test.ts:570", // Phase 1 supports `foreign npm` / `remote fn`; Phase 0A rejects as UnsupportedDeclaration.
+  "typecheck.test.ts:1450", // A summary binds `outcome`, so its parameter collision is a syntax error rather than shadowing.
   "typecheck.test.ts:1484", // Phase 1 supports `foreign npm`; Phase 0A rejects as UnsupportedDeclaration.
   "typecheck.test.ts:2148", // Phase 1 supports `remote fn`; Phase 0A rejects as UnsupportedDeclaration.
 ]);
@@ -301,7 +303,7 @@ function collectCorpus(): CorpusItem[] {
 // Declaration Summary & Comparisons
 // =============================================================================
 
-function declSig(decls: TopDecl[]): string {
+function declSig(decls: readonly TopDecl[]): string {
   return JSON.stringify(
     decls.map((d) => {
       switch (d.kind) {
@@ -451,7 +453,7 @@ function main(): void {
     let oracleParsed: ReturnType<typeof parseModule> | null = null;
     let oracleParseErr: { code: string; msg: string } | null = null;
     try {
-      oracleParsed = parseModule(item.src);
+      oracleParsed = parseModule(oracleInput(item.src));
     } catch (err) {
       if (err instanceof TautSyntaxError) {
         oracleParseErr = { code: err.code, msg: err.message };
@@ -463,7 +465,10 @@ function main(): void {
       }
     }
 
-    const pRun = runBin(binPath, ["__diff-parse"], item.src);
+    // The level header exists only in the frozen syntax.
+    if (oracleParseErr?.code === "InvalidAssuranceLevel") continue;
+    const tautSrc = tautInput(item.src);
+    const pRun = runBin(binPath, ["__diff-parse"], tautSrc);
     let tautcParseOk = false;
     if (pRun.signal !== null || pRun.status !== 0) {
       parseCounts.Crash++;
@@ -521,7 +526,7 @@ function main(): void {
     // 2. Formatter parity (idempotency + frozen Phase 0A reparse + decl parity)
     // -------------------------------------------------------------------------
     if (oracleParsed !== null && tautcParseOk) {
-      const f1 = runBin(binPath, ["fmt"], item.src);
+      const f1 = runBin(binPath, ["fmt"], tautSrc);
       if (f1.signal !== null) {
         fmtCounts.Crash++;
         recordSample("fmt", "Crash", item.origin, `signal=${f1.signal}`);
@@ -546,7 +551,7 @@ function main(): void {
           recordSample("fmt", "FmtRegression", item.origin, `non-idempotent fmt(fmt(s)) !== fmt(s)`);
         } else {
           try {
-            const reparsed = parseModule(f1.stdout);
+            const reparsed = parseModule(oracleInput(f1.stdout));
             const sigOrig = declSig(oracleParsed.decls);
             const sigFmt = declSig(reparsed.decls);
             const negOrig = countUnaryNegs(oracleParsed.decls);
@@ -594,7 +599,7 @@ function main(): void {
       );
       if (hasNonCoreImport) continue;
 
-      const tRun = runBin(binPath, ["__diff-typecheck", "--stdin"], item.src);
+      const tRun = runBin(binPath, ["__diff-typecheck", "--stdin"], tautSrc);
       if (tRun.signal !== null || tRun.status !== 0) {
         tcCounts.Crash++;
         recordSample(
@@ -627,6 +632,7 @@ function main(): void {
         continue;
       }
 
+      if (!tcRes) throw new Error("Expected typecheck result");
       if (oracleTcOk !== null && tcRes.ok) {
         const mod = tcRes.modules[0];
         const oN = sortedMultiset(oracleTcOk.narrowings.map((n) => n.targetDomain.name));
@@ -692,7 +698,7 @@ function main(): void {
     let oOk = true;
     let oCode = "";
     try {
-      typecheckProgram(Object.values(mp.files).map((s) => parseModule(s)));
+      typecheckProgram(Object.values(mp.files).map((s) => parseModule(oracleInput(s))));
     } catch (err) {
       oOk = false;
       if (err instanceof TautTypeError || err instanceof PatternCompileError || err instanceof TautSyntaxError) {

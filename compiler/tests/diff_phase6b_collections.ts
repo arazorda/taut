@@ -3,14 +3,14 @@
  * (`std/Core/Option.tt`, `std/Core/Outcome.tt`, `std/Core/Map.tt`, `std/Core/Set.tt`)
  *
  * Verifies all 4 pure `.tt` collection modules on BOTH Bun (JSC) and Node (V8),
- * `taut_interp` (`tautc run`), L3 Z3 verifier (`tautc verify --ci`), AND native C99
+ * `taut_interp` (`tautc run`), Z3 verifier (`tautc verify --ci`), AND native C99
  * (`tautc build --native` with `-Wall -Wextra -Werror -O2` and `-fsanitize=address,undefined -DTAUT_RC_STATS`):
  *
  *   §0. `tautc fmt --check` directly on `std/Core/{Option,Outcome,Map,Set}.tt`
  *   §1. `Core.Option`: all 8 functions (pure, effectful sync cap, fallible, Async rejection,
- *       JS/interp/C99 parity, and L3 `@transparent` Z3 proofs + negative safety VC)
+ *       JS/interp/C99 parity, and `@transparent` Z3 proofs + negative safety VC)
  *   §2. `Core.Outcome`: all 8 functions on built-in `Outcome(a, err)` (pure, sync cap, fallible,
- *       `all` short-circuiting, Async rejection, JS/interp/C99 parity, and L3 Z3 proofs)
+ *       `all` short-circuiting, Async rejection, JS/interp/C99 parity, and Z3 proofs)
  *   §3. `Core.Map`: all 20+ functions across `Map(Int, Text)`, `Map(Text, Int)`,
  *       `Map(KeyId, StructVal)`, and `Map(Int, Int)` + `>= 10,000` randomized operations
  *       differentially verified against a sorted-array reference model + Hirai-Yamamoto
@@ -112,20 +112,14 @@ function preparePinnedStdDir(tmpRoot: string): string {
   return pinned;
 }
 
-/**
- * Stages verbatim `std/Core/{Option,Outcome,Map,Set}.tt` into `projDir/src/Std/Core/*.tt`,
- * rewriting ONLY the `module Core.<M>` / `import Core.<M>` header lines so every type,
- * `@transparent` attribute, contract, and function body runs 100% verbatim untouched.
- */
-function stageStdCollections(projDir: string, mods: readonly string[]): void {
-  for (const mod of mods) {
-    const raw = readFileSync(join(STD_DIR, `Core/${mod}.tt`), "utf8");
-    let staged = raw.replace(`module Core.${mod}`, `module Std.Core.${mod}`);
-    for (const dep of ["Option", "Outcome", "Map", "Set"]) {
-      staged = staged.replaceAll(`import Core.${dep}`, `import Std.Core.${dep}`);
-    }
-    writeProjFile(projDir, `src/Std/Core/${mod}.tt`, staged);
-  }
+/** Copies a library module under an ordinary name so its own bodies are proved like project code. */
+function stageForProof(projDir: string, mod: string): void {
+  const raw = readFileSync(join(STD_DIR, `Core/${mod}.tt`), "utf8");
+  writeProjFile(
+    projDir,
+    `src/Verify/Core/${mod}.tt`,
+    raw.replace(`module Core.${mod}`, `module Verify.Core.${mod}`).replaceAll("@transparent\n", ""),
+  );
 }
 
 function unwrapJs(r: unknown, label: string): unknown {
@@ -435,20 +429,18 @@ async function main(): Promise<void> {
     }
 
     // =========================================================================
-    // §1. `Core.Option` — Pure, Sync Cap, Fallible, Async Rejection, JS/Interp/C99 Parity & L3 Z3 Proofs
+    // §1. `Core.Option` — Pure, Sync Cap, Fallible, Async Rejection, JS/Interp/C99 Parity & Z3 Proofs
     // =========================================================================
     {
       const proj = join(rootTmp, "opt_proj");
-      stageStdCollections(proj, ["Option", "Outcome"]);
       writeProjFile(
         proj,
         "src/App/OptTest.tt",
         `module App.OptTest
-level L1
 realm server
 
-import Std.Core.Option
-import Std.Core.Outcome
+import Core.Option
+import Core.Outcome
 
 pub error Boom = | BadVal
 
@@ -565,14 +557,12 @@ pub export fn opt_fallible(x: Int) -> (Int, Int, Int) = {
 
       // Negative: Async callback rejected in `uses sync e`
       const negProj = join(rootTmp, "opt_async_neg");
-      stageStdCollections(negProj, ["Option"]);
       writeProjFile(
         negProj,
         "src/App/BadAsync.tt",
         `module App.BadAsync
-level L1
 realm server
-import Std.Core.Option
+import Core.Option
 fn tick(x: Int) -> Int uses { Async } = x + 1
 pub fn bad(o: Option.Option(Int)) -> Option.Option(Int) uses { Async } =
   Option.map(o, f: tick)
@@ -584,26 +574,21 @@ pub fn bad(o: Option.Option(Int)) -> Option.Option(Int) uses { Async } =
         `§1 Option.map must reject Async callback with AsyncCallbackForbiddenInSyncRow: ${negR.stdout}`,
       );
 
-      // L3 `@transparent` Z3 verification (`verify --ci`) on Core.Option + positive & negative callers
+      // `@transparent` Z3 verification (`verify --ci`) on Core.Option + positive & negative callers
       const vProj = join(rootTmp, "opt_verify");
-      stageStdCollections(vProj, ["Option"]);
+      stageForProof(vProj, "Option");
       writeProjFile(
         vProj,
-        "src/App/OptL3.tt",
-        `module App.OptL3
-level L3
+        "src/App/OptProof.tt",
+        `module App.OptProof
 realm shared
 
-import Std.Core.Option
+import Core.Option
 
 pub fn opt_pipeline(o: Option.Option(Int)) -> Int
   requires match o {
     Option.Option.None => true,
     Option.Option.Some(v) => v >= 0 && v < 1000,
-  }
-  ensures match o {
-    Option.Option.None => outcome == Ok(42),
-    Option.Option.Some(v) => if v > 0 { outcome == Ok(v + 1) } else { outcome == Ok(42) },
   }
 = {
   let f1 = Option.filter(o, pred: fn(x) => x > 0)
@@ -616,7 +601,23 @@ pub fn opt_and_then_ok(o: Option.Option(Int)) -> Option.Option(Int)
     Option.Option.None => true,
     Option.Option.Some(v) => v >= 0 && v < 500,
   }
-  ensures match o {
+= Option.and_then(o, f: fn(x) => if x == 0 { Option.Option.None } else { Option.Option.Some(x * 2) })
+
+pub fn opt_pred_props(o: Option.Option(Int)) -> Bool
+= Option.is_some(o) != Option.is_none(o)
+
+pub fn opt_bad_div(o: Option.Option(Int)) -> Option.Option(Int)
+= Option.map(o, f: fn(x) => 100 / x)
+
+summary rule "opt pipeline" for opt_pipeline {
+  match o {
+    Option.Option.None => outcome == Ok(42),
+    Option.Option.Some(v) => if v > 0 { outcome == Ok(v + 1) } else { outcome == Ok(42) },
+  }
+}
+
+summary rule "opt and then ok" for opt_and_then_ok {
+  match o {
     Option.Option.None => outcome == Ok(Option.Option.None),
     Option.Option.Some(v) => if v == 0 {
       outcome == Ok(Option.Option.None)
@@ -624,49 +625,49 @@ pub fn opt_and_then_ok(o: Option.Option(Int)) -> Option.Option(Int)
       outcome == Ok(Option.Option.Some(v * 2))
     },
   }
-= Option.and_then(o, f: fn(x) => if x == 0 { Option.Option.None } else { Option.Option.Some(x * 2) })
+}
 
-pub fn opt_pred_props(o: Option.Option(Int)) -> Bool
-  ensures outcome == Ok(true)
-= Option.is_some(o) != Option.is_none(o)
+summary rule "opt pred props" for opt_pred_props {
+  result == true
+}
 
-pub fn opt_bad_div(o: Option.Option(Int)) -> Option.Option(Int)
-  ensures true
-= Option.map(o, f: fn(x) => 100 / x)
+summary rule "opt bad div" for opt_bad_div {
+  true
+}
 `,
       );
+      const lock = runTautc(["lock", "--contracts", vProj]);
+      check(lock.status === 0, `Failed to lock the collection fixture: ${lock.stderr}`);
       const vr = runTautc(["verify", "--ci", "--json", vProj]);
-      const vRep = JSON.parse(vr.stdout.trim()) as {
+      const vRep = JSON.parse(vr.stdout.trim()).report as {
         modules: Array<{ module: string; functions: Array<{ fnName: string; status: string }> }>;
       };
-      const optModRep = vRep.modules.find((m) => m.module === "Std.Core.Option");
-      check(optModRep !== undefined, `§1 missing Std.Core.Option verify report`);
+      const optModRep = vRep.modules.find((m) => m.module === "Verify.Core.Option");
+      check(optModRep !== undefined, `§1 missing Core.Option verify report`);
       for (const fnName of ["is_some", "is_none", "with_default", "to_outcome"]) {
         const st = optModRep!.functions.find((f) => f.fnName === fnName)?.status;
-        check(st === "Proved", `§1 Std.Core.Option.${fnName} expected Proved, got ${st}`);
+        check(st === "Proved", `§1 Core.Option.${fnName} expected Proved, got ${st}`);
       }
-      const l3ModRep = vRep.modules.find((m) => m.module === "App.OptL3");
-      check(l3ModRep !== undefined, `§1 missing App.OptL3 verify report`);
+      const callerReport = vRep.modules.find((m) => m.module === "App.OptProof");
+      check(callerReport !== undefined, `§1 missing App.Optverify report`);
       for (const [fnName, want] of [
         ["opt_pipeline", "Proved"],
         ["opt_and_then_ok", "Proved"],
         ["opt_pred_props", "Proved"],
         ["opt_bad_div", "Refuted"],
       ] as const) {
-        const st = l3ModRep!.functions.find((f) => f.fnName === fnName)?.status;
-        check(st === want, `§1 App.OptL3.${fnName} expected ${want}, got ${st}`);
+        const st = callerReport!.functions.find((f) => f.fnName === fnName)?.status;
+        check(st === want, `§1 App.OptProof.${fnName} expected ${want}, got ${st}`);
       }
 
       // C99 parity for non-HOF Core.Option functions
       const cProj = join(rootTmp, "opt_c_proj");
-      stageStdCollections(cProj, ["Option"]);
       writeProjFile(
         cProj,
         "src/App/OptC.tt",
         `module App.OptC
-level L1
 realm shared
-import Std.Core.Option
+import Core.Option
 
 pub export fn opt_c_demo(flag: Bool, x: Int) -> (Bool, Bool, Int, Outcome(Int, Int)) = {
   let o: Option.Option(Int) = if flag { Option.Option.Some(x) } else { Option.Option.None }
@@ -685,23 +686,21 @@ pub export fn opt_c_demo(flag: Bool, x: Int) -> (Bool, Bool, Int, Outcome(Int, I
       assertNoLeak(cT, "§1 opt_c_demo(true)");
       assertNoLeak(cF, "§1 opt_c_demo(false)");
 
-      console.log(`  [§1] Core.Option (all 8 fns, sync cap, fallible, Async ban, L3 @transparent Z3, JS/interp/C99, ${runtimeLabel}): OK`);
+      console.log(`  [§1] Core.Option (all 8 fns, sync cap, fallible, Async ban, @transparent Z3, JS/interp/C99, ${runtimeLabel}): OK`);
     }
 
     // =========================================================================
-    // §2. `Core.Outcome` — Pure, Sync Cap, Fallible, `all`, L3 Z3 Proofs, JS/Interp/C99 Parity
+    // §2. `Core.Outcome` — Pure, Sync Cap, Fallible, `all`, Z3 Proofs, JS/Interp/C99 Parity
     // =========================================================================
     {
       const proj = join(rootTmp, "out_proj");
-      stageStdCollections(proj, ["Outcome"]);
       writeProjFile(
         proj,
         "src/App/OutTest.tt",
         `module App.OutTest
-level L1
 realm server
 
-import Std.Core.Outcome
+import Core.Outcome
 
 pub error Boom = | Bad
 
@@ -805,20 +804,18 @@ pub export fn out_all_cases() -> (Outcome(Array(Int), Int), Outcome(Array(Int), 
         `§2 out_all_cases unexpected: ${JSON.stringify(jAll)}`,
       );
 
-      // L3 Z3 verification on Core.Outcome (`all`, `is_ok`, `is_fail`, `with_default` Proved + `@transparent` `recover` Proved + negative div Refuted)
+      // Z3 verification on Core.Outcome (`all`, `is_ok`, `is_fail`, `with_default` Proved + `@transparent` `recover` Proved + negative div Refuted)
       const vProj = join(rootTmp, "out_verify");
-      stageStdCollections(vProj, ["Outcome"]);
+      stageForProof(vProj, "Outcome");
       writeProjFile(
         vProj,
-        "src/App/OutL3.tt",
-        `module App.OutL3
-level L3
+        "src/App/OutProof.tt",
+        `module App.OutProof
 realm shared
 
-import Std.Core.Outcome
+import Core.Outcome
 
 pub fn out_pred(r: Outcome(Int, Int)) -> Bool
-  ensures outcome == Ok(true)
 = Outcome.is_ok(r) != Outcome.is_fail(r)
 
 pub fn out_recover_ok(r: Outcome(Int, Int)) -> Int
@@ -826,43 +823,53 @@ pub fn out_recover_ok(r: Outcome(Int, Int)) -> Int
     Ok(_) => true,
     Fail(e) => e < 1000 && e > -1000,
   }
-  ensures match r {
-    Ok(v) => outcome == Ok(v),
-    Fail(e) => outcome == Ok(e + 10),
-  }
 = Outcome.recover(r, f: fn(e) => e + 10)
 
 pub fn out_recover_bad_div(r: Outcome(Int, Int)) -> Int
-  ensures true
 = Outcome.recover(r, f: fn(e) => 100 / e)
+
+summary rule "out pred" for out_pred {
+  result == true
+}
+
+summary rule "out recover ok" for out_recover_ok {
+  match r {
+    Ok(v) => outcome == Ok(v),
+    Fail(e) => outcome == Ok(e + 10),
+  }
+}
+
+summary rule "out recover bad div" for out_recover_bad_div {
+  true
+}
 `,
       );
+      const lock = runTautc(["lock", "--contracts", vProj]);
+      check(lock.status === 0, `Failed to lock the collection fixture: ${lock.stderr}`);
       const vr = runTautc(["verify", "--ci", "--json", vProj]);
-      const vRep = JSON.parse(vr.stdout.trim()) as {
+      const vRep = JSON.parse(vr.stdout.trim()).report as {
         modules: Array<{ module: string; functions: Array<{ fnName: string; status: string }> }>;
       };
-      const outModRep = vRep.modules.find((m) => m.module === "Std.Core.Outcome");
-      check(outModRep !== undefined, `§2 missing Std.Core.Outcome verify report`);
+      const outModRep = vRep.modules.find((m) => m.module === "Verify.Core.Outcome");
+      check(outModRep !== undefined, `§2 missing Core.Outcome verify report`);
       for (const fnName of ["is_ok", "is_fail", "with_default", "all"]) {
         const st = outModRep!.functions.find((f) => f.fnName === fnName)?.status;
-        check(st === "Proved", `§2 Std.Core.Outcome.${fnName} expected Proved, got ${st}`);
+        check(st === "Proved", `§2 Core.Outcome.${fnName} expected Proved, got ${st}`);
       }
-      const l3ModRep = vRep.modules.find((m) => m.module === "App.OutL3");
-      check(l3ModRep !== undefined, `§2 missing App.OutL3 verify report`);
-      check(l3ModRep!.functions.find((f) => f.fnName === "out_pred")?.status === "Proved", `§2 out_pred must be Proved`);
-      check(l3ModRep!.functions.find((f) => f.fnName === "out_recover_ok")?.status === "Proved", `§2 out_recover_ok must be Proved`);
-      check(l3ModRep!.functions.find((f) => f.fnName === "out_recover_bad_div")?.status === "Refuted", `§2 out_recover_bad_div must be Refuted`);
+      const callerReport = vRep.modules.find((m) => m.module === "App.OutProof");
+      check(callerReport !== undefined, `§2 missing App.Outverify report`);
+      check(callerReport!.functions.find((f) => f.fnName === "out_pred")?.status === "Proved", `§2 out_pred must be Proved`);
+      check(callerReport!.functions.find((f) => f.fnName === "out_recover_ok")?.status === "Proved", `§2 out_recover_ok must be Proved`);
+      check(callerReport!.functions.find((f) => f.fnName === "out_recover_bad_div")?.status === "Refuted", `§2 out_recover_bad_div must be Refuted`);
 
       // C99 parity for non-HOF Core.Outcome functions (`is_ok`, `is_fail`, `with_default`, `all`)
       const cProj = join(rootTmp, "out_c_proj");
-      stageStdCollections(cProj, ["Outcome"]);
       writeProjFile(
         cProj,
         "src/App/OutC.tt",
         `module App.OutC
-level L1
 realm shared
-import Std.Core.Outcome
+import Core.Outcome
 
 pub export fn out_c_demo() -> (Bool, Bool, Int, Outcome(Array(Int), Int), Outcome(Array(Int), Int)) = {
   let okv: Outcome(Int, Int) = Ok(7)
@@ -892,14 +899,12 @@ pub export fn out_c_demo() -> (Bool, Bool, Int, Outcome(Array(Int), Int), Outcom
 
       // Negative: Async callback rejected in `uses sync e` for Outcome.map
       const negOutProj = join(rootTmp, "out_async_neg");
-      stageStdCollections(negOutProj, ["Outcome"]);
       writeProjFile(
         negOutProj,
         "src/App/BadOutAsync.tt",
         `module App.BadOutAsync
-level L1
 realm server
-import Std.Core.Outcome
+import Core.Outcome
 fn tick(x: Int) -> Int uses { Async } = x + 1
 pub fn bad(r: Outcome(Int, Int)) -> Outcome(Int, Int) uses { Async } =
   Outcome.map(r, f: tick)
@@ -911,7 +916,7 @@ pub fn bad(r: Outcome(Int, Int)) -> Outcome(Int, Int) uses { Async } =
         `§2 Outcome.map must reject Async callback: ${negOutR.stdout}`,
       );
 
-      console.log(`  [§2] Core.Outcome (all 8 fns, all short-circuit, sync cap, fallible, L3 Z3, JS/interp/C99, ${runtimeLabel}): OK`);
+      console.log(`  [§2] Core.Outcome (all 8 fns, all short-circuit, sync cap, fallible, Z3, JS/interp/C99, ${runtimeLabel}): OK`);
     }
 
     // =========================================================================
@@ -920,17 +925,15 @@ pub fn bad(r: Outcome(Int, Int)) -> Outcome(Int, Int) uses { Async } =
     // =========================================================================
     {
       const proj = join(rootTmp, "map_proj");
-      stageStdCollections(proj, ["Option", "Map"]);
       writeProjFile(
         proj,
         "src/App/MapHarness.tt",
         `module App.MapHarness
-level L1
 realm server
 
 import Core.Array
-import Std.Core.Option
-import Std.Core.Map
+import Core.Option
+import Core.Map
 
 pub domain KeyId = Int in 0..=1_000_000
 
@@ -1351,14 +1354,12 @@ pub export fn map_hof_effects() -> (Array((Int, Int)), Int, Int) = {
         ["PlainStruct", "pub struct BadKey { x: Int }", "BadKey", "BadKey { x: 1 }"],
       ] as const) {
         const negProj = join(rootTmp, `map_nonord_${label}`);
-        stageStdCollections(negProj, ["Option", "Map"]);
         writeProjFile(
           negProj,
           "src/App/BadKey.tt",
           `module App.BadKey
-level L1
 realm shared
-import Std.Core.Map
+import Core.Map
 ${keyDecl}
 pub fn bad() -> Map.Map(${keyType}, Int) = Map.insert(Map.empty(), key: ${keyExpr}, value: 1)
 `,
@@ -1375,15 +1376,13 @@ pub fn bad() -> Map.Map(${keyType}, Int) = Map.insert(Map.empty(), key: ${keyExp
     // =========================================================================
     {
       const proj = join(rootTmp, "set_proj");
-      stageStdCollections(proj, ["Option", "Map", "Set"]);
       writeProjFile(
         proj,
         "src/App/SetHarness.tt",
         `module App.SetHarness
-level L1
 realm server
 
-import Std.Core.Set
+import Core.Set
 
 pub error Boom = | Bad
 
@@ -1561,15 +1560,13 @@ pub export fn set_hof_parity() -> (Array(Int), Array(Int), Int, Int) = {
 
         // Async callback rejected on Map.fold & Set.map
         const negColProj = join(rootTmp, "col_async_neg");
-        stageStdCollections(negColProj, ["Option", "Map", "Set"]);
         writeProjFile(
           negColProj,
           "src/App/BadColAsync.tt",
           `module App.BadColAsync
-level L1
 realm server
-import Std.Core.Map
-import Std.Core.Set
+import Core.Map
+import Core.Set
 fn step_a(acc: Int, k: Int, v: Int) -> Int uses { Async } = acc + k + v
 fn f_a(x: Int) -> Int uses { Async } = x + 1
 pub fn bad_map(m: Map.Map(Int, Int)) -> Int uses { Async } = Map.fold(m, init: 0, step: step_a)
@@ -1591,17 +1588,15 @@ pub fn bad_set(s: Set.Set(Int)) -> Set.Set(Int) uses { Async } = Set.map(s, f: f
     // =========================================================================
     {
       const cProj = join(rootTmp, "c99_stress_proj");
-      stageStdCollections(cProj, ["Option", "Map", "Set"]);
       writeProjFile(
         cProj,
         "src/App/C99Stress.tt",
         `module App.C99Stress
-level L1
 realm shared
 
-import Std.Core.Option
-import Std.Core.Map
-import Std.Core.Set
+import Core.Option
+import Core.Map
+import Core.Set
 
 fn txt(_ s: Text) -> Text = s
 

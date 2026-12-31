@@ -43,8 +43,7 @@ export interface OtlpKeyValue {
 
 export type AttributeInput =
   | Record<string, unknown>
-  | OtlpKeyValue[]
-  | Array<{ tag: "Str" | "Int" | "Float" | "Bool"; _0: string; _1: unknown }>
+  | Array<{ key: string; value: OtlpAnyValue | SecretHeaderValue } | { tag: "Str" | "Int" | "Float" | "Bool"; _0: string; _1: unknown }>
   | null
   | undefined;
 
@@ -74,7 +73,7 @@ export interface ServerExporterOptions {
   flushIntervalMs?: number;
   durableObject?: boolean;
   disableIdleTimer?: boolean;
-  fetch?: typeof globalThis.fetch;
+  fetch?: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
   now?: () => number;
   mono?: () => number;
 }

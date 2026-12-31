@@ -1,7 +1,7 @@
 namespace taut_driver
 
 // Phase 5A (Milestone 5A.3) — Zero-dependency `taut.toml` project manifest parser.
-// Supports [package], [build], [verify], and [test] sections with strict validation.
+// Supports [package], [build], [verification], and [test] sections with strict validation.
 
 pub struct ManifestError {
     pub line: u32,
@@ -20,6 +20,14 @@ pub struct TautManifest {
     pub name: str,
     pub version: str,
     pub edition: str,
+    pub require_safe: Vec<str>,
+    pub profiles: Vec<taut_syntax.RunProfile>,
+    pub schedule_seed: u64,
+    pub schedule_completed: u64,
+    pub schedule_steps: u64,
+    pub sample_seed: u64,
+    pub sample_admitted: u64,
+    pub sample_attempts: u64,
     pub src_dir: str,
     pub out_dir: str,
     pub cache_dir: str,
@@ -27,9 +35,7 @@ pub struct TautManifest {
     pub emit_package_json: bool,
     pub opt: bool,
     pub verified: bool,
-    pub seed: u64,
     pub rlimit: u64,
-    pub z3_only: bool,
     pub runtime: str,
     pub runtime_units: Vec<str>,
     pub dependencies: Vec<ManifestDep>,
@@ -42,6 +48,14 @@ pub fn TautManifest.defaults() -> TautManifest {
         name: "",
         version: "0.1.0",
         edition: "2026",
+        require_safe: Vec.new(),
+        profiles: Vec.new(),
+        schedule_seed: 0u64,
+        schedule_completed: 64u64,
+        schedule_steps: 10000u64,
+        sample_seed: 0u64,
+        sample_admitted: 2000u64,
+        sample_attempts: 20000u64,
         src_dir: "src",
         out_dir: "dist",
         cache_dir: ".taut-cache",
@@ -49,9 +63,7 @@ pub fn TautManifest.defaults() -> TautManifest {
         emit_package_json: false,
         opt: false,
         verified: false,
-        seed: 0u64,
         rlimit: 0u64,
-        z3_only: false,
         runtime: "bun",
         runtime_units: Vec.new(),
         dependencies: Vec.new(),
@@ -688,6 +700,71 @@ fn manifest_apply_kv(
     val: view str,
     line_num: u32,
 ) -> Option<str> {
+    if section.starts_with("verification.profile.") {
+        let i = m.profiles.len() - 1u64
+        m.profiles[i].fields = m.profiles[i].fields + 1u32
+        if key == "initial" || key == "terminal" {
+            let name = match parse_toml_string(val) {
+                .Some(s) => s, .None => return .Some("Expected a local function name"),
+            }
+            if !is_valid_toml_key(name) { return .Some("Invalid profile function name") }
+            if key == "initial" { m.profiles[i].initial = name } else { m.profiles[i].terminal = name }
+            return .None
+        }
+        let ar = parse_toml_string_array(val)
+        if !ar.ok { return .Some(ar.err_msg) }
+        let seen: std.Set<str> = std.Set.new()
+        let k = 0u64
+        while k < ar.items.len() {
+            if !is_valid_toml_key(ar.items[k]) || ts_set_has(seen, ar.items[k]) { return .Some("Invalid or duplicate binding for ${key}") }
+            ts_set_add(mut seen, ar.items[k])
+            k = k + 1u64
+        }
+        if key == "instances" { m.profiles[i].instances = ar.items }
+        else if key == "inputs" { m.profiles[i].inputs = ar.items }
+        else if key == "hosts" { m.profiles[i].hosts = ar.items }
+        else if key == "capacity" { m.profiles[i].capacity = ar.items }
+        else if key == "faults" { m.profiles[i].faults = ar.items }
+        else if key == "weak_fair" { m.profiles[i].weak = ar.items }
+        else if key == "strong_fair" { m.profiles[i].strong = ar.items }
+        else { return .Some("Unknown profile binding '${key}'") }
+        return .None
+    }
+    if section == "verification.schedules" {
+        let v = match parse_toml_u64(val) {
+            .Some(n) => n,
+            .None => return .Some("expected integer for verification.schedules.${key}"),
+        }
+        if key == "seed" && v <= 4294967295u64 { m.schedule_seed = v }
+        else if key == "completed" && v > 0u64 { m.schedule_completed = v }
+        else if key == "steps_per_schedule" && v > 0u64 { m.schedule_steps = v }
+        else { return .Some("invalid schedule setting '${key}'") }
+        return .None
+    }
+    if section == "verification.samples" {
+        let v = match parse_toml_u64(val) {
+            .Some(n) => n,
+            .None => return .Some("expected integer for verification.samples.${key}"),
+        }
+        if key == "seed" && v <= 4294967295u64 { m.sample_seed = v }
+        else if key == "admitted" && v > 0u64 { m.sample_admitted = v }
+        else if key == "attempts" && v > 0u64 { m.sample_attempts = v }
+        else { return .Some("invalid sample setting '${key}'") }
+        return .None
+    }
+    if section == "verification" {
+        if key == "rlimit" {
+            match parse_toml_u64(val) {
+                .Some(v) => { m.rlimit = v; return .None },
+                .None => return .Some("expected non-negative integer for verification.rlimit"),
+            }
+        }
+        if key != "require_safe" { return .Some("unknown verification setting '${key}'") }
+        let ar = parse_toml_string_array(val)
+        if !ar.ok { return .Some(ar.err_msg) }
+        m.require_safe = ar.items
+        return .None
+    }
     if section == "package" {
         if key == "name" || key == "version" || key == "edition" {
             match parse_toml_string(val) {
@@ -755,24 +832,6 @@ fn manifest_apply_kv(
             return .None
         }
         return .Some("unknown key '${key}' in [build]")
-    }
-    if section == "verify" {
-        if key == "seed" || key == "rlimit" {
-            match parse_toml_u64(val) {
-                .Some(v) => {
-                    if key == "seed" { m.seed = v } else { m.rlimit = v }
-                    return .None
-                },
-                .None => return .Some("expected non-negative integer for verify.${key}"),
-            }
-        }
-        if key == "z3_only" {
-            match parse_toml_bool(val) {
-                .Some(b) => { m.z3_only = b; return .None },
-                .None => return .Some("expected boolean for verify.z3_only"),
-            }
-        }
-        return .Some("unknown key '${key}' in [verify]")
     }
     if section == "test" {
         if key == "runtime" {
@@ -842,12 +901,20 @@ pub fn parse_taut_manifest(src: view str) -> ManifestLoadResult {
                 }
                 let sec: view str = trim_ws(line[1u64..(line.len() - 1u64)])
                 let canon_sec: view str = if sec == "project" { "package" } else { sec }
-                if canon_sec == "package" || canon_sec == "build" || canon_sec == "verify" || canon_sec == "test" || canon_sec == "dependencies" {
+                if canon_sec == "verification" || canon_sec == "verification.samples" || canon_sec == "verification.schedules" || canon_sec == "package" || canon_sec == "build" || canon_sec == "test" || canon_sec == "dependencies" {
                     if ts_set_has(seen_secs, canon_sec) {
                         return manifest_err(line_num, "duplicate section [${sec}]")
                     }
                     ts_set_add(mut seen_secs, canon_sec)
                     section = canon_sec.to_owned()
+                } else if sec.starts_with("verification.profile.") {
+                    let name = sec[21u64..sec.len()]
+                    if !is_valid_toml_key(name) || ts_set_has(seen_secs, sec) {
+                        return manifest_err(line_num, "Invalid or duplicate profile '${name}'")
+                    }
+                    ts_set_add(mut seen_secs, sec)
+                    section = sec.to_owned()
+                    m.profiles.push(taut_syntax.RunProfile.named(name))
                 } else if sec.starts_with("dependencies.") {
                     let dep_name: view str = trim_ws(sec[13u64..sec.len()])
                     if !is_valid_toml_key(dep_name) {
@@ -980,6 +1047,17 @@ pub fn parse_taut_manifest(src: view str) -> ManifestLoadResult {
             version: active_dep_ver,
             line: active_dep_line,
         })
+    }
+    let pi = 0u64
+    while pi < m.profiles.len() {
+        let profile = m.profiles[pi]
+        if profile.fields != 9u32 || profile.instances.len() == 0u64 || profile.inputs.len() == 0u64 || profile.inputs.len() > 63u64 {
+            return manifest_err(1u32, "Incomplete or unsupported verification profile '${profile.name}'")
+        }
+        pi = pi + 1u64
+    }
+    if m.sample_attempts < m.sample_admitted {
+        return manifest_err(1u32, "sample attempts must be at least admitted")
     }
     sort_manifest_deps(mut m.dependencies)
     m.src_dir = normalize_manifest_rel_dir(m.src_dir)
@@ -1188,6 +1266,37 @@ pub fn resolve_manifest_dependencies(
     DepGraphLoadResult { ok: true, err_msg: "", deps: out_deps }
 }
 
+// Project the executable program using parser spans, never text searches.
+// Rules cannot become callable helpers or affect executable fingerprints.
+// Whitespace retains the source lines of the executable declarations.
+fn executable_source(src: view str, sources: [str]) -> str fails { taut_syntax.SyntaxDiag } {
+    let ast = taut_syntax.parse_package_module(src, false, taut_syntax.RuleMode.Rules, sources)?
+    let b = std.bytes.Bytes.new()
+    let cursor = 0u64
+    let i = 0u64
+    let j = 0u64
+    while i < ast.rules.len() || j < ast.snapshots.len() {
+        if j < ast.snapshots.len() && (i == ast.rules.len() || ast.snapshots[j].0.start < ast.rules[i].span.start) {
+            let (span, spelling) = ast.snapshots[j]
+            b.push_str(src[cursor..span.start.to_u64()])
+            b.push_str(spelling)
+            cursor = span.end.to_u64()
+            j = j + 1u64
+            continue
+        }
+        let sp = ast.rules[i].span
+        b.push_str(src[cursor..sp.start.to_u64()])
+        cursor = sp.start.to_u64()
+        while cursor < sp.end.to_u64() {
+            b.push_byte(if src.byte(cursor) == 10u8 { 10u8 } else { 32u8 })
+            cursor = cursor + 1u64
+        }
+        i = i + 1u64
+    }
+    b.push_str(src[cursor..src.len()])
+    try { b.into_str()? } catch { _ => "" }
+}
+
 pub struct LoadedProjectWithDeps {
     pub ok: bool,
     pub err_msg: str,
@@ -1205,53 +1314,110 @@ pub fn load_project_inputs_with_deps(
     manifest: view TautManifest,
     std_snap_opt: view Option<taut_core.StdSnapshot>,
 ) -> LoadedProjectWithDeps needs { std.sys.Host } fails { std.sys.IoError } {
+    assemble_project(root_dir, src_dir, manifest, std_snap_opt, .None)?
+}
+
+struct DependencySnapshot {
+    // Only the proof checker consumes unprojected rules-v1 sources.
+    // Production code and dependents use the same projection.
+    published: std.Map<str, str>,
+    err_msg: str,
+    modes: str,
+    roots: Vec<Vec<(str, str)>>,
+    paths: Vec<str>,
+    sources: Vec<str>,
+}
+
+fn DependencySnapshot.failed(err: str) -> DependencySnapshot {
+    DependencySnapshot { published: std.Map.new(), err_msg: err.clone(), modes: "", roots: Vec.new(), paths: Vec.new(), sources: Vec.new() }
+}
+
+fn load_dependencies(root_dir: view str, manifest: view TautManifest) -> DependencySnapshot needs { std.sys.Host } fails { std.sys.IoError } {
     let dep_res = resolve_manifest_dependencies(root_dir, manifest)?
-    if !dep_res.ok {
-        return LoadedProjectWithDeps {
-            ok: false,
-            err_msg: dep_res.err_msg,
-            has_deps: manifest.dependencies.len() > 0u64,
-            dep_roots: Vec.new(),
-            project_pairs: Vec.new(),
-            combined_paths: Vec.new(),
-            combined_contents: Vec.new(),
-        }
+    if !dep_res.ok { return DependencySnapshot.failed(dep_res.err_msg) }
+    let inputs = load_dep_inputs(dep_res.deps.view_of())?
+    project_dependencies(dep_res.deps.view_of(), dep_res.deps.view_of(), inputs.view_of())
+}
+
+fn load_dep_inputs(roots: [ResolvedDepRoot]) -> Vec<LoadedTtInputs> needs { std.sys.Host } fails { std.sys.IoError } {
+    let inputs: Vec<LoadedTtInputs> = Vec.with_capacity(roots.len())
+    let i = 0u64
+    while i < roots.len() {
+        inputs.push(load_tt_inputs_with_src_dir(roots[i].root_dir, roots[i].src_dir)?)
+        i = i + 1u64
     }
-    let dep_roots: Vec<Vec<(str, str)>> = Vec.with_capacity(dep_res.deps.len())
+    inputs
+}
+
+// A dependency sees only its own closure. All projections, scenario
+// runners and code generation consume the same in-memory source snapshot.
+fn project_dependencies(deps: [ResolvedDepRoot], available: [ResolvedDepRoot], inputs: [LoadedTtInputs]) -> DependencySnapshot {
+    let published: std.Map<str, str> = std.Map.new()
+    let modes = ""
+    let dep_roots: Vec<Vec<(str, str)>> = Vec.with_capacity(deps.len())
     let combined_paths: Vec<str> = Vec.new()
     let combined_contents: Vec<str> = Vec.new()
     let di: u64 = 0u64
-    while di < dep_res.deps.len() {
-        let d: view ResolvedDepRoot = dep_res.deps[di]
-        let loaded_d = load_tt_inputs_with_src_dir(d.root_dir, d.src_dir)?
-        if !loaded_d.ok {
-            return LoadedProjectWithDeps {
-                ok: false,
-                err_msg: "dependency '${d.name}': ${loaded_d.err_msg}",
-                has_deps: true,
-                dep_roots: Vec.new(),
-                project_pairs: Vec.new(),
-                combined_paths: Vec.new(),
-                combined_contents: Vec.new(),
-            }
+    while di < deps.len() {
+        let d: view ResolvedDepRoot = deps[di]
+        let slot = di
+        if slot >= available.len() || available[slot].root_dir != d.root_dir {
+            slot = 0u64
+            while slot < available.len() && available[slot].root_dir != d.root_dir { slot = slot + 1u64 }
         }
+        if slot >= inputs.len() || available[slot].src_dir != d.src_dir
+            || available[slot].version != d.version {
+            return DependencySnapshot.failed("Dependency graph changed during verification")
+        }
+        let loaded_d = inputs[slot]
+        if !loaded_d.ok { return DependencySnapshot.failed("dependency '${d.name}': ${loaded_d.err_msg}") }
+        modes = "${modes}${d.name.len()}:${d.name}\n"
         let pairs_d: Vec<(str, str)> = Vec.with_capacity(loaded_d.rel_paths.len())
         let fi: u64 = 0u64
         while fi < loaded_d.rel_paths.len() {
-            pairs_d.push((loaded_d.rel_paths[fi].clone(), loaded_d.contents[fi].clone()))
+            published.insert(loaded_d.rel_paths[fi].clone(), loaded_d.contents[fi].clone())
+            let source = try { executable_source(loaded_d.contents[fi], loaded_d.contents.view_of())? }
+                catch {
+                    taut_syntax.SyntaxDiag { line, col, message, .. } =>
+                        return DependencySnapshot.failed("${d.name}/${loaded_d.rel_paths[fi]}:${line}:${col} ${message}"),
+                }
+            pairs_d.push((loaded_d.rel_paths[fi].clone(), source.clone()))
             combined_paths.push(loaded_d.rel_paths[fi].clone())
-            combined_contents.push(loaded_d.contents[fi].clone())
+            combined_contents.push(source)
             fi = fi + 1u64
         }
         dep_roots.push(pairs_d)
         di = di + 1u64
     }
-    let loaded_p = load_tt_inputs_with_src_dir(root_dir, src_dir)?
+    DependencySnapshot { published, err_msg: "", modes, roots: dep_roots, paths: combined_paths, sources: combined_contents }
+}
+
+@inline(never)
+fn assemble_project(
+    root_dir: view str,
+    src_dir: view str,
+    manifest: view TautManifest,
+    std_snap_opt: view Option<taut_core.StdSnapshot>,
+    move checked: Option<(LoadedTtInputs, DependencySnapshot)>,
+) -> LoadedProjectWithDeps needs { std.sys.Host } fails { std.sys.IoError } {
+    let (loaded_p, imports) = match move checked {
+        .Some(inputs) => inputs,
+        .None => (load_tt_inputs_with_src_dir(root_dir, src_dir)?, load_dependencies(root_dir, manifest)?),
+    }
+    if imports.err_msg.len() > 0u64 {
+        return LoadedProjectWithDeps {
+            ok: false, err_msg: imports.err_msg, has_deps: true, dep_roots: Vec.new(),
+            project_pairs: Vec.new(), combined_paths: Vec.new(), combined_contents: Vec.new(),
+        }
+    }
+    let dep_roots = imports.roots
+    let combined_paths = imports.paths
+    let combined_contents = imports.sources
     if !loaded_p.ok {
         return LoadedProjectWithDeps {
             ok: false,
             err_msg: loaded_p.err_msg,
-            has_deps: dep_res.deps.len() > 0u64,
+            has_deps: dep_roots.len() > 0u64,
             dep_roots: Vec.new(),
             project_pairs: Vec.new(),
             combined_paths: Vec.new(),
@@ -1261,15 +1427,26 @@ pub fn load_project_inputs_with_deps(
     let project_pairs: Vec<(str, str)> = Vec.with_capacity(loaded_p.rel_paths.len())
     let pi: u64 = 0u64
     while pi < loaded_p.rel_paths.len() {
-        project_pairs.push((loaded_p.rel_paths[pi].clone(), loaded_p.contents[pi].clone()))
+        let source = try {
+                executable_source(loaded_p.contents[pi], loaded_p.contents.view_of())?
+            } catch {
+                taut_syntax.SyntaxDiag { line, col, message, .. } => {
+                    return LoadedProjectWithDeps {
+                        ok: false, err_msg: "${loaded_p.rel_paths[pi]}:${line}:${col} ${message}",
+                        has_deps: false, dep_roots: Vec.new(), project_pairs: Vec.new(),
+                        combined_paths: Vec.new(), combined_contents: Vec.new(),
+                    }
+                },
+            }
+        project_pairs.push((loaded_p.rel_paths[pi].clone(), source.clone()))
         combined_paths.push(loaded_p.rel_paths[pi].clone())
-        combined_contents.push(loaded_p.contents[pi].clone())
+        combined_contents.push(source)
         pi = pi + 1u64
     }
     // Validate multi-root [std, deps..., project] invariants when dependencies are present:
     // enforces ReservedStdNamespace (neither deps nor project may declare Core.* / Std.*)
     // and rejects duplicate module shadowing across deps and project!
-    if dep_res.deps.len() > 0u64 {
+    if dep_roots.len() > 0u64 {
         let std_pairs: Vec<(str, str)> = match std_snap_opt {
             Option.Some(snap) => taut_core.StdSnapshot.tt_file_pairs(snap),
             Option.None => Vec.new(),
@@ -1313,7 +1490,7 @@ pub fn load_project_inputs_with_deps(
     LoadedProjectWithDeps {
         ok: true,
         err_msg: "",
-        has_deps: dep_res.deps.len() > 0u64,
+        has_deps: dep_roots.len() > 0u64,
         dep_roots,
         project_pairs,
         combined_paths,
@@ -1401,10 +1578,8 @@ emit_package_json = true
 opt = true
 verified = true
 
-[verify]
-seed = 42
+[verification]
 rlimit = 2_000_000
-z3_only = true
 
 [test]
 runtime = "node"
@@ -1420,9 +1595,7 @@ runtime = "node"
     assert r.manifest.emit_package_json
     assert r.manifest.opt
     assert r.manifest.verified
-    assert r.manifest.seed == 42u64
     assert r.manifest.rlimit == 2000000u64
-    assert r.manifest.z3_only
     assert r.manifest.runtime == "node"
 }
 
@@ -1430,10 +1603,10 @@ test "manifest rejects bad section, key, type, runtime, quote" {
     assert !parse_taut_manifest("[unknown]\na = 1\n").ok
     assert !parse_taut_manifest("[build]\nbogus = true\n").ok
     assert !parse_taut_manifest("[build]\nopt = \"yes\"\n").ok
-    assert !parse_taut_manifest("[verify]\nseed = -1\n").ok
-    assert !parse_taut_manifest("[verify]\nseed = _1\n").ok
-    assert !parse_taut_manifest("[verify]\nseed = 1__0\n").ok
-    assert !parse_taut_manifest("[verify]\nseed = 1_\n").ok
+    assert !parse_taut_manifest("[verification]\nrlimit = -1\n").ok
+    assert !parse_taut_manifest("[verification]\nrlimit = _1\n").ok
+    assert !parse_taut_manifest("[verification]\nrlimit = 1__0\n").ok
+    assert !parse_taut_manifest("[verification]\nrlimit = 1_\n").ok
     assert !parse_taut_manifest("[test]\nruntime = \"deno\"\n").ok
     assert !parse_taut_manifest("[package]\nname = \"unterminated\n").ok
     assert !parse_taut_manifest("name = \"outside\"\n").ok
@@ -1445,9 +1618,9 @@ test "manifest rejects bad section, key, type, runtime, quote" {
     assert TautManifest.defaults().sourcemap
     assert parse_taut_manifest("[package]\nname = \"min\"\n").manifest.sourcemap
     assert !parse_taut_manifest("[build]\nverified = true\nverified = false\n").ok
-    assert !parse_taut_manifest("[verify]\nseed = 01\n").ok
-    assert !parse_taut_manifest("[verify]\nseed = 0_1\n").ok
-    assert parse_taut_manifest("[verify]\nseed = 0\n").ok
+    assert !parse_taut_manifest("[verification]\nrlimit = 01\n").ok
+    assert !parse_taut_manifest("[verification]\nrlimit = 0_1\n").ok
+    assert parse_taut_manifest("[verification]\nrlimit = 0\n").ok
     assert !parse_taut_manifest("[build]\ncache_dir = \"src\"\n").ok
     assert !parse_taut_manifest("[build]\ncache_dir = \".\"\n").ok
     assert !parse_taut_manifest("[build]\ncache_dir = \"../bad\"\n").ok

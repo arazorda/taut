@@ -769,7 +769,6 @@ export function generateGraphqlClient(input) {
   const out = [];
   out.push(`-- Generated from GraphQL SDL + operations by taut-import-openapi (Decision D4: plain .tt + Std.Http)`);
   out.push(`module ${moduleName}`);
-  out.push(`level L1`);
   out.push(`realm ${realm}`);
   out.push("");
   for (const imp of imports) {

@@ -17,7 +17,7 @@
  *        (1) timeout-after-accept + retry (`LookUp`)
  *        (2) tab reload mid-flight
  *        (3) two concurrent tabs with DISTINCT `OpKey`s racing on `(order_id, order_version)`
- *        (4) delayed earlier reply (stale `Intent` ignored by L3 `Checkout.Payment.on_server`)
+ *        (4) delayed earlier reply (stale `Intent` ignored by `Checkout.Payment.on_server`)
  *        (5) previous-client-vs-new-server deploy skew (`client_version: 1` vs server `v2`)
  *
  * Usage:
@@ -32,6 +32,8 @@ import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { gzipSync } from "node:zlib";
+import { expectOk, SandboxPaymentProvider, submitPayment, type CheckoutStore, type TautOutcome } from "./sandbox.ts";
+import { countTestZ3 } from "../../../compiler/tests/helpers/process_leaks.ts";
 import { CdpBrowser, startTestServer } from "../../../compiler/tests/helpers/browser_cdp.ts";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -144,100 +146,10 @@ function readReqBody(req: IncomingMessage): Promise<string> {
   });
 }
 
-function countZombieZ3(): number {
-  const r = spawnSync("pgrep", ["-x", "z3"], { encoding: "utf8" });
-  if (r.status !== 0) return 0;
-  return r.stdout.trim().split("\n").filter(Boolean).length;
-}
-
 function countChromiumByPid(pid: number): number {
   if (!pid) return 0;
   const r = spawnSync("ps", ["-p", String(pid), "-o", "pid="], { encoding: "utf8" });
   return r.status === 0 && r.stdout.trim().length > 0 ? 1 : 0;
-}
-
-type ProviderMode = "accept" | "decline" | "timeout_after_accept";
-
-interface ProviderRecord {
-  opKey: string;
-  orderId: number;
-  amountText: string;
-  status: "Accepted" | "Refused";
-  receipt: string;
-  reason: string;
-  providerTxId: string;
-}
-
-class SandboxPaymentProvider {
-  public chargeCount = 0;
-  public lookupCount = 0;
-  public readonly ledger = new Map<string, ProviderRecord>();
-  private modeByOrder = new Map<number, ProviderMode>();
-  private defaultMode: ProviderMode = "accept";
-
-  setOrderMode(orderId: number, mode: ProviderMode): void {
-    this.modeByOrder.set(orderId, mode);
-  }
-
-  getOrderMode(orderId: number): ProviderMode {
-    return this.modeByOrder.get(orderId) ?? this.defaultMode;
-  }
-
-  charge(
-    opKey: string,
-    orderId: number,
-    amountText: string,
-  ): { timedOut: boolean; record: ProviderRecord } {
-    const existing = this.ledger.get(opKey);
-    if (existing) {
-      return { timedOut: false, record: existing };
-    }
-    const mode = this.getOrderMode(orderId);
-    if (mode === "decline") {
-      const rec: ProviderRecord = {
-        opKey,
-        orderId,
-        amountText,
-        status: "Refused",
-        receipt: "",
-        reason: "Card declined: insufficient funds",
-        providerTxId: `decl-${orderId}-${this.ledger.size + 1}`,
-      };
-      this.ledger.set(opKey, rec);
-      return { timedOut: false, record: rec };
-    }
-    // Both `accept` and `timeout_after_accept` execute the real charge ONCE on the provider!
-    this.chargeCount += 1;
-    const txNum = String(this.chargeCount).padStart(3, "0");
-    const rec: ProviderRecord = {
-      opKey,
-      orderId,
-      amountText,
-      status: "Accepted",
-      receipt: `RCPT-${orderId}-${txNum}`,
-      reason: "",
-      providerTxId: `ptx-${orderId}-${txNum}`,
-    };
-    this.ledger.set(opKey, rec);
-    return { timedOut: mode === "timeout_after_accept", record: rec };
-  }
-
-  lookup(opKey: string): ProviderRecord | null {
-    this.lookupCount += 1;
-    return this.ledger.get(opKey) ?? null;
-  }
-}
-
-type TautOutcome<T> =
-  | { readonly ok: true; readonly value: T }
-  | { readonly ok: false; readonly error: { kind?: string; tag?: string; message?: string; details?: unknown } };
-
-function expectOk<T>(out: unknown, label: string): T {
-  const o = out as TautOutcome<T>;
-  if (!o || typeof o !== "object" || o.ok !== true) {
-    throw new Error(`${label}: expected Ok, got ${JSON.stringify(o)}`);
-  }
-  return o.value;
 }
 
 function expectFailKind(out: unknown, expectedKind: string, label: string): void {
@@ -266,10 +178,9 @@ async function main(): Promise<void> {
 
   const verRes = runBin(bin, ["verify", "--ci", "--json", CHECKOUT_DIR]);
   check(verRes.stdout.trim().length > 0, `tautc verify --ci returned empty stdout (stderr=${verRes.stderr})`);
-  const verReport = JSON.parse(verRes.stdout.trim()) as {
+  const verReport = JSON.parse(verRes.stdout.trim()).report as {
     modules: Array<{
       module: string;
-      level: string;
       allProved: boolean;
       functions: Array<{
         fnName: string;
@@ -278,17 +189,16 @@ async function main(): Promise<void> {
       }>;
     }>;
   };
-  let totalL3Fns = 0;
-  let totalL3Vcs = 0;
+  let totalFns = 0;
+  let totalVcs = 0;
   for (const modName of ["Checkout.Domain", "Checkout.Pricing", "Checkout.Payment"]) {
     const mod = verReport.modules.find((m) => m.module === modName);
     check(mod !== undefined, `verify report missing ${modName}`);
     if (mod) {
-      check(mod.level === "L3", `${modName} must be level L3`);
       check(mod.allProved === true, `${modName} must have allProved === true`);
       for (const fn of mod.functions) {
-        totalL3Fns++;
-        totalL3Vcs += fn.vcs.length;
+        totalFns++;
+        totalVcs += fn.vcs.length;
         check(fn.status === "Proved", `${modName}.${fn.fnName} expected Proved, got ${fn.status}`);
         for (const vc of fn.vcs) {
           check(vc.passed === true, `unproven VC ${modName}.${vc.id}`);
@@ -296,7 +206,7 @@ async function main(): Promise<void> {
       }
     }
   }
-  console.log(`  [§1] L3 Z3 Verify: 3 modules, ${totalL3Fns} functions, ${totalL3Vcs} VCs (100% Proved, 0 unproven)`);
+  console.log(`  [§1] Z3 Verify: 3 modules, ${totalFns} functions, ${totalVcs} VCs (100% Proved, 0 unproven)`);
 
   const jsBuild = runBin(bin, ["build", "--js", "--opt", CHECKOUT_DIR, "--out", jsOutDir]);
   check(jsBuild.status === 0, `tautc build --js --opt failed:\n${jsBuild.stdout}\n${jsBuild.stderr}`);
@@ -317,15 +227,20 @@ async function main(): Promise<void> {
     react_bytes: number;
     js_raw_bytes: number;
     js_gzip_bytes: number;
+    entry: string;
     runtime_files: string[];
   };
   check(spaManifest.ok === true && spaManifest.react_bytes === 0, `SPA manifest must report react_bytes === 0: ${spaBuild.stdout}`);
-  check(existsSync(join(spaOutDir, "_taut_dom.mjs")), `SPA build must emit _taut_dom.mjs`);
-  check(existsSync(join(spaOutDir, "_taut_http.mjs")), `SPA build must emit _taut_http.mjs`);
-  check(!existsSync(join(spaOutDir, "_taut_sql.mjs")), `SPA build must NOT leak _taut_sql.mjs to client`);
-  check(!existsSync(join(spaOutDir, "Checkout.Server.mjs")), `SPA build must NOT leak Checkout.Server to client`);
+  // Optimized builds inline runtime modules in the browser entry.
+  check(existsSync(join(spaOutDir, spaManifest.entry)), "Missing browser entry");
+  for (const runtime of ["_taut_dom.mjs", "_taut_http.mjs"]) {
+    check(spaManifest.runtime_files.includes(runtime), `Missing browser runtime ${runtime}`);
+  }
+  check(!spaManifest.runtime_files.includes("_taut_sql.mjs"), "Browser manifest includes SQLite");
   for (const mjs of walkMjsFiles(spaOutDir)) {
     const txt = readFileSync(mjs, "utf8");
+    check(!/(_taut_sql|Checkout\.Server)\.mjs$/.test(mjs), `Server module in browser output ${mjs}`);
+    check(!/node:sqlite|bun:sqlite|payment_attempts|reserve_or_resume/.test(txt), `Server code bundled in ${mjs}`);
     check(!/from\s+["']react["']/.test(txt) && !txt.includes("renderToReact"), `0 B React violated in ${mjs}`);
   }
   const spaBudget = measureDirJsBudget(spaOutDir);
@@ -344,11 +259,11 @@ async function main(): Promise<void> {
   check(costJson.runtimes.some((r) => r.name === "_taut_dom.mjs" && r.included), `cost query must include _taut_dom.mjs`);
 
   // ===========================================================================
-  // 2. Compiled Server Authority & L3 Pricing Unit Verification (Real SQLite)
+  // 2. Compiled Server Authority & Pricing Unit Verification (Real SQLite)
   // ===========================================================================
   const CheckoutPricing = (await import(pathToFileURL(join(jsOutDir, "Checkout.Pricing.mjs")).href)) as Record<string, any>;
   const CheckoutPayment = (await import(pathToFileURL(join(jsOutDir, "Checkout.Payment.mjs")).href)) as Record<string, any>;
-  const CheckoutServer = (await import(pathToFileURL(join(jsOutDir, "Checkout.Server.mjs")).href)) as Record<string, any>;
+  const CheckoutServer = (await import(pathToFileURL(join(jsOutDir, "Checkout.Server.mjs")).href)) as Record<string, any> & CheckoutStore;
 
   // HalfEven proof check: 2 x $0.05 @ 10% tax -> subtotal $0.10 -> HalfEven tax $0.01 -> $0.11
   const twoNickelsTotal = expectOk<string>(
@@ -433,177 +348,6 @@ async function main(): Promise<void> {
   provider.setOrderMode(44, "decline");
 
   const recordedIdemHeaders: string[] = [];
-
-  // Shared server handler backed by compiled Checkout.Server + real SQLite + SandboxPaymentProvider
-  async function handleSubmit(body: {
-    customer_id: string;
-    order_id: number;
-    order_version: number;
-    install_id: string;
-    op_seq: number;
-    amount_text: string;
-    client_version?: number;
-  }): Promise<{ httpStatus: number; payload: Record<string, unknown>; simulateTimeout?: boolean }> {
-    const clientVer = typeof body.client_version === "number" ? body.client_version : 1;
-    const res = CheckoutServer.reserve_or_resume(
-      liveDbPath,
-      body.customer_id,
-      body.order_id,
-      body.order_version,
-      body.install_id,
-      body.op_seq,
-      body.amount_text,
-      clientVer,
-    ) as TautOutcome<{
-      action: string;
-      order_id: number;
-      order_version: number;
-      canonical_op_key: string;
-      canonical_install_id: string;
-      canonical_op_seq: number;
-      authoritative_amount_text: string;
-      status: string;
-      receipt: string;
-      decline_reason: string;
-      provider_tx_id: string;
-      protocol_version: number;
-    }>;
-
-    if (!res.ok) {
-      const k = res.error?.kind ?? "BadRequest";
-      const code = k === "Unauthorized" ? 401 : k === "OrderVersionConflict" ? 409 : 400;
-      return { httpStatus: code, payload: { error: k } };
-    }
-
-    const dec = res.value;
-    if (dec.action === "AlreadyAccepted" || dec.action === "AlreadyRefused") {
-      return {
-        httpStatus: 200,
-        payload: {
-          order_id: dec.order_id,
-          order_version: dec.order_version,
-          install_id: dec.canonical_install_id,
-          op_seq: dec.canonical_op_seq,
-          amount_text: dec.authoritative_amount_text,
-          status: dec.status,
-          receipt: dec.receipt,
-          reason: dec.decline_reason,
-          provider_tx_id: dec.provider_tx_id,
-          protocol_version: dec.protocol_version,
-        },
-      };
-    }
-
-    if (dec.action === "ReconcileExisting") {
-      const found = provider.lookup(dec.canonical_op_key);
-      if (found) {
-        const rec = expectOk<any>(
-          CheckoutServer.record_provider_outcome(
-            liveDbPath,
-            dec.order_id,
-            dec.order_version,
-            found.status,
-            found.receipt,
-            found.reason,
-            found.providerTxId,
-          ),
-          "reconcile record_provider_outcome",
-        );
-        return {
-          httpStatus: 200,
-          payload: {
-            order_id: rec.order_id,
-            order_version: rec.order_version,
-            install_id: rec.canonical_install_id,
-            op_seq: rec.canonical_op_seq,
-            amount_text: rec.authoritative_amount_text,
-            status: rec.status,
-            receipt: rec.receipt,
-            reason: rec.decline_reason,
-            provider_tx_id: rec.provider_tx_id,
-            protocol_version: rec.protocol_version,
-          },
-        };
-      }
-      return {
-        httpStatus: 200,
-        payload: {
-          order_id: dec.order_id,
-          order_version: dec.order_version,
-          install_id: dec.canonical_install_id,
-          op_seq: dec.canonical_op_seq,
-          amount_text: dec.authoritative_amount_text,
-          status: "Uncertain",
-          receipt: "",
-          reason: "",
-          provider_tx_id: "",
-          protocol_version: dec.protocol_version,
-        },
-      };
-    }
-
-    // `CallProvider`: SQLite intent is ALREADY durably persisted before calling provider!
-    const prov = provider.charge(dec.canonical_op_key, dec.order_id, dec.authoritative_amount_text);
-    if (prov.timedOut) {
-      // Provider accepted the charge, but network timed out BEFORE server could observe/return it!
-      expectOk(
-        CheckoutServer.record_provider_outcome(
-          liveDbPath,
-          dec.order_id,
-          dec.order_version,
-          "Uncertain",
-          "",
-          "",
-          "",
-        ),
-        "mark attempt Uncertain on timeout",
-      );
-      return {
-        httpStatus: 504,
-        simulateTimeout: true,
-        payload: {
-          order_id: dec.order_id,
-          order_version: dec.order_version,
-          install_id: dec.canonical_install_id,
-          op_seq: dec.canonical_op_seq,
-          amount_text: dec.authoritative_amount_text,
-          status: "Uncertain",
-          receipt: "",
-          reason: "",
-          provider_tx_id: "",
-          protocol_version: dec.protocol_version,
-        },
-      };
-    }
-
-    const rec = expectOk<any>(
-      CheckoutServer.record_provider_outcome(
-        liveDbPath,
-        dec.order_id,
-        dec.order_version,
-        prov.record.status,
-        prov.record.receipt,
-        prov.record.reason,
-        prov.record.providerTxId,
-      ),
-      "record provider outcome",
-    );
-    return {
-      httpStatus: 200,
-      payload: {
-        order_id: rec.order_id,
-        order_version: rec.order_version,
-        install_id: rec.canonical_install_id,
-        op_seq: rec.canonical_op_seq,
-        amount_text: rec.authoritative_amount_text,
-        status: rec.status,
-        receipt: rec.receipt,
-        reason: rec.decline_reason,
-        provider_tx_id: rec.provider_tx_id,
-        protocol_version: rec.protocol_version,
-      },
-    };
-  }
 
   async function handleLookup(body: {
     customer_id: string;
@@ -718,7 +462,7 @@ async function main(): Promise<void> {
       const idem = String(req.headers["idempotency-key"] || "");
       if (idem) recordedIdemHeaders.push(idem);
       const body = JSON.parse(await readReqBody(req));
-      const out = await handleSubmit(body);
+      const out = submitPayment(CheckoutServer, liveDbPath, provider, body);
       if (out.simulateTimeout) {
         // Return 504 Gateway Timeout (so browser's Std.Http maps UnexpectedStatus(504) -> StillUnknown / Uncertain cleanly!)
         res.writeHead(504, { "content-type": "application/json", "cache-control": "no-store" });
@@ -919,76 +663,16 @@ async function main(): Promise<void> {
       amountText: string,
       clientVersion: number,
     ): Promise<{ status: string; receipt: string; timedOut: boolean; canonicalOpKey: string }> {
-      const dec = expectOk<any>(
-        CheckoutServer.reserve_or_resume(
-          simDb,
-          "cust-sim",
-          orderId,
-          orderVersion,
-          installId,
-          opSeq,
-          amountText,
-          clientVersion,
-        ),
-        `sim reserve_or_resume(${orderId}, ${installId}:${opSeq})`,
-      );
-      if (dec.action === "AlreadyAccepted" || dec.action === "AlreadyRefused") {
-        return {
-          status: dec.status,
-          receipt: dec.receipt,
-          timedOut: false,
-          canonicalOpKey: dec.canonical_op_key,
-        };
-      }
-      if (dec.action === "ReconcileExisting") {
-        const found = simProvider.lookup(dec.canonical_op_key);
-        if (found) {
-          const rec = expectOk<any>(
-            CheckoutServer.record_provider_outcome(
-              simDb,
-              orderId,
-              orderVersion,
-              found.status,
-              found.receipt,
-              found.reason,
-              found.providerTxId,
-            ),
-            "sim reconcile",
-          );
-          return {
-            status: rec.status,
-            receipt: rec.receipt,
-            timedOut: false,
-            canonicalOpKey: rec.canonical_op_key,
-          };
-        }
-        return { status: "Uncertain", receipt: "", timedOut: false, canonicalOpKey: dec.canonical_op_key };
-      }
-      const prov = simProvider.charge(dec.canonical_op_key, orderId, dec.authoritative_amount_text);
-      if (prov.timedOut) {
-        expectOk(
-          CheckoutServer.record_provider_outcome(simDb, orderId, orderVersion, "Uncertain", "", "", ""),
-          "sim mark Uncertain",
-        );
-        return { status: "Uncertain", receipt: "", timedOut: true, canonicalOpKey: dec.canonical_op_key };
-      }
-      const rec = expectOk<any>(
-        CheckoutServer.record_provider_outcome(
-          simDb,
-          orderId,
-          orderVersion,
-          prov.record.status,
-          prov.record.receipt,
-          prov.record.reason,
-          prov.record.providerTxId,
-        ),
-        "sim record outcome",
-      );
+      const response = submitPayment(CheckoutServer, simDb, simProvider, {
+        customer_id: "cust-sim", order_id: orderId, order_version: orderVersion, install_id: installId,
+        op_seq: opSeq, amount_text: amountText, client_version: clientVersion,
+      });
+      if (!response.ok) throw new Error(response.payload.error);
       return {
-        status: rec.status,
-        receipt: rec.receipt,
-        timedOut: false,
-        canonicalOpKey: rec.canonical_op_key,
+        status: response.payload.status,
+        receipt: response.payload.receipt,
+        timedOut: response.simulateTimeout,
+        canonicalOpKey: response.canonicalOpKey,
       };
     }
 
@@ -1116,7 +800,7 @@ async function main(): Promise<void> {
       );
     }
 
-    // --- Scenario (4): Delayed earlier reply (stale Intent ignored by L3 Payment.on_server) ---
+    // --- Scenario (4): Delayed earlier reply (stale Intent ignored by Payment.on_server) ---
     {
       const [stInit] = expectOk<[any, any[]]>(
         CheckoutPayment.init({
@@ -1199,9 +883,9 @@ async function main(): Promise<void> {
     } catch {}
   }
 
-  const zombies = countZombieZ3();
+  const zombies = countTestZ3();
   const orphanChrome = countChromiumByPid(browserPid);
-  check(zombies === 0, `Expected 0 zombie Z3 processes, found ${zombies}`);
+  check(zombies === 0, `Expected 0 remaining Z3 processes in the test process tree, found ${zombies}`);
   check(orphanChrome === 0, `Expected 0 orphan Chromium processes, found ${orphanChrome}`);
 
   console.log(
@@ -1212,8 +896,8 @@ async function main(): Promise<void> {
         status: failed === 0 ? "PASS" : "FAIL",
         checks: passed,
         failed,
-        l3Functions: totalL3Fns,
-        l3Vcs: totalL3Vcs,
+        verifiedFunctions: totalFns,
+        verifiedVcs: totalVcs,
         reactBytes: 0,
         spaJsRawBytes: spaBudget.totalRaw,
         spaJsSumGz9Bytes: spaBudget.sumGz9,

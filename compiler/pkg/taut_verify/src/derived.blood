@@ -1,0 +1,140 @@
+namespace taut_verify
+
+// Recognize f(x1,...,xn) in an input law. Resolve by declaration, check
+// argument positions (named arguments can be reordered), and reject
+// rebinding or additional calls. Otherwise keep the ordinary body path.
+priv fn direct_application(ast: taut_syntax.Ast, rule: taut_syntax.RuleDecl,
+    law: taut_syntax.FnDecl, target: taut_typecheck.FnInfo) -> u32 {
+    let none = taut_syntax.NO_ID
+    if law.params.len.to_u64() != target.param_names.len() || law.params.len == 0u32 { return none }
+    let call = none
+    let capture = none
+    let capture_arg = none
+    let i = 0u64
+    while i < ast.exprs.len() {
+        let e = ast.exprs[i]
+        let id = i.to_u32()
+        i = i + 1u64
+        if e.span.start < rule.span.start || e.span.end > rule.span.end { continue }
+        match e.kind {
+            taut_syntax.ExprKind.Lambda { .. } | taut_syntax.ExprKind.Pipe { .. } => return none,
+            taut_syntax.ExprKind.Block { stmts, .. } => { if stmts.len > 0u32 { return none } },
+            taut_syntax.ExprKind.Match { scrutinee, .. } => {
+                if capture == none || scrutinee != capture { return none }
+            },
+            taut_syntax.ExprKind.Call { callee, args, trailing_block } => {
+                if trailing_block != none { return none }
+                let name = match ast.exprs[callee.to_u64()].kind {
+                    taut_syntax.ExprKind.Var { name } => ast.idents[name.to_u64()].name.clone(),
+                    _ => return none,
+                }
+                if name.starts_with("capture:") && args.len == 1u32 && capture == none {
+                    capture = id
+                    capture_arg = ast.call_args[args.start.to_u64()].value
+                    continue
+                }
+                if call != none || name != target.name || args.len != law.params.len { return none }
+                let j = 0u32
+                while j < args.len {
+                    let a = ast.call_args[(args.start + j).to_u64()]
+                    if a.kind == 2u8 || (a.kind == 1u8 && ast.idents[a.label.to_u64()].name != target.param_names[j.to_u64()]) { return none }
+                    let binder = ast.fn_params[(law.params.start + j).to_u64()].name
+                    let param = ast.idents[binder.to_u64()].name
+                    if param == "outcome" { return none }
+                    match ast.exprs[a.value.to_u64()].kind {
+                        taut_syntax.ExprKind.Var { name } => { if ast.idents[name.to_u64()].name != param { return none } },
+                        _ => return none,
+                    }
+                    j = j + 1u32
+                }
+                call = id
+            },
+            _ => {},
+        }
+    }
+    if call == none || ast.exprs[call.to_u64()].span.start < ast.exprs[rule.predicate.to_u64()].span.start { return none }
+    if target.fails_defs.len() == 0u64 && capture == none { return call }
+    if capture_arg == call && target.fails_defs.len() == 1u64 { return capture }
+    none
+}
+
+// Use a fresh result constrained only by previously proved relations.
+// The guard is an implication around the original expression, which
+// retains its own short-circuit paths. A captured result is the whole
+// Outcome. A failed summary attempt is discarded before the body retry.
+priv fn derived_call(mut ctx: VcCtx, fd: taut_syntax.FnDecl, target_id: u32, args: [SmtExpr], fallible: bool, published_only: bool) -> Option<SymResult> {
+    if !ctx.try_summaries || ctx.ast.rules.len() < 1u64 { return .None }
+    let safe = match ctx.fn_statuses.get_view(target_id) { .Some(code) => code == 1u8, .None => false }
+    if !safe { return .None }
+    let target = ctx.tenv.fns[target_id.to_u64()].clone()
+    if target.has_assume || target.uses_names.len() != 0u64 || target.in_recursive_scc || target.is_foreign { return .None }
+    let ty = if fallible { ctx.outcome_ty } else { target.ret_type }
+    let result: Option<SmtExpr> = .None
+    let explicit = !published_only
+    let ri = 0u64
+    while ri < ctx.ast.rules.len() && !explicit {
+        let r = ctx.ast.rules[ri]
+        if r.is_pub && r.subject == target.name { explicit = true }
+        ri = ri + 1u64
+    }
+    if explicit && fd.ens_clauses.len > 0u32 {
+        let sym = fresh_sym(mut ctx, "__summary_result")
+        let sort = ctx.enc.sort_of(ctx.tenv, ty)
+        ctx.base_decls.push(smt_declare_const(sym.clone(), sort))
+        let value = smt_sym(mut ctx.enc.pool, sym)
+        let out_ty = if fallible { ty } else { make_outcome_ty(mut ctx.tenv, ty, taut_typecheck.TY_NEVER) }
+        let outcome = if fallible { value } else { make_outcome_ok_ty(mut ctx, out_ty, value) }
+        let facts: Vec<SmtExpr> = Vec.new()
+        emit_type_invariants(mut ctx, ty, value, 0u32, mut facts)
+        let relation = call_contract(mut ctx, fd, target_id, args, outcome, out_ty, mut facts)
+        emit_path_scoped_axiom(mut ctx, relation)
+        ctx.used_summary = true
+        result = .Some(value)
+    }
+    let i = 0u64
+    while i < ctx.ast.rules.len() {
+        let rule = ctx.ast.rules[i].clone()
+        i = i + 1u64
+        if (published_only && !rule.is_pub) || rule.sampled || rule.closed || rule.subject.len() != 0u64 || rule.run.root.len() != 0u64 { continue }
+        let name = ctx.ast.idents[rule.name.to_u64()].name.clone()
+        let law_id = match ctx.tenv.modules[ctx.mod_idx.to_u64()].name_to_idx.get_view_str(name) {
+            .Some(id) => id, .None => continue,
+        }
+        if law_id == ctx.fn_info_idx { continue }
+        let proved = match ctx.fn_statuses.get_view(law_id) { .Some(code) => code == 1u8, .None => false }
+        if !proved { continue }
+        let law = match find_fn_decl_by_name(ctx.ast, name) { .Some(fd) => fd, .None => continue }
+        let site = direct_application(ctx.ast, rule, law, target)
+        if site == taut_syntax.NO_ID { continue }
+        let j = 0u64
+        while j < args.len() {
+            let binder_ty = ctx.tenv.fns[law_id.to_u64()].param_types[j]
+            if !taut_typecheck.type_eq_strict(ctx.tenv.pool, binder_ty, target.param_types[j]) { break }
+            j = j + 1u64
+        }
+        if j != args.len() { continue }
+        let value = match result {
+            .Some(v) => v,
+            .None => {
+                let sym = fresh_sym(mut ctx, "__rule_result")
+                let sort = ctx.enc.sort_of(ctx.tenv, ty)
+                ctx.base_decls.push(smt_declare_const(sym.clone(), sort))
+                let v = smt_sym(mut ctx.enc.pool, sym)
+                result = .Some(v)
+                v
+            },
+        }
+        let facts: Vec<SmtExpr> = Vec.new()
+        ctx.rule_substitution = .Some((site, value, ty))
+        let relation = call_contract(mut ctx, law, law_id, args, value, ty, mut facts)
+        ctx.rule_substitution = .None
+        ctx.called_fn_idxs.push(law_id)
+        if published_only { ctx.imported_facts.push(law_id) }
+        ctx.used_summary = true
+        emit_path_scoped_axiom(mut ctx, relation)
+    }
+    match result {
+        .Some(v) => .Some(if fallible { sym_partial_fail(v, ty) } else { sym_ok(v, ty) }),
+        .None => .None,
+    }
+}

@@ -191,7 +191,6 @@ async function main(): Promise<void> {
         clientProj,
         "src/App/ClientDecCompat.tt",
         `module App.ClientDecCompat
-level L1
 realm client
 
 import Core.Option
@@ -226,7 +225,6 @@ pub export fn client_traced_smoke() -> Bool uses { Async } =
         [
           "traced_db_missing_trace",
           `module App.NegTracedDb
-level L1
 realm server
 import Std.Sql
 pub struct Row { n: Int }
@@ -240,7 +238,6 @@ pub fn bad() -> Array(Row) fails Std.Sql.SqlError =
         [
           "traced_http_missing_trace",
           `module App.NegTracedHttp
-level L1
 realm server
 import Core.Option
 import Std.Http
@@ -261,7 +258,6 @@ pub fn bad() -> Outcome(Std.Http.HttpResponse, Std.Http.HttpError(Never)) uses {
         [
           "traced_hc_missing_trace",
           `module App.NegTracedHc
-level L1
 realm server
 import Std.HttpClient
 pub fn bad() -> Outcome(Std.HttpClient.ClientResponse, Std.HttpClient.ClientError) uses { Async } =
@@ -301,7 +297,6 @@ pub fn bad() -> Outcome(Std.HttpClient.ClientResponse, Std.HttpClient.ClientErro
         stagedProj,
         "src/App/UseStaged.tt",
         `module App.UseStaged
-level L1
 realm server
 import Core.Bytes
 import Core.Time
@@ -345,7 +340,6 @@ pub fn staged_smoke() -> Text fails StagedStd.Random.RandomError =
       proj,
       "src/App/DecoratorsHarness.tt",
       `module App.DecoratorsHarness
-level L1
 realm server
 
 import Core.Array

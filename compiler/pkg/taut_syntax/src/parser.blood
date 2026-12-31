@@ -25,7 +25,6 @@ pub struct Parser {
 pub fn Parser.new(src: view str, move ts: TokenStream, collect_lints: bool) -> Parser {
     let empty_hdr = ModuleHeader {
         name: NO_ID,
-        level: AssuranceLevel.L0,
         has_realm: false,
         realm: Realm.Shared,
         span: NodeSpan { start: 0u32, end: 0u32, line: 1u32, col: 1u32, end_line: 1u32, end_col: 1u32 },
@@ -297,24 +296,9 @@ pub fn p_parse_upper_path(mut p: Parser) -> u32 fails { SyntaxDiag } {
 fn parse_module_header(mut p: Parser) -> ModuleHeader fails { SyntaxDiag } {
     let mod_kw: Token = p_expect(mut p, TokenKind.KwModule, "'module'")?
     let name: u32 = p_parse_upper_path(mut p)?
-    let _ = p_expect_ctx(mut p, "level")?
-    let lvl_tok: Token = p_expect(mut p, TokenKind.UpperIdent, "assurance level (L0, L1, L2, or L3)")?
-    let lvl_s: view str = p_text(p, lvl_tok)
-    let level: AssuranceLevel = if lvl_s == "L0" {
-        AssuranceLevel.L0
-    } else if lvl_s == "L1" {
-        AssuranceLevel.L1
-    } else if lvl_s == "L2" {
-        AssuranceLevel.L2
-    } else if lvl_s == "L3" {
-        AssuranceLevel.L3
-    } else {
-        fail p_err_hint(
-            SyntaxCode.InvalidAssuranceLevel,
-            "Invalid assurance level '${lvl_s}'",
-            lvl_tok,
-            "Module level must be one of `L0`, `L1`, `L2`, or `L3`.",
-        )
+    let lvl_tok = p_prev(p)
+    if p_is_ctx(p, "level", 0i64) {
+        fail p_err_at(SyntaxCode.InvalidAssuranceLevel, "Modules have no level declaration", p_peek(p, 0i64))
     }
     let has_realm: bool = false
     let realm: Realm = Realm.Shared
@@ -342,7 +326,6 @@ fn parse_module_header(mut p: Parser) -> ModuleHeader fails { SyntaxDiag } {
     }
     ModuleHeader {
         name,
-        level,
         has_realm,
         realm,
         span: NodeSpan.merge(NodeSpan.from_tok(mod_kw), end_sp),
@@ -401,6 +384,9 @@ fn parse_attrs(mut p: Parser) -> SliceRange fails { SyntaxDiag } {
     while p_check(p, TokenKind.At, 0i64) {
         let at_tok: Token = p_advance(mut p)
         let name: u32 = p_expect_ident(mut p, "attribute name")?
+        if p.ast.idents[name.to_u64()].name == "complete" {
+            fail p_err_at(SyntaxCode.ExpectedToken, "Unknown attribute @complete. State the property in a rule", at_tok)
+        }
         let end_sp: NodeSpan = p.ast.idents[name.to_u64()].span
         let arg_ids: Vec<u32> = Vec.new()
         if p_check(p, TokenKind.LParen, 0i64) && p_same_line(end_sp.end_line, p_peek(p, 0i64)) {
@@ -1086,7 +1072,6 @@ fn parse_fn_decl(
     let req_ids: Vec<u32> = Vec.new()
     let ens_ids: Vec<u32> = Vec.new()
     let decreases: u32 = NO_ID
-    let unspec_ids: Vec<u32> = Vec.new()
     let empty_sp: NodeSpan = NodeSpan { start: 0u32, end: 0u32, line: 1u32, col: 1u32, end_line: 1u32, end_col: 1u32 }
     let has_http: bool = false
     let http_method: HttpMethod = HttpMethod.Get
@@ -1136,11 +1121,6 @@ fn parse_fn_decl(
             let _ = p_advance(mut p)
             decreases = p_parse_contract_expr(mut p)?
             end_sp = p.ast.exprs[decreases.to_u64()].span
-        } else if p_is_ctx(p, "unspecified", 0i64) {
-            let _ = p_advance(mut p)
-            let fid: u32 = p_expect_ident(mut p, "unspecified field name")?
-            unspec_ids.push(fid)
-            end_sp = p.ast.idents[fid.to_u64()].span
         } else if modifier == FnModifier.Remote && p_is_ctx(p, "http", 0i64) {
             let http_kw: Token = p_peek(p, 0i64)
             if has_http {
@@ -1262,7 +1242,6 @@ fn parse_fn_decl(
         req_clauses: p_push_id_slice(mut p, req_ids),
         ens_clauses: p_push_id_slice(mut p, ens_ids),
         decreases,
-        unspecified: p_push_id_slice(mut p, unspec_ids),
         remote_meta,
         body,
         span: NodeSpan.merge(start_sp, end_sp),
@@ -1741,7 +1720,7 @@ fn parse_top_decl(mut p: Parser) -> TopDecl fails { SyntaxDiag } {
         })
     }
 
-    // Phase 1 L1 / Phase 6A v3.4 / RFC-0002 contextual `[propagating] cap Name [in realm server | client | shared] [{ CapOpDecl* }]`
+    // Phase 1 / Phase 6A v3.4 / RFC-0002 contextual `[propagating] cap Name [in realm server | client | shared] [{ CapOpDecl* }]`
     let is_prop_cap: bool = p_is_ctx(p, "propagating", 0i64) && p_is_ctx(p, "cap", 1i64) && p_check(p, TokenKind.UpperIdent, 2i64)
     if is_prop_cap || (p_is_ctx(p, "cap", 0i64) && p_check(p, TokenKind.UpperIdent, 1i64)) {
         if is_prop_cap { let _ = p_advance(mut p) }
@@ -2102,7 +2081,19 @@ fn parse_type_inner(mut p: Parser) -> u32 fails { SyntaxDiag } {
                     let it: Token = p_advance(mut p)
                     TypeArg { is_int: true, int_raw: p_text(p, it).to_owned(), ty: NO_ID, span: NodeSpan.from_tok(it) }
                 } else {
-                    let ty: u32 = p_parse_type(mut p)?
+                    let ty: u32 = if p.ast.path_str(path) == "Snapshot" && p_peek(p, 0i64).kind == TokenKind.UpperIdent {
+                        let target = p_parse_upper_path(mut p)?
+                        if p_check(p, TokenKind.Dot, 0i64) && p_check(p, TokenKind.Ident, 1i64) {
+                            let _ = p_advance(mut p)
+                            let id = p_expect_ident(mut p, "entry function")?
+                            let sp = p.ast.idents[id.to_u64()].span
+                            let last = p.ast.paths[target.to_u64()].segs.len
+                            p.ast.paths[target.to_u64()].segs.len = last + 1u32
+                            p.ast.paths[target.to_u64()].span = NodeSpan.merge(p.ast.paths[target.to_u64()].span, sp)
+                        }
+                        let sp = p.ast.paths[target.to_u64()].span
+                        p_add_type(mut p, TypeKind.Named { path: target, args: SliceRange { start: 0u32, len: 0u32 } }, sp)
+                    } else { p_parse_type(mut p)? }
                     TypeArg { is_int: false, int_raw: "", ty, span: p.ast.types[ty.to_u64()].span }
                 }
                 if t_args.len() == 0u64 { first_sp = ta.span }
@@ -2736,6 +2727,44 @@ fn parse_widget_decl(
 
 /// Parses a complete Taut v3.3 module source string into an arena-indexed `Ast`.
 pub fn parse_module(src: view str, collect_lints: bool) -> Ast fails { SyntaxDiag } {
+    parse_module_inner(src, collect_lints, RuleMode.Rules)?
+}
+
+fn parse_module_inner(src: view str, collect_lints: bool, mode: RuleMode) -> Ast fails { SyntaxDiag } {
+    let sources: Vec<str> = Vec.new()
+    parse_package_module(src, collect_lints, mode, sources.view_of())?
+}
+
+pub fn parse_package_module(src: view str, collect_lints: bool, mode: RuleMode, sources: [str]) -> Ast fails { SyntaxDiag } {
+    let p = parse_module_decls(src, collect_lints, mode)?
+    resolve_snapshots(mut p, sources)?
+    p.ast
+}
+
+// A document outline only needs declarations. Imported snapshot types
+// are resolved by the workspace pass with all open overlays available.
+pub fn parse_outline(src: view str, mode: RuleMode) -> Ast fails { SyntaxDiag } {
+    let p = parse_module_decls(src, false, mode)?
+    p.ast
+}
+
+fn parse_module_decls(src: view str, collect_lints: bool, mode: RuleMode) -> Parser fails { SyntaxDiag } {
+    let layout = SourceLayout { rule_slots: Vec.new() }
+    let p = parse_source_decls(src, collect_lints, mode, false, mut layout)?
+    if p.ast.rules.len() > 0u64 { resolve_summaries(mut p)?; resolve_rule_instances(mut p)? }
+    if mode == RuleMode.Preview && p.ast.rules.len() == 0u64 {
+        fail p_err_at(SyntaxCode.ExpectedToken, "Expected at least one input rule", p_peek(p, 0i64))
+    }
+    p
+}
+
+// The formatter needs source order before summary resolution attaches
+// contracts to functions and input rules become synthetic proof laws.
+struct SourceLayout {
+    rule_slots: Vec<u64>,
+}
+
+fn parse_source_decls(src: view str, collect_lints: bool, mode: RuleMode, formatting: bool, mut layout: SourceLayout) -> Parser fails { SyntaxDiag } {
     let ts: TokenStream = tokenize(src)?
     let p = Parser.new(src, move ts, collect_lints)
     p.ast.header = parse_module_header(mut p)?
@@ -2751,8 +2780,32 @@ pub fn parse_module(src: view str, collect_lints: bool) -> Ast fails { SyntaxDia
         p.ast.imports.push(imp)
     }
     while !p_is_end(p) {
-        let decl: TopDecl = parse_top_decl(mut p)?
+        let prefix = if p_check(p, TokenKind.KwPub, 0i64) { 1i64 } else { 0i64 }
+        let summary = p_is_ctx(p, "summary", prefix)
+        let is_rule = p_is_ctx(p, "rule", prefix) || (p_is_ctx(p, "check", prefix) && p_is_ctx(p, "rule", prefix + 1i64))
+        if formatting && (summary || is_rule) {
+            layout.rule_slots.push(p.ast.decls.len())
+            if summary { parse_summary(mut p)? } else { let _ = parse_rule(mut p)? }
+            continue
+        }
+        if summary {
+            parse_summary(mut p)?
+            continue
+        }
+        let decl = if is_rule {
+            match parse_rule(mut p)? { .Some(d) => d, .None => continue }
+        } else {
+            parse_top_decl(mut p)?
+        }
+        match decl {
+                TopDecl.Fn(fd) => {
+                    if fd.modifier == FnModifier.Fn && fd.ens_clauses.len > 0u32 {
+                        fail p_err_at(SyntaxCode.ExpectedToken, "Ordinary functions have no `ensures`; write `summary rule \"name\" for ${p.ast.idents[fd.name.to_u64()].name} { ... }` instead", p_prev(p))
+                    }
+                },
+                _ => {},
+        }
         p.ast.decls.push(decl)
     }
-    p.ast
+    p
 }

@@ -184,13 +184,13 @@ async function main(): Promise<void> {
     }
     const match = spawnSync(bin, ["check", "--stdin", "--json"], {
       env: shareEnv, encoding: "utf8",
-      input: "module Test\nlevel L1\npub fn bad() -> Int = match missing { true => 1, false => 2, }\n" +
+      input: "module Test\npub fn bad() -> Int = match missing { true => 1, false => 2, }\n" +
         "pub fn other(n: Int) -> Int = match n { true => 1, _ => 2, }\n",
     });
     const errors = JSON.parse(match.stdout).diagnostics;
     check(match.status === 1 && errors.some((d: any) => d.code === "UnknownIdentifier") &&
-      !errors.some((d: any) => d.line === 3 && d.code === "PatternTypeMismatch") &&
-      errors.some((d: any) => d.line === 4 && d.code === "PatternTypeMismatch"),
+      !errors.some((d: any) => d.line === 2 && d.code === "PatternTypeMismatch") &&
+      errors.some((d: any) => d.line === 3 && d.code === "PatternTypeMismatch"),
       "only suppress the failed scrutinee cascade: " + match.stdout);
 
     // §1. P2-8: `query --emitted` & `_taut_artifacts.json` public-only parity
@@ -205,7 +205,6 @@ async function main(): Promise<void> {
       // Add an extra module with `pub export machine` vs `pub machine` and `pub fn` vs `pub export fn`
       writeFiles(fsProj, {
         "src/Fsapp/Extra.tt": `module Fsapp.Extra
-level L1
 realm shared
 
 pub type EMsg = | Tick
@@ -428,6 +427,8 @@ pub export fn visible_helper(x: Int) -> Int = hidden_helper(x: x)
 
       const rCheck = runCmd(bin, [...stdExtraArgs, "check", recipeDir], { env: shareEnv });
       check(rCheck.status === 0, `§3 recipe tautc check ok: ${rCheck.stderr}\n${rCheck.stdout}`);
+      const rLock = runCmd(bin, [...stdExtraArgs, "lock", "--contracts", recipeDir], { env: shareEnv });
+      check(rLock.status === 0, `§3 recipe tautc lock ok: ${rLock.stderr}\n${rLock.stdout}`);
       const rVerify = runCmd(bin, [...stdExtraArgs, "verify", "--ci", recipeDir], { env: shareEnv });
       check(rVerify.status === 0, `§3 recipe tautc verify --ci ok: ${rVerify.stderr}\n${rVerify.stdout}`);
       const rTest = runCmd(bin, [...stdExtraArgs, "test", recipeDir], { env: shareEnv });
@@ -579,7 +580,6 @@ pub export fn visible_helper(x: Int) -> Int = hidden_helper(x: x)
     {
       const hintProj = mkTmp("taut_astra_p2_11_hints_");
       const header = `module App
-level L1
 realm shared
 import Core.Array
 `;
@@ -710,7 +710,7 @@ import Core.Array
       const projDir = mkTmp("taut_astra_p3_13_proj_");
       writeFiles(projDir, {
         "taut.toml": `[package]\nname = "p313"\nversion = "0.1.0"\n`,
-        "src/Main.tt": `module Main\nlevel L1\nrealm shared\npub fn ok() -> Int = 1\n`,
+        "src/Main.tt": `module Main\nrealm shared\npub fn ok() -> Int = 1\n`,
       });
 
       for (const [label, cwd] of [
@@ -728,7 +728,7 @@ import Core.Array
 
       // Missing values for value-taking flags also exit 2
       for (const argv of [
-        ["verify", "--seed"],
+        ["verify", "--rlimit"],
         ["lock", "--out"],
         ["mutate-spec", "--max-mutants"],
         ["import-jsx", "--module"],
@@ -751,7 +751,7 @@ import Core.Array
       const opProj = mkTmp("taut_opus_cli_");
       writeFiles(opProj, {
         "taut.toml": `[package]\nname = "opus-cli"\nversion = "0.1.0"\n`,
-        "src/App/Main.tt": `module App.Main\nlevel L1\nrealm shared\npub fn greet_user(name: Text) -> Text = name\n`,
+        "src/App/Main.tt": `module App.Main\nrealm shared\npub fn greet_user(name: Text) -> Text = name\n`,
       });
 
       // 7a. `tautc query <pattern>` defaults to `.` when project dir omitted
@@ -763,9 +763,14 @@ import Core.Array
         `§7a query default '.' finds greet_user: ${qDef.stdout}`,
       );
 
-      // 7b. Reject 0-module targets: `check src/App/Main.tt`, `check src`, `audit src`
+      // 7b. One file is checked for real. A directory without modules is rejected.
       const chkFile = runCmd(bin, [...stdExtraArgs, "check", "--json", join(opProj, "src/App/Main.tt")], { cwd: opProj, env: shareEnv });
-      check(chkFile.status !== 0 && JSON.parse(chkFile.stdout.trim()).ok === false, `§7b check single .tt file fails closed (rc=${chkFile.status}, out=${chkFile.stdout})`);
+      check(chkFile.status === 0 && JSON.parse(chkFile.stdout.trim()).ok === true, `§7b check accepts a valid .tt file (rc=${chkFile.status}, out=${chkFile.stdout})`);
+      const badFile = join(mkTmp("taut_opus_bad_"), "Bad.tt");
+      writeFileSync(badFile, "module Bad\nrealm shared\npub fn f(x: Int) -> Text = x\n");
+      const chkBad = runCmd(bin, [...stdExtraArgs, "check", "--json", badFile], { cwd: opProj, env: shareEnv });
+      check(chkBad.status !== 0 && JSON.parse(chkBad.stdout.trim()).diagnostics.some((d: any) => d.code === "TypeMismatch"),
+        `§7b check reports errors in one .tt file (rc=${chkBad.status}, out=${chkBad.stdout})`);
 
       const chkSrc = runCmd(bin, [...stdExtraArgs, "check", "--json", join(opProj, "src")], { cwd: opProj, env: shareEnv });
       check(chkSrc.status !== 0 && JSON.parse(chkSrc.stdout.trim()).ok === false, `§7b check src/ dir fails closed (rc=${chkSrc.status}, out=${chkSrc.stdout})`);
@@ -775,14 +780,14 @@ import Core.Array
 
       // 7c. `tautc check --stdin` works on valid & invalid modules
       const stdinOk = spawnSync(bin, [...stdExtraArgs, "check", "--stdin"], {
-        input: "module StdinDemo\nlevel L1\nrealm shared\npub fn add1(x: Int) -> Int = x + 1\n",
+        input: "module StdinDemo\nrealm shared\npub fn add1(x: Int) -> Int = x + 1\n",
         encoding: "utf8",
         env: shareEnv,
       });
       check(stdinOk.status === 0, `§7c check --stdin valid module exits 0 (rc=${stdinOk.status}, err=${stdinOk.stderr})`);
 
       const stdinBad = spawnSync(bin, [...stdExtraArgs, "check", "--stdin", "--json"], {
-        input: "module StdinBad\nlevel L1\nrealm shared\nimport Std.Resumability\npub fn copy(s: Text) -> Text = s\n",
+        input: "module StdinBad\nrealm shared\nimport Std.Resumability\npub fn copy(s: Text) -> Text = s\n",
         encoding: "utf8",
         env: shareEnv,
       });
@@ -800,7 +805,7 @@ import Core.Array
       const neverProj = mkTmp("taut_opus_never_");
       writeFiles(neverProj, {
         "taut.toml": `[package]\nname = "never-casc"\nversion = "0.1.0"\n`,
-        "src/App.tt": `module App\nlevel L1\nrealm shared\nimport Core.Array\npub fn bad(xs: Array(Int)) -> Int = Array.size(xs)\n`,
+        "src/App.tt": `module App\nrealm shared\nimport Core.Array\npub fn bad(xs: Array(Int)) -> Int = Array.size(xs)\n`,
       });
       const nevChk = runCmd(bin, [...stdExtraArgs, "check", "--json", neverProj], { env: shareEnv });
       const nevJ = JSON.parse(nevChk.stdout.trim());

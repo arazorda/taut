@@ -1,0 +1,118 @@
+module Shop.Refund
+level L3
+realm shared
+
+import Core.Decimal
+
+pub domain Money = Decimal53(2) in 0.00d..=100_000.00d
+
+pub struct Order { paid: Money, refunded: Money, days: Int, final_sale: Bool, damaged: Bool }
+  invariant self.refunded <= self.paid && self.days >= 0 && self.days <= 3650
+
+pub struct Refund { payout: Money, fee: Money }
+
+pub error RefundError = | ExceedsRemaining | FinalSale | TooLate
+
+-- Taut has no conversion from a computed Decimal53(2) back to Money, so the fee is
+-- rebuilt exactly from Money literals, one power of two (in cents) at a time.
+fn wide(_ m: Money) -> Decimal53(2)
+  ensures match outcome { Ok(w) => w == Decimal.mul_int(m, 1), Fail(_) => false }
+= Decimal.mul_int(m, 1)
+
+fn add_bit(_ acc: Money, x: Decimal53(2), step: Money) -> Money
+  requires step <= 10_485.76d && wide(acc) <= x && x - wide(acc) < wide(step) + wide(step)
+  ensures match outcome { Ok(r) => wide(r) <= x && x - wide(r) < wide(step), Fail(_) => false }
+= if wide(acc) + wide(step) <= x { acc + step } else { acc }
+
+fn bits1(_ x: Decimal53(2)) -> Money
+  requires x >= 0.00d && x <= 15_000.00d
+  ensures match outcome { Ok(r) => wide(r) <= x && x - wide(r) < 163.84d, Fail(_) => false }
+= {
+  let start: Money = 0.00d
+  start
+  |> add_bit(x: x, step: 10485.76d)
+  |> add_bit(x: x, step: 5242.88d)
+  |> add_bit(x: x, step: 2621.44d)
+  |> add_bit(x: x, step: 1310.72d)
+  |> add_bit(x: x, step: 655.36d)
+  |> add_bit(x: x, step: 327.68d)
+  |> add_bit(x: x, step: 163.84d)
+}
+
+fn bits2(_ acc: Money, x: Decimal53(2)) -> Money
+  requires wide(acc) <= x && x - wide(acc) < 163.84d
+  ensures match outcome { Ok(r) => wide(r) <= x && x - wide(r) < 1.28d, Fail(_) => false }
+= {
+  acc
+  |> add_bit(x: x, step: 81.92d)
+  |> add_bit(x: x, step: 40.96d)
+  |> add_bit(x: x, step: 20.48d)
+  |> add_bit(x: x, step: 10.24d)
+  |> add_bit(x: x, step: 5.12d)
+  |> add_bit(x: x, step: 2.56d)
+  |> add_bit(x: x, step: 1.28d)
+}
+
+fn bits3(_ acc: Money, x: Decimal53(2)) -> Money
+  requires wide(acc) <= x && x - wide(acc) < 1.28d
+  ensures match outcome { Ok(r) => wide(r) <= x && x - wide(r) < 0.01d, Fail(_) => false }
+= {
+  acc
+  |> add_bit(x: x, step: 0.64d)
+  |> add_bit(x: x, step: 0.32d)
+  |> add_bit(x: x, step: 0.16d)
+  |> add_bit(x: x, step: 0.08d)
+  |> add_bit(x: x, step: 0.04d)
+  |> add_bit(x: x, step: 0.02d)
+  |> add_bit(x: x, step: 0.01d)
+}
+
+fn to_money(_ x: Decimal53(2)) -> Money
+  requires x >= 0.00d && x <= 15_000.00d
+  ensures match outcome { Ok(r) => wide(r) == x, Fail(_) => false }
+= bits1(x) |> bits2(x: x) |> bits3(x: x)
+
+pub export fn decide(order: Order, amount: Money) -> Refund fails RefundError
+  requires amount >= 0.01d
+  ensures match outcome {
+    Ok(r) => amount <= order.paid - order.refunded
+      && (order.damaged || (!order.final_sale && order.days <= 30))
+      && r.payout == amount - r.fee
+      && wide(r.fee) == (if !order.damaged && order.days > 14 {
+        Decimal.mul(amount, 0.15d, to: 2, round: HalfEven)
+      } else {
+        0.00d
+      }),
+    Fail(ExceedsRemaining) => amount > order.paid - order.refunded,
+    Fail(FinalSale) => amount <= order.paid - order.refunded && !order.damaged && order.final_sale,
+    Fail(TooLate) => amount <= order.paid - order.refunded && !order.damaged && !order.final_sale && order.days > 30,
+  }
+= {
+  if amount > order.paid - order.refunded { fail RefundError.ExceedsRemaining }
+  if !order.damaged && order.final_sale { fail RefundError.FinalSale }
+  if !order.damaged && order.days > 30 { fail RefundError.TooLate }
+  let fee = if !order.damaged && order.days > 14 {
+    to_money(Decimal.mul(amount, 0.15d, to: 2, round: HalfEven))
+  } else {
+    0.00d
+  }
+  Refund { payout: amount - fee, fee: fee }
+}
+
+fn sample(days: Int) -> Order
+  requires days >= 0 && days <= 3650
+= Order { paid: 100.00d, refunded: 0.00d, days: days, final_sale: false, damaged: false }
+
+fn fee_of(days: Int, amount: Money) -> Money
+  requires days >= 0 && days <= 3650 && amount >= 0.01d
+= try { decide(order: sample(days: days), amount: amount)?.fee } catch {
+  ExceedsRemaining => 100_000.00d,
+  FinalSale => 100_000.00d,
+  TooLate => 100_000.00d,
+}
+
+test "fee starts on day 15 and rounds half to even" =
+  fee_of(days: 14, amount: 0.10d) == 0.00d
+  && fee_of(days: 15, amount: 0.10d) == 0.02d
+  && fee_of(days: 30, amount: 0.30d) == 0.04d
+  && fee_of(days: 31, amount: 1.00d) == 100_000.00d

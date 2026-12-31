@@ -13,6 +13,7 @@
  * `phase0/0a-kernel/src/{parser,typecheck}.ts` (`typecheckProgram`).
  */
 
+import { oracleInput } from "./oracleInput.ts";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -23,8 +24,8 @@ import { TautTypeError, typecheckProgram } from "../../phase0/0a-kernel/src/type
 
 const THIS_DIR = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(THIS_DIR, "../..");
-const CORES_DIR = resolve(REPO_ROOT, "phase0/0b-verify/cores");
-const PILOT_D_DIR = resolve(REPO_ROOT, "phase0/0d-audit-pilot/arms/arm_d_taut");
+const CORES_DIR = resolve(REPO_ROOT, "compiler/tests/cores");
+const PILOT_D_DIR = resolve(REPO_ROOT, "compiler/tests/cores");
 
 interface DomainInfo {
   name: string;
@@ -94,7 +95,7 @@ function findMod(out: DiffDeclsOutput, name: string): ModuleDeclCheck | undefine
 
 function evalOracle(files: Record<string, string>): { ok: true; modules: Map<string, ReturnType<typeof typecheckProgram>["modules"] extends ReadonlyMap<string, infer V> ? V : never> } | { ok: false; code: string; message: string } {
   try {
-    const mods = Object.values(files).map((src) => parseModule(src));
+    const mods = Object.values(files).map((src) => parseModule(oracleInput(src)));
     const checked = typecheckProgram(mods);
     return { ok: true, modules: checked.modules as any };
   } catch (err) {
@@ -105,7 +106,7 @@ function evalOracle(files: Record<string, string>): { ok: true; modules: Map<str
   }
 }
 
-function wrap(body: string, header = "module Test.Mod\nlevel L3\nrealm shared\n"): Record<string, string> {
+function wrap(body: string, header = "module Test.Mod\nrealm shared\n"): Record<string, string> {
   return { "src/Test/Mod.tt": `${header}\n${body}\n` };
 }
 
@@ -263,8 +264,8 @@ pub let d: Int = helper(x: 1)
       id: "pos/cross-module-qualified-types",
       group: "v33-pos",
       files: {
-        "src/Billing/Money.tt": "module Billing.Money\nlevel L3\nrealm shared\n\npub domain Usd = Decimal53(2) in 0.00d..=1000.00d\n",
-        "src/Billing/Order.tt": "module Billing.Order\nlevel L3\nrealm shared\n\nimport Billing.Money\n\npub struct Order {\n  total: Money.Usd,\n}\n\npub fn make(amount: Billing.Money.Usd) -> Order = { Order { total: amount } }\n",
+        "src/Billing/Money.tt": "module Billing.Money\nrealm shared\n\npub domain Usd = Decimal53(2) in 0.00d..=1000.00d\n",
+        "src/Billing/Order.tt": "module Billing.Order\nrealm shared\n\nimport Billing.Money\n\npub struct Order {\n  total: Money.Usd,\n}\n\npub fn make(amount: Billing.Money.Usd) -> Order = { Order { total: amount } }\n",
       },
       expectOk: true,
     },
@@ -294,7 +295,7 @@ pub fn run() -> Status fails AppErr uses {} = { Active }
     {
       id: "neg/reserved-core-module",
       group: "v33-neg",
-      files: { "src/Core/Mine.tt": "module Core.Mine\nlevel L1\nrealm shared\n\npub let x: Int = 1\n" },
+      files: { "src/Core/Mine.tt": "module Core.Mine\nrealm shared\n\npub let x: Int = 1\n" },
       expectOk: false,
       expectedErrorCode: "DuplicateDecl",
     },
@@ -439,9 +440,13 @@ pub fn run() -> Status fails AppErr uses {} = { Active }
       expectedErrorCode: "CyclicTopLevelValue",
     },
     {
-      id: "neg/fn-named-outcome-with-ensures",
+      id: "neg/fn-named-outcome-with-summary",
       group: "v33-neg",
-      files: wrap("pub fn outcome(x: Int) -> Int ensures true = { x }"),
+      files: wrap(`pub error E = | Bad
+pub fn outcome(x: Int) -> Int fails E = { x }
+summary rule "identity" for outcome {
+  match outcome { Ok(v) => v == x, Fail(_) => false, }
+}`),
       expectOk: false,
       expectedErrorCode: "VariableShadowingForbidden",
     },
@@ -449,8 +454,8 @@ pub fn run() -> Status fails AppErr uses {} = { Active }
       id: "neg/private-type-across-modules",
       group: "v33-neg",
       files: {
-        "src/A.tt": "module A\nlevel L3\nrealm shared\n\nstruct Hidden { x: Int }\npub fn ok() -> Int = { 1 }\n",
-        "src/B.tt": "module B\nlevel L3\nrealm shared\n\nimport A\n\npub struct Bad { h: A.Hidden }\n",
+        "src/A.tt": "module A\nrealm shared\n\nstruct Hidden { x: Int }\npub fn ok() -> Int = { 1 }\n",
+        "src/B.tt": "module B\nrealm shared\n\nimport A\n\npub struct Bad { h: A.Hidden }\n",
       },
       expectOk: false,
       expectedErrorCode: "PrivateSymbolAccess",
@@ -483,7 +488,6 @@ pub fn run() -> Status fails AppErr uses {} = { Active }
       group: "l1-pos",
       files: {
         "src/Gateway/Stripe.tt": `module Gateway.Stripe
-level L1
 realm server
 
 pub cap Net in realm server

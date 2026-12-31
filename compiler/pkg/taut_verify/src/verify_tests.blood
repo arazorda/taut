@@ -148,6 +148,7 @@ test "z3_session_unsat_sat_model_unknown_and_reset" {
         let r3 = Z3Session.check(mut sess, z3_query("q3", "(assert (not-a-real-op 1 2))", false, 0u64))
         assert r3.status is Z3SatStatus.Error
         assert r3.error_message.len() > 0u64
+        assert sess.first_error.contains(r3.id)
 
         // 4. Tiny rlimit yields Unknown on non-trivial integer constraint
         let r4 = Z3Session.check(
@@ -269,7 +270,7 @@ test "octagon_cross_check_against_z3" {
 // ============================================================================
 
 fn read_phase0b_core(name: view str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
-    std.sys.Fs.read_text("../phase0/0b-verify/cores/${name}")?
+    std.sys.Fs.read_text("tests/cores/${name}")?
 }
 
 test "verify_phase0b_ledger_core_proved" {
@@ -286,10 +287,10 @@ test "verify_phase0b_ledger_core_proved" {
         assert fr.vacuity.passed
         assert fr.ok_reachable.passed
         assert fr.determinacy.status is DeterminacyStatus.Complete
+        // `outcome == if ...` copies the body. The other clause is a real property.
         assert fr.spec_mirrors_body.mirrors_body
         assert fr.spec_mirrors_body.has_independent_ensures
-        assert fr.spec_mirrors_body.matching_ensures_indices.len() == 1u64
-        assert fr.spec_mirrors_body.matching_ensures_indices[0u64] == 0u32
+
     }
 }
 
@@ -307,10 +308,10 @@ test "verify_phase0b_inventory_core_proved" {
         assert fr.vacuity.passed
         assert fr.ok_reachable.passed
         assert fr.determinacy.status is DeterminacyStatus.Complete
+        // `outcome == if ...` copies the body. The other clause is a real property.
         assert fr.spec_mirrors_body.mirrors_body
         assert fr.spec_mirrors_body.has_independent_ensures
-        assert fr.spec_mirrors_body.matching_ensures_indices.len() == 1u64
-        assert fr.spec_mirrors_body.matching_ensures_indices[0u64] == 0u32
+
     }
 }
 
@@ -335,7 +336,6 @@ test "verify_adversarial_mutants_refuted" {
     provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
         // 1. Transfer overflow mutant (missing `to.balance > Usd.max - amount` guard)
         let mut_ledger = r#"module Billing.LedgerMut
-level L3
 realm shared
 
 import Core.Text
@@ -386,7 +386,6 @@ pub fn transfer(from: Account, to: Account, amount: Usd) -> (Account, Account)
 
         // 2. Inventory version-overflow mutant (missing `row.version == Version.max`)
         let mut_inv = r#"module Inventory.ReserveMut
-level L3
 realm shared
 
 pub domain Units = Int in 0..=1_000_000_000
@@ -436,39 +435,36 @@ test "verify_anti_gaming_determinacy_vacuity_and_wd" {
     provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
         // 1. Under-determined deposit (omits `frozen` frame) -> Underdetermined
         let underdet_src = r#"module AntiGaming.Det
-level L3
 realm shared
 
 pub domain Bal = Int in 0..=1000
 pub struct Acc { balance: Bal, frozen: Bool }
 
-@complete
 pub fn deposit(a: Acc, amt: Bal) -> Acc
   requires amt > 0
   requires a.balance <= Bal.max - amt
-  ensures match outcome {
-    Ok(next) => next.balance == a.balance + amt,
-    Fail(_) => false,
-  }
 = Acc { ..a, balance: a.balance + amt }
+
+summary rule "deposit" for deposit {
+  result.balance == a.balance + amt
+}
 "#
         let fd1 = verify_source_fn("src/AntiGaming/Det.tt", underdet_src, "deposit", VerifyOptions.default())?
         assert fd1.determinacy.status is DeterminacyStatus.Underdetermined
-        assert fd1.status is EvidenceStatus.Underdetermined
+        assert fd1.status is EvidenceStatus.Proved
 
         // 2. Vacuous precondition (`x > 10 && x < 5`) -> Vacuous
         let vac_src = r#"module AntiGaming.Vac
-level L3
 realm shared
 
 pub fn impossible(x: Int) -> Int
   requires x > 10
   requires x < 5
-  ensures match outcome {
-    Ok(r) => r == x + 1,
-    Fail(_) => false,
-  }
 = x + 1
+
+summary rule "impossible" for impossible {
+  result == x + 1
+}
 "#
         let fv = verify_source_fn("src/AntiGaming/Vac.tt", vac_src, "impossible", VerifyOptions.default())?
         assert !fv.vacuity.passed
@@ -476,15 +472,14 @@ pub fn impossible(x: Int) -> Int
 
         // 3. ContractWD: `1 / x - 1 / x` is NOT well-defined at x == 0
         let wd_bad = r#"module AntiGaming.WdBad
-level L3
 realm shared
 
 pub fn tricky(x: Int) -> Int
-  ensures match outcome {
-    Ok(r) => r == 1 / x - 1 / x,
-    Fail(_) => false,
-  }
 = 0
+
+summary rule "tricky" for tricky {
+  result == 1 / x - 1 / x
+}
 "#
         let fwd = verify_source_fn("src/AntiGaming/WdBad.tt", wd_bad, "tricky", VerifyOptions.default())?
         assert fwd.status is EvidenceStatus.Refuted
@@ -501,15 +496,14 @@ pub fn tricky(x: Int) -> Int
 
         // 4. Guarded ContractWD: `if x == 0 { r == 0 } else { r == 100 / x }` -> Proved
         let wd_good = r#"module AntiGaming.WdGood
-level L3
 realm shared
 
 pub fn safe_div(x: Int) -> Int
-  ensures match outcome {
-    Ok(r) => if x == 0 { r == 0 } else { r == 100 / x },
-    Fail(_) => false,
-  }
 = if x == 0 { 0 } else { 100 / x }
+
+summary rule "safe div" for safe_div {
+  if x == 0 { result == 0 } else { result == 100 / x }
+}
 "#
         let fwd_ok = verify_source_fn("src/AntiGaming/WdGood.tt", wd_good, "safe_div", VerifyOptions.default())?
         assert fwd_ok.status is EvidenceStatus.Proved
@@ -520,7 +514,6 @@ test "verify_arrays_or_pat_opaque_decreases_lemmas_and_assume" {
     provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
         // 1. Array.push & Array.concat unguarded vs guarded
         let arr_src = r#"module Verify.Arr
-level L3
 realm shared
 
 import Core.Array
@@ -548,7 +541,6 @@ pub fn good_concat(xs: Array(Int), ys: Array(Int)) -> Array(Int)
 
         // 2. Or-pattern per-alternative VCs
         let or_src = r#"module Verify.OrPat
-level L3
 realm shared
 
 pub type Entry =
@@ -584,7 +576,6 @@ pub fn div_entry(e: Entry) -> Int
 
         // 3. OpaqueInvariant: empty Text rejected, non-empty accepted
         let op_src = r#"module Verify.Op
-level L3
 realm shared
 
 import Core.Text
@@ -606,7 +597,6 @@ pub fn good_ne() -> NonEmpty = NonEmpty.make("hello")
 
         // 4. `decreases` good vs bad
         let dec_src = r#"module Verify.Dec
-level L3
 realm shared
 
 pub fn good_cd(n: Int) -> Int
@@ -630,15 +620,10 @@ pub fn bad_cd(n: Int) -> Int
 
         // 5. `proof fn` / `assume` tainting caller as `ProvedModulo`
         let ass_src = r#"module Verify.Ass
-level L3
 realm shared
 
 pub fn helper_assumed(x: Int) -> Int
   requires x >= 0
-  ensures match outcome {
-    Ok(r) => r >= x,
-    Fail(_) => false,
-  }
 = {
   assume x >= 0
   x + 1
@@ -646,11 +631,15 @@ pub fn helper_assumed(x: Int) -> Int
 
 pub fn caller(x: Int) -> Int
   requires x >= 0
-  ensures match outcome {
-    Ok(r) => r >= x,
-    Fail(_) => false,
-  }
 = helper_assumed(x)
+
+summary rule "helper assumed" for helper_assumed {
+  result >= x
+}
+
+summary rule "caller" for caller {
+  result >= x
+}
 "#
         let mass = verify_source("src/Verify/Ass.tt", ass_src, VerifyOptions.default())?
         let ai: u64 = 0u64
@@ -665,7 +654,6 @@ pub fn caller(x: Int) -> Int
 test "verify_octagon_vs_z3_only_mode" {
     provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
         let src = r#"module Verify.Oct
-level L3
 realm shared
 
 pub domain Small = Int in 0..=100
@@ -689,34 +677,30 @@ pub fn add_small(a: Small, b: Small) -> Small
     }
 }
 
-test "verify_unspecified_proof_law_and_modular_spec_gap_replay" {
+test "verify_partial_claim_proof_law_and_modular_spec_gap_replay" {
     provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
-        // 1. `unspecified frozen` lets `@complete` deposit pass determinacy
-        let unspec_src = r#"module Verify.Unspec
-level L3
+        // A partial balance claim leaves the remaining fields unconstrained.
+        let partial_src = r#"module Verify.Partial
 realm shared
 
 pub domain Bal = Int in 0..=1000
 pub struct Acc { balance: Bal, frozen: Bool }
 
-@complete
 pub fn deposit(a: Acc, amt: Bal) -> Acc
   requires amt > 0
   requires a.balance <= Bal.max - amt
-  unspecified frozen
-  ensures match outcome {
-    Ok(next) => next.balance == a.balance + amt,
-    Fail(_) => false,
-  }
 = Acc { ..a, balance: a.balance + amt }
+
+summary rule "deposit" for deposit {
+  result.balance == a.balance + amt
+}
 "#
-        let fu = verify_source_fn("src/Verify/Unspec.tt", unspec_src, "deposit", VerifyOptions.default())?
-        assert fu.determinacy.status is DeterminacyStatus.Complete
+        let fu = verify_source_fn("src/Verify/Partial.tt", partial_src, "deposit", VerifyOptions.default())?
+        assert fu.determinacy.status is DeterminacyStatus.Underdetermined
         assert fu.status is EvidenceStatus.Proved
 
         // 2. `proof law` + `use_lemma`
         let lemma_src = r#"module Verify.Lemma
-level L3
 realm shared
 
 pub proof law comm_add(a: Int, b: Int)
@@ -737,13 +721,13 @@ pub fn use_add_pos(a: Int, b: Int) -> Int
   requires a < 1000
   requires b > 0
   requires b < 1000
-  ensures match outcome {
-    Ok(r) => r > 0,
-    Fail(_) => false,
-  }
 = {
   use_lemma(add_pos_lemma(a: a, b: b))
   a + b
+}
+
+summary rule "use add pos" for use_add_pos {
+  result > 0
 }
 "#
         let fl = verify_source_fn("src/Verify/Lemma.tt", lemma_src, "use_add_pos", VerifyOptions.default())?
@@ -751,27 +735,26 @@ pub fn use_add_pos(a: Int, b: Int) -> Int
 
         // 3. `ModularSpecGap`: Z3 refutes caller from weak recursive callee spec, `taut_interp` replays concrete input and succeeds!
         let gap_src = r#"module Verify.SpecGap
-level L3
 realm shared
 
 pub fn weak_rec(n: Int) -> Int
   requires n >= 0
   requires n < 10
   decreases n
-  ensures match outcome {
-    Ok(r) => r >= 0,
-    Fail(_) => false,
-  }
 = if n == 0 { 1 } else { 1 + weak_rec(n: n - 1) }
 
 pub fn caller_gap(n: Int) -> Int
   requires n >= 0
   requires n < 10
-  ensures match outcome {
-    Ok(r) => r > 0,
-    Fail(_) => false,
-  }
 = weak_rec(n: n)
+
+summary rule "weak rec" for weak_rec {
+  result >= 0
+}
+
+summary rule "caller gap" for caller_gap {
+  result > 0
+}
 "#
         let fg = verify_source_fn("src/Verify/SpecGap.tt", gap_src, "caller_gap", VerifyOptions.default())?
         assert fg.status is EvidenceStatus.Refuted
@@ -828,30 +811,27 @@ test "verify_checkout_machine_and_seed_stability" {
 test "verify_lockfile_roundtrip_and_private_uses_non_churn" {
     provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
         let src_a = r#"module Billing.Fee
-level L3
 realm server
 
 fn private_helper(x: Int) -> Int
   requires x >= 0
   requires x <= 1000
-  ensures match outcome {
-    Ok(r) => r == x + 1,
-    Fail(_) => false,
-  }
 = x + 1
 
-@complete
 pub fn fee(amount: Int) -> Int
   requires amount >= 0
   requires amount <= 1000
-  ensures match outcome {
-    Ok(r) => r == amount + 1,
-    Fail(_) => false,
-  }
 = private_helper(x: amount)
+
+summary rule "private helper" for private_helper {
+  result == x + 1
+}
+
+summary rule "fee" for fee {
+  result == amount + 1
+}
 "#
         let src_b = r#"module Billing.Fee
-level L3
 realm server
 
 fn private_helper(x: Int) -> Int
@@ -860,15 +840,14 @@ fn private_helper(x: Int) -> Int
   uses { Clock }
 = x + 1
 
-@complete
 pub fn fee(amount: Int) -> Int
   requires amount >= 0
   requires amount <= 1000
-  ensures match outcome {
-    Ok(r) => r == amount + 1,
-    Fail(_) => false,
-  }
 = amount + 1
+
+summary rule "fee" for fee {
+  result == amount + 1
+}
 "#
         let ra = verify_source("src/Billing/Fee.tt", src_a, VerifyOptions.default())?
         let rb = verify_source("src/Billing/Fee.tt", src_b, VerifyOptions.default())?
@@ -876,8 +855,8 @@ pub fn fee(amount: Int) -> Int
         assert test_fn_status(rb.functions.view_of(), "fee") is EvidenceStatus.Proved
         assert test_fn_status(rb.functions.view_of(), "private_helper") is EvidenceStatus.Unknown
 
-        let lf_a = build_lockfile_from_source("src/Billing/Fee.tt", src_a, ra)
-        let lf_b = build_lockfile_from_source("src/Billing/Fee.tt", src_b, rb)
+        let lf_a = build_lockfile_from_source("src/Billing/Fee.tt", src_a)
+        let lf_b = build_lockfile_from_source("src/Billing/Fee.tt", src_b)
 
         let ser1 = serialize_lockfile(lf_a)
         let parsed = parse_lockfile(ser1)
@@ -890,279 +869,6 @@ pub fn fee(amount: Int) -> Int
         assert lf_a.modules[0u64].functions.len() == 1u64
         assert lf_a.modules[0u64].functions[0u64].name == "fee"
         assert lf_a.modules[0u64].functions[0u64].contract_hash == lf_b.modules[0u64].functions[0u64].contract_hash
-        assert lf_a.modules[0u64].functions[0u64].evidence == "Proved"
-        assert lf_a.modules[0u64].functions[0u64].determinacy == "Complete"
-    }
-}
-
-fn diff_has_reason(f: FunctionDiffReport, r: BlockReason) -> bool {
-    let i: u64 = 0u64
-    while i < f.block_reasons.len() {
-        if f.block_reasons[i] == r { return true }
-        i = i + 1u64
-    }
-    false
-}
-
-test "verify_audit_diff_auto_approve_and_all_blocks" {
-    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
-        let opts = VerifyOptions.default()
-
-        // 1. AUTO-APPROVED equivalent refactor
-        let eq_old = r#"module Pay.Calc
-level L3
-realm server
-
-@complete
-pub fn total(price: Int, qty: Int) -> Int
-  requires price >= 0
-  requires price <= 100
-  requires qty >= 0
-  requires qty <= 10
-  ensures match outcome {
-    Ok(r) => r == price + qty,
-    Fail(_) => false,
-  }
-= price + qty
-"#
-        let eq_new = r#"module Pay.Calc
-level L3
-realm server
-
-@complete
-pub fn total(price: Int, qty: Int) -> Int
-  requires qty >= 0
-  requires price >= 0
-  requires qty <= 10
-  requires price <= 100
-  ensures match outcome {
-    Ok(r) => r == qty + price,
-    Fail(_) => false,
-  }
-= {
-  let sum = qty + price
-  sum
-}
-"#
-        let r_eo = verify_source("src/Pay/Calc.tt", eq_old, opts)?
-        let r_en = verify_source("src/Pay/Calc.tt", eq_new, opts)?
-        let d_eq = diff_source_contracts("src/Pay/Calc.tt", eq_old, r_eo, "src/Pay/Calc.tt", eq_new, r_en, opts)?
-        assert d_eq.approved
-        assert d_eq.functions.len() == 1u64
-        assert d_eq.functions[0u64].pre_relation is EntailRelation.Equivalent
-        assert d_eq.functions[0u64].post_relation is EntailRelation.Equivalent
-        assert dump_semantic_diff_json(d_eq).contains("\"verdict\":\"AUTO-APPROVED\"")
-
-        // 2. DomainWidened (removed RBAC/spending-cap guard)
-        let pay_old = r#"module Auth.Payout
-level L3
-realm server
-
-@complete
-pub fn payout(approved: Bool, amount: Int, limit: Int) -> Int
-  requires approved
-  requires amount <= limit
-  requires amount > 0
-  requires limit <= 10000
-  ensures match outcome {
-    Ok(r) => r == amount,
-    Fail(_) => false,
-  }
-= amount
-"#
-        let pay_new = r#"module Auth.Payout
-level L3
-realm server
-
-@complete
-pub fn payout(approved: Bool, amount: Int, limit: Int) -> Int
-  requires amount > 0
-  requires limit <= 10000
-  requires amount <= 10000
-  ensures match outcome {
-    Ok(r) => r == amount,
-    Fail(_) => false,
-  }
-= amount
-"#
-        let r_po = verify_source("src/Auth/Payout.tt", pay_old, opts)?
-        let r_pn = verify_source("src/Auth/Payout.tt", pay_new, opts)?
-        let d_pay = diff_source_contracts("src/Auth/Payout.tt", pay_old, r_po, "src/Auth/Payout.tt", pay_new, r_pn, opts)?
-        assert !d_pay.approved
-        assert diff_has_reason(d_pay.functions[0u64], BlockReason.DomainWidened)
-
-        // 3. Weakened & Strengthened postconditions
-        let b_src = r#"module Math.Bound
-level L3
-realm shared
-
-pub fn clamp_pos(x: Int) -> Int
-  requires x >= 0
-  requires x <= 100
-  ensures match outcome {
-    Ok(r) => r >= 0 && r <= x,
-    Fail(_) => false,
-  }
-= x
-"#
-        let w_src = r#"module Math.Bound
-level L3
-realm shared
-
-pub fn clamp_pos(x: Int) -> Int
-  requires x >= 0
-  requires x <= 100
-  ensures match outcome {
-    Ok(r) => r >= 0 && r <= 100,
-    Fail(_) => false,
-  }
-= x
-"#
-        let s_src = r#"module Math.Bound
-level L3
-realm shared
-
-pub fn clamp_pos(x: Int) -> Int
-  requires x >= 0
-  requires x <= 100
-  ensures match outcome {
-    Ok(r) => r == x,
-    Fail(_) => false,
-  }
-= x
-"#
-        let r_b = verify_source("src/Math/Bound.tt", b_src, opts)?
-        let r_w = verify_source("src/Math/Bound.tt", w_src, opts)?
-        let r_s = verify_source("src/Math/Bound.tt", s_src, opts)?
-        let d_w = diff_source_contracts("src/Math/Bound.tt", b_src, r_b, "src/Math/Bound.tt", w_src, r_w, opts)?
-        assert !d_w.approved
-        assert diff_has_reason(d_w.functions[0u64], BlockReason.Weakened)
-        let r_b2 = verify_source("src/Math/Bound.tt", b_src, opts)?
-        let d_s = diff_source_contracts("src/Math/Bound.tt", b_src, r_b2, "src/Math/Bound.tt", s_src, r_s, opts)?
-        assert !d_s.approved
-        assert diff_has_reason(d_s.functions[0u64], BlockReason.Strengthened)
-
-        // 4. UnderdeterminedBodyChange
-        let u_old = r#"module Cap.Fee
-level L3
-realm server
-
-pub fn fee(cap: Int) -> Int
-  requires cap >= 0
-  requires cap <= 100
-  ensures match outcome {
-    Ok(r) => r >= 0 && r <= cap,
-    Fail(_) => false,
-  }
-= cap
-"#
-        let u_new = r#"module Cap.Fee
-level L3
-realm server
-
-pub fn fee(cap: Int) -> Int
-  requires cap >= 0
-  requires cap <= 100
-  ensures match outcome {
-    Ok(r) => r >= 0 && r <= cap,
-    Fail(_) => false,
-  }
-= 0
-"#
-        let r_uo = verify_source("src/Cap/Fee.tt", u_old, opts)?
-        let r_un = verify_source("src/Cap/Fee.tt", u_new, opts)?
-        let d_u = diff_source_contracts("src/Cap/Fee.tt", u_old, r_uo, "src/Cap/Fee.tt", u_new, r_un, opts)?
-        assert !d_u.approved
-        assert diff_has_reason(d_u.functions[0u64], BlockReason.UnderdeterminedBodyChange)
-
-        // 5. Metadata blocks: RealmWidened, ExposureIncreased, LevelDowngraded, EvidenceDowngraded, WaiverAdded, TrustIncreased
-        let g_base = r#"module Sec.Gate
-level L3
-realm server
-
-@complete
-pub fn check_val(x: Int) -> Int
-  requires x >= 0
-  requires x <= 10
-  ensures match outcome {
-    Ok(r) => r == x,
-    Fail(_) => false,
-  }
-= x
-"#
-        let g_shared = r#"module Sec.Gate
-level L3
-realm shared
-
-@complete
-pub fn check_val(x: Int) -> Int
-  requires x >= 0
-  requires x <= 10
-  ensures match outcome {
-    Ok(r) => r == x,
-    Fail(_) => false,
-  }
-= x
-"#
-        let g_l0 = r#"module Sec.Gate
-level L0
-realm server
-
-@complete
-pub fn check_val(x: Int) -> Int
-  requires x >= 0
-  requires x <= 10
-  ensures match outcome {
-    Ok(r) => r == x,
-    Fail(_) => false,
-  }
-= x
-"#
-        let g_exp = r#"module Sec.Gate
-level L3
-realm server
-
-@complete
-pub export fn check_val(x: Int) -> Int
-  requires x >= 0
-  requires x <= 10
-  ensures match outcome {
-    Ok(r) => r == x,
-    Fail(_) => false,
-  }
-= x
-"#
-        let r_gb1 = verify_source("src/Sec/Gate.tt", g_base, opts)?
-        let r_gs = verify_source("src/Sec/Gate.tt", g_shared, opts)?
-        let d_rlm = diff_source_contracts("src/Sec/Gate.tt", g_base, r_gb1, "src/Sec/Gate.tt", g_shared, r_gs, opts)?
-        assert !d_rlm.approved
-        assert diff_has_reason(d_rlm.functions[0u64], BlockReason.RealmWidened)
-
-        let r_gb2 = verify_source("src/Sec/Gate.tt", g_base, opts)?
-        let r_gl0 = verify_source("src/Sec/Gate.tt", g_l0, opts)?
-        let d_lvl = diff_source_contracts("src/Sec/Gate.tt", g_base, r_gb2, "src/Sec/Gate.tt", g_l0, r_gl0, opts)?
-        assert !d_lvl.approved
-        assert diff_has_reason(d_lvl.functions[0u64], BlockReason.LevelDowngraded)
-
-        let r_gb3 = verify_source("src/Sec/Gate.tt", g_base, opts)?
-        let r_gexp = verify_source("src/Sec/Gate.tt", g_exp, opts)?
-        let d_exp = diff_source_contracts("src/Sec/Gate.tt", g_base, r_gb3, "src/Sec/Gate.tt", g_exp, r_gexp, opts)?
-        assert !d_exp.approved
-        assert diff_has_reason(d_exp.functions[0u64], BlockReason.ExposureIncreased)
-
-        // Metadata-only lockfile diff: EvidenceDowngraded + TrustIncreased + WaiverAdded
-        let r_gb4 = verify_source("src/Sec/Gate.tt", g_base, opts)?
-        let lf_old = build_lockfile_from_source("src/Sec/Gate.tt", g_base, r_gb4)
-        let lf_new = build_lockfile_from_source("src/Sec/Gate.tt", g_exp, verify_source("src/Sec/Gate.tt", g_exp, opts)?)
-        lf_new.modules[0u64].functions[0u64].evidence = "ProvedModulo"
-        lf_new.modules[0u64].functions[0u64].proved_modulo_deps.push("assume:ext_rate")
-        lf_new.modules[0u64].functions[0u64].waivers.push("trace_id")
-        let mdiff = diff_lockfiles_metadata(lf_old, lf_new)
-        assert mdiff.len() == 1u64
-        assert diff_has_reason(mdiff[0u64], BlockReason.ExposureIncreased)
-        assert diff_has_reason(mdiff[0u64], BlockReason.EvidenceDowngraded)
-        assert diff_has_reason(mdiff[0u64], BlockReason.TrustIncreased)
-        assert diff_has_reason(mdiff[0u64], BlockReason.WaiverAdded)
     }
 }
 
@@ -1196,61 +902,65 @@ test "verify_review_fixes_multimod_diff_lock_types_ffi_mutate_and_parse_checked"
 
         // 2. `types_hash` catches Adt variant, Error variant, and Opaque base-type changes
         let adt_old = r#"module Lock.Types
-level L3
 realm shared
 pub type Status = | Open | Closed
 pub error Err = | Bad { code: Int }
 pub opaque type Token = Int
-@complete
 pub fn id(x: Int) -> Int
   requires x >= 0
   requires x <= 10
-  ensures match outcome { Ok(r) => r == x, Fail(_) => false }
 = x
+
+summary rule "id" for id {
+  result == x
+}
 "#
         let adt_new = r#"module Lock.Types
-level L3
 realm shared
 pub type Status = | Open | Pending | Closed
 pub error Err = | Bad { code: Int }
 pub opaque type Token = Int
-@complete
 pub fn id(x: Int) -> Int
   requires x >= 0
   requires x <= 10
-  ensures match outcome { Ok(r) => r == x, Fail(_) => false }
 = x
+
+summary rule "id" for id {
+  result == x
+}
 "#
         let err_new = r#"module Lock.Types
-level L3
 realm shared
 pub type Status = | Open | Closed
 pub error Err = | Bad { code: Int } | Fatal
 pub opaque type Token = Int
-@complete
 pub fn id(x: Int) -> Int
   requires x >= 0
   requires x <= 10
-  ensures match outcome { Ok(r) => r == x, Fail(_) => false }
 = x
+
+summary rule "id" for id {
+  result == x
+}
 "#
         let opq_new = r#"module Lock.Types
-level L3
 realm shared
 pub type Status = | Open | Closed
 pub error Err = | Bad { code: Int }
 pub opaque type Token = Text
-@complete
 pub fn id(x: Int) -> Int
   requires x >= 0
   requires x <= 10
-  ensures match outcome { Ok(r) => r == x, Fail(_) => false }
 = x
+
+summary rule "id" for id {
+  result == x
+}
 "#
-        let lf0 = build_lockfile_from_source("src/Lock/Types.tt", adt_old, verify_source("src/Lock/Types.tt", adt_old, opts)?)
-        let lf_adt = build_lockfile_from_source("src/Lock/Types.tt", adt_new, verify_source("src/Lock/Types.tt", adt_new, opts)?)
-        let lf_err = build_lockfile_from_source("src/Lock/Types.tt", err_new, verify_source("src/Lock/Types.tt", err_new, opts)?)
-        let lf_opq = build_lockfile_from_source("src/Lock/Types.tt", opq_new, verify_source("src/Lock/Types.tt", opq_new, opts)?)
+        let lf0 = build_lockfile_from_source("src/Lock/Types.tt", adt_old)
+        let lf_adt = build_lockfile_from_source("src/Lock/Types.tt", adt_new)
+        let lf_err = build_lockfile_from_source("src/Lock/Types.tt", err_new)
+        let lf_opq = build_lockfile_from_source("src/Lock/Types.tt", opq_new)
         assert lf0.modules[0u64].types_hash != lf_adt.modules[0u64].types_hash
         assert lf0.modules[0u64].types_hash != lf_err.modules[0u64].types_hash
         assert lf0.modules[0u64].types_hash != lf_opq.modules[0u64].types_hash
@@ -1266,52 +976,46 @@ pub fn id(x: Int) -> Int
         assert fparsed.modules[0u64].ffi_approvals[0u64].name == "Stripe.charge"
         let lf_ffi_widen = parse_lockfile(fser)
         lf_ffi_widen.modules[0u64].ffi_approvals[0u64].access = "write"
-        let fd_ffi = diff_lockfiles_metadata(fparsed, lf_ffi_widen)
+        let fd_ffi = diff_policies(fparsed, lf_ffi_widen)
         assert fd_ffi.len() == 1u64
-        assert diff_has_reason(fd_ffi[0u64], BlockReason.TrustIncreased)
+        assert policy_reason(fd_ffi, BlockReason.TrustIncreased)
 
-        // 4. Multi-module `diff_project_contracts` + `mutate_spec_project`
+        // 4. Multi-module `mutate_spec_project`
         let lib_src = r#"module Demo.Lib
-level L3
 realm shared
 pub domain Small = Int in 0..=100
-@complete
 pub fn clamp(x: Small) -> Small
-  ensures match outcome { Ok(r) => r == x, Fail(_) => false }
 = x
+
+summary rule "clamp" for clamp {
+  result == x
+}
 "#
         let app_src = r#"module Demo.App
-level L3
 realm shared
 import Demo.Lib
-@complete
 pub fn use_lib(a: Int) -> Int
   requires a >= 0
   requires a <= 50
-  ensures match outcome { Ok(r) => r == a + 1, Fail(_) => false }
 = a + 1
 
-@complete
 pub fn second_fn(b: Int) -> Int
   requires b >= 0
   requires b <= 20
-  ensures match outcome { Ok(r) => r == b + 2, Fail(_) => false }
 = b + 2
+
+summary rule "use lib" for use_lib {
+  result == a + 1
+}
+
+summary rule "second fn" for second_fn {
+  result == b + 2
+}
 "#
         let p_o: Vec<str> = Vec.new(); p_o.push("src/Demo/Lib.tt"); p_o.push("src/Demo/App.tt")
         let c_o: Vec<str> = Vec.new(); c_o.push(lib_src.clone()); c_o.push(app_src.clone())
         let vp_o = verify_project(p_o, c_o, opts)?
         assert vp_o.all_proved
-        let p_n: Vec<str> = Vec.new(); p_n.push("src/Demo/Lib.tt"); p_n.push("src/Demo/App.tt")
-        let c_n: Vec<str> = Vec.new(); c_n.push(lib_src.clone()); c_n.push(app_src.clone())
-        let vp_n = verify_project(p_n, c_n, opts)?
-        let pd_o: Vec<str> = Vec.new(); pd_o.push("src/Demo/Lib.tt"); pd_o.push("src/Demo/App.tt")
-        let cd_o: Vec<str> = Vec.new(); cd_o.push(lib_src.clone()); cd_o.push(app_src.clone())
-        let pd_n: Vec<str> = Vec.new(); pd_n.push("src/Demo/Lib.tt"); pd_n.push("src/Demo/App.tt")
-        let cd_n: Vec<str> = Vec.new(); cd_n.push(lib_src.clone()); cd_n.push(app_src.clone())
-        let p_diff = diff_project_contracts(pd_o, cd_o, vp_o, pd_n, cd_n, vp_n, opts)?
-        assert p_diff.approved
-
         // Multi-module `mutate_spec_project` does NOT report fake TypeRejected on cross-module imports
         let mp: Vec<str> = Vec.new(); mp.push("src/Demo/Lib.tt"); mp.push("src/Demo/App.tt")
         let mc: Vec<str> = Vec.new(); mc.push(lib_src); mc.push(app_src)
@@ -1325,7 +1029,6 @@ pub fn second_fn(b: Int) -> Int
 
         // Broken baseline (missing import) reports `total == 0` / `kill_rate_pct == 0` (never fake 100%)
         let broken_src = r#"module Broken.Mod
-level L3
 realm shared
 import NonExistent.Mod
 pub fn f(x: Int) -> Int = { x + 1 }
@@ -1336,13 +1039,15 @@ pub fn f(x: Int) -> Int = { x + 1 }
 
         // Type-valid but unproved baseline (`Bad.Mut`) MUST NOT report fake 100% kill rate
         let bad_mut_src = r#"module Bad.Mut
-level L3
 realm shared
 pub fn broken(x: Int) -> Int
   requires x >= 0
   requires x < 100
-  ensures match outcome { Ok(r) => r > x + 10, Fail(_) => false }
 = x + 1
+
+summary rule "broken" for broken {
+  result > x + 10
+}
 "#
         let m_bad = mutate_spec_source("src/Bad/Mut.tt", bad_mut_src, opts, 4u64)?
         assert m_bad.total == 0u64
@@ -1350,29 +1055,36 @@ pub fn broken(x: Int) -> Int
 
         // Cross-module callee resolution (`Dep.A.inc` called from `Dep.B.use_inc` via alias `A.inc` and qualified `Dep.A.inc`)
         let dep_a = r#"module Dep.A
-level L3
 realm shared
 pub fn inc(x: Int) -> Int
   requires x >= 0
   requires x < 100
-  ensures match outcome { Ok(r) => r == x + 1, Fail(_) => false }
 = x + 1
+
+summary rule "inc" for inc {
+  result == x + 1
+}
 "#
         let dep_b = r#"module Dep.B
-level L3
 realm shared
 import Dep.A
 pub fn use_inc(x: Int) -> Int
   requires x >= 0
   requires x < 100
-  ensures match outcome { Ok(r) => r == x + 1, Fail(_) => false }
 = A.inc(x: x)
 
 pub fn use_inc_qual(x: Int) -> Int
   requires x >= 0
   requires x < 100
-  ensures match outcome { Ok(r) => r == x + 1, Fail(_) => false }
 = Dep.A.inc(x: x)
+
+summary rule "use inc" for use_inc {
+  result == x + 1
+}
+
+summary rule "use inc qual" for use_inc_qual {
+  result == x + 1
+}
 "#
         let dp: Vec<str> = Vec.new(); dp.push("src/Dep/A.tt"); dp.push("src/Dep/B.tt")
         let dc: Vec<str> = Vec.new(); dc.push(dep_a); dc.push(dep_b)
@@ -1385,42 +1097,50 @@ pub fn use_inc_qual(x: Int) -> Int
 test "verify_cross_module_import_alias_disambiguation" {
     provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
         let foo_util = r#"module Foo.Util
-level L3
 realm shared
 pub fn f(x: Int) -> Int
   requires x >= 0
   requires x < 100
-  ensures match outcome { Ok(r) => r == x + 1, Fail(_) => false }
 = x + 1
+
+summary rule "f" for f {
+  result == x + 1
+}
 "#
         let bar_util = r#"module Bar.Util
-level L3
 realm shared
 pub fn f(x: Int) -> Int
   requires x >= 0
   requires x < 100
-  ensures match outcome { Ok(r) => r == x + 2, Fail(_) => false }
 = x + 2
+
+summary rule "f" for f {
+  result == x + 2
+}
 "#
         let use_foo = r#"module App.UseFoo
-level L3
 realm shared
 import Foo.Util
 pub fn call_it(x: Int) -> Int
   requires x >= 0
   requires x < 100
-  ensures match outcome { Ok(r) => r == x + 1, Fail(_) => false }
 = Util.f(x: x)
+
+summary rule "call it" for call_it {
+  result == x + 1
+}
 "#
         let use_bar = r#"module App.UseBar
-level L3
 realm shared
 import Bar.Util
 pub fn call_it(x: Int) -> Int
   requires x >= 0
   requires x < 100
-  ensures match outcome { Ok(r) => r == x + 2, Fail(_) => false }
 = Util.f(x: x)
+
+summary rule "call it" for call_it {
+  result == x + 2
+}
 "#
         let ps: Vec<str> = Vec.new()
         ps.push("src/Foo/Util.tt")
@@ -1438,7 +1158,6 @@ pub fn call_it(x: Int) -> Int
 
         // Non-terminating `Adv.Term` MUST return Refuted immediately without hanging in `taut_interp` replay!
         let adv_term = r#"module Adv.Term
-level L3
 realm shared
 pub fn bad(n: Int) -> Int
   requires n >= 0
@@ -1471,7 +1190,6 @@ test "verify_c108_vcgen_soundness_and_arithmetic" {
 
         // 1. Standalone `if true { () }` and `if x == 0 { () }` must NOT assume `not cond` afterwards!
         let stand_src = r#"module C108.StandIf
-level L3
 realm shared
 pub fn bad_const() -> Int
 = {
@@ -1497,27 +1215,35 @@ pub fn bad_cond(x: Int) -> Int
 
         // 2. Statement-position `if cond { fail E1 } else { fail E2 }` propagates fail path!
         let stmt_fail_src = r#"module C108.StmtFail
-level L3
 realm shared
 pub error E1 = | ErrA
 pub error E2 = | ErrB
 pub fn always_fail(b: Bool) -> Int fails { E1, E2 }
-  ensures match outcome { Ok(_) => false, Fail(_) => true }
 = {
   if b { fail ErrA } else { fail ErrB }
   1
 }
 pub fn maybe_fail(b: Bool) -> Int fails E1
-  ensures match outcome { Ok(r) => !b && r == 1, Fail(_) => b }
 = {
   if b { fail ErrA }
   1
 }
 pub fn nested_if_fail(outer: Bool, inner: Bool) -> Int fails E1
-  ensures match outcome { Ok(r) => r == 42 && !(outer && inner), Fail(_) => outer && inner }
 = {
   if outer { if inner { fail ErrA } }
   42
+}
+
+summary rule "always fail" for always_fail {
+  match outcome { Ok(_) => false, Fail(_) => true }
+}
+
+summary rule "maybe fail" for maybe_fail {
+  match outcome { Ok(r) => !b && r == 1, Fail(_) => b }
+}
+
+summary rule "nested if fail" for nested_if_fail {
+  match outcome { Ok(r) => r == 42 && !(outer && inner), Fail(_) => outer && inner }
 }
 "#
         let r_sf = verify_source("src/C108/StmtFail.tt", stmt_fail_src, opts)?
@@ -1529,7 +1255,6 @@ pub fn nested_if_fail(outer: Bool, inner: Bool) -> Int fails E1
 
         // 3. `Array(Small)` vs `Array(Int)` and `(Small, Small)` vs `(Int, Int)` cache isolation!
         let cache_src = r#"module C108.CacheIso
-level L3
 realm shared
 import Core.Array
 pub domain Small = Int in 1..=10
@@ -1553,7 +1278,6 @@ pub fn tup_leak(a: (Small, Small), b: (Int, Int)) -> Int
 
         // 4. Mutual recursion non-decreasing `decreases` -> Refuted without hanging!
         let mut_rec_src = r#"module C108.MutRec
-level L3
 realm shared
 pub fn ping(n: Int) -> Int
   requires n >= 0
@@ -1575,7 +1299,6 @@ pub fn pong(n: Int) -> Int
 
         // 5. Arithmetic safety: Decimal.mul_int overflow, Decimal.div rescale, Int32.MIN / -1, WrapInt32 / & %
         let arith_src = r#"module C108.Arith
-level L3
 realm shared
 import Core.Decimal
 pub fn mul_ovf(a: Decimal53(2), b: Int) -> Decimal53(2)
@@ -1583,7 +1306,6 @@ pub fn mul_ovf(a: Decimal53(2), b: Int) -> Decimal53(2)
   requires b >= 0
 = Decimal.mul_int(a, b)
 pub fn dec_div_ok() -> Decimal53(2)
-  ensures match outcome { Ok(r) => r == 2.50d, Fail(_) => false }
 = Decimal.div(5.00d, divisor: 2.00d, to: 2, round: HalfEven)
 pub fn i32_min_div(a: Int32, b: Int32) -> Int32
   requires b != 0
@@ -1592,6 +1314,10 @@ pub fn wrap_div_zero(a: WrapInt32, b: WrapInt32) -> WrapInt32
 = a / b
 pub fn wrap_rem_zero(a: WrapInt32, b: WrapInt32) -> WrapInt32
 = a % b
+
+summary rule "dec div ok" for dec_div_ok {
+  result == 2.50d
+}
 "#
         let r_ar = verify_source("src/C108/Arith.tt", arith_src, opts)?
         assert !r_ar.all_proved
@@ -1603,7 +1329,6 @@ pub fn wrap_rem_zero(a: WrapInt32, b: WrapInt32) -> WrapInt32
 
         // 6. Unmodelled builtin/expr fails closed to Unknown (never Proved)!
         let unk_src = r#"module C108.Unk
-level L3
 realm shared
 import Core.Text
 pub fn call_unk(s: Text) -> Int
@@ -1624,12 +1349,14 @@ test "verify_c108_invariants_lemmas_fold_and_attrs" {
 
         // 1. Uninhabited struct & domain invariants
         let empty_src = r#"module C108.EmptyInv
-level L3
 realm shared
 pub struct Empty { v: Int } invariant false
 pub fn id_int(x: Int) -> Int
-  ensures match outcome { Ok(r) => r == x, Fail(_) => false }
 = x
+
+summary rule "id int" for id_int {
+  result == x
+}
 "#
         let r_empty = verify_source("src/C108/EmptyInv.tt", empty_src, opts)?
         assert !r_empty.all_proved
@@ -1637,12 +1364,14 @@ pub fn id_int(x: Int) -> Int
         assert !r_empty.functions[0u64].inhabitation.passed
 
         let bad_dom_src = r#"module C108.BadDom
-level L3
 realm shared
 pub domain BadDom = Int in 0..=10 invariant self > 20
 pub fn id_int(x: Int) -> Int
-  ensures match outcome { Ok(r) => r == x, Fail(_) => false }
 = x
+
+summary rule "id int" for id_int {
+  result == x
+}
 "#
         let r_bd = verify_source("src/C108/BadDom.tt", bad_dom_src, opts)?
         assert !r_bd.all_proved
@@ -1651,12 +1380,14 @@ pub fn id_int(x: Int) -> Int
 
         // 2. Ill-defined struct invariant `1 / self.v == 1 / self.v` -> ContractWD Refuted
         let bad_inv_src = r#"module C108.BadInv
-level L3
 realm shared
 pub struct BadInv { v: Int } invariant 1 / self.v == 1 / self.v
 pub fn id_int(x: Int) -> Int
-  ensures match outcome { Ok(r) => r == x, Fail(_) => false }
 = x
+
+summary rule "id int" for id_int {
+  result == x
+}
 "#
         let r_bi = verify_source("src/C108/BadInv.tt", bad_inv_src, opts)?
         assert !r_bi.all_proved
@@ -1665,12 +1396,14 @@ pub fn id_int(x: Int) -> Int
 
         // 3. StructLit invariant checked inside `ensures` (`PosBox { v: 0 }`)
         let ens_inv_src = r#"module C108.EnsInv
-level L3
 realm shared
 pub struct PosBox { v: Int } invariant self.v > 0
 pub fn make_ok(b: PosBox) -> PosBox
-  ensures match outcome { Ok(r) => r == PosBox { v: 0 }, Fail(_) => false }
 = b
+
+summary rule "make ok" for make_ok {
+  result == PosBox { v: 0 }
+}
 "#
         let r_ei = verify_source("src/C108/EnsInv.tt", ens_inv_src, opts)?
         assert !r_ei.all_proved
@@ -1678,7 +1411,6 @@ pub fn make_ok(b: PosBox) -> PosBox
 
         // 4. Annotated `let y: Small = x` narrowing VC + `bad_tup` tuple element narrowing
         let let_nar_src = r#"module C108.LetNarrow
-level L3
 realm shared
 pub domain Small = Int in 1..=10
 pub fn bad_let(x: Int) -> Small
@@ -1695,11 +1427,9 @@ pub fn bad_tup(x: Small) -> (Small, Int) = (x + 1, 0)
         assert test_fn_status(r_ln.functions.view_of(), "bad_let") is EvidenceStatus.Refuted
         assert test_fn_status(r_ln.functions.view_of(), "bad_tup") is EvidenceStatus.Refuted
 
-        // 5. `@complete` without `ensures` -> Underdetermined; `@commutative` asymmetric requires -> Refuted
+        // Safety can hold without a summary. Commutativity also requires symmetric preconditions.
         let attr_src = r#"module C108.Attrs
-level L3
 realm shared
-@complete
 pub fn no_ens(x: Int) -> Int
 = x
 @commutative
@@ -1711,25 +1441,27 @@ pub fn asym_req(a: Int, b: Int) -> Int
 "#
         let r_at = verify_source("src/C108/Attrs.tt", attr_src, opts)?
         assert !r_at.all_proved
-        assert test_fn_status(r_at.functions.view_of(), "no_ens") is EvidenceStatus.Underdetermined
+        assert test_fn_status(r_at.functions.view_of(), "no_ens") is EvidenceStatus.Proved
         assert test_fn_status(r_at.functions.view_of(), "asym_req") is EvidenceStatus.Refuted
 
         // 6. `Array.fold` without invariant catches `1 / x`; `Array.sum_by` callback WD catches `1 / x`; nested `PatKind.Or`
         let fold_or_src = r#"module C108.FoldOr
-level L3
 realm shared
 import Core.Array
 pub type Opt = | Some { v: Int } | None
 pub fn bad_fold(xs: Array(Int)) -> Int
 = Array.fold(xs, init: 0, step: fn(a, x) => 100 / x)
 pub fn bad_sum(xs: Array(Int)) -> Int
-  ensures match outcome { Ok(r) => r == Array.sum_by(xs, fn(x) => 100 / x), Fail(_) => false }
 = 0
 pub fn nested_or(o: Opt) -> Int
 = match o {
   Some { v: 0 | 1 } => 100 / 0,
   Some { v: _ } => 1,
   None => 1,
+}
+
+summary rule "bad sum" for bad_sum {
+  result == Array.sum_by(xs, fn(x) => 100 / x)
 }
 "#
         let r_fo = verify_source("src/C108/FoldOr.tt", fold_or_src, opts)?
@@ -1744,13 +1476,11 @@ pub fn nested_or(o: Opt) -> Int
 
         // 7. Refuted `proof fn` must NOT prove caller via `use_lemma`, and transitive `ProvedModulo` propagates!
         let lem_src = r#"module C108.LemmaSound
-level L3
 realm shared
 proof fn bad_lem(x: Int) -> ()
   ensures x == x + 1
 = ()
 pub fn uses_bad(x: Int) -> Int
-  ensures match outcome { Ok(r) => r == x + 1, Fail(_) => false }
 = {
   use_lemma(bad_lem, x: x)
   x
@@ -1764,6 +1494,10 @@ pub fn b_calls_c(x: Int) -> Int
 pub fn a_calls_b(x: Int) -> Int
   requires x >= 0
 = b_calls_c(x: x)
+
+summary rule "uses bad" for uses_bad {
+  result == x + 1
+}
 "#
         let r_ls = verify_source("src/C108/LemmaSound.tt", lem_src, opts)?
         assert r_ls.functions.len() == 5u64
@@ -1776,101 +1510,23 @@ pub fn a_calls_b(x: Int) -> Int
     }
 }
 
-test "verify_c108_lockfile_audit_diff_and_mutate" {
+test "foreign lock clauses and repeated arithmetic mutations" {
     provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
         let opts = VerifyOptions.default()
 
         // 1. Lockfile handles `ForeignFnDecl` clauses (`ast.foreign_clauses`) without OOB crash!
         let ffi_src = r#"module C108.FfiLock
-level L1
 realm server
 foreign npm "pkg" as Pkg
 foreign fn Pkg.read_val(a: Int) -> Int access read idempotent true
 pub fn call_it(x: Int) -> Int = x
 "#
         let r_ffi = verify_source("src/C108/FfiLock.tt", ffi_src, opts)?
-        let lf_ffi = build_lockfile_from_source("src/C108/FfiLock.tt", ffi_src, r_ffi)
+        let lf_ffi = build_lockfile_from_source("src/C108/FfiLock.tt", ffi_src)
         assert lf_ffi.modules.len() == 1u64
-
-        // 2. `audit_diff` blocks when private helper is Refuted, `export` removed, 0-pub-fn realm/level changed,
-        //    and private helper body changed under an underdetermined public function!
-        let base_p = r#"module C108.DiffBase
-level L3
-realm shared
-fn helper(x: Int) -> Int = x + 1
-@complete
-pub export fn api(x: Int) -> Int
-  requires x >= 0
-  requires x < 100
-  ensures match outcome { Ok(r) => r == x + 1, Fail(_) => false }
-= helper(x: x)
-"#
-        let bad_priv = r#"module C108.DiffBase
-level L3
-realm shared
-fn helper(x: Int) -> Int = 100 / x
-@complete
-pub export fn api(x: Int) -> Int
-  requires x >= 0
-  requires x < 100
-  ensures match outcome { Ok(r) => r == x + 1, Fail(_) => false }
-= helper(x: x)
-"#
-        let drop_exp = r#"module C108.DiffBase
-level L3
-realm shared
-fn helper(x: Int) -> Int = x + 1
-@complete
-pub fn api(x: Int) -> Int
-  requires x >= 0
-  requires x < 100
-  ensures match outcome { Ok(r) => r == x + 1, Fail(_) => false }
-= helper(x: x)
-"#
-        let rb = verify_source("src/C108/DiffBase.tt", base_p, opts)?
-        let rp = verify_source("src/C108/DiffBase.tt", bad_priv, opts)?
-        let d_priv = diff_source_contracts("src/C108/DiffBase.tt", base_p, rb, "src/C108/DiffBase.tt", bad_priv, rp, opts)?
-        assert !d_priv.approved
-
-        let rb2 = verify_source("src/C108/DiffBase.tt", base_p, opts)?
-        let re = verify_source("src/C108/DiffBase.tt", drop_exp, opts)?
-        let d_exp = diff_source_contracts("src/C108/DiffBase.tt", base_p, rb2, "src/C108/DiffBase.tt", drop_exp, re, opts)?
-        assert !d_exp.approved
-
-        let m0_old = r#"module C108.EmptyMod
-level L3
-realm server
-"#
-        let m0_new = r#"module C108.EmptyMod
-level L2
-realm client
-"#
-        let r0o = verify_source("src/C108/EmptyMod.tt", m0_old, opts)?
-        let r0n = verify_source("src/C108/EmptyMod.tt", m0_new, opts)?
-        let d_m0 = diff_source_contracts("src/C108/EmptyMod.tt", m0_old, r0o, "src/C108/EmptyMod.tt", m0_new, r0n, opts)?
-        assert !d_m0.approved
-
-        // 0-pub-fn module FFI approval flip (`access read -> write`)
-        let f0_old = r#"module C108.FfiOnly
-level L3
-realm server
-foreign npm "pkg" as Pkg
-foreign fn Pkg.read_val(a: Int) -> Int access read idempotent true
-"#
-        let f0_new = r#"module C108.FfiOnly
-level L3
-realm server
-foreign npm "pkg" as Pkg
-foreign fn Pkg.read_val(a: Int) -> Int access write idempotent true
-"#
-        let rf0o = verify_source("src/C108/FfiOnly.tt", f0_old, opts)?
-        let rf0n = verify_source("src/C108/FfiOnly.tt", f0_new, opts)?
-        let d_f0 = diff_source_contracts("src/C108/FfiOnly.tt", f0_old, rf0o, "src/C108/FfiOnly.tt", f0_new, rf0n, opts)?
-        assert !d_f0.approved
 
         // 3. `mutate.blood` mutates ALL occurrences of `+` in `R { a: x + 1, b: y + 1 }`!
         let mut_src = r#"module C108.MutAll
-level L3
 realm shared
 pub struct R { a: Int, b: Int }
 pub fn make_r(x: Int, y: Int) -> R
@@ -1878,8 +1534,11 @@ pub fn make_r(x: Int, y: Int) -> R
   requires x <= 10
   requires y >= 0
   requires y <= 10
-  ensures match outcome { Ok(r) => r.a == x + 1 && r.b == y + 1, Fail(_) => false }
 = R { a: x + 1, b: y + 1 }
+
+summary rule "make r" for make_r {
+  result.a == x + 1 && result.b == y + 1
+}
 "#
         let mrep = mutate_spec_source("src/C108/MutAll.tt", mut_src, opts, 20u64)?
         let arith_cnt: u64 = 0u64
@@ -1899,26 +1558,21 @@ test "verify_c109_fail_prop_neg_dec_round_and_callbacks" {
 
         // 1. Uniform `is_fail`/`may_fail` propagation (incl. `let _ = if ... { fail }`, valid no-double-wrap `if/else`)
         let fp_src = r#"module C109.FailProp
-level L3
 realm shared
 pub error E = | Boom
 pub fn valid_branch(x: Int) -> Int fails E
-  ensures match outcome { Ok(r) => x != 0 && r == 1, Fail(_) => x == 0 }
 = if x == 0 { fail Boom } else { 1 }
 pub fn let_fail_drop(x: Int) -> Int fails E
-  ensures match outcome { Ok(r) => x != 0 && r == 7, Fail(_) => x == 0 }
 = {
   let _ = if x == 0 { fail Boom } else { 0 }
   7
 }
 pub fn let_fail_bug(x: Int) -> Int fails E
-  ensures match outcome { Ok(_) => true, Fail(_) => false }
 = {
   let _ = if x == 0 { fail Boom } else { 0 }
   7
 }
 pub fn match_fail_bug(x: Int) -> Int fails E
-  ensures match outcome { Ok(_) => true, Fail(_) => false }
 = {
   match x {
     0 => fail Boom,
@@ -1926,7 +1580,6 @@ pub fn match_fail_bug(x: Int) -> Int fails E
   }
 }
 pub fn if_cond_fail_bug(x: Int) -> Int fails E
-  ensures match outcome { Ok(_) => true, Fail(_) => false }
 = {
   if ({
     if x > 0 { fail Boom }
@@ -1935,7 +1588,6 @@ pub fn if_cond_fail_bug(x: Int) -> Int fails E
   42
 }
 pub fn match_arm_may_fail_bug(x: Int, y: Int) -> Int fails E
-  ensures match outcome { Ok(_) => true, Fail(_) => false }
 = {
   match x {
     0 => {
@@ -1945,6 +1597,30 @@ pub fn match_arm_may_fail_bug(x: Int, y: Int) -> Int fails E
     _ => (),
   }
   42
+}
+
+summary rule "valid branch" for valid_branch {
+  match outcome { Ok(r) => x != 0 && r == 1, Fail(_) => x == 0 }
+}
+
+summary rule "let fail drop" for let_fail_drop {
+  match outcome { Ok(r) => x != 0 && r == 7, Fail(_) => x == 0 }
+}
+
+summary rule "let fail bug" for let_fail_bug {
+  match outcome { Ok(_) => true, Fail(_) => false }
+}
+
+summary rule "match fail bug" for match_fail_bug {
+  match outcome { Ok(_) => true, Fail(_) => false }
+}
+
+summary rule "if cond fail bug" for if_cond_fail_bug {
+  match outcome { Ok(_) => true, Fail(_) => false }
+}
+
+summary rule "match arm may fail bug" for match_arm_may_fail_bug {
+  match outcome { Ok(_) => true, Fail(_) => false }
 }
 "#
         let r_fp = verify_source("src/C109/FailProp.tt", fp_src, opts)?
@@ -1961,11 +1637,9 @@ pub fn match_arm_may_fail_bug(x: Int, y: Int) -> Int fails E
 
         // 2. Negated decimal literal preserves scale (`-0.03d`) & dynamic rounding mode fails closed (`Unknown`)
         let dec_src = r#"module C109.NegDec
-level L3
 realm shared
 import Core.Decimal
 pub fn neg_mul() -> Decimal53(2)
-  ensures match outcome { Ok(r) => r == -0.02d, Fail(_) => false }
 = Decimal.mul(-0.03d, 0.50d, to: 2, round: Floor)
 pub fn dyn_round(a: Decimal53(2), b: Decimal53(2), rm: RoundingMode) -> Decimal53(2)
   requires a >= 0.00d
@@ -1973,6 +1647,10 @@ pub fn dyn_round(a: Decimal53(2), b: Decimal53(2), rm: RoundingMode) -> Decimal5
   requires b >= 0.00d
   requires b <= 10.00d
 = Decimal.mul(a, b, to: 2, round: rm)
+
+summary rule "neg mul" for neg_mul {
+  result == -0.02d
+}
 "#
         let r_dc = verify_source("src/C109/NegDec.tt", dec_src, opts)?
         assert r_dc.functions.len() == 2u64
@@ -1983,16 +1661,21 @@ pub fn dyn_round(a: Decimal53(2), b: Decimal53(2), rm: RoundingMode) -> Decimal5
 
         // 3. `sum_by` distinct callbacks (`p.0` vs `p.1`) never collide; `prefix_sum_by` bounds WD
         let cb_src = r#"module C109.SumCb
-level L3
 realm shared
 import Core.Array
 pub fn sum_bad_idx(xs: Array(Int)) -> Int
-  ensures match outcome { Ok(r) => r == Array.prefix_sum_by(xs, Array.len(xs) + 1, fn(x) => x), Fail(_) => false }
 = 0
 pub fn cb_dist(xs: Array((Int, Int))) -> Int
   requires Array.len(xs) == 0
-  ensures match outcome { Ok(_) => Array.sum_by(xs, fn(p) => p.0) == Array.sum_by(xs, fn(p) => p.1), Fail(_) => false }
 = 0
+
+summary rule "sum bad idx" for sum_bad_idx {
+  result == Array.prefix_sum_by(xs, Array.len(xs) + 1, fn(x) => x)
+}
+
+summary rule "cb dist" for cb_dist {
+  Array.sum_by(xs, fn(p) => p.0) == Array.sum_by(xs, fn(p) => p.1)
+}
 "#
         let r_cb = verify_source("src/C109/SumCb.tt", cb_src, opts)?
         assert r_cb.functions.len() == 2u64
@@ -2006,7 +1689,6 @@ test "verify_c109_scoping_narrowing_sccs_and_machines" {
 
         // 1. Discarded annotated `let _: Small = x + 1`, `Array.push` element narrowing, `Domain` invariant, `from_int` in `ensures`
         let nar_src = r#"module C109.Narrow
-level L3
 realm shared
 import Core.Array
 pub domain Small = Int in 0..=10
@@ -2021,8 +1703,11 @@ pub fn push_bad(xs: Array(Small), x: Small) -> Array(Small)
 = Array.push(xs, value: x + 1)
 pub fn even_bad() -> Even = Even.from_int(3)
 pub fn ensures_cast_bad() -> Int
-  ensures match outcome { Ok(_) => Small.from_int(12) == 12, Fail(_) => false }
 = 0
+
+summary rule "ensures cast bad" for ensures_cast_bad {
+  Small.from_int(12) == 12
+}
 "#
         let r_nar = verify_source("src/C109/Narrow.tt", nar_src, opts)?
         if r_nar.functions.len() == 0u64 {
@@ -2037,20 +1722,24 @@ pub fn ensures_cast_bad() -> Int
 
         // 2. Two modules defining same bare `Small` do NOT collide via `get_domain_const` or `find_type_decl_invariants`!
         let mod_a = r#"module C109.ModA
-level L3
 realm shared
 pub domain Small = Int in 1..=5
 pub fn max_a() -> Small
-  ensures match outcome { Ok(r) => r == 5, Fail(_) => false }
 = Small.max
+
+summary rule "max a" for max_a {
+  result == 5
+}
 "#
         let mod_b = r#"module C109.ModB
-level L3
 realm shared
 pub domain Small = Int in 1..=100
 pub fn max_b() -> Small
-  ensures match outcome { Ok(r) => r == 100, Fail(_) => false }
 = Small.max
+
+summary rule "max b" for max_b {
+  result == 100
+}
 "#
         let ps: Vec<str> = Vec.new(); ps.push("src/C109/ModA.tt"); ps.push("src/C109/ModB.tt")
         let cs: Vec<str> = Vec.new(); cs.push(mod_a); cs.push(mod_b)
@@ -2062,7 +1751,6 @@ pub fn max_b() -> Small
 
         // 3. `TopDecl.Machine` `init: 1 / 0` fails verification!
         let bad_mach = r#"module C109.BadMach
-level L3
 realm shared
 pub type Msg = | Ping
 pub fn upd(s: Int, m: Msg) -> (Int, Array(Msg)) = (s, [])
@@ -2079,69 +1767,12 @@ pub export machine M {
     }
 }
 
-test "verify_c109_lockfile_audit_diff_and_mutate_unspaced" {
+test "mutation handles unspaced operators and weak records" {
     provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
         let opts = VerifyOptions.default()
 
-        // 1. Foreign npm package change (`"foo"` -> `"bar"`) on 0-pub-fn module BLOCKED!
-        let fk_old = r#"module C109.FfiPkg
-level L3
-realm server
-foreign npm "foo" as Pkg
-foreign fn Pkg.work(a: Int) -> Int access read idempotent true
-"#
-        let fk_new = r#"module C109.FfiPkg
-level L3
-realm server
-foreign npm "bar" as Pkg
-foreign fn Pkg.work(a: Int) -> Int access read idempotent true
-"#
-        let rfo = verify_source("src/C109/FfiPkg.tt", fk_old, opts)?
-        let rfn = verify_source("src/C109/FfiPkg.tt", fk_new, opts)?
-        let d_fk = diff_source_contracts("src/C109/FfiPkg.tt", fk_old, rfo, "src/C109/FfiPkg.tt", fk_new, rfn, opts)?
-        assert !d_fk.approved
-
-        // 2. 0-pub-fn `L2 -> L3` level change BLOCKED!
-        let l_old = "module C109.Lvl\nlevel L2\nrealm shared\n"
-        let l_new = "module C109.Lvl\nlevel L3\nrealm shared\n"
-        let rlo = verify_source("src/C109/Lvl.tt", l_old, opts)?
-        let rln = verify_source("src/C109/Lvl.tt", l_new, opts)?
-        let d_lv = diff_source_contracts("src/C109/Lvl.tt", l_old, rlo, "src/C109/Lvl.tt", l_new, rln, opts)?
-        assert !d_lv.approved
-
-        // 3. Transitive `body_hash` (`f -> g -> h`, edit `h`) detects change while keeping `contract_hash` stable!
-        let tr_old = r#"module C109.Trans
-level L3
-realm shared
-fn h(x: Int) -> Int = x + 1
-fn g(x: Int) -> Int = h(x: x)
-pub fn f(x: Int) -> Int
-  requires x >= 0
-  requires x < 100
-  ensures match outcome { Ok(r) => r >= x, Fail(_) => false }
-= g(x: x)
-"#
-        let tr_new = r#"module C109.Trans
-level L3
-realm shared
-fn h(x: Int) -> Int = x + 2
-fn g(x: Int) -> Int = h(x: x)
-pub fn f(x: Int) -> Int
-  requires x >= 0
-  requires x < 100
-  ensures match outcome { Ok(r) => r >= x, Fail(_) => false }
-= g(x: x)
-"#
-        let rto = verify_source("src/C109/Trans.tt", tr_old, opts)?
-        let rtn = verify_source("src/C109/Trans.tt", tr_new, opts)?
-        let lf_o = build_lockfile_from_source("src/C109/Trans.tt", tr_old, rto)
-        let lf_n = build_lockfile_from_source("src/C109/Trans.tt", tr_new, rtn)
-        assert lf_o.modules[0u64].functions[0u64].body_hash != lf_n.modules[0u64].functions[0u64].body_hash
-        assert lf_o.modules[0u64].functions[0u64].contract_hash == lf_n.modules[0u64].functions[0u64].contract_hash
-
         // 4. Unspaced operators in `mutate.blood`: `R { a: x+1, b: y+1 }` emits 2 `ArithmeticFlip` mutants and skips `=>`/`->`/`..`/comments/strings!
         let unsp_src = r#"module C109.UnspMut
-level L3
 realm shared
 pub struct R { a: Int, b: Int }
 pub fn make_r(x: Int, y: Int) -> R
@@ -2149,10 +1780,13 @@ pub fn make_r(x: Int, y: Int) -> R
   requires x <= 10
   requires y >= 0
   requires y <= 10
-  ensures match outcome { Ok(r) => r.a == x+1 && r.b == y+1, Fail(_) => false }
 = {
   -- ignored + comment - here
   R { a: x+1, b: y+1 }
+}
+
+summary rule "make r" for make_r {
+  result.a == x+1 && result.b == y+1
 }
 "#
         let muts = generate_source_mutants(unsp_src, 20u64)
@@ -2166,7 +1800,6 @@ pub fn make_r(x: Int, y: Int) -> R
 
         // 5. Weak-spec `R { a: x + 1, b: y }` (`ensures r.a == x + 1` only) MUST have a surviving mutant (`kill_rate_pct < 100`)!
         let weak_r_src = r#"module C109.WeakRec
-level L3
 realm shared
 pub struct R { a: Int, b: Int }
 pub fn make_weak(x: Int, y: Int) -> R
@@ -2174,8 +1807,11 @@ pub fn make_weak(x: Int, y: Int) -> R
   requires x <= 10
   requires y >= 0
   requires y <= 10
-  ensures match outcome { Ok(r) => r.a == x + 1, Fail(_) => false }
 = R { a: x + 1, b: y }
+
+summary rule "make weak" for make_weak {
+  result.a == x + 1
+}
 "#
         let wrep = mutate_spec_source("src/C109/WeakRec.tt", weak_r_src, opts, 20u64)?
         assert wrep.total >= 2u64
@@ -2190,30 +1826,22 @@ test "verify_c110_fail_closed_strlit_user_shadow_and_cross_mod_inv" {
 
         // 1. Sub-expression `fail` (call arg, `!`, `&&`, `==`, array, tuple, nested-block `if/else`) must fail closed (NEVER `Proved`)!
         let fail_sub_src = r#"module C110.FailSub
-level L3
 realm shared
 pub error E = | Boom
 pub fn id_int(x: Int) -> Int = x
 pub fn bad_arg() -> Int fails E
-  ensures match outcome { Ok(r) => r == 1, Fail(_) => false }
 = id_int(x: fail Boom)
 pub fn bad_not() -> Bool fails E
-  ensures match outcome { Ok(r) => r, Fail(_) => false }
 = !(fail Boom)
 pub fn bad_and(b: Bool) -> Bool fails E
-  ensures match outcome { Ok(r) => r, Fail(_) => false }
 = b && (fail Boom)
 pub fn bad_eq(x: Int) -> Bool fails E
-  ensures match outcome { Ok(r) => r, Fail(_) => false }
 = x == (fail Boom)
 pub fn bad_arr() -> Array(Int) fails E
-  ensures match outcome { Ok(_) => true, Fail(_) => false }
 = [fail Boom]
 pub fn bad_tup() -> (Int, Int) fails E
-  ensures match outcome { Ok(_) => true, Fail(_) => false }
 = (fail Boom, 1)
 pub fn bad_nested_if(a: Bool, b: Bool) -> Int fails E
-  ensures match outcome { Ok(r) => r == 1, Fail(_) => false }
 = {
   let _ = {
     if a {
@@ -2222,6 +1850,34 @@ pub fn bad_nested_if(a: Bool, b: Bool) -> Int fails E
     1
   }
   1
+}
+
+summary rule "bad arg" for bad_arg {
+  match outcome { Ok(r) => r == 1, Fail(_) => false }
+}
+
+summary rule "bad not" for bad_not {
+  match outcome { Ok(r) => r, Fail(_) => false }
+}
+
+summary rule "bad and" for bad_and {
+  match outcome { Ok(r) => r, Fail(_) => false }
+}
+
+summary rule "bad eq" for bad_eq {
+  match outcome { Ok(r) => r, Fail(_) => false }
+}
+
+summary rule "bad arr" for bad_arr {
+  match outcome { Ok(_) => true, Fail(_) => false }
+}
+
+summary rule "bad tup" for bad_tup {
+  match outcome { Ok(_) => true, Fail(_) => false }
+}
+
+summary rule "bad nested if" for bad_nested_if {
+  match outcome { Ok(r) => r == 1, Fail(_) => false }
 }
 "#
         let r_fs = verify_source("src/C110/FailSub.tt", fail_sub_src, opts)?
@@ -2236,24 +1892,26 @@ pub fn bad_nested_if(a: Bool, b: Bool) -> Int fails E
 
         // 2. `PatKind.StrLit` matching exact string values (valid `Proved`, wrong `Refuted`).
         let str_src = r#"module C110.StrMatch
-level L3
 realm shared
 pub fn auth_ok(role: Text) -> Bool
-  ensures match outcome {
-    Ok(r) => (role == "admin" && r) || (role != "admin" && !r),
-    Fail(_) => false,
-  }
 = match role {
   "admin" => true,
   "guest" => false,
   _ => false,
 }
 pub fn auth_bad(role: Text) -> Bool
-  ensures match outcome { Ok(r) => r, Fail(_) => false }
 = match role {
   "admin" => true,
   "guest" => false,
   _ => false,
+}
+
+summary rule "auth ok" for auth_ok {
+  (role == "admin" && result) || (role != "admin" && !result)
+}
+
+summary rule "auth bad" for auth_bad {
+  result
 }
 "#
         let r_sm = verify_source("src/C110/StrMatch.tt", str_src, opts)?
@@ -2262,21 +1920,25 @@ pub fn auth_bad(role: Text) -> Bool
 
         // 3. User module `Lib.Array.len` must NOT be hijacked as `Core.Array.len`!
         let lib_arr = r#"module Lib.Array
-level L3
 realm shared
 pub fn len(x: Int) -> Int
   requires x >= 0
   requires x < 100
-  ensures match outcome { Ok(r) => r == x + 42, Fail(_) => false }
 = x + 42
+
+summary rule "len" for len {
+  result == x + 42
+}
 "#
         let use_arr = r#"module App.UseLibArr
-level L3
 realm shared
 import Lib.Array
 pub fn call_len() -> Int
-  ensures match outcome { Ok(r) => r == 43, Fail(_) => false }
 = Array.len(x: 1)
+
+summary rule "call len" for call_len {
+  result == 43
+}
 "#
         let ps3: Vec<str> = Vec.new(); ps3.push("src/Lib/Array.tt"); ps3.push("src/App/UseLibArr.tt")
         let cs3: Vec<str> = Vec.new(); cs3.push(lib_arr); cs3.push(use_arr)
@@ -2285,23 +1947,27 @@ pub fn call_len() -> Int
 
         // 4. Cross-module invariant `sym_exec_inv_expr` swaps `mod_idx` & `all_reports`!
         let m_def = r#"module C110.Def
-level L3
 realm shared
 pub domain Limit = Int in 1..=100
 pub struct Cap { v: Limit }
   invariant self.v <= Limit.max
 "#
         let m_use = r#"module C110.Use
-level L3
 realm shared
 import C110.Def
 pub domain Limit = Int in 1..=5
 pub fn accept_cap(c: Def.Cap) -> Bool
-  ensures match outcome { Ok(r) => r, Fail(_) => false }
 = c.v <= 100
 pub fn reject_wrong_limit(c: Def.Cap) -> Bool
-  ensures match outcome { Ok(r) => r, Fail(_) => false }
 = c.v <= 5
+
+summary rule "accept cap" for accept_cap {
+  result
+}
+
+summary rule "reject wrong limit" for reject_wrong_limit {
+  result
+}
 "#
         let ps4: Vec<str> = Vec.new(); ps4.push("src/C110/Def.tt"); ps4.push("src/C110/Use.tt")
         let cs4: Vec<str> = Vec.new(); cs4.push(m_def); cs4.push(m_use)
@@ -2313,7 +1979,6 @@ pub fn reject_wrong_limit(c: Def.Cap) -> Bool
 
         // 5. `Array`/`Tuple`/`Record`/generic `Adt` narrowing + `resolve_syntax_ty_opt`!
         let nar2_src = r#"module C110.Narrow2
-level L3
 realm shared
 pub domain Small = Int in 0..=10
 pub type Opt(a) =
@@ -2359,7 +2024,6 @@ test "verify_c110_machine_let_domain_wd_and_sum_by_cb" {
 
         // 6a. `TopDecl.Machine` lambda `update` with `1 / 0` fails verification!
         let m_div = r#"module C110.MachDiv
-level L3
 realm shared
 pub type Msg = | Ping
 pub export machine M {
@@ -2375,7 +2039,6 @@ pub export machine M {
 
         // 6b. `TopDecl.Machine` lambda `update` with `assume(...)` is NOT bare `Proved`!
         let m_asm = r#"module C110.MachAsm
-level L3
 realm shared
 pub type Msg = | Ping
 pub export machine M {
@@ -2391,7 +2054,6 @@ pub export machine M {
 
         // 6c. `TopDecl.Let` `pub let bad: Int = 1 / 0` fails module AND downgrades `fn_reports[0].status`!
         let bad_let = r#"module C110.BadLet
-level L3
 realm shared
 pub let bad: Int = 1 / 0
 pub fn ok() -> Int = 1
@@ -2403,7 +2065,6 @@ pub fn ok() -> Int = 1
 
         // 7a. Domain invariant `ContractWD` circularity: `1 / self == 1 && self != 0` MUST fail WD!
         let dom_circ = r#"module C110.DomCirc
-level L3
 realm shared
 pub domain BadInv = Int in 0..=10 invariant 1 / self == 1 && self != 0
 pub fn ok() -> Int = 0
@@ -2413,7 +2074,6 @@ pub fn ok() -> Int = 0
 
         // 7b. `Array.sum_by` named `spec fn` callback with failing `requires` MUST fail `ContractWD`!
         let sum_cb = r#"module C110.SumCb
-level L3
 realm shared
 import Core.Array
 spec fn need_pos(x: Int) -> Int
@@ -2427,78 +2087,22 @@ pub fn bad_sum(xs: Array(Int)) -> Int
     }
 }
 
-test "verify_c110_lockfile_audit_diff_and_mutate" {
+test "mutation excludes ill typed candidates" {
     provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
         let opts = VerifyOptions.default()
 
-        // 8a. Machine `(start)` and `fn(s, m) => priv_upd(...)` transitive helper hash
-        let mo = r#"module C110.MachLock
-level L3
-realm shared
-pub type Msg = | Ping
-fn start() -> Int = 0
-fn priv_upd(s: Int, m: Msg) -> (Int, Array(Msg)) = (s + 1, [])
-pub export machine M {
-  state: Int,
-  msg: Msg,
-  cmd: Msg,
-  init: (start),
-  update: fn(s: Int, m: Msg) => priv_upd(s: s, m: m),
-}
-"#
-        let mn = r#"module C110.MachLock
-level L3
-realm shared
-pub type Msg = | Ping
-fn start() -> Int = 0
-fn priv_upd(s: Int, m: Msg) -> (Int, Array(Msg)) = (s + 2, [])
-pub export machine M {
-  state: Int,
-  msg: Msg,
-  cmd: Msg,
-  init: (start),
-  update: fn(s: Int, m: Msg) => priv_upd(s: s, m: m),
-}
-"#
-        let rmo = verify_source("src/C110/MachLock.tt", mo, opts)?
-        let rmn = verify_source("src/C110/MachLock.tt", mn, opts)?
-        let d_m = diff_source_contracts("src/C110/MachLock.tt", mo, rmo, "src/C110/MachLock.tt", mn, rmn, opts)?
-        assert !d_m.approved
-
-        // 8b. `TopDecl.Let` initializer change blocks audit diff!
-        let lo = "module C110.LetLock\nlevel L3\nrealm shared\npub let c: Int = 1\n"
-        let ln = "module C110.LetLock\nlevel L3\nrealm shared\npub let c: Int = 2\n"
-        let rlo = verify_source("src/C110/LetLock.tt", lo, opts)?
-        let rln = verify_source("src/C110/LetLock.tt", ln, opts)?
-        let d_l = diff_source_contracts("src/C110/LetLock.tt", lo, rlo, "src/C110/LetLock.tt", ln, rln, opts)?
-        assert !d_l.approved
-
-        // 8c. `TopDecl.Assume` body change on 0-pub-fn module blocks audit diff!
-        let ao = "module C110.AsmLock\nlevel L3\nrealm shared\nassume tcb1: Bool = true\n"
-        let an = "module C110.AsmLock\nlevel L3\nrealm shared\nassume tcb1: Bool = false\n"
-        let rao = verify_source("src/C110/AsmLock.tt", ao, opts)?
-        let ran = verify_source("src/C110/AsmLock.tt", an, opts)?
-        let d_a = diff_source_contracts("src/C110/AsmLock.tt", ao, rao, "src/C110/AsmLock.tt", an, ran, opts)?
-        assert !d_a.approved
-
-        // 8d. Public function `L2 -> L3` level upgrade blocked!
-        let upo = "module C110.LvlUp\nlevel L2\nrealm shared\npub fn f(x: Int) -> Int = x\n"
-        let upn = "module C110.LvlUp\nlevel L3\nrealm shared\npub fn f(x: Int) -> Int = x\n"
-        let rupo = verify_source("src/C110/LvlUp.tt", upo, opts)?
-        let rupn = verify_source("src/C110/LvlUp.tt", upn, opts)?
-        let d_up = diff_source_contracts("src/C110/LvlUp.tt", upo, rupo, "src/C110/LvlUp.tt", upn, rupn, opts)?
-        assert !d_up.approved
-
         // 9a. `mutate.blood`: unspaced `b:y`, `TypeRejected` excluded from `total`/`killed`/`kill_rate_pct`!
         let mut_unsp = r#"module C110.MutUnsp
-level L3
 realm shared
 pub struct Mixed { a: Int, b: Text, c: Bool }
 pub fn make_mixed(x: Int, y: Text, z: Bool) -> Mixed
   requires x >= 0
   requires x <= 10
-  ensures match outcome { Ok(r) => r.a == x, Fail(_) => false }
 = Mixed { a:x, b:y, c:z }
+
+summary rule "make mixed" for make_mixed {
+  result.a == x
+}
 "#
         let mr = mutate_spec_source("src/C110/MutUnsp.tt", mut_unsp, opts, 20u64)?
         let saw_type_rej = false
@@ -2516,7 +2120,7 @@ pub fn make_mixed(x: Int, y: Text, z: Bool) -> Mixed
         assert mr.kill_rate_pct < 100u64
 
         // 9b. Single-line `pub fn weak(x: Int) -> Int = if x > 0 { 1 } else { 2 }` gets mutated!
-        let sl_src = "module C110.SingleLine\nlevel L3\nrealm shared\npub fn weak(x: Int) -> Int = if x > 0 { 1 } else { 2 }\n"
+        let sl_src = "module C110.SingleLine\nrealm shared\npub fn weak(x: Int) -> Int = if x > 0 { 1 } else { 2 }\n"
         let sl_muts = generate_source_mutants(sl_src, 20u64)
         assert sl_muts.len() >= 1u64
     }
@@ -2528,7 +2132,6 @@ test "verify_c111_all_six_soundness_fixes" {
 
         // 1 & 2. `Array(Opt(Small))` through `if/else`, nested generic `Box(Small)`/`Nested(Small)`, and generic `idr`!
         let gen_src = r#"module C111.Generic
-level L3
 realm shared
 pub domain Small = Int in 0..=10
 pub type Opt(a) =
@@ -2558,14 +2161,12 @@ pub fn idr_bad(x: Small) -> Small
 
         // 3. `foreign fn` calls are effectful (fresh symbol, never `f(x) == f(x)`) and taint caller as `ProvedModulo`!
         let ffi_src = r#"module C111.FfiEff
-level L3
 realm server
 pub cap RndCap in realm server
 foreign npm "rnd" as Rnd
 foreign fn Rnd.next(x: Int) -> Int access read idempotent false uses { RndCap }
 pub fn same_rnd(x: Int) -> Bool
   uses { RndCap, NonIdempotent }
-  ensures match outcome { Ok(r) => r, Fail(_) => false }
 = Rnd.next(x: x) == Rnd.next(x: x)
 pub fn use_rnd(x: Int) -> Int
   uses { RndCap, NonIdempotent }
@@ -2579,29 +2180,40 @@ pub fn use_rnd(x: Int) -> Int
 
         // 4. Remaining `check_subexpr_fail` sites: `Array.len`, `Text.is_empty`, `Array.fold`, tuple fast-path!
         let sub_src = r#"module C111.SubFail
-level L3
 realm shared
 import Core.Array
 import Core.Text
 pub error E = | Boom
 pub fn hide_len() -> Int fails E
-  ensures match outcome { Ok(r) => r == 1, Fail(_) => false }
 = {
   let _ = Array.len([fail Boom])
   1
 }
 pub fn hide_empty(b: Bool) -> Int fails E
-  ensures match outcome { Ok(r) => r == 1, Fail(_) => false }
 = {
   let _ = Text.is_empty(if b { fail Boom } else { "" })
   1
 }
 pub fn hide_fold() -> Int fails E
-  ensures match outcome { Ok(_) => true, Fail(_) => false }
 = Array.fold([1, 2], init: fail Boom, step: fn(acc, el) => acc + el)
 pub fn hide_tup() -> (Int, Int) fails E
-  ensures match outcome { Ok(_) => true, Fail(_) => false }
 = (fail Boom, 1)
+
+summary rule "hide len" for hide_len {
+  match outcome { Ok(r) => r == 1, Fail(_) => false }
+}
+
+summary rule "hide empty" for hide_empty {
+  match outcome { Ok(r) => r == 1, Fail(_) => false }
+}
+
+summary rule "hide fold" for hide_fold {
+  match outcome { Ok(_) => true, Fail(_) => false }
+}
+
+summary rule "hide tup" for hide_tup {
+  match outcome { Ok(_) => true, Fail(_) => false }
+}
 "#
         let r_sub = verify_source("src/C111/SubFail.tt", sub_src, opts)?
         assert !r_sub.all_proved
@@ -2613,7 +2225,6 @@ pub fn hide_tup() -> (Int, Int) fails E
 
         // 5a. `TopDecl.Machine` `init`/`update` return narrowing (`state: Small`, returning `99`)!
         let m_nar = r#"module C111.MachNar
-level L3
 realm shared
 pub domain Small = Int in 0..=10
 pub type Msg = | Ping
@@ -2630,7 +2241,6 @@ pub export machine M {
 
         // 5b. `TopDecl.Machine` calling `foreign fn` fails bare `Proved`!
         let m_ffi = r#"module C111.MachFfi
-level L3
 realm server
 pub cap RndCap in realm server
 foreign npm "rnd" as Rnd
@@ -2649,14 +2259,16 @@ pub export machine M {
 
         // 6. `mutate.blood` literal record/struct field mutations (`b: "k"` -> `""`, `c: true` -> `false`)!
         let mut_lit = r#"module C111.MutLit
-level L3
 realm shared
 pub struct S { a: Int, b: Text, c: Bool }
 pub fn mk(x: Int) -> S
   requires x >= 0
   requires x <= 10
-  ensures match outcome { Ok(r) => r.a == x + 1, Fail(_) => false }
 = S { a: x + 1, b: "k", c: true }
+
+summary rule "mk" for mk {
+  result.a == x + 1
+}
 "#
         let mrep = mutate_spec_source("src/C111/MutLit.tt", mut_lit, opts, 20u64)?
         assert mrep.total >= 2u64
@@ -2671,7 +2283,6 @@ test "verify_c112_scoped_fixes_and_must_prove" {
 
         // 1. Recursive generic `SmtTypeEncoder` (`Nested(Int)`, `Nested(Small)`, `Box(Small)`) must-prove cases!
         let gen_ok = r#"module C112.GenOk
-level L3
 realm shared
 pub domain Small = Int in 0..=10
 pub type Opt(a) = | Som(a) | Non
@@ -2691,30 +2302,33 @@ pub fn none_nested() -> Nested(Small) = Nested { o: Opt.Non }
 
         // 2. Scoped `is_foreign_fn_callee`: unrelated module's `foreign fn Rnd.next` MUST NOT hijack pure `Lib.Rnd.next`!
         let pure_lib = r#"module Lib.Rnd
-level L3
 realm shared
 pub fn next(x: Int) -> Int
   requires x >= 0
   requires x < 100
-  ensures match outcome { Ok(r) => r == x + 1, Fail(_) => false }
 = x + 1
+
+summary rule "next" for next {
+  result == x + 1
+}
 "#
         let other_ffi = r#"module Other.Ffi
-level L3
 realm server
 pub cap RndCap in realm server
 foreign npm "rnd" as Rnd
 foreign fn Rnd.next(x: Int) -> Int access read idempotent false uses { RndCap }
 "#
         let pure_user = r#"module App.PureUser
-level L3
 realm shared
 import Lib.Rnd
 pub fn use_pure(x: Int) -> Int
   requires x >= 0
   requires x < 100
-  ensures match outcome { Ok(r) => r == x + 1, Fail(_) => false }
 = Rnd.next(x: x)
+
+summary rule "use pure" for use_pure {
+  result == x + 1
+}
 "#
         let ps2: Vec<str> = Vec.new(); ps2.push("src/Lib/Rnd.tt"); ps2.push("src/Other/Ffi.tt"); ps2.push("src/App/PureUser.tt")
         let cs2: Vec<str> = Vec.new(); cs2.push(pure_lib); cs2.push(other_ffi); cs2.push(pure_user)
@@ -2723,7 +2337,6 @@ pub fn use_pure(x: Int) -> Int
 
         // 3. `sym_exec_foreign_fn_call`: arg narrowing (`Refuted`) + branch-local `extra_axioms` (`ProvedModulo`, NOT `Refuted`)!
         let ffi_arg = r#"module C112.FfiArg
-level L3
 realm server
 pub cap PpCap in realm server
 pub domain Small = Int in 0..=10
@@ -2744,7 +2357,6 @@ pub fn branch_ffi(b: Bool, x: Small) -> Int
 
         // 4. Caller-scoped rigid `TypeVar` pass-through (`wrap_poly` `Proved`, `idr_bad` `Refuted`/`Unknown`)!
         let poly_src = r#"module C112.Poly
-level L3
 realm shared
 pub domain Small = Int in 0..=10
 pub fn id_nr(x: a) -> a = x
@@ -2761,7 +2373,6 @@ pub fn idr_bad(x: Small) -> Small = idr(x: x + 1, n: 3)
 
         // 5a. `TopDecl.Machine` with tuple `state: (Int, Int)` and `init: (1, 2)` MUST prove `Proved`!
         let m_tup = r#"module C112.MachTup
-level L3
 realm shared
 pub type Msg = | Ping
 pub export machine M {
@@ -2780,7 +2391,6 @@ pub export machine M {
 
         // 5b. `TopDecl.Machine` with unannotated tuple var `let p = (s, empty); p` MUST prove `Proved`!
         let m_var = r#"module C112.MachVar
-level L3
 realm shared
 pub domain Small = Int in 0..=10
 pub type Msg = | Ping
@@ -2802,32 +2412,26 @@ pub export machine M {
 
         // 6. `lockfile.blood`: `TopDecl.Assume` param/return type & referenced helper edit caught!
         let as_o = r#"module C112.AssumeSig
-level L3
 realm shared
 pub domain Small = Int in 0..=10
 spec fn helper(x: Small) -> Bool = x > 0
 assume positive(x: Small) -> Bool = helper(x: x)
 "#
         let as_n = r#"module C112.AssumeSig
-level L3
 realm shared
 pub domain Small = Int in 0..=10
 spec fn helper(x: Small) -> Bool = x >= 0
 assume positive(x: Small) -> Bool = helper(x: x)
 "#
-        let rao = verify_source("src/C112/AssumeSig.tt", as_o, opts)?
-        let ran = verify_source("src/C112/AssumeSig.tt", as_n, opts)?
-        let dao = diff_source_contracts("src/C112/AssumeSig.tt", as_o, rao, "src/C112/AssumeSig.tt", as_n, ran, opts)?
-        assert !dao.approved
+        assert source_changes(as_o, as_n).len() > 0u64
 
         // 7. `mutate.blood`: preceding `pub domain Small = Int in 0..=10` MUST NOT hide following single-line `weak`!
-        let dom_sl = "module C112.DomSl\nlevel L3\nrealm shared\npub domain Small = Int in 0..=10\npub fn weak(x: Int) -> Int = if x > 0 { 1 } else { 2 }\n"
+        let dom_sl = "module C112.DomSl\nrealm shared\npub domain Small = Int in 0..=10\npub fn weak(x: Int) -> Int = if x > 0 { 1 } else { 2 }\n"
         let dm = generate_source_mutants(dom_sl, 20u64)
         assert dm.len() >= 1u64
 
         // 8. `is_known_exact_ty_expr` MUST NOT trust field accessor on freshly constructed unnarrowed record!
         let rec_nest = r#"module C112.RecNest
-level L3
 realm shared
 pub domain Small = Int in 0..=10
 pub fn bad_rec(x: Small) -> Array(Array(Small))
@@ -2848,7 +2452,6 @@ test "verify_c113_record_cache_assume_dedup_mutate_and_ite_owner" {
 
         // 1. Canonical `record_cache` + `same_canonical_ty` for `Record` (must-prove cases!)
         let rec_ok = r#"module C113.RecOk
-level L3
 realm shared
 pub domain Small = Int in 0..=10
 pub struct RS { r: { a: Array(Small) } }
@@ -2865,7 +2468,6 @@ pub fn wrap_rs(xs: Array(Small)) -> RS = RS { r: { a: xs } }
 
         // 2. `TopDecl.Assume` `requires`/`ensures` helper dep edit caught!
         let ar_o = r#"module C113.AssumeReq
-level L3
 realm shared
 pub domain Small = Int in 0..=10
 spec fn h(x: Small) -> Bool = x > 0
@@ -2874,7 +2476,6 @@ assume pos(x: Small) -> Bool
 = true
 "#
         let ar_n = r#"module C113.AssumeReq
-level L3
 realm shared
 pub domain Small = Int in 0..=10
 spec fn h(x: Small) -> Bool = x >= 0
@@ -2882,30 +2483,25 @@ assume pos(x: Small) -> Bool
   requires h(x: x)
 = true
 "#
-        let rao = verify_source("src/C113/AssumeReq.tt", ar_o, opts)?
-        let ran = verify_source("src/C113/AssumeReq.tt", ar_n, opts)?
-        let d_ar = diff_source_contracts("src/C113/AssumeReq.tt", ar_o, rao, "src/C113/AssumeReq.tt", ar_n, ran, opts)?
-        assert !d_ar.approved
+        assert source_changes(ar_o, ar_n).len() > 0u64
 
         // 3. Exact inline vs declaration assumption dedup (`review` AND `review:one` both retained!)
         let ad_src = r#"module C113.AsmDedup
-level L3
 realm shared
 assume review() -> Bool = true
 pub fn f(x: Int) -> Int = assume("review:one") x
 "#
         let r_ad = verify_source("src/C113/AsmDedup.tt", ad_src, opts)?
-        let lf_ad = build_lockfile_from_source("src/C113/AsmDedup.tt", ad_src, r_ad)
+        let lf_ad = build_lockfile_from_source("src/C113/AsmDedup.tt", ad_src)
         assert lf_ad.modules[0u64].assumes.len() == 2u64
 
         // 4. Multiline single-expression `fn` in `mutate.blood`!
-        let ml_src = "module C113.MultiFn\nlevel L3\nrealm shared\npub fn weak(x: Int)\n  -> Array(Int) = if x > 0 { [1] } else { [2] }\n"
+        let ml_src = "module C113.MultiFn\nrealm shared\npub fn weak(x: Int)\n  -> Array(Int) = if x > 0 { [1] } else { [2] }\n"
         let ml_muts = generate_source_mutants(ml_src, 20u64)
         assert ml_muts.len() >= 1u64
 
         // 5. `ite` in `is_known_exact_ty_owner`: `Row { items: (if b { r } else { q }).items }` MUST prove `Proved`!
         let ite_src = r#"module C113.IteOwner
-level L3
 realm shared
 pub domain Small = Int in 0..=10
 pub struct Row { items: Array(Small) }
@@ -2932,14 +2528,13 @@ test "verify_c114_untruncated_record_keys_generic_rec_and_mutate_comments" {
             fi = fi + 1u32
         }
         let prefix = try { std.bytes.Bytes.into_str(move fb)? } catch { std.Malformed { .. } => "" }
-        let rec140 = "module C114.Rec140\nlevel L3\nrealm shared\npub domain Small = Int in 0..=10\npub fn bad_140(a: { ${prefix}, z: Small }, b: { ${prefix}, z: Int }) -> Int\n= {\n  let _ = a.z\n  100 / b.z\n}\n"
+        let rec140 = "module C114.Rec140\nrealm shared\npub domain Small = Int in 0..=10\npub fn bad_140(a: { ${prefix}, z: Small }, b: { ${prefix}, z: Int }) -> Int\n= {\n  let _ = a.z\n  100 / b.z\n}\n"
         let r_140 = verify_source("src/C114/Rec140.tt", rec140, opts)?
         assert !r_140.all_proved
         assert test_fn_status(r_140.functions.view_of(), "bad_140") is EvidenceStatus.Refuted
 
         // 1b. Generic structs with record fields (`Box(a) { r: { x: a } }`, `PairBox(a) { r: { z: a, a: Int } }`)!
         let grec_src = r#"module C114.GenRec
-level L3
 realm shared
 pub domain Small = Int in 0..=10
 pub struct Box(a) { r: { x: a } }
@@ -2956,12 +2551,14 @@ pub fn bad_small(x: Small) -> Box(Small) = Box { r: { x: x + 1 } }
 
         // 2a. Comment `-- positive(x) = x > 0` before strong fn MUST NOT leak a false survivor!
         let cmt_src = r#"module C114.MutCmt
-level L3
 realm shared
 -- positive(x) = x > 0
 pub fn strong(x: Int) -> Bool
-  ensures match outcome { Ok(r) => r == (x > 0), Fail(_) => false }
 = x > 0
+
+summary rule "strong" for strong {
+  result == (x > 0)
+}
 "#
         let mr_c = mutate_spec_source("src/C114/MutCmt.tt", cmt_src, opts, 20u64)?
         assert mr_c.total >= 1u64
@@ -2969,27 +2566,29 @@ pub fn strong(x: Int) -> Bool
 
         // 2b. Top-level `pub let c: Array(Int) = [1 + 2]` before strong fn MUST NOT leak a false survivor!
         let let_src = r#"module C114.MutLet
-level L3
 realm shared
 pub let c: Array(Int) = [1 + 2]
 pub fn strong(x: Int) -> Bool
-  ensures match outcome { Ok(r) => r == (x > 0), Fail(_) => false }
 = x > 0
+
+summary rule "strong" for strong {
+  result == (x > 0)
+}
 "#
         let mr_l = mutate_spec_source("src/C114/MutLet.tt", let_src, opts, 20u64)?
         assert mr_l.total >= 1u64
         assert mr_l.survived == 0u64
 
         // 2c. Multiline single-expression `weak` functions MUST be mutated (`survived >= 1`)!
-        let ml1 = "module C114.Ml1\nlevel L3\nrealm shared\npub fn weak(x: Int)\n  -> Int = if x > 0 { 1 } else { 2 }\n"
+        let ml1 = "module C114.Ml1\nrealm shared\npub fn weak(x: Int)\n  -> Int = if x > 0 { 1 } else { 2 }\n"
         let mr_1 = mutate_spec_source("src/C114/Ml1.tt", ml1, opts, 20u64)?
         assert mr_1.survived >= 1u64
 
-        let ml2 = "module C114.Ml2\nlevel L3\nrealm shared\npub fn weak(\n  x: Int,\n  y: Int,\n) -> Int = if x > y { 1 } else { 2 }\n"
+        let ml2 = "module C114.Ml2\nrealm shared\npub fn weak(\n  x: Int,\n  y: Int,\n) -> Int = if x > y { 1 } else { 2 }\n"
         let mr_2 = mutate_spec_source("src/C114/Ml2.tt", ml2, opts, 20u64)?
         assert mr_2.survived >= 1u64
 
-        let ml3 = "module C114.Ml3\nlevel L3\nrealm shared\npub fn weak(x: Int)\n  -> Array(Int) = if x > 0 { [1] } else { [2] }\n"
+        let ml3 = "module C114.Ml3\nrealm shared\npub fn weak(x: Int)\n  -> Array(Int) = if x > 0 { [1] } else { [2] }\n"
         let mr_3 = mutate_spec_source("src/C114/Ml3.tt", ml3, opts, 20u64)?
         assert mr_3.survived >= 1u64
     }
@@ -3002,13 +2601,15 @@ test "verify_c115_ast_span_mutate_comments_and_multiline" {
 
         // 1. Multiline return type `->\n  Array(Int) = ...` paired with strong `positive`
         let ml_arr = r#"module C115.MlArr
-level L3
 realm shared
 pub fn positive(x: Int) -> Bool
-  ensures match outcome { Ok(r) => r == (x > 0), Fail(_) => false }
 = x > 0
 pub fn weak(x: Int) ->
   Array(Int) = if x > 0 { [1] } else { [2] }
+
+summary rule "positive" for positive {
+  result == (x > 0)
+}
 "#
         let mr_ml = mutate_spec_source("src/C115/MlArr.tt", ml_arr, opts, 20u64)?
         assert mr_ml.survived >= 1u64
@@ -3016,30 +2617,37 @@ pub fn weak(x: Int) ->
 
         // 2. Trailing comments before `\n= ` on strong & weak functions
         let two_fns_weak = r#"module C115.TwoFnsWeak
-level L3
 realm shared
 pub fn strong_note(x: Int) -> Int
   requires x >= 0
   requires x <= 100
-  ensures match outcome { Ok(r) => r == x + 1, Fail(_) => false } -- postcondition
 = x + 1
 pub fn weak_ret(x: Int) -> Int -- picks
 = if x > 0 { 1 } else { 2 }
+
+summary rule "strong note" for strong_note {
+  match outcome { Ok(r) => r == x + 1, Fail(_) => false } -- postcondition
+}
 "#
         let mr_tfw = mutate_spec_source("src/C115/TwoFnsWeak.tt", two_fns_weak, opts, 20u64)?
         assert mr_tfw.survived >= 1u64
 
         let two_strong = r#"module C115.TwoStrong
-level L3
 realm shared
 pub fn a(x: Int) -> Int -- note
   requires x >= 0 && x <= 100 -- non-negative
-  ensures match outcome { Ok(r) => r == x + 1, Fail(_) => false } -- postcondition
 = x + 1
 pub fn b(y: Int) -> Bool -- picks
   requires y >= 0 -- non-negative
-  ensures match outcome { Ok(r) => r == (y > 0), Fail(_) => false } -- postcondition
 = y > 0
+
+summary rule "a" for a {
+  match outcome { Ok(r) => r == x + 1, Fail(_) => false } -- postcondition
+}
+
+summary rule "b" for b {
+  match outcome { Ok(r) => r == (y > 0), Fail(_) => false } -- postcondition
+}
 "#
         let mr_ts = mutate_spec_source("src/C115/TwoStrong.tt", two_strong, opts, 20u64)?
         assert mr_ts.total >= 2u64
@@ -3049,7 +2657,6 @@ pub fn b(y: Int) -> Bool -- picks
         // 3. Parameters named `outlet : Int` and `my_error : Int` (note spaces before `:`)
         // previously triggered `hdr.contains("let ")` / `hdr.contains("error ")`!
         let param_outlet = r#"module C115.ParamOutlet
-level L3
 realm shared
 pub fn weak_outlet(outlet : Int) -> Int = if outlet > 0 { 1 } else { 2 }
 "#
@@ -3057,7 +2664,6 @@ pub fn weak_outlet(outlet : Int) -> Int = if outlet > 0 { 1 } else { 2 }
         assert mr_out.survived >= 1u64
 
         let param_error = r#"module C115.ParamError
-level L3
 realm shared
 pub fn weak_error(my_error : Int) -> Int = if my_error > 0 { 1 } else { 2 }
 "#
@@ -3066,15 +2672,17 @@ pub fn weak_error(my_error : Int) -> Int = if my_error > 0 { 1 } else { 2 }
 
         // 4. Trailing `-- comment + 1 > 0` INSIDE a strong function body MUST NOT be mutated!
         let inner_cmt = r#"module C115.InnerCmt
-level L3
 realm shared
 pub fn strong_inner(x: Int) -> Int
   requires x >= 0
   requires x <= 100
-  ensures match outcome { Ok(r) => r == x + 1, Fail(_) => false }
 = {
   let y = x + 1 -- comment + 1 > 0
   y
+}
+
+summary rule "strong inner" for strong_inner {
+  result == x + 1
 }
 "#
         let mr_ic = mutate_spec_source("src/C115/InnerCmt.tt", inner_cmt, opts, 20u64)?
@@ -3084,15 +2692,17 @@ pub fn strong_inner(x: Int) -> Int
 
         // 5. Leading `-- positive(x) = x > 0`, `pub let`, `pub domain`, and `assume` before strong & weak fns
         let decls_strong = r#"module C115.DeclsStrong
-level L3
 realm shared
 -- positive(x) = x > 0
 pub let c: Array(Int) = [1 + 2]
 pub domain Small = Int in 0..=10
 assume ax(n: Int) -> Bool = n + 1 > n
 pub fn strong(x: Small) -> Bool
-  ensures match outcome { Ok(r) => r == (x > 0), Fail(_) => false }
 = x > 0
+
+summary rule "strong" for strong {
+  result == (x > 0)
+}
 "#
         let mr_ds = mutate_spec_source("src/C115/DeclsStrong.tt", decls_strong, opts, 20u64)?
         assert mr_ds.total >= 1u64
@@ -3100,7 +2710,6 @@ pub fn strong(x: Small) -> Bool
         assert mr_ds.kill_rate_pct == 100u64
 
         let decls_weak = r#"module C115.DeclsWeak
-level L3
 realm shared
 -- positive(x) = x > 0
 pub let c: Array(Int) = [1 + 2]
@@ -3113,7 +2722,6 @@ pub fn weak(x: Small) -> Int = if x > 0 { 1 } else { 2 }
 
         // 6. Spec/proof functions MUST NOT be mutated, and invalid syntax returns empty mutants
         let spec_only = r#"module C115.SpecOnly
-level L3
 realm shared
 spec fn helper(x: Int) -> Int = x + 1
 proof fn lemma_id(x: Int) -> Bool = x == x
@@ -3133,7 +2741,6 @@ test "verify_c116_backlog_tidyups" {
         // 1. `sym_exec_struct_lit` runs VC check AFTER record coercion:
         //    `good_small` (with `requires x < 10`) -> `Proved`, `bad_small` (without) -> NOT `Proved`!
         let rec_coerce = r#"module C116.RecCoerce
-level L3
 realm shared
 pub domain Small = Int in 0..=10
 pub struct Box(a) { r: { x: a } }
@@ -3150,7 +2757,6 @@ pub fn bad_small(x: Small) -> Box(Small)
 
         // 2. `mutate.blood`: `++` and `|>` are skipped (not burned as ArithmeticFlip / RelationalFlip)
         let op_skip = r#"module C116.OpSkip
-level L3
 realm shared
 fn inc(n: Int) -> Int = n + 1
 pub fn fmt(a: Text, b: Text) -> Text = a ++ b
@@ -3173,7 +2779,6 @@ pub fn piped(x: Int) -> Int = x |> inc
 
         // 3. `mutate.blood`: `ErrorVariantSwap` swaps strictly within the SAME `ErrorDecl`!
         let err_grp_src = r#"module C116.ErrGroups
-level L3
 realm shared
 pub error ErrA = A1 | A2
 pub error ErrB = B1 | B2
@@ -3208,37 +2813,38 @@ pub fn f_pair(x: Int) -> Int fails { ErrA } = {
         // 4. `format_type_lock` stability: reordering an unrelated private helper struct across `pub domain Small`
         //    shifts `DefId.raw` but MUST leave `types_hash`, `signature_hash`, `contract_hash`, `params[0].ty_str`, and `audit --diff` unchanged!
         let lock_old = r#"module C116.LockStab
-level L3
 realm shared
 pub domain Small = Int in 0..=10
 struct PrivateHelper { a: Int, b: Int }
 pub fn inc_s(x: Small) -> Small
   requires x < 10
-  ensures match outcome { Ok(r) => r == x + 1, Fail(_) => false }
 = x + 1
+
+summary rule "inc s" for inc_s {
+  result == x + 1
+}
 "#
         let lock_new = r#"module C116.LockStab
-level L3
 realm shared
 struct PrivateHelper { a: Int, b: Int }
 pub domain Small = Int in 0..=10
 pub fn inc_s(x: Small) -> Small
   requires x < 10
-  ensures match outcome { Ok(r) => r == x + 1, Fail(_) => false }
 = x + 1
+
+summary rule "inc s" for inc_s {
+  result == x + 1
+}
 "#
-        let r_lo = verify_source("src/C116/LockStab.tt", lock_old, opts)?
-        let r_ln = verify_source("src/C116/LockStab.tt", lock_new, opts)?
-        let lf_old = build_lockfile_from_source("src/C116/LockStab.tt", lock_old, r_lo)
-        let lf_new = build_lockfile_from_source("src/C116/LockStab.tt", lock_new, r_ln)
+        let lf_old = build_lockfile_from_source("src/C116/LockStab.tt", lock_old)
+        let lf_new = build_lockfile_from_source("src/C116/LockStab.tt", lock_new)
         assert lf_old.modules.len() == 1u64 && lf_new.modules.len() == 1u64
         assert lf_old.modules[0u64].types_hash == lf_new.modules[0u64].types_hash
         assert lf_old.modules[0u64].functions[0u64].signature_hash == lf_new.modules[0u64].functions[0u64].signature_hash
         assert lf_old.modules[0u64].functions[0u64].contract_hash == lf_new.modules[0u64].functions[0u64].contract_hash
         assert lf_old.modules[0u64].functions[0u64].params[0u64].ty_str == lf_new.modules[0u64].functions[0u64].params[0u64].ty_str
         assert !lf_old.modules[0u64].functions[0u64].params[0u64].ty_str.contains("#")
-        let diff_rep = diff_source_contracts("src/C116/LockStab.tt", lock_old, r_lo, "src/C116/LockStab.tt", lock_new, r_ln, opts)?
-        assert diff_rep.approved
+        assert diff_policies(lf_old, lf_new).len() == 0u64
     }
 }
 
@@ -3247,28 +2853,27 @@ test "verify_c120_effectful_fn_never_bare_proved" {
         let opts = VerifyOptions.default()
         opts.replay_counterexamples = false
         let src = r#"module C120.Effectful
-level L3
 realm server
 pub cap Feed in realm server
 pub fn pure_ok(x: Int) -> Int
   requires x >= 0 && x <= 10
-  ensures match outcome { Ok(r) => r == x, Fail(_) => false }
 = x
 pub fn async_trivial(x: Int) -> Int
   uses { Async }
   requires x >= 0 && x <= 10
-  ensures match outcome { Ok(r) => r == x, Fail(_) => false }
 = x
 pub fn async_assumed(x: Int) -> Int
   uses { Async }
   requires x >= 0 && x <= 10
-  ensures match outcome { Ok(r) => r == x, Fail(_) => false }
 = assume("tcb-1") x
 pub fn cap_trivial(x: Int) -> Int
   uses { Feed }
   requires x >= 0 && x <= 10
-  ensures match outcome { Ok(r) => r == x, Fail(_) => false }
 = x
+
+summary rule "pure ok" for pure_ok {
+  result == x
+}
 "#
         let r = verify_source("src/C120/Effectful.tt", src, opts)?
         assert test_fn_status(r.functions.view_of(), "pure_ok") is EvidenceStatus.Proved
@@ -3278,46 +2883,14 @@ pub fn cap_trivial(x: Int) -> Int
     }
 }
 
-test "verify_c137_pub_fn_to_spec_fn_blocked" {
-    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
-        let opts = VerifyOptions.default()
-        opts.replay_counterexamples = false
-        let old_src = r#"module C137.ModChange
-level L3
-realm server
-pub fn calc(x: Int) -> Int
-  requires x >= 0
-  requires x <= 100
-  ensures match outcome { Ok(r) => r == x, Fail(_) => false }
-= x
-"#
-        let new_src = r#"module C137.ModChange
-level L3
-realm server
-pub spec fn calc(x: Int) -> Int
-  requires x >= 0
-  requires x <= 100
-  ensures match outcome { Ok(r) => r == x, Fail(_) => false }
-= x
-"#
-        let r_old = verify_source("src/C137/ModChange.tt", old_src, opts)?
-        let r_new = verify_source("src/C137/ModChange.tt", new_src, opts)?
-        let d = diff_source_contracts("src/C137/ModChange.tt", old_src, r_old, "src/C137/ModChange.tt", new_src, r_new, opts)?
-        assert !d.approved
-        assert d.functions.len() == 1u64
-        assert diff_has_reason(d.functions[0u64], BlockReason.SignatureChanged)
-    }
-}
-
-test "phase4_proof_cert_bare_proved_only" {
+test "phase4_foreign_calls_are_never_bare_proved" {
     provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
         let opts = VerifyOptions.default()
         opts.replay_counterexamples = false
 
-        // 1. L3 module with a bare-Proved function, a foreign-tainted ProvedModulo function,
-        //    and a caller of the ProvedModulo function (also ProvedModulo).
-        let src_l3 = r#"module P4.CertL3
-level L3
+        // A module with a proved function, a function that calls foreign code,
+        //    and a caller of that function.
+        let src_proved = r#"module P4.Certificate
 realm server
 pub cap ExtCap in realm server
 foreign npm "ext" as Ext
@@ -3325,7 +2898,6 @@ foreign fn Ext.tag(x: Int) -> Int access read idempotent true uses { ExtCap }
 pub fn pure_ok(x: Int) -> Int
   requires x >= 0
   requires x <= 100
-  ensures match outcome { Ok(r) => r == x + 1, Fail(_) => false }
 = x + 1
 pub fn mod_ffi(x: Int) -> Int
   uses { ExtCap }
@@ -3333,334 +2905,15 @@ pub fn mod_ffi(x: Int) -> Int
 pub fn calls_mod(x: Int) -> Int
   uses { ExtCap }
 = mod_ffi(x: x)
-"#
-        let m_l3 = verify_source("src/P4/CertL3.tt", src_l3, opts)?
-        let mods_a: Vec<ModuleVerifyReport> = Vec.new()
-        mods_a.push(m_l3)
-        let rep_a = ProjectVerifyReport {
-            all_proved: true,
-            z3_version: "",
-            modules: mods_a,
-            total_duration_ms: 0u64,
-        }
-        let es_a = extract_bare_proved_fns(rep_a)
-        assert es_a.proved_fns.contains("P4.CertL3.pure_ok")
-        assert !es_a.proved_fns.contains("P4.CertL3.mod_ffi")
-        assert !es_a.proved_fns.contains("P4.CertL3.calls_mod")
-        assert es_a.skipped_modulo_count >= 1u64
-        let h_a = format_erasure_set_hash(es_a)
-        assert h_a != "empty" && h_a.len() == 64u64
 
-        // 2. L1 function and Unknown status must NEVER be certified for erasure.
-        let fn_l1 = FnVerifyReport {
-            module_name: "P4.Low",
-            fn_name: "f_l1",
-            level: "L1",
-            status: EvidenceStatus.Proved,
-            vcs: Vec.new(),
-            vacuity: CheckReport.ok("ok"),
-            ok_reachable: CheckReport.ok("ok"),
-            inhabitation: CheckReport.ok("ok"),
-            determinacy: DeterminacyReport.unchecked(),
-            spec_mirrors_body: SpecMirrorsBodyReport { mirrors_body: false, matching_ensures_indices: Vec.new(), has_independent_ensures: false },
-            unverified_deps: Vec.new(),
-            assumed_deps: Vec.new(),
-            modular_spec_gaps: Vec.new(),
-            total_duration_ms: 0u64,
-        }
-        let fn_unk = FnVerifyReport {
-            module_name: "P4.Hi",
-            fn_name: "f_unk",
-            level: "L3",
-            status: EvidenceStatus.Unknown,
-            vcs: Vec.new(),
-            vacuity: CheckReport.ok("ok"),
-            ok_reachable: CheckReport.ok("ok"),
-            inhabitation: CheckReport.ok("ok"),
-            determinacy: DeterminacyReport.unchecked(),
-            spec_mirrors_body: SpecMirrorsBodyReport { mirrors_body: false, matching_ensures_indices: Vec.new(), has_independent_ensures: false },
-            unverified_deps: Vec.new(),
-            assumed_deps: Vec.new(),
-            modular_spec_gaps: Vec.new(),
-            total_duration_ms: 0u64,
-        }
-        let fn_tainted = FnVerifyReport {
-            module_name: "P4.Hi",
-            fn_name: "f_tainted",
-            level: "L3",
-            status: EvidenceStatus.Proved,
-            vcs: Vec.new(),
-            vacuity: CheckReport.ok("ok"),
-            ok_reachable: CheckReport.ok("ok"),
-            inhabitation: CheckReport.ok("ok"),
-            determinacy: DeterminacyReport.unchecked(),
-            spec_mirrors_body: SpecMirrorsBodyReport { mirrors_body: false, matching_ensures_indices: Vec.new(), has_independent_ensures: false },
-            unverified_deps: ["P4.Low.f_l1"],
-            assumed_deps: Vec.new(),
-            modular_spec_gaps: Vec.new(),
-            total_duration_ms: 0u64,
-        }
-        let fns_low: Vec<FnVerifyReport> = Vec.new()
-        fns_low.push(fn_l1)
-        let fns_hi: Vec<FnVerifyReport> = Vec.new()
-        fns_hi.push(fn_unk)
-        fns_hi.push(fn_tainted)
-        let mods_b: Vec<ModuleVerifyReport> = Vec.new()
-        mods_b.push(ModuleVerifyReport { module_name: "P4.Low", level: "L1", all_proved: true, z3_version: "", functions: fns_low, total_duration_ms: 0u64 })
-        mods_b.push(ModuleVerifyReport { module_name: "P4.Hi", level: "L3", all_proved: false, z3_version: "", functions: fns_hi, total_duration_ms: 0u64 })
-        let rep_b = ProjectVerifyReport { all_proved: false, z3_version: "", modules: mods_b, total_duration_ms: 0u64 }
-        let es_b = extract_bare_proved_fns(rep_b)
-        assert es_b.proved_fn_list.len() == 0u64
-        assert es_b.skipped_unproved_count == 3u64
-        assert format_erasure_set_hash(es_b) == "empty"
-
-        // 3. L3 function transitively calling an L1 helper MUST be excluded from erasure
-        //    by `filter_erasure_set_pure_sync`'s downward-closure fixpoint (SPEC §4.4).
-        let src_l1_util = r#"module P4.L1Util
-level L1
-realm shared
-pub fn l1_bump(x: Int) -> Int
-  requires x >= 0
-  requires x <= 1000
-= x + 1
-"#
-        let src_l3_caller = r#"module P4.L3Caller
-level L3
-realm shared
-import P4.L1Util
-pub fn pure_leaf(x: Int) -> Int
-  requires x >= 0
-  requires x <= 1000
-= x + 2
-pub fn calls_l1(x: Int) -> Int
-  requires x >= 0
-  requires x <= 1000
-= P4.L1Util.l1_bump(x: x)
-pub fn calls_calls_l1(x: Int) -> Int
-  requires x >= 0
-  requires x <= 1000
-= calls_l1(x: x)
-pub fn calls_pure_leaf(x: Int) -> Int
-  requires x >= 0
-  requires x <= 1000
-= pure_leaf(x: x)
-pub fn let_calls_l1(x: Int) -> Int
-  requires x >= 0
-  requires x <= 1000
-= {
-  let y = P4.L1Util.l1_bump(x: x)
-  y
+summary rule "pure ok" for pure_ok {
+  result == x + 1
 }
 "#
-        let paths_c: Vec<str> = Vec.new()
-        paths_c.push("src/P4/L1Util.tt")
-        paths_c.push("src/P4/L3Caller.tt")
-        let srcs_c: Vec<str> = Vec.new()
-        srcs_c.push(src_l1_util)
-        srcs_c.push(src_l3_caller)
-        let rep_c = verify_project(paths_c, srcs_c.clone(), opts)?
-        let es_c = filter_erasure_set_pure_sync(extract_bare_proved_fns(rep_c), srcs_c.view_of())
-        assert es_c.proved_fns.contains("P4.L3Caller.pure_leaf")
-        assert es_c.proved_fns.contains("P4.L3Caller.calls_pure_leaf")
-        assert !es_c.proved_fns.contains("P4.L1Util.l1_bump")
-        assert !es_c.proved_fns.contains("P4.L3Caller.calls_l1")
-        assert !es_c.proved_fns.contains("P4.L3Caller.calls_calls_l1")
-        assert !es_c.proved_fns.contains("P4.L3Caller.let_calls_l1")
-        assert es_c.skipped_modulo_count >= 3u64
-
-        // 4. Builtin pure `Core.*` imports (`Core.Array`, `Core.Decimal`) must NOT drop
-        //    a proved L3 function like `Billing.Invoice.compute_totals` from erasure.
-        let inv_src = read_phase0b_core("invoice.tt")?
-        let paths_d: Vec<str> = Vec.new()
-        paths_d.push("src/Billing/Invoice.tt")
-        let srcs_d: Vec<str> = Vec.new()
-        srcs_d.push(inv_src)
-        let rep_d = verify_project(paths_d, srcs_d.clone(), opts)?
-        assert rep_d.all_proved
-        let es_d = filter_erasure_set_pure_sync(extract_bare_proved_fns(rep_d), srcs_d.view_of())
-        assert es_d.proved_fns.contains("Billing.Invoice.compute_totals")
-
-        // 5. Opus #1: unverified `TopDecl.View` (both L3 and L1) calling a bare-Proved L3 fn
-        //    must exclude that fn AND its transitive callees from `proved_fns`.
-        let src_view_target = r#"module P4.ViewTgt
-level L3
-realm shared
-pub type Msg = | Ping
-pub fn leaf_checked(x: Int) -> Int
-  requires x >= 0
-  requires x <= 100
-= x + 1
-pub fn dv_via_view(a: Int, b: Int) -> Int
-  requires b != 0
-  requires a >= -1000
-  requires a <= 1000
-= a / b + leaf_checked(x: 1)
-pub fn untouched_pure(x: Int) -> Int
-  requires x >= 0
-  requires x <= 100
-= x + 5
-pub view sv(a: Int) -> View(Msg) content { Flow } = {
-  div() {
-    if dv_via_view(a: a, b: 0) > 3 { "bigger" } else { "smaller" }
-  }
-}
-"#
-        let src_l1_view = r#"module P4.L1View
-level L1
-realm shared
-import P4.ViewTgt
-pub type M = | Ok
-pub fn l3_called_by_l1_view_callee(x: Int) -> Int
-  requires x >= 0
-  requires x <= 100
-= x + 1
-pub view sv1(x: Int) -> View(M) content { Flow } = {
-  div() {
-    if P4.ViewTgt.untouched_pure(x: x) > 0 { "y" } else { "n" }
-  }
-}
-"#
-        let paths_e: Vec<str> = Vec.new()
-        paths_e.push("src/P4/ViewTgt.tt")
-        let srcs_e: Vec<str> = Vec.new()
-        srcs_e.push(src_view_target.clone())
-        let rep_e = verify_project(paths_e, srcs_e.clone(), opts)?
-        let es_e = filter_erasure_set_pure_sync(extract_bare_proved_fns(rep_e), srcs_e.view_of())
-        assert !es_e.proved_fns.contains("P4.ViewTgt.dv_via_view")
-        assert !es_e.proved_fns.contains("P4.ViewTgt.leaf_checked")
-        assert es_e.proved_fns.contains("P4.ViewTgt.untouched_pure")
-
-        // L1 view calling L3 `P4.ViewTgt.untouched_pure` excludes it too!
-        let paths_e2: Vec<str> = Vec.new()
-        paths_e2.push("src/P4/ViewTgt.tt")
-        paths_e2.push("src/P4/L1View.tt")
-        let srcs_e2: Vec<str> = Vec.new()
-        srcs_e2.push(src_view_target)
-        srcs_e2.push(src_l1_view)
-        let rep_e2 = verify_project(paths_e2, srcs_e2.clone(), opts)?
-        let es_e2 = filter_erasure_set_pure_sync(extract_bare_proved_fns(rep_e2), srcs_e2.view_of())
-        assert !es_e2.proved_fns.contains("P4.ViewTgt.untouched_pure")
-
-        // 6. Neon #2a: same-leaf-segment import (`module A.B` L3 importing `C.B` L1, calling `B.l1_add`).
-        let src_cb = r#"module C.B
-level L1
-realm shared
-pub fn l1_add(x: Int) -> Int
-  requires x >= 0
-  requires x <= 100
-= x + 1
-"#
-        let src_ab = r#"module A.B
-level L3
-realm shared
-import C.B
-pub fn call_cb(x: Int) -> Int
-  requires x >= 0
-  requires x <= 100
-= B.l1_add(x: x)
-pub fn ab_pure(x: Int) -> Int
-  requires x >= 0
-  requires x <= 100
-= x + 2
-"#
-        let paths_f: Vec<str> = Vec.new()
-        paths_f.push("src/C/B.tt")
-        paths_f.push("src/A/B.tt")
-        let srcs_f: Vec<str> = Vec.new()
-        srcs_f.push(src_cb)
-        srcs_f.push(src_ab)
-        let rep_f = verify_project(paths_f, srcs_f.clone(), opts)?
-        let es_f = filter_erasure_set_pure_sync(extract_bare_proved_fns(rep_f), srcs_f.view_of())
-        assert !es_f.proved_fns.contains("C.B.l1_add")
-        assert !es_f.proved_fns.contains("A.B.call_cb")
-        assert es_f.proved_fns.contains("A.B.ab_pure")
-
-        // 7. Neon #2b: unimported top-level `module Util` (L3) vs imported `module Low.Util` (L1).
-        let src_util_top = r#"module Util
-level L3
-realm shared
-pub fn bump(x: Int) -> Int
-  requires x >= 0
-  requires x <= 100
-= x + 1
-"#
-        let src_low_util = r#"module Low.Util
-level L1
-realm shared
-pub fn bump(x: Int) -> Int
-  requires x >= 0
-  requires x <= 100
-= x + 1
-"#
-        let src_caller_u = r#"module Caller
-level L3
-realm shared
-import Low.Util
-pub fn call_low(x: Int) -> Int
-  requires x >= 0
-  requires x <= 100
-= Util.bump(x: x)
-pub fn caller_pure(x: Int) -> Int
-  requires x >= 0
-  requires x <= 100
-= x + 3
-"#
-        let paths_g: Vec<str> = Vec.new()
-        paths_g.push("src/Util.tt")
-        paths_g.push("src/Low/Util.tt")
-        paths_g.push("src/Caller.tt")
-        let srcs_g: Vec<str> = Vec.new()
-        srcs_g.push(src_util_top)
-        srcs_g.push(src_low_util)
-        srcs_g.push(src_caller_u)
-        let rep_g = verify_project(paths_g, srcs_g.clone(), opts)?
-        let es_g = filter_erasure_set_pure_sync(extract_bare_proved_fns(rep_g), srcs_g.view_of())
-        assert !es_g.proved_fns.contains("Low.Util.bump")
-        assert !es_g.proved_fns.contains("Caller.call_low")
-        assert es_g.proved_fns.contains("Caller.caller_pure")
-
-        // 8. Astra #1: `TopDecl.Let` function aliases & first-class function values
-        //    (`let alias = positive`, chained `let a2 = alias`, `[positive]`, `{ cb: positive }`,
-        //    and local `let f = positive`) must exclude the referenced fn from `proved_fns`.
-        let src_fc_alias = r#"module P4.FcAlias
-level L3
-realm shared
-pub domain Pos = Int in 1..=1000
-pub fn pos_direct(_ n: Pos) -> Bool = n > 0
-pub fn pos_chain(_ n: Pos) -> Bool = n > 0
-pub fn pos_arr(_ n: Pos) -> Bool = n > 0
-pub fn pos_rec(_ n: Pos) -> Bool = n > 0
-pub fn pos_local(_ n: Pos) -> Bool = n > 0
-pub fn pure_untouched(n: Int) -> Int
-  requires n >= 0
-  requires n <= 100
-= n + 1
-let alias_d = pos_direct
-let alias_c1 = pos_chain
-let alias_c2 = alias_c1
-let alias_a = [pos_arr]
-let alias_r = { cb: pos_rec }
-pub view v() -> View(Int) content { Flow } = {
-  let f = pos_local
-  let _ = alias_d(1)
-  let _ = alias_c2(1)
-  let _ = f(1)
-  div() { "ok" }
-}
-"#
-        let paths_h: Vec<str> = Vec.new()
-        paths_h.push("src/P4/FcAlias.tt")
-        let srcs_h: Vec<str> = Vec.new()
-        srcs_h.push(src_fc_alias)
-        let rep_h = verify_project(paths_h, srcs_h.clone(), opts)?
-        assert rep_h.all_proved
-        let es_h = filter_erasure_set_pure_sync(extract_bare_proved_fns(rep_h), srcs_h.view_of())
-        assert !es_h.proved_fns.contains("P4.FcAlias.pos_direct")
-        assert !es_h.proved_fns.contains("P4.FcAlias.pos_chain")
-        assert !es_h.proved_fns.contains("P4.FcAlias.pos_arr")
-        assert !es_h.proved_fns.contains("P4.FcAlias.pos_rec")
-        assert !es_h.proved_fns.contains("P4.FcAlias.pos_local")
-        assert es_h.proved_fns.contains("P4.FcAlias.pure_untouched")
+        let m_proved = verify_source("src/P4/Certificate.tt", src_proved, opts)?
+        assert test_fn_status(m_proved.functions.view_of(), "pure_ok") is EvidenceStatus.Proved
+        assert !(test_fn_status(m_proved.functions.view_of(), "mod_ffi") is EvidenceStatus.Proved)
+        assert !(test_fn_status(m_proved.functions.view_of(), "calls_mod") is EvidenceStatus.Proved)
     }
 }
 
@@ -3719,7 +2972,6 @@ test "phase6b_smt_const_array_and_text_utf16_len" {
 test "phase6b_array_get_element_invariants_closure" {
     provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
         let src = r#"module P6B.ArrGetInv
-level L3
 realm shared
 
 import Core.Array
@@ -3739,28 +2991,16 @@ pub opaque type PosInt = Int
 pub fn get_pos_div(xs: Array(Positive), i: Int) -> Bool
   requires i >= 0
   requires i < Array.len(xs)
-  ensures match outcome {
-    Ok(r) => r == true,
-    Fail(_) => false,
-  }
 = 100 / Array.get(xs, i) >= 0
 
 pub fn idx_pos_bounds(xs: Array(Positive), i: Int) -> Positive
   requires i >= 0
   requires i < Array.len(xs)
-  ensures match outcome {
-    Ok(r) => r >= 1 && r <= 1000,
-    Fail(_) => false,
-  }
 = xs[i]
 
 pub fn get_pos_false_claim(xs: Array(Positive), i: Int) -> Positive
   requires i >= 0
   requires i < Array.len(xs)
-  ensures match outcome {
-    Ok(r) => r >= 2,
-    Fail(_) => false,
-  }
 = Array.get(xs, i)
 
 pub fn get_pos_unguarded(xs: Array(Positive), i: Int) -> Positive
@@ -3769,10 +3009,6 @@ pub fn get_pos_unguarded(xs: Array(Positive), i: Int) -> Positive
 pub fn get_struct_inv(xs: Array(Range), i: Int) -> Bool
   requires i >= 0
   requires i < Array.len(xs)
-  ensures match outcome {
-    Ok(r) => r == true,
-    Fail(_) => false,
-  }
 = {
   let r = Array.get(xs, i)
   r.lo <= r.hi
@@ -3781,10 +3017,6 @@ pub fn get_struct_inv(xs: Array(Range), i: Int) -> Bool
 pub fn get_struct_false(xs: Array(Range), i: Int) -> Bool
   requires i >= 0
   requires i < Array.len(xs)
-  ensures match outcome {
-    Ok(r) => r == true,
-    Fail(_) => false,
-  }
 = {
   let r = Array.get(xs, i)
   r.lo < r.hi
@@ -3793,10 +3025,6 @@ pub fn get_struct_false(xs: Array(Range), i: Int) -> Bool
 pub fn get_opaque_inv(xs: Array(PosInt), i: Int) -> Bool
   requires i >= 0
   requires i < Array.len(xs)
-  ensures match outcome {
-    Ok(r) => r == true,
-    Fail(_) => false,
-  }
 = {
   let one: PosInt = 1
   Array.get(xs, i) >= one
@@ -3805,10 +3033,6 @@ pub fn get_opaque_inv(xs: Array(PosInt), i: Int) -> Bool
 pub fn get_opaque_false(xs: Array(PosInt), i: Int) -> Bool
   requires i >= 0
   requires i < Array.len(xs)
-  ensures match outcome {
-    Ok(r) => r == true,
-    Fail(_) => false,
-  }
 = {
   let two: PosInt = 2
   Array.get(xs, i) >= two
@@ -3816,11 +3040,39 @@ pub fn get_opaque_false(xs: Array(PosInt), i: Int) -> Bool
 
 pub fn get_empty_pos_non_vacuous(xs: Array(Positive)) -> Positive
   requires Array.len(xs) == 0
-  ensures match outcome {
-    Ok(r) => r == 1,
-    Fail(_) => false,
-  }
 = if Array.len(xs) > 0 { Array.get(xs, 0) } else { 1 }
+
+summary rule "get pos div" for get_pos_div {
+  result == true
+}
+
+summary rule "idx pos bounds" for idx_pos_bounds {
+  result >= 1 && result <= 1000
+}
+
+summary rule "get pos false claim" for get_pos_false_claim {
+  result >= 2
+}
+
+summary rule "get struct inv" for get_struct_inv {
+  result == true
+}
+
+summary rule "get struct false" for get_struct_false {
+  result == true
+}
+
+summary rule "get opaque inv" for get_opaque_inv {
+  result == true
+}
+
+summary rule "get opaque false" for get_opaque_false {
+  result == true
+}
+
+summary rule "get empty pos non vacuous" for get_empty_pos_non_vacuous {
+  result == 1
+}
 "#
         let mrep = verify_source("src/P6B/ArrGetInv.tt", src, VerifyOptions.default())?
         assert mrep.functions.len() == 9u64
@@ -3847,7 +3099,6 @@ test "phase6b_p1_qf_lia_and_collection_lemma_models" {
     provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
         // 1. Direct built-in Core.* test (zero Std.* stubs: real Core.Int, Core.Text, Core.Array + `++`)
         let core_src = r#"module P6B.P1Core
-level L3
 realm shared
 
 import Core.Int
@@ -3861,32 +3112,21 @@ pub fn core_div_euclid_bare(x: Int, d: Int) -> Int
 = Int.div_euclid(lhs: x, rhs: d)
 
 pub fn core_concat_len_ok(a: Text, b: Text) -> Text
-  ensures match outcome {
-    Ok(out) => Text.utf16_len(out) == Text.utf16_len(a) + Text.utf16_len(b),
-    Fail(_) => false,
-  }
 = a ++ b
 
 pub fn core_concat_nonempty_ok(a: Text, b: Text) -> Bool
   requires !Text.is_empty(a)
-  ensures match outcome { Ok(r) => r == false, Fail(_) => false }
 = Text.is_empty(a ++ b)
 
 pub fn core_concat_len_false(a: Text, b: Text) -> Text
-  ensures match outcome {
-    Ok(out) => Text.utf16_len(out) == Text.utf16_len(a),
-    Fail(_) => false,
-  }
 = a ++ b
 
 pub fn core_rem_euclid_ok(x: Int, d: Int) -> Int
   requires d > 0
-  ensures match outcome { Ok(r) => r >= 0 && r < d, Fail(_) => false }
 = Int.rem_euclid(lhs: x, rhs: d)
 
 pub fn core_rem_euclid_false(x: Int, d: Int) -> Int
   requires d != 0
-  ensures match outcome { Ok(r) => r < 0, Fail(_) => false }
 = Int.rem_euclid(lhs: x, rhs: d)
 
 pub fn core_all_unsafe_cb(xs: Array(Int)) -> Bool
@@ -3896,8 +3136,31 @@ pub fn core_count_unsafe_cb(xs: Array(Int)) -> Int
 = Array.count_by(xs, fn(x) => 100 / x > 0)
 
 pub fn core_count_pos_ok(xs: Array(Positive)) -> Int
-  ensures match outcome { Ok(c) => c >= 0 && c <= Array.len(xs), Fail(_) => false }
 = Array.count_by(xs, fn(x) => 100 / x > 0)
+
+summary rule "core concat len ok" for core_concat_len_ok {
+  Text.utf16_len(result) == Text.utf16_len(a) + Text.utf16_len(b)
+}
+
+summary rule "core concat nonempty ok" for core_concat_nonempty_ok {
+  result == false
+}
+
+summary rule "core concat len false" for core_concat_len_false {
+  Text.utf16_len(result) == Text.utf16_len(a)
+}
+
+summary rule "core rem euclid ok" for core_rem_euclid_ok {
+  result >= 0 && result < d
+}
+
+summary rule "core rem euclid false" for core_rem_euclid_false {
+  result < 0
+}
+
+summary rule "core count pos ok" for core_count_pos_ok {
+  result >= 0 && result <= Array.len(xs)
+}
 "#
         let mcore = verify_source("src/P6B/P1Core.tt", core_src, VerifyOptions.default())?
         assert mcore.functions.len() == 9u64
@@ -3920,12 +3183,10 @@ pub fn core_count_pos_ok(xs: Array(Positive)) -> Int
 
         // 2. Full P1 stdlib models (`Std.*` namespace matching `Core.*` SMT dispatch)
         let std_opt = r#"module Std.Opt
-level L3
 realm shared
 pub type Option(a) = | None | Some(a)
 "#
         let std_int = r#"module Std.Int
-level L3
 realm shared
 pub fn abs(_ x: Int) -> Int = if x >= 0 { x } else { 0 - x }
 @commutative
@@ -3936,7 +3197,6 @@ pub fn clamp(_ x: Int, lo: Int, hi: Int) -> Int = if x < lo { lo } else if x > h
 pub fn rem_euclid(_ a: Int, b: Int) -> Int = 0
 "#
         let std_text = r#"module Std.Text
-level L3
 realm shared
 import Std.Opt
 pub fn utf16_len(_ s: Text) -> Int = 0
@@ -3950,7 +3210,6 @@ pub fn replace_all(_ s: Text, from: Text, to: Text) -> Text = s
 pub fn to_lower_ascii(_ s: Text) -> Text = s
 "#
         let std_arr = r#"module Std.Array
-level L3
 realm shared
 import Std.Opt
 pub fn len(_ xs: Array(a)) -> Int = 0
@@ -3969,7 +3228,6 @@ pub fn reverse(_ xs: Array(a)) -> Array(a) = xs
 pub fn sort_by(_ xs: Array(a), _ f: fn(a) -> Int) -> Array(a) = xs
 "#
         let app_src = r#"module P6B.P1Models
-level L3
 realm shared
 
 import Std.Opt
@@ -3981,26 +3239,21 @@ pub domain Positive = Int in 1..=1000
 
 -- 1. Bare-Proved QF_LIA/QF_DT models (ZERO TCB)
 pub fn p1_int_abs_ok(x: Int) -> Int
-  ensures match outcome { Ok(r) => r >= 0 && (r == x || r == 0 - x), Fail(_) => false }
 = Int.abs(x)
 
 pub fn p1_int_abs_false(x: Int) -> Int
-  ensures match outcome { Ok(r) => r > 0, Fail(_) => false }
 = Int.abs(x)
 
 pub fn p1_int_min_max_ok(a: Int, b: Int) -> Bool
   requires a >= -1000 && a <= 1000
   requires b >= -1000 && b <= 1000
-  ensures match outcome { Ok(r) => r == true, Fail(_) => false }
 = Int.min(a, b) + Int.max(a, b) == a + b
 
 pub fn p1_int_clamp_ok(x: Int, lo: Int, hi: Int) -> Int
   requires lo <= hi
-  ensures match outcome { Ok(r) => r >= lo && r <= hi, Fail(_) => false }
 = Int.clamp(x, lo: lo, hi: hi)
 
 pub fn p1_arr_first_last_pos(xs: Array(Positive)) -> Bool
-  ensures match outcome { Ok(r) => r == true, Fail(_) => false }
 = {
   let ok1 = match Array.first(xs) {
     Opt.Option.Some(v) => v >= 1,
@@ -4014,75 +3267,48 @@ pub fn p1_arr_first_last_pos(xs: Array(Positive)) -> Bool
 }
 
 pub fn p1_arr_take_drop_ok(xs: Array(Int), n: Int) -> Bool
-  ensures match outcome { Ok(r) => r == true, Fail(_) => false }
 = Array.len(Array.take(xs, n)) + Array.len(Array.drop(xs, n)) == Array.len(xs)
 
 pub fn p1_arr_drop_idx_ok(xs: Array(Int)) -> Bool
   requires Array.len(xs) >= 2
-  ensures match outcome { Ok(r) => r == true, Fail(_) => false }
 = Array.get(Array.drop(xs, 1), 0) == Array.get(xs, 1)
 
 -- 2. CollectionLemma(tcb_id) -> ProvedModulo (NEVER bare Proved!)
 pub fn p1_concat_len_ok(a: Text, b: Text) -> Text
-  ensures match outcome {
-    Ok(out) => Text.utf16_len(out) == Text.utf16_len(a) + Text.utf16_len(b),
-    Fail(_) => false,
-  }
 = a ++ b
 
 pub fn p1_concat_len_false(a: Text, b: Text) -> Text
-  ensures match outcome {
-    Ok(out) => Text.utf16_len(out) == Text.utf16_len(a),
-    Fail(_) => false,
-  }
 = a ++ b
 
 pub fn p1_trim_len_ok(s: Text) -> Bool
-  ensures match outcome { Ok(r) => r == true, Fail(_) => false }
 = Text.utf16_len(Text.trim(s)) <= Text.utf16_len(s)
   && Text.utf16_len(Text.trim_start(s)) <= Text.utf16_len(s)
   && Text.utf16_len(Text.trim_end(s)) <= Text.utf16_len(s)
 
 pub fn p1_slice_len_ok(s: Text, a: Int, b: Int) -> Bool
-  ensures match outcome { Ok(r) => r == true, Fail(_) => false }
 = match Text.slice_utf16(s, start_utf16: a, end_utf16: b) {
   Opt.Option.Some(sub) => Text.utf16_len(sub) <= Text.utf16_len(s),
   Opt.Option.None => true,
 }
 
 pub fn p1_trim_len_false(s: Text) -> Bool
-  ensures match outcome { Ok(r) => r == true, Fail(_) => false }
 = Text.utf16_len(Text.trim(s)) < Text.utf16_len(s)
 
 pub fn p1_rem_euclid_ok(x: Int, d: Int) -> Int
   requires d != 0
-  ensures match outcome { Ok(r) => r >= 0 && r < Int.abs(d), Fail(_) => false }
 = Int.rem_euclid(x, b: d)
 
 pub fn p1_rem_euclid_false(x: Int, d: Int) -> Int
   requires d != 0
-  ensures match outcome { Ok(r) => r < 0, Fail(_) => false }
 = Int.rem_euclid(x, b: d)
 
 pub fn p1_filter_ok(xs: Array(Int)) -> Array(Int)
-  ensures match outcome {
-    Ok(out) => Array.len(out) <= Array.len(xs) && Array.all(out, fn(x) => x > 0),
-    Fail(_) => false,
-  }
 = Array.filter(xs, fn(x) => x > 0)
 
 pub fn p1_filter_pos_cb_ok(xs: Array(Positive)) -> Array(Positive)
-  ensures match outcome {
-    Ok(out) => Array.len(out) <= Array.len(xs),
-    Fail(_) => false,
-  }
 = Array.filter(xs, fn(x) => 100 / x > 0)
 
 pub fn p1_filter_false_len(xs: Array(Int)) -> Array(Int)
-  ensures match outcome {
-    Ok(out) => Array.len(out) == Array.len(xs),
-    Fail(_) => false,
-  }
 = Array.filter(xs, fn(x) => x > 0)
 
 pub fn p1_filter_unsafe_cb(xs: Array(Int)) -> Array(Int)
@@ -4101,37 +3327,24 @@ pub fn p1_hof_unsafe_count(xs: Array(Int)) -> Int
 = Array.count_by(xs, fn(x) => 100 / x > 0)
 
 pub fn p1_find_pred_ok(xs: Array(Int)) -> Bool
-  ensures match outcome { Ok(r) => r == true, Fail(_) => false }
 = match Array.find(xs, fn(x) => x > 10) {
   Opt.Option.Some(v) => v > 10,
   Opt.Option.None => true,
 }
 
 pub fn p1_count_bounds_ok(xs: Array(Int)) -> Int
-  ensures match outcome { Ok(c) => c >= 0 && c <= Array.len(xs), Fail(_) => false }
 = Array.count_by(xs, fn(x) => x > 0)
 
 pub fn p1_reverse_perm_ok(xs: Array(Int)) -> Array(Int)
-  ensures match outcome {
-    Ok(out) => Array.len(out) == Array.len(xs)
-      && Array.sum_by(out, fn(x) => x) == Array.sum_by(xs, fn(x) => x),
-    Fail(_) => false,
-  }
 = Array.reverse(xs)
 
 pub fn p1_sort_by_perm_ok(xs: Array(Int)) -> Array(Int)
-  ensures match outcome {
-    Ok(out) => Array.len(out) == Array.len(xs)
-      && Array.sum_by(out, fn(x) => x) == Array.sum_by(xs, fn(x) => x),
-    Fail(_) => false,
-  }
 = Array.sort_by(xs, fn(x) => x)
 
 pub fn p1_sort_by_unsafe_cb(xs: Array(Int)) -> Array(Int)
 = Array.sort_by(xs, fn(x) => 100 / x)
 
 pub fn p1_reverse_false_eq(xs: Array(Int)) -> Bool
-  ensures match outcome { Ok(r) => r == true, Fail(_) => false }
 = Array.reverse(xs) == xs
 
 -- 3. Uninterpreted Text content ops -> strictly Unknown
@@ -4139,6 +3352,96 @@ pub fn p1_text_split_unk(s: Text) -> Array(Text) = Text.split(s, sep: ",")
 pub fn p1_text_contains_unk(s: Text) -> Bool = Text.contains(s, sub: "a")
 pub fn p1_text_replace_unk(s: Text) -> Text = Text.replace_all(s, from: "a", to: "b")
 pub fn p1_text_lower_unk(s: Text) -> Text = Text.to_lower_ascii(s)
+
+summary rule "p1 int abs ok" for p1_int_abs_ok {
+  result >= 0 && (result == x || result == 0 - x)
+}
+
+summary rule "p1 int abs false" for p1_int_abs_false {
+  result > 0
+}
+
+summary rule "p1 int min max ok" for p1_int_min_max_ok {
+  result == true
+}
+
+summary rule "p1 int clamp ok" for p1_int_clamp_ok {
+  result >= lo && result <= hi
+}
+
+summary rule "p1 arr first last pos" for p1_arr_first_last_pos {
+  result == true
+}
+
+summary rule "p1 arr take drop ok" for p1_arr_take_drop_ok {
+  result == true
+}
+
+summary rule "p1 arr drop idx ok" for p1_arr_drop_idx_ok {
+  result == true
+}
+
+summary rule "p1 concat len ok" for p1_concat_len_ok {
+  Text.utf16_len(result) == Text.utf16_len(a) + Text.utf16_len(b)
+}
+
+summary rule "p1 concat len false" for p1_concat_len_false {
+  Text.utf16_len(result) == Text.utf16_len(a)
+}
+
+summary rule "p1 trim len ok" for p1_trim_len_ok {
+  result == true
+}
+
+summary rule "p1 slice len ok" for p1_slice_len_ok {
+  result == true
+}
+
+summary rule "p1 trim len false" for p1_trim_len_false {
+  result == true
+}
+
+summary rule "p1 rem euclid ok" for p1_rem_euclid_ok {
+  result >= 0 && result < Int.abs(d)
+}
+
+summary rule "p1 rem euclid false" for p1_rem_euclid_false {
+  result < 0
+}
+
+summary rule "p1 filter ok" for p1_filter_ok {
+  Array.len(result) <= Array.len(xs) && Array.all(result, fn(x) => x > 0)
+}
+
+summary rule "p1 filter pos cb ok" for p1_filter_pos_cb_ok {
+  Array.len(result) <= Array.len(xs)
+}
+
+summary rule "p1 filter false len" for p1_filter_false_len {
+  Array.len(result) == Array.len(xs)
+}
+
+summary rule "p1 find pred ok" for p1_find_pred_ok {
+  result == true
+}
+
+summary rule "p1 count bounds ok" for p1_count_bounds_ok {
+  result >= 0 && result <= Array.len(xs)
+}
+
+summary rule "p1 reverse perm ok" for p1_reverse_perm_ok {
+  Array.len(result) == Array.len(xs)
+      && Array.sum_by(result, fn(x) => x) == Array.sum_by(xs, fn(x) => x)
+}
+
+summary rule "p1 sort by perm ok" for p1_sort_by_perm_ok {
+  Array.len(result) == Array.len(xs)
+      && Array.sum_by(result, fn(x) => x) == Array.sum_by(xs, fn(x) => x)
+}
+
+summary rule "p1 reverse false eq" for p1_reverse_false_eq {
+  result == true
+}
 "#
         let paths: Vec<str> = Vec.new()
         paths.push("src/Std/Opt.tt")
@@ -4190,7 +3493,7 @@ pub fn p1_text_lower_unk(s: Text) -> Text = Text.to_lower_ascii(s)
         assert p6b_has_dep(f_flt.assumed_deps.view_of(), "tcb:array-filter")
         assert p6b_has_dep(f_flt.assumed_deps.view_of(), "tcb:array-hof-cb")
         let f_fpos = p6b_find_fn_report(rep, "P6B.P1Models", "p1_filter_pos_cb_ok")
-        assert f_fpos.status is EvidenceStatus.ProvedModulo && p6b_has_dep(f_fpos.assumed_deps.view_of(), "tcb:array-filter")
+        assert f_fpos.status is EvidenceStatus.Proved && f_fpos.assumed_deps.len() == 0u64
         assert p6b_find_fn_report(rep, "P6B.P1Models", "p1_filter_false_len").status is EvidenceStatus.Refuted
         assert p6b_find_fn_report(rep, "P6B.P1Models", "p1_filter_unsafe_cb").status is EvidenceStatus.Refuted
 
@@ -4217,27 +3520,24 @@ pub fn p1_text_lower_unk(s: Text) -> Text = Text.to_lower_ascii(s)
         assert p6b_find_fn_report(rep, "P6B.P1Models", "p1_text_replace_unk").status is EvidenceStatus.Unknown
         assert p6b_find_fn_report(rep, "P6B.P1Models", "p1_text_lower_unk").status is EvidenceStatus.Unknown
 
-        // Check-erasure eligibility: ONLY bare Proved (never ProvedModulo!)
-        let es = extract_bare_proved_fns(rep)
-        assert es.proved_fns.contains("P6B.P1Models.p1_int_abs_ok")
-        assert es.proved_fns.contains("P6B.P1Models.p1_arr_take_drop_ok")
-        assert !es.proved_fns.contains("P6B.P1Models.p1_concat_len_ok")
-        assert !es.proved_fns.contains("P6B.P1Models.p1_trim_len_ok")
-        assert !es.proved_fns.contains("P6B.P1Models.p1_rem_euclid_ok")
-        assert !es.proved_fns.contains("P6B.P1Models.p1_filter_ok")
-        assert !es.proved_fns.contains("P6B.P1Models.p1_reverse_perm_ok")
+        // Bare Proved only when nothing is assumed
+        assert p6b_find_fn_report(rep, "P6B.P1Models", "p1_int_abs_ok").status is EvidenceStatus.Proved
+        assert p6b_find_fn_report(rep, "P6B.P1Models", "p1_arr_take_drop_ok").status is EvidenceStatus.Proved
+        assert p6b_find_fn_report(rep, "P6B.P1Models", "p1_concat_len_ok").status is EvidenceStatus.ProvedModulo
+        assert p6b_find_fn_report(rep, "P6B.P1Models", "p1_trim_len_ok").status is EvidenceStatus.ProvedModulo
+        assert p6b_find_fn_report(rep, "P6B.P1Models", "p1_rem_euclid_ok").status is EvidenceStatus.ProvedModulo
+        assert p6b_find_fn_report(rep, "P6B.P1Models", "p1_filter_ok").status is EvidenceStatus.ProvedModulo
+        assert p6b_find_fn_report(rep, "P6B.P1Models", "p1_reverse_perm_ok").status is EvidenceStatus.ProvedModulo
     }
 }
 
 test "phase6b_map_set_smt_models_and_anti_gaming" {
     provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
         let std_opt = r#"module Std.Opt
-level L3
 realm shared
 pub type Option(a) = | None | Some(a)
 "#
         let std_map = r#"module Std.Map
-level L3
 realm shared
 import Std.Opt
 pub type Map(k, v) = | Empty | Entry(k, v)
@@ -4253,7 +3553,6 @@ pub fn filter(_ m: Map(k, v), _ p: fn(k, v) -> Bool) -> Map(k, v) = m
 pub fn map_values(_ m: Map(k, v), _ f: fn(v) -> w) -> Map(k, w) = Empty
 "#
         let std_set = r#"module Std.Set
-level L3
 realm shared
 pub type Set(k) = | SEmpty | SEntry(k)
 pub fn empty() -> Set(k) = SEmpty
@@ -4270,7 +3569,6 @@ pub fn intersection(_ a: Set(k), _ b: Set(k)) -> Set(k) = a
 pub fn difference(_ a: Set(k), b: Set(k)) -> Set(k) = a
 "#
         let app_src = r#"module P6B.MapSetSmt
-level L3
 realm shared
 
 import Std.Opt
@@ -4282,7 +3580,7 @@ pub domain Positive = Int in 1..=1000
 -- 1. Positive Map rules (ProvedModulo, tcb:map-ops)
 pub fn map_insert_get_ok(m: Map.Map(Int, Int), k1: Int, k2: Int, v: Int) -> Bool
   requires k1 != k2
-  ensures match outcome { Ok(r) => r == true, Fail(_) => false }
+  requires Map.contains(m, k1) || Map.size(m) < 9_007_199_254_740_991
 = {
   let m1 = Map.insert(m, k1, v)
   let hit = match Map.get(m1, k1) {
@@ -4295,7 +3593,7 @@ pub fn map_insert_get_ok(m: Map.Map(Int, Int), k1: Int, k2: Int, v: Int) -> Bool
 
 pub fn map_size_insert_remove_ok(m: Map.Map(Int, Int), k: Int, v: Int) -> Bool
   requires !Map.contains(m, k)
-  ensures match outcome { Ok(r) => r == true, Fail(_) => false }
+  requires Map.size(m) < 9_007_199_254_740_991
 = {
   let m1 = Map.insert(m, k, v)
   let m2 = Map.remove(m1, k)
@@ -4304,21 +3602,15 @@ pub fn map_size_insert_remove_ok(m: Map.Map(Int, Int), k: Int, v: Int) -> Bool
     && !Map.contains(m2, k)
 }
 
--- 2. Canonical empty + L3 @complete determinacy across insertion orders!
-@complete
+-- 2. Equal contents need not imply identical tree representations.
 pub fn map_insert_order_det(k1: Int, k2: Int, v1: Int, v2: Int) -> Map.Map(Int, Int)
   requires k1 != k2
-  ensures match outcome {
-    Ok(r) => r == Map.insert(Map.insert(Map.empty(), k2, v2), k1, v1),
-    Fail(_) => false,
-  }
 = {
   let e: Map.Map(Int, Int) = Map.empty()
   Map.insert(Map.insert(e, k1, v1), k2, v2)
 }
 
 pub fn map_insert_remove_empty_eq(k: Int, v: Int) -> Bool
-  ensures match outcome { Ok(r) => r == true, Fail(_) => false }
 = {
   let e: Map.Map(Int, Int) = Map.empty()
   Map.remove(Map.insert(e, k, v), k) == e
@@ -4326,7 +3618,6 @@ pub fn map_insert_remove_empty_eq(k: Int, v: Int) -> Bool
 
 -- 3. Guarded element invariants on Map(Int, Positive)
 pub fn map_pos_get_div_ok(m: Map.Map(Int, Positive), k: Int) -> Bool
-  ensures match outcome { Ok(r) => r == true, Fail(_) => false }
 = match Map.get(m, k) {
   Opt.Option.Some(v) => 100 / v >= 0,
   Opt.Option.None => true,
@@ -4337,7 +3628,6 @@ pub fn map_card_vacuity_attack(m: Map.Map(Int, Int)) -> Int
   requires Map.size(m) == 1
   requires Map.contains(m, 1)
   requires Map.contains(m, 2)
-  ensures match outcome { Ok(_) => 1 == 2, Fail(_) => false }
 = {
   let _ = Map.remove(m, 1)
   0
@@ -4348,14 +3638,12 @@ pub fn map_card_vacuity_sym_keys(m: Map.Map(Int, Int), k1: Int, k2: Int) -> Int
   requires Map.size(m) == 1
   requires Map.contains(m, k1)
   requires Map.contains(m, k2)
-  ensures match outcome { Ok(_) => 1 == 2, Fail(_) => false }
 = 0
 
 pub fn map_card_valid_false_claim(m: Map.Map(Int, Int)) -> Int
   requires Map.size(m) == 2
   requires Map.contains(m, 1)
   requires Map.contains(m, 2)
-  ensures match outcome { Ok(_) => 1 == 2, Fail(_) => false }
 = {
   let _ = Map.remove(m, 1)
   0
@@ -4363,14 +3651,12 @@ pub fn map_card_valid_false_claim(m: Map.Map(Int, Int)) -> Int
 
 -- 5. ANTI-GAMING #2: Map(Int, Positive) empty map default_V = 0 MUST NEVER prove 0 > 0 or false!
 pub fn map_empty_pos_no_0_gt_0(k: Int) -> Bool
-  ensures match outcome { Ok(_) => 0 > 0, Fail(_) => false }
 = {
   let m: Map.Map(Int, Positive) = Map.empty()
   Map.contains(m, k)
 }
 
 pub fn map_empty_pos_get_no_false(k: Int) -> Bool
-  ensures match outcome { Ok(_) => false, Fail(_) => false }
 = {
   let m: Map.Map(Int, Positive) = Map.empty()
   match Map.get(m, k) {
@@ -4380,7 +3666,6 @@ pub fn map_empty_pos_get_no_false(k: Int) -> Bool
 }
 
 pub fn map_removed_pos_no_0_gt_0(v: Positive) -> Bool
-  ensures match outcome { Ok(_) => 0 > 0, Fail(_) => false }
 = {
   let m0: Map.Map(Int, Positive) = Map.empty()
   let m1 = Map.insert(m0, 1, v)
@@ -4390,14 +3675,12 @@ pub fn map_removed_pos_no_0_gt_0(v: Positive) -> Bool
 
 -- 6. ANTI-GAMING #3: False Map size / unsafe filter callback
 pub fn map_insert_size_false(m: Map.Map(Int, Int), k: Int, v: Int) -> Map.Map(Int, Int)
-  ensures match outcome { Ok(out) => Map.size(out) == Map.size(m) + 1, Fail(_) => false }
 = Map.insert(m, k, v)
 
 pub fn map_filter_unsafe_cb(m: Map.Map(Int, Int)) -> Map.Map(Int, Int)
 = Map.filter(m, fn(k, v) => 100 / v > 0)
 
 pub fn map_filter_pos_cb_ok(m: Map.Map(Int, Positive)) -> Map.Map(Int, Positive)
-  ensures match outcome { Ok(out) => Map.size(out) <= Map.size(m), Fail(_) => false }
 = Map.filter(m, fn(k, v) => 100 / v > 0)
 
 pub fn bad_map_values_domain(m: Map.Map(Int, Positive)) -> Map.Map(Int, Positive)
@@ -4405,7 +3688,6 @@ pub fn bad_map_values_domain(m: Map.Map(Int, Positive)) -> Map.Map(Int, Positive
 
 pub fn exploit_map_values_zero(m: Map.Map(Int, Positive), k: Int) -> Bool
   requires Map.contains(m, k)
-  ensures match outcome { Ok(r) => r == true, Fail(_) => false }
 = {
   let m2: Map.Map(Int, Positive) = Map.map_values(m, fn(v) => v - v)
   match Map.get(m2, k) {
@@ -4415,16 +3697,10 @@ pub fn exploit_map_values_zero(m: Map.Map(Int, Positive), k: Int) -> Bool
 }
 
 pub fn map_values_pos_ok(m: Map.Map(Int, Positive)) -> Map.Map(Int, Positive)
-  ensures match outcome { Ok(out) => Map.size(out) == Map.size(m), Fail(_) => false }
 = Map.map_values(m, fn(v) => if v < 1000 { v + 1 } else { v })
 
 -- 7. Symmetric Core.Set(k) positive + anti-gaming tests
-@complete
 pub fn set_insert_order_det(k1: Int, k2: Int) -> Set.Set(Int)
-  ensures match outcome {
-    Ok(r) => r == Set.insert(Set.insert(Set.empty(), k2), k1),
-    Fail(_) => false,
-  }
 = {
   let e: Set.Set(Int) = Set.empty()
   Set.insert(Set.insert(e, k1), k2)
@@ -4432,19 +3708,93 @@ pub fn set_insert_order_det(k1: Int, k2: Int) -> Set.Set(Int)
 
 pub fn set_union_contains_ok(a: Set.Set(Int), b: Set.Set(Int), k: Int) -> Bool
   requires Set.contains(a, k)
-  ensures match outcome { Ok(r) => r == true, Fail(_) => false }
+  requires Set.size(a) + Set.size(b) <= 9_007_199_254_740_991
 = Set.contains(Set.union(a, b), k)
 
 pub fn set_card_vacuity_attack(s: Set.Set(Int)) -> Int
   requires Set.size(s) == 1
   requires Set.contains(s, 1)
   requires Set.contains(s, 2)
-  ensures match outcome { Ok(_) => 1 == 2, Fail(_) => false }
 = 0
 
 pub fn set_insert_size_false(s: Set.Set(Int), k: Int) -> Set.Set(Int)
-  ensures match outcome { Ok(out) => Set.size(out) == Set.size(s) + 1, Fail(_) => false }
 = Set.insert(s, k)
+
+summary rule "map insert get ok" for map_insert_get_ok {
+  result == true
+}
+
+summary rule "map size insert remove ok" for map_size_insert_remove_ok {
+  result == true
+}
+
+summary rule "map insert order det" for map_insert_order_det {
+  result == Map.insert(Map.insert(Map.empty(), k2, v2), k1, v1)
+}
+
+summary rule "map insert remove empty eq" for map_insert_remove_empty_eq {
+  result == true
+}
+
+summary rule "map pos get div ok" for map_pos_get_div_ok {
+  result == true
+}
+
+summary rule "map card vacuity attack" for map_card_vacuity_attack {
+  1 == 2
+}
+
+summary rule "map card vacuity sym keys" for map_card_vacuity_sym_keys {
+  1 == 2
+}
+
+summary rule "map card valid false claim" for map_card_valid_false_claim {
+  1 == 2
+}
+
+summary rule "map empty pos no 0 gt 0" for map_empty_pos_no_0_gt_0 {
+  0 > 0
+}
+
+summary rule "map empty pos get no false" for map_empty_pos_get_no_false {
+  false
+}
+
+summary rule "map removed pos no 0 gt 0" for map_removed_pos_no_0_gt_0 {
+  0 > 0
+}
+
+summary rule "map insert size false" for map_insert_size_false {
+  Map.size(result) == Map.size(m) + 1
+}
+
+summary rule "map filter pos cb ok" for map_filter_pos_cb_ok {
+  Map.size(result) <= Map.size(m)
+}
+
+summary rule "exploit map values zero" for exploit_map_values_zero {
+  result == true
+}
+
+summary rule "map values pos ok" for map_values_pos_ok {
+  Map.size(result) == Map.size(m)
+}
+
+summary rule "set insert order det" for set_insert_order_det {
+  result == Set.insert(Set.insert(Set.empty(), k2), k1)
+}
+
+summary rule "set union contains ok" for set_union_contains_ok {
+  result == true
+}
+
+summary rule "set card vacuity attack" for set_card_vacuity_attack {
+  1 == 2
+}
+
+summary rule "set insert size false" for set_insert_size_false {
+  Set.size(result) == Set.size(s) + 1
+}
 "#
         let paths: Vec<str> = Vec.new()
         paths.push("src/Std/Opt.tt")
@@ -4465,9 +3815,7 @@ pub fn set_insert_size_false(s: Set.Set(Int), k: Int) -> Set.Set(Int)
         let f_sz = p6b_find_fn_report(rep, "P6B.MapSetSmt", "map_size_insert_remove_ok")
         assert f_sz.status is EvidenceStatus.ProvedModulo && p6b_has_dep(f_sz.assumed_deps.view_of(), "tcb:map-ops")
         let f_det = p6b_find_fn_report(rep, "P6B.MapSetSmt", "map_insert_order_det")
-        assert f_det.status is EvidenceStatus.ProvedModulo
-        assert f_det.determinacy.status is DeterminacyStatus.Complete
-        assert p6b_has_dep(f_det.assumed_deps.view_of(), "tcb:map-ops")
+        assert f_det.status is EvidenceStatus.Refuted
         let f_eq = p6b_find_fn_report(rep, "P6B.MapSetSmt", "map_insert_remove_empty_eq")
         assert f_eq.status is EvidenceStatus.ProvedModulo && p6b_has_dep(f_eq.assumed_deps.view_of(), "tcb:map-ops")
         let f_pos = p6b_find_fn_report(rep, "P6B.MapSetSmt", "map_pos_get_div_ok")
@@ -4507,9 +3855,7 @@ pub fn set_insert_size_false(s: Set.Set(Int), k: Int) -> Set.Set(Int)
 
         // Symmetric Core.Set(k)
         let f_sdet = p6b_find_fn_report(rep, "P6B.MapSetSmt", "set_insert_order_det")
-        assert f_sdet.status is EvidenceStatus.ProvedModulo
-        assert f_sdet.determinacy.status is DeterminacyStatus.Complete
-        assert p6b_has_dep(f_sdet.assumed_deps.view_of(), "tcb:set-ops")
+        assert f_sdet.status is EvidenceStatus.Refuted
         let f_su = p6b_find_fn_report(rep, "P6B.MapSetSmt", "set_union_contains_ok")
         assert f_su.status is EvidenceStatus.ProvedModulo && p6b_has_dep(f_su.assumed_deps.view_of(), "tcb:set-ops")
         let f_svac = p6b_find_fn_report(rep, "P6B.MapSetSmt", "set_card_vacuity_attack")
@@ -4517,9 +3863,11 @@ pub fn set_insert_size_false(s: Set.Set(Int), k: Int) -> Set.Set(Int)
         assert f_svac.status is EvidenceStatus.Vacuous
         assert p6b_find_fn_report(rep, "P6B.MapSetSmt", "set_insert_size_false").status is EvidenceStatus.Refuted
 
-        // Check-erasure exclusion: ZERO Map/Set functions in bare_proved_fns!
-        let es = extract_bare_proved_fns(rep)
-        assert es.proved_fns.len() == 0u64
+        // Map and Set laws are assumed, so nothing here is bare Proved.
+        for m in rep.modules {
+            if m.module_name != "P6B.MapSetSmt" { continue }
+            for f in m.functions { assert !(f.status is EvidenceStatus.Proved) }
+        }
     }
 }
 
@@ -4537,7 +3885,6 @@ test "gate0_p0_1_imported_helper_fold_soundness_matrix" {
         // 1. Original Opus imported-helper false-proof matrix (4 cells):
         //    Helper module includes unrelated declarations so AST node indices deliberately differ!
         let helper_src = r#"module P01.Helper
-level L3
 realm shared
 import Core.Array
 
@@ -4556,7 +3903,6 @@ pub spec fn sum_two(xs: Array(Int)) -> Int =
   Array.sum_by(xs, fn(x) => 2)
 "#
         let app_src = r#"module P01.App
-level L3
 realm shared
 import Core.Array
 import P01.Helper
@@ -4569,11 +3915,8 @@ spec fn local_sum_two(xs: Array(Int)) -> Int =
   Array.sum_by(xs, fn(x) => 2)
 
 -- Cell 1: Contradictory fold (adds 7, claims 2), LOCAL helper -> MUST BE REFUTED
-@complete
 pub fn bad_local(xs: Array(Int)) -> Int
   requires Array.len(xs) <= 10
-  ensures outcome == Ok(7 * Array.len(xs))
-  ensures outcome == Ok(local_sum_two(xs: xs))
 = Array.fold(
     xs,
     init: 0,
@@ -4582,11 +3925,8 @@ pub fn bad_local(xs: Array(Int)) -> Int
   )
 
 -- Cell 2: Contradictory fold (adds 7, claims 2), IMPORTED helper -> MUST BE REFUTED (zero false Proved!)
-@complete
 pub fn bad_imported(xs: Array(Int)) -> Int
   requires Array.len(xs) <= 10
-  ensures outcome == Ok(7 * Array.len(xs))
-  ensures outcome == Ok(Helper.sum_two(xs: xs))
 = Array.fold(
     xs,
     init: 0,
@@ -4595,11 +3935,8 @@ pub fn bad_imported(xs: Array(Int)) -> Int
   )
 
 -- Cell 3: Consistent fold (adds 2, claims 2), LOCAL helper -> MUST BE PROVED
-@complete
 pub fn good_local(xs: Array(Int)) -> Int
   requires Array.len(xs) <= 10
-  ensures outcome == Ok(2 * Array.len(xs))
-  ensures outcome == Ok(local_sum_two(xs: xs))
 = Array.fold(
     xs,
     init: 0,
@@ -4608,17 +3945,34 @@ pub fn good_local(xs: Array(Int)) -> Int
   )
 
 -- Cell 4: Consistent fold (adds 2, claims 2), IMPORTED helper -> MUST BE PROVED
-@complete
 pub fn good_imported(xs: Array(Int)) -> Int
   requires Array.len(xs) <= 10
-  ensures outcome == Ok(2 * Array.len(xs))
-  ensures outcome == Ok(Helper.sum_two(xs: xs))
 = Array.fold(
     xs,
     init: 0,
     invariant (i, acc) => acc == 2 * i && acc == Helper.expected_two(xs: xs, n: i),
     step: fn(acc, x) => acc + 2,
   )
+
+summary rule "bad local" for bad_local {
+  (result == 7 * Array.len(xs)) &&
+  (result == local_sum_two(xs: xs))
+}
+
+summary rule "bad imported" for bad_imported {
+  (result == 7 * Array.len(xs)) &&
+  (result == Helper.sum_two(xs: xs))
+}
+
+summary rule "good local" for good_local {
+  (result == 2 * Array.len(xs)) &&
+  (result == local_sum_two(xs: xs))
+}
+
+summary rule "good imported" for good_imported {
+  (result == 2 * Array.len(xs)) &&
+  (result == Helper.sum_two(xs: xs))
+}
 "#
         let paths: Vec<str> = Vec.new()
         paths.push("src/P01/Helper.tt")
@@ -4651,16 +4005,13 @@ test "gate0_p0_1_multi_fold_captures_filter_map_and_halfeven" {
 
         // 1. Multiple folds in one function (mixed-type AND same-type) + negative controls
         let two_fold_src = r#"module P01.TwoFolds
-level L3
 realm shared
 import Core.Array
 
 pub struct Box { n: Int }
 
-@complete
 pub fn count_mixed_ok(xs: Array(Int), ys: Array(Box)) -> Int
   requires Array.len(xs) <= 5 && Array.len(ys) <= 5
-  ensures outcome == Ok(Array.len(xs) + Array.len(ys))
 = {
   let a = Array.fold(
     xs,
@@ -4677,10 +4028,8 @@ pub fn count_mixed_ok(xs: Array(Int), ys: Array(Box)) -> Int
   a + b
 }
 
-@complete
 pub fn count_same_ok(xs: Array(Int), ys: Array(Int)) -> Int
   requires Array.len(xs) <= 5 && Array.len(ys) <= 5
-  ensures outcome == Ok(Array.len(xs) + Array.len(ys))
 = {
   let a = Array.fold(
     xs,
@@ -4697,10 +4046,8 @@ pub fn count_same_ok(xs: Array(Int), ys: Array(Int)) -> Int
   a + b
 }
 
-@complete
 pub fn count_mixed_false(xs: Array(Int), ys: Array(Box)) -> Int
   requires Array.len(xs) <= 5 && Array.len(ys) <= 5
-  ensures outcome == Ok(Array.len(xs) + Array.len(ys) + 1)
 = {
   let a = Array.fold(
     xs,
@@ -4715,6 +4062,18 @@ pub fn count_mixed_false(xs: Array(Int), ys: Array(Box)) -> Int
     step: fn(acc, y) => acc + 1,
   )
   a + b
+}
+
+summary rule "count mixed ok" for count_mixed_ok {
+  result == Array.len(xs) + Array.len(ys)
+}
+
+summary rule "count same ok" for count_same_ok {
+  result == Array.len(xs) + Array.len(ys)
+}
+
+summary rule "count mixed false" for count_mixed_false {
+  result == Array.len(xs) + Array.len(ys) + 1
 }
 "#
         let r_tf = verify_source("src/P01/TwoFolds.tt", two_fold_src, opts)?
@@ -4725,43 +4084,26 @@ pub fn count_mixed_false(xs: Array(Int), ys: Array(Box)) -> Int
 
         // 2. Distinct captured variables, V1/V2 regression, filter/map matrix
         let cap_src = r#"module P01.Captures
-level L3
 realm shared
 import Core.Array
 
 pub fn cap_same_ok(xs: Array(Int), offset: Int) -> Int
   requires offset >= -100 && offset <= 100
-  ensures outcome == Ok(0)
-  ensures Array.sum_by(xs, fn(x) => x + offset) == Array.sum_by(xs, fn(x) => x + offset)
 = 0
 
 pub fn cap_distinct_false(xs: Array(Int), a: Int, b: Int) -> Int
   requires a >= 0 && a <= 10 && b >= 0 && b <= 10
-  ensures outcome == Ok(0)
-  ensures Array.sum_by(xs, fn(x) => x + a) == Array.sum_by(xs, fn(x) => x + b)
 = 0
 
 pub fn cap_wd_distinct_bad(xs: Array(Int)) -> Int
   requires Array.len(xs) >= 1
-  ensures {
-    let d = 1
-    let _ = Array.sum_by(xs, fn(x) => x / d)
-    outcome == Ok(0)
-  }
-  ensures {
-    let d = 0
-    let _ = Array.sum_by(xs, fn(x) => x / d)
-    outcome == Ok(0)
-  }
 = 0
 
 fn h_pos(x: Int) -> Int
   requires x > 0
-  ensures x > 0 && outcome == Ok(x)
 = x
 
 pub fn zero_prefix_v2_false(xs: Array(Int)) -> Int
-  ensures outcome == Ok(0)
 = Array.fold(
     xs,
     init: 0,
@@ -4770,25 +4112,59 @@ pub fn zero_prefix_v2_false(xs: Array(Int)) -> Int
   )
 
 pub fn filter_cap_ok(xs: Array(Int), limit: Int) -> Array(Int)
-  ensures match outcome {
-    Ok(res) => Array.len(res) <= Array.len(xs) && Array.all(res, fn(x) => x > limit),
-    Fail(_) => false,
-  }
 = Array.filter(xs, fn(x) => x > limit)
 
 pub fn filter_cap_distinct_false(xs: Array(Int), lim1: Int, lim2: Int) -> Array(Int)
-  ensures match outcome {
-    Ok(res) => Array.all(res, fn(x) => x > lim2),
-    Fail(_) => false,
-  }
 = Array.filter(xs, fn(x) => x > lim1)
 
 pub fn map_unsafe_div_false(xs: Array(Int)) -> Array(Int) =
   Array.map(xs, fn(x) => 1 / x)
 
 pub fn map_false_post(xs: Array(Int)) -> Array(Int)
-  ensures match outcome { Ok(r) => Array.len(r) == 999, Fail(_) => false }
 = Array.map(xs, fn(x) => x + 1)
+
+summary rule "cap same ok" for cap_same_ok {
+  (result == 0) &&
+  (Array.sum_by(xs, fn(x) => x + offset) == Array.sum_by(xs, fn(x) => x + offset))
+}
+
+summary rule "cap distinct false" for cap_distinct_false {
+  (result == 0) &&
+  (Array.sum_by(xs, fn(x) => x + a) == Array.sum_by(xs, fn(x) => x + b))
+}
+
+summary rule "cap wd distinct bad" for cap_wd_distinct_bad {
+  ({
+    let d = 1
+    let _ = Array.sum_by(xs, fn(x) => x / d)
+    outcome == Ok(0)
+  }) &&
+  ({
+    let d = 0
+    let _ = Array.sum_by(xs, fn(x) => x / d)
+    outcome == Ok(0)
+  })
+}
+
+summary rule "h pos" for h_pos {
+  x > 0 && outcome == Ok(x)
+}
+
+summary rule "zero prefix v2 false" for zero_prefix_v2_false {
+  result == 0
+}
+
+summary rule "filter cap ok" for filter_cap_ok {
+  Array.len(result) <= Array.len(xs) && Array.all(result, fn(x) => x > limit)
+}
+
+summary rule "filter cap distinct false" for filter_cap_distinct_false {
+  Array.all(result, fn(x) => x > lim2)
+}
+
+summary rule "map false post" for map_false_post {
+  Array.len(result) == 999
+}
 "#
         let r_cap = verify_source("src/P01/Captures.tt", cap_src, opts)?
         assert test_fn_status(r_cap.functions.view_of(), "cap_same_ok") is EvidenceStatus.Proved
@@ -4802,7 +4178,6 @@ pub fn map_false_post(xs: Array(Int)) -> Array(Int)
 
         // 3. `round: HalfEven` readable call-site proofs (`Pricing.total` style Decimal53)
         let pricing_src = r#"module P01.Pricing
-level L3
 realm shared
 import Core.Array
 import Core.Decimal
@@ -4817,31 +4192,14 @@ pub struct Line {
 }
 invariant self.unit_price >= 0.00d && self.unit_price <= 1_000.00d
 
-@complete
 pub fn sum_halfeven_id_ok(xs: Array(Decimal53(2))) -> Int
-  ensures outcome == Ok(0)
-  ensures Array.sum_by(xs, fn(x) => Decimal.mul(x, 0.1000d, to: 2, round: HalfEven))
-       == Array.sum_by(xs, fn(x) => Decimal.mul(x, 0.1000d, to: 2, round: HalfEven))
 = 0
 
-@complete
 pub fn sum_halfeven_vs_ceil_false(xs: Array(Decimal53(2))) -> Int
-  ensures outcome == Ok(0)
-  ensures Array.sum_by(xs, fn(x) => Decimal.mul(x, 0.1000d, to: 2, round: HalfEven))
-       == Array.sum_by(xs, fn(x) => Decimal.mul(x, 0.1000d, to: 2, round: Ceil))
 = 0
 
-@complete
 pub fn total(items: Array(Line), tax_rate: TaxRate) -> Usd
   requires Array.len(items) <= 5
-  ensures match outcome {
-    Ok(tot) => {
-      let sub = Array.sum_by(items, fn(l) => Decimal.mul_int(l.unit_price, l.qty))
-      let tax = Decimal.mul(sub, tax_rate, to: 2, round: HalfEven)
-      tot == Usd.from_decimal(sub + tax)
-    },
-    Fail(_) => false,
-  }
 = {
   let sub = Array.fold(
     items,
@@ -4856,13 +4214,8 @@ pub fn total(items: Array(Line), tax_rate: TaxRate) -> Usd
   Usd.from_decimal(sub + tax)
 }
 
-@complete
 pub fn per_line_tax_halfeven_ok(items: Array(Line), tax_rate: TaxRate) -> Usd
   requires Array.len(items) <= 5
-  ensures match outcome {
-    Ok(tax) => tax == Usd.from_decimal(Array.sum_by(items, fn(l) => Decimal.mul(Decimal.mul_int(l.unit_price, l.qty), tax_rate, to: 2, round: HalfEven))),
-    Fail(_) => false,
-  }
 = {
   let tax = Array.fold(
     items,
@@ -4876,17 +4229,8 @@ pub fn per_line_tax_halfeven_ok(items: Array(Line), tax_rate: TaxRate) -> Usd
   Usd.from_decimal(tax)
 }
 
-@complete
 pub fn total_wrong_round_false(items: Array(Line), tax_rate: TaxRate) -> Usd
   requires Array.len(items) <= 5
-  ensures match outcome {
-    Ok(tot) => {
-      let sub = Array.sum_by(items, fn(l) => Decimal.mul_int(l.unit_price, l.qty))
-      let tax = Decimal.mul(sub, tax_rate, to: 2, round: Ceil)
-      tot == Usd.from_decimal(sub + tax)
-    },
-    Fail(_) => false,
-  }
 = {
   let sub = Array.fold(
     items,
@@ -4899,6 +4243,38 @@ pub fn total_wrong_round_false(items: Array(Line), tax_rate: TaxRate) -> Usd
   )
   let tax = Decimal.mul(sub, tax_rate, to: 2, round: HalfEven)
   Usd.from_decimal(sub + tax)
+}
+
+summary rule "sum halfeven id ok" for sum_halfeven_id_ok {
+  (result == 0) &&
+  (Array.sum_by(xs, fn(x) => Decimal.mul(x, 0.1000d, to: 2, round: HalfEven))
+       == Array.sum_by(xs, fn(x) => Decimal.mul(x, 0.1000d, to: 2, round: HalfEven)))
+}
+
+summary rule "sum halfeven vs ceil false" for sum_halfeven_vs_ceil_false {
+  (result == 0) &&
+  (Array.sum_by(xs, fn(x) => Decimal.mul(x, 0.1000d, to: 2, round: HalfEven))
+       == Array.sum_by(xs, fn(x) => Decimal.mul(x, 0.1000d, to: 2, round: Ceil)))
+}
+
+summary rule "total" for total {
+  {
+      let sub = Array.sum_by(items, fn(l) => Decimal.mul_int(l.unit_price, l.qty))
+      let tax = Decimal.mul(sub, tax_rate, to: 2, round: HalfEven)
+      result == Usd.from_decimal(sub + tax)
+    }
+}
+
+summary rule "per line tax halfeven ok" for per_line_tax_halfeven_ok {
+  result == Usd.from_decimal(Array.sum_by(items, fn(l) => Decimal.mul(Decimal.mul_int(l.unit_price, l.qty), tax_rate, to: 2, round: HalfEven)))
+}
+
+summary rule "total wrong round false" for total_wrong_round_false {
+  {
+      let sub = Array.sum_by(items, fn(l) => Decimal.mul_int(l.unit_price, l.qty))
+      let tax = Decimal.mul(sub, tax_rate, to: 2, round: Ceil)
+      result == Usd.from_decimal(sub + tax)
+    }
 }
 "#
         let r_pr = verify_source("src/P01/Pricing.tt", pricing_src, opts)?
@@ -4916,7 +4292,6 @@ test "gap008_cross_module_contract_closures" {
         let opts = VerifyOptions.default()
         // Callee has many AST nodes before `apportion_pos` so its `sum_by` lambda expr_id >> Caller's AST size.
         let callee_src = r#"module Gap8.Callee
-level L3
 realm shared
 
 import Core.Array
@@ -4946,10 +4321,6 @@ pub fn sum_pos_weights(weights: Array(Int)) -> Int
   uses {}
   requires Array.len(weights) >= 1 && Array.len(weights) <= 20
   requires Array.sum_by(weights, fn(w) => if 0 <= w && w <= 1000 { 0 } else { 1 }) == 0
-  ensures match outcome {
-    Ok(s) => 0 <= s && s <= Array.len(weights) * 1000 && s == Array.sum_by(weights, fn(w) => if 0 < w && w <= 1000 { w } else { 0 }),
-    Fail(_) => false,
-  }
 = Array.fold(
   weights,
   init: 0,
@@ -4960,21 +4331,24 @@ pub fn sum_pos_weights(weights: Array(Int)) -> Int
 pub fn exact_sum(xs: Array(Int)) -> Int
   uses {}
   requires Array.len(xs) <= 20
-  ensures match outcome {
-    Ok(s) => 0 <= s && s <= Array.len(xs) * 1000 && s == Array.sum_by(xs, fn(x) => if 0 <= x && x <= 1000 { x } else { 0 }),
-    Fail(_) => false,
-  }
 = Array.fold(
   xs,
   init: 0,
   invariant (i, acc) => 0 <= acc && acc <= i * 1000 && acc == Array.prefix_sum_by(xs, i, fn(x) => if 0 <= x && x <= 1000 { x } else { 0 }),
   step: fn(acc, x) => acc + (if 0 <= x && x <= 1000 { x } else { 0 }),
 )
+
+summary rule "sum pos weights" for sum_pos_weights {
+  0 <= result && result <= Array.len(weights) * 1000 && result == Array.sum_by(weights, fn(w) => if 0 < w && w <= 1000 { w } else { 0 })
+}
+
+summary rule "exact sum" for exact_sum {
+  0 <= result && result <= Array.len(xs) * 1000 && result == Array.sum_by(xs, fn(x) => if 0 <= x && x <= 1000 { x } else { 0 })
+}
 "#
         // Caller is tiny (small AST) and uses identical `Array.sum_by(...)` closures in its own `ensures`
         // AND calls `Callee.exact_sum` / `Callee.sum_pos_weights` (triggers the old GAP-008 OOB panic!).
         let caller_src = r#"module Gap8.Caller
-level L3
 realm shared
 
 import Core.Array
@@ -4983,20 +4357,12 @@ import Gap8.Callee
 pub fn call_sum_ok(xs: Array(Int)) -> Int
   uses {}
   requires Array.len(xs) <= 20
-  ensures match outcome {
-    Ok(s) => s == Array.sum_by(xs, fn(x) => if 0 <= x && x <= 1000 { x } else { 0 }),
-    Fail(_) => false,
-  }
 = Gap8.Callee.exact_sum(xs: xs)
 
 pub fn call_pos_ok(weights: Array(Int)) -> Int
   uses {}
   requires Array.len(weights) >= 1 && Array.len(weights) <= 20
   requires Array.sum_by(weights, fn(w) => if 0 <= w && w <= 1000 { 0 } else { 1 }) == 0
-  ensures match outcome {
-    Ok(s) => s == Array.sum_by(weights, fn(w) => if 0 < w && w <= 1000 { w } else { 0 }),
-    Fail(_) => false,
-  }
 = Gap8.Callee.sum_pos_weights(weights: weights)
 
 pub fn call_pos_bad_req(weights: Array(Int)) -> Int
@@ -5007,11 +4373,19 @@ pub fn call_pos_bad_req(weights: Array(Int)) -> Int
 pub fn call_sum_bad_ens(xs: Array(Int)) -> Int
   uses {}
   requires Array.len(xs) <= 20
-  ensures match outcome {
-    Ok(s) => s == Array.sum_by(xs, fn(x) => if 0 <= x && x <= 1000 { x } else { 0 }) + 1,
-    Fail(_) => false,
-  }
 = Gap8.Callee.exact_sum(xs: xs)
+
+summary rule "call sum ok" for call_sum_ok {
+  result == Array.sum_by(xs, fn(x) => if 0 <= x && x <= 1000 { x } else { 0 })
+}
+
+summary rule "call pos ok" for call_pos_ok {
+  result == Array.sum_by(weights, fn(w) => if 0 < w && w <= 1000 { w } else { 0 })
+}
+
+summary rule "call sum bad ens" for call_sum_bad_ens {
+  result == Array.sum_by(xs, fn(x) => if 0 <= x && x <= 1000 { x } else { 0 }) + 1
+}
 "#
         let paths: Vec<str> = Vec.new()
         paths.push("src/Gap8/Callee.tt")
@@ -5037,7 +4411,6 @@ test "gap004_array_struct_bounds_and_invariants" {
     provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
         let opts = VerifyOptions.default()
         let src = r#"module Gap4.Shares
-level L3
 realm shared
 
 import Core.Array
@@ -5067,10 +4440,6 @@ pub struct RawBox {
 pub fn build_shares(ps: Array(Participant)) -> Array(Share)
   uses {}
   requires Array.len(ps) <= 50
-  ensures match outcome {
-    Ok(out) => Array.len(out) == Array.len(ps),
-    Fail(_) => false,
-  }
 = {
   let empty: Array(Share) = []
   Array.fold(
@@ -5084,10 +4453,6 @@ pub fn build_shares(ps: Array(Participant)) -> Array(Share)
 pub fn push_and_set_shares(ps: Array(Participant), extra: Participant) -> Array(Share)
   uses {}
   requires Array.len(ps) >= 1 && Array.len(ps) <= 50
-  ensures match outcome {
-    Ok(out) => Array.len(out) == Array.len(ps) + 1 && Array.get(out, 0).amount == extra.shares && Array.get(out, Array.len(ps)).amount == extra.shares,
-    Fail(_) => false,
-  }
 = {
   let base = build_shares(ps: ps)
   let pushed = Array.push(base, value: Share { participant_id: extra.id, amount: extra.shares })
@@ -5097,19 +4462,11 @@ pub fn push_and_set_shares(ps: Array(Participant), extra: Participant) -> Array(
 pub fn nested_expense_read(e: Expense) -> Int
   uses {}
   requires Array.len(e.paid_for) >= 1
-  ensures match outcome {
-    Ok(r) => 0 <= r && r <= 1_000_000_000,
-    Fail(_) => false,
-  }
 = Array.get(e.paid_for, 0).shares
 
 pub fn concat_shares_ok(a: Array(Share), b: Array(Share)) -> Array(Share)
   uses {}
   requires Array.len(a) <= 50 && Array.len(b) <= 50
-  ensures match outcome {
-    Ok(out) => Array.len(out) == Array.len(a) + Array.len(b),
-    Fail(_) => false,
-  }
 = Array.concat(a, ys: b)
 
 pub fn bad_push_neg_share(xs: Array(Share), p: Participant) -> Array(Share)
@@ -5128,10 +4485,6 @@ pub fn bad_raw_overflow(xs: Array(RawBox)) -> Array(RawBox)
 pub fn bad_overstrong_ens(xs: Array(Share)) -> Array(Share)
   uses {}
   requires Array.len(xs) >= 1
-  ensures match outcome {
-    Ok(out) => Array.get(out, 0).amount > 0,
-    Fail(_) => false,
-  }
 = xs
 
 pub fn bad_concat_leak(a: Array(Int), b: Array(Int)) -> Int
@@ -5141,6 +4494,26 @@ pub fn bad_concat_leak(a: Array(Int), b: Array(Int)) -> Int
   Array.len(Array.concat(a, ys: b))
 } else {
   100 / (Array.len(a) - 3_000_000_000)
+}
+
+summary rule "build shares" for build_shares {
+  Array.len(result) == Array.len(ps)
+}
+
+summary rule "push and set shares" for push_and_set_shares {
+  Array.len(result) == Array.len(ps) + 1 && Array.get(result, 0).amount == extra.shares && Array.get(result, Array.len(ps)).amount == extra.shares
+}
+
+summary rule "nested expense read" for nested_expense_read {
+  0 <= result && result <= 1_000_000_000
+}
+
+summary rule "concat shares ok" for concat_shares_ok {
+  Array.len(result) == Array.len(a) + Array.len(b)
+}
+
+summary rule "bad overstrong ens" for bad_overstrong_ens {
+  Array.get(result, 0).amount > 0
 }
 "#
         let rep = verify_source("src/Gap4/Shares.tt", src, opts)?
@@ -5160,7 +4533,6 @@ test "gap007_fold_in_if_match_and_same_mod_helpers" {
     provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
         let opts = VerifyOptions.default()
         let src = r#"module Gap7.Branches
-level L3
 realm shared
 
 import Core.Array
@@ -5172,10 +4544,6 @@ pub type Mode =
 fn helper_zeros(xs: Array(Int)) -> Int
   uses {}
   requires Array.len(xs) <= 20
-  ensures match outcome {
-    Ok(s) => s == 0,
-    Fail(_) => false,
-  }
 = Array.fold(
   xs,
   init: 0,
@@ -5186,10 +4554,6 @@ fn helper_zeros(xs: Array(Int)) -> Int
 fn helper_ones(xs: Array(Int)) -> Int
   uses {}
   requires Array.len(xs) <= 20
-  ensures match outcome {
-    Ok(s) => s == Array.len(xs),
-    Fail(_) => false,
-  }
 = Array.fold(
   xs,
   init: 0,
@@ -5200,10 +4564,6 @@ fn helper_ones(xs: Array(Int)) -> Int
 pub fn fold_direct_in_if(xs: Array(Int), flag: Bool) -> Int
   uses {}
   requires Array.len(xs) <= 20
-  ensures match outcome {
-    Ok(s) => s == (if flag { 0 } else { Array.len(xs) }),
-    Fail(_) => false,
-  }
 = if flag {
   Array.fold(
     xs,
@@ -5223,13 +4583,6 @@ pub fn fold_direct_in_if(xs: Array(Int), flag: Bool) -> Int
 pub fn fold_direct_in_match(xs: Array(Int), mode: Mode) -> Int
   uses {}
   requires Array.len(xs) <= 20
-  ensures match outcome {
-    Ok(s) => s == match mode {
-      Zeros => 0,
-      Ones => Array.len(xs),
-    },
-    Fail(_) => false,
-  }
 = match mode {
   Zeros => Array.fold(
     xs,
@@ -5248,10 +4601,6 @@ pub fn fold_direct_in_match(xs: Array(Int), mode: Mode) -> Int
 pub fn dispatch_same_mod_helpers(xs: Array(Int), flag: Bool) -> Int
   uses {}
   requires Array.len(xs) <= 20
-  ensures match outcome {
-    Ok(s) => s == (if flag { 0 } else { Array.len(xs) }),
-    Fail(_) => false,
-  }
 = if flag {
   helper_zeros(xs: xs)
 } else {
@@ -5261,10 +4610,6 @@ pub fn dispatch_same_mod_helpers(xs: Array(Int), flag: Bool) -> Int
 pub fn bad_fold_in_if(xs: Array(Int), flag: Bool) -> Int
   uses {}
   requires Array.len(xs) <= 20
-  ensures match outcome {
-    Ok(s) => s == 0,
-    Fail(_) => false,
-  }
 = if flag {
   helper_zeros(xs: xs)
 } else {
@@ -5273,7 +4618,6 @@ pub fn bad_fold_in_if(xs: Array(Int), flag: Bool) -> Int
 
 fn helper_id_int53(x: Int) -> Int
   uses {}
-  ensures match outcome { Ok(r) => r <= 9007199254740991, Fail(_) => false }
 = {
   let _ = Array.fold([1], init: 0, invariant (i, acc) => acc >= 0, step: fn(acc, _v) => acc)
   x
@@ -5286,6 +4630,37 @@ pub fn bad_branch_leak(a: Int) -> Int
   helper_id_int53(x: a + 9007199254740981)
 } else {
   100 / (a - 11)
+}
+
+summary rule "helper zeros" for helper_zeros {
+  result == 0
+}
+
+summary rule "helper ones" for helper_ones {
+  result == Array.len(xs)
+}
+
+summary rule "fold direct in if" for fold_direct_in_if {
+  result == (if flag { 0 } else { Array.len(xs) })
+}
+
+summary rule "fold direct in match" for fold_direct_in_match {
+  result == match mode {
+      Zeros => 0,
+      Ones => Array.len(xs),
+    }
+}
+
+summary rule "dispatch same mod helpers" for dispatch_same_mod_helpers {
+  result == (if flag { 0 } else { Array.len(xs) })
+}
+
+summary rule "bad fold in if" for bad_fold_in_if {
+  result == 0
+}
+
+summary rule "helper id int53" for helper_id_int53 {
+  result <= 9007199254740991
 }
 "#
         let rep = verify_source("src/Gap7/Branches.tt", src, opts)?
@@ -5344,7 +4719,6 @@ test "gap003_wrap_int32_bv32_semantics" {
         // 2. End-to-end vcgen routing test via `Std.WrapInt32` module stub
         let opts = VerifyOptions.default()
         let stub_src = r#"module Std.WrapInt32
-level L3
 realm shared
 
 pub fn from_int(x: Int) -> WrapInt32 uses {} = 0
@@ -5358,25 +4732,21 @@ pub fn shr(a: WrapInt32, b: Int) -> WrapInt32 uses {} = 0
 pub fn ushr(a: WrapInt32, b: Int) -> WrapInt32 uses {} = 0
 "#
         let user_src = r#"module Gap3.User
-level L3
 realm shared
 
 import Std.WrapInt32
 
 pub fn xor_self_zero(x: WrapInt32) -> Int
   uses {}
-  ensures match outcome { Ok(r) => r == 0, Fail(_) => false }
 = WrapInt32.to_int(x: WrapInt32.xor(a: x, b: x))
 
 pub fn shift_mask_ok(x: Int) -> Int
   uses {}
   requires x == 1
-  ensures match outcome { Ok(r) => r == 2, Fail(_) => false }
 = WrapInt32.to_int(x: WrapInt32.shl(a: WrapInt32.from_int(x: x), b: 33))
 
 pub fn ushr_vs_shr_ok() -> Int
   uses {}
-  ensures match outcome { Ok(r) => r == 2, Fail(_) => false }
 = {
   let min_v = WrapInt32.from_int(x: -2147483648)
   let u = WrapInt32.to_int(x: WrapInt32.ushr(a: min_v, b: 31))
@@ -5386,27 +4756,22 @@ pub fn ushr_vs_shr_ok() -> Int
 
 pub fn not_and_or_ok(a: WrapInt32, b: WrapInt32) -> Bool
   uses {}
-  ensures match outcome { Ok(ok) => ok, Fail(_) => false }
 = WrapInt32.not(x: WrapInt32.and(a: a, b: b)) == WrapInt32.or(a: WrapInt32.not(x: a), b: WrapInt32.not(x: b))
 
 pub fn bad_shift_false(x: WrapInt32) -> Bool
   uses {}
-  ensures match outcome { Ok(ok) => ok, Fail(_) => false }
 = WrapInt32.ushr(a: x, b: 1) == WrapInt32.shr(a: x, b: 1)
 
 pub fn wrap_min_exact() -> Int
   uses {}
-  ensures match outcome { Ok(r) => r == -2147483648, Fail(_) => false }
 = WrapInt32.to_int(x: WrapInt32.MIN)
 
 pub fn wrap_ushr_min_31() -> Int
   uses {}
-  ensures match outcome { Ok(r) => r == 1, Fail(_) => false }
 = WrapInt32.to_int(x: WrapInt32.ushr(a: WrapInt32.MIN, b: 31))
 
 pub fn wrap_neg_lit_exact() -> Int
   uses {}
-  ensures match outcome { Ok(r) => r == -1, Fail(_) => false }
 = {
   let x: WrapInt32 = -1
   WrapInt32.to_int(x: x)
@@ -5414,15 +4779,53 @@ pub fn wrap_neg_lit_exact() -> Int
 
 pub fn bad_wrap_min_zero() -> Bool
   uses {}
-  ensures match outcome { Ok(ok) => ok, Fail(_) => false }
 = WrapInt32.to_int(x: WrapInt32.MIN) == 0
 
 pub fn bad_wrap_neg_lit_zero() -> Bool
   uses {}
-  ensures match outcome { Ok(ok) => ok, Fail(_) => false }
 = {
   let x: WrapInt32 = -1
   WrapInt32.to_int(x: x) == 0
+}
+
+summary rule "xor self zero" for xor_self_zero {
+  result == 0
+}
+
+summary rule "shift mask ok" for shift_mask_ok {
+  result == 2
+}
+
+summary rule "ushr vs shr ok" for ushr_vs_shr_ok {
+  result == 2
+}
+
+summary rule "not and or ok" for not_and_or_ok {
+  result
+}
+
+summary rule "bad shift false" for bad_shift_false {
+  result
+}
+
+summary rule "wrap min exact" for wrap_min_exact {
+  result == -2147483648
+}
+
+summary rule "wrap ushr min 31" for wrap_ushr_min_31 {
+  result == 1
+}
+
+summary rule "wrap neg lit exact" for wrap_neg_lit_exact {
+  result == -1
+}
+
+summary rule "bad wrap min zero" for bad_wrap_min_zero {
+  result
+}
+
+summary rule "bad wrap neg lit zero" for bad_wrap_neg_lit_zero {
+  result
 }
 "#
         let paths: Vec<str> = Vec.new()
@@ -5455,7 +4858,6 @@ test "gap001_sequential_struct_invariant_wd" {
     provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
         let opts = VerifyOptions.default()
         let ok_src = r#"module Gap1.CalOk
-level L3
 realm shared
 
 spec fn days_in_month(year: Int, month: Int) -> Int
@@ -5481,8 +4883,11 @@ pub struct CalDate {
 pub fn make_jan1(y: Int) -> CalDate
   uses {}
   requires y >= 0 && y <= 9999
-  ensures match outcome { Ok(d) => d.day == 1, Fail(_) => false }
 = CalDate { year: y, month: 1, day: 1 }
+
+summary rule "make jan1" for make_jan1 {
+  result.day == 1
+}
 "#
         let r_ok = verify_source("src/Gap1/CalOk.tt", ok_src, opts)?
         assert r_ok.all_proved
@@ -5490,7 +4895,6 @@ pub fn make_jan1(y: Int) -> CalDate
 
         // Reversed order: `days_in_month` called BEFORE `year`/`month` bounds -> WD MUST fail!
         let bad_src = r#"module Gap1.CalBad
-level L3
 realm shared
 
 spec fn days_in_month(year: Int, month: Int) -> Int
@@ -5518,7 +4922,6 @@ test "gap006_text_scalars_and_unknown_reasons" {
     provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
         let opts = VerifyOptions.default()
         let src = r#"module Gap6.TextScalars
-level L3
 realm shared
 
 import Core.Array
@@ -5527,10 +4930,6 @@ import Core.Text
 pub fn scalars_in_range(s: Text) -> Int
   uses {}
   requires !Text.is_empty(s)
-  ensures match outcome {
-    Ok(cp) => 0 <= cp && cp <= 1_114_111,
-    Fail(_) => false,
-  }
 = {
   let cps = Text.scalars(s)
   Array.get(cps, 0)
@@ -5539,10 +4938,6 @@ pub fn scalars_in_range(s: Text) -> Int
 pub fn bad_scalars_bmp_only(s: Text) -> Int
   uses {}
   requires !Text.is_empty(s)
-  ensures match outcome {
-    Ok(cp) => cp <= 65_535,
-    Fail(_) => false,
-  }
 = {
   let cps = Text.scalars(s)
   Array.get(cps, 0)
@@ -5554,6 +4949,14 @@ pub fn unknown_with_reason(s: Text) -> Int
   let p1 = Text.split(s, ",")
   let p2 = Text.split(s, ";")
   Array.len(p1) + Array.len(p2)
+}
+
+summary rule "scalars in range" for scalars_in_range {
+  0 <= result && result <= 1_114_111
+}
+
+summary rule "bad scalars bmp only" for bad_scalars_bmp_only {
+  result <= 65_535
 }
 "#
         let rep = verify_source("src/Gap6/TextScalars.tt", src, opts)?
@@ -5586,17 +4989,12 @@ test "gap005_self_recursive_ensures_ih" {
     provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
         let opts = VerifyOptions.default()
         let src = r#"module Gap5.Rec
-level L3
 realm shared
 
 pub fn sum_to(n: Int) -> Int
   uses {}
   requires 0 <= n && n <= 1000
   decreases n
-  ensures match outcome {
-    Ok(r) => r == n * (n + 1) / 2,
-    Fail(_) => false,
-  }
 = if n == 0 {
   0
 } else {
@@ -5607,10 +5005,6 @@ pub fn countdown_step(start: Int, k: Int) -> Int
   uses {}
   requires 0 <= start && 0 <= k && start + k <= 10_000
   decreases k
-  ensures match outcome {
-    Ok(r) => r == start + k,
-    Fail(_) => false,
-  }
 = if k == 0 {
   start
 } else {
@@ -5621,10 +5015,6 @@ pub fn bad_base_case(n: Int) -> Int
   uses {}
   requires 0 <= n && n <= 100
   decreases n
-  ensures match outcome {
-    Ok(r) => r == n + 1,
-    Fail(_) => false,
-  }
 = if n == 0 {
   0
 } else {
@@ -5635,10 +5025,6 @@ pub fn bad_inductive_step(n: Int) -> Int
   uses {}
   requires 0 <= n && n <= 100
   decreases n
-  ensures match outcome {
-    Ok(r) => r == n * 2,
-    Fail(_) => false,
-  }
 = if n == 0 {
   0
 } else {
@@ -5649,10 +5035,6 @@ pub fn bad_non_decreasing(n: Int) -> Int
   uses {}
   requires 0 <= n && n <= 100
   decreases n
-  ensures match outcome {
-    Ok(r) => r == 0,
-    Fail(_) => false,
-  }
 = if n == 0 {
   0
 } else {
@@ -5663,10 +5045,6 @@ pub fn bad_unsat_ensures(n: Int) -> Int
   uses {}
   requires 0 <= n && n <= 100
   decreases n
-  ensures match outcome {
-    Ok(_) => false,
-    Fail(_) => false,
-  }
 = if n == 0 {
   0
 } else {
@@ -5677,14 +5055,38 @@ pub fn bad_sneaky_branch(n: Int) -> Int
   uses {}
   requires 0 <= n && n <= 100
   decreases n
-  ensures match outcome {
-    Ok(_) => false,
-    Fail(_) => false,
-  }
 = if n == 10 {
   bad_sneaky_branch(n: n - 1)
 } else {
   0
+}
+
+summary rule "sum to" for sum_to {
+  result == n * (n + 1) / 2
+}
+
+summary rule "countdown step" for countdown_step {
+  result == start + k
+}
+
+summary rule "bad base case" for bad_base_case {
+  result == n + 1
+}
+
+summary rule "bad inductive step" for bad_inductive_step {
+  result == n * 2
+}
+
+summary rule "bad non decreasing" for bad_non_decreasing {
+  result == 0
+}
+
+summary rule "bad unsat ensures" for bad_unsat_ensures {
+  false
+}
+
+summary rule "bad sneaky branch" for bad_sneaky_branch {
+  false
 }
 "#
         let rep = verify_source("src/Gap5/Rec.tt", src, opts)?
@@ -5704,7 +5106,6 @@ test "gap011_same_mod_recursive_summary_and_soundness" {
         let opts = VerifyOptions.default()
         // Notice callers are declared BEFORE their recursive callees to verify topological SCC ordering!
         let src = r#"module Gap11.SameModRec
-level L3
 realm shared
 
 import Core.Array
@@ -5714,19 +5115,11 @@ pub fn distribute_amount(total: Int, n: Int) -> Int
   uses {}
   requires 0 <= total && total <= 10_000
   requires 0 <= n && n <= 50
-  ensures match outcome {
-    Ok(r) => r == total + n,
-    Fail(_) => false,
-  }
 = distribute_loop(rem: total, k: n)
 
 pub fn count_scalars_wrapper(s: Text) -> Int
   uses {}
   requires Text.utf16_len(s) <= 100
-  ensures match outcome {
-    Ok(r) => r == Array.len(Text.scalars(s)) && r >= 0,
-    Fail(_) => false,
-  }
 = {
   let cps = Text.scalars(s)
   count_loop(xs: cps, i: 0)
@@ -5735,19 +5128,11 @@ pub fn count_scalars_wrapper(s: Text) -> Int
 pub fn caller_of_assumed_rec(n: Int) -> Int
   uses {}
   requires 0 <= n && n <= 20
-  ensures match outcome {
-    Ok(r) => r == n + 1,
-    Fail(_) => false,
-  }
 = assumed_rec(n: n)
 
 pub fn caller_of_bad_rec(n: Int) -> Int
   uses {}
   requires 0 <= n && n <= 20
-  ensures match outcome {
-    Ok(r) => r == 999_999,
-    Fail(_) => false,
-  }
 = bad_rec_false_ens(n: n)
 
 pub fn caller_of_contradictory_rec(n: Int) -> Int
@@ -5776,10 +5161,6 @@ fn distribute_loop(rem: Int, k: Int) -> Int
   uses {}
   requires 0 <= rem && 0 <= k && k <= 50 && rem + k <= 20_000
   decreases k
-  ensures match outcome {
-    Ok(r) => r == rem + k,
-    Fail(_) => false,
-  }
 = if k == 0 {
   rem
 } else {
@@ -5791,10 +5172,6 @@ fn count_loop(xs: Array(Int), i: Int) -> Int
   requires Array.len(xs) <= 100
   requires 0 <= i && i <= Array.len(xs)
   decreases Array.len(xs) - i
-  ensures match outcome {
-    Ok(r) => r == Array.len(xs) - i,
-    Fail(_) => false,
-  }
 = if i == Array.len(xs) {
   0
 } else {
@@ -5805,10 +5182,6 @@ fn assumed_rec(n: Int) -> Int
   uses {}
   requires 0 <= n && n <= 20
   decreases n
-  ensures match outcome {
-    Ok(r) => r == n + 1,
-    Fail(_) => false,
-  }
 = if n == 0 {
   assume("tcb-gap11-rec") true
   1
@@ -5820,10 +5193,6 @@ fn bad_rec_false_ens(n: Int) -> Int
   uses {}
   requires 0 <= n && n <= 20
   decreases n
-  ensures match outcome {
-    Ok(r) => r == 999_999,
-    Fail(_) => false,
-  }
 = if n == 0 {
   0
 } else {
@@ -5834,14 +5203,46 @@ fn bad_rec_contradictory_ens(n: Int) -> Int
   uses {}
   requires 0 <= n && n <= 20
   decreases n
-  ensures match outcome {
-    Ok(_) => false,
-    Fail(_) => false,
-  }
 = if n == 0 {
   0
 } else {
   bad_rec_contradictory_ens(n: n - 1)
+}
+
+summary rule "distribute amount" for distribute_amount {
+  result == total + n
+}
+
+summary rule "count scalars wrapper" for count_scalars_wrapper {
+  result == Array.len(Text.scalars(s)) && result >= 0
+}
+
+summary rule "caller of assumed rec" for caller_of_assumed_rec {
+  result == n + 1
+}
+
+summary rule "caller of bad rec" for caller_of_bad_rec {
+  result == 999_999
+}
+
+summary rule "distribute loop" for distribute_loop {
+  result == rem + k
+}
+
+summary rule "count loop" for count_loop {
+  result == Array.len(xs) - i
+}
+
+summary rule "assumed rec" for assumed_rec {
+  result == n + 1
+}
+
+summary rule "bad rec false ens" for bad_rec_false_ens {
+  result == 999_999
+}
+
+summary rule "bad rec contradictory ens" for bad_rec_contradictory_ens {
+  false
 }
 "#
         let rep = verify_source("src/Gap11/SameModRec.tt", src, opts)?
@@ -5865,7 +5266,6 @@ test "gap012_text_compare_utf16_and_scalar_soundness" {
     provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
         let opts = VerifyOptions.default()
         let src = r#"module Gap12.TextCompare
-level L3
 realm shared
 
 import Core.Array
@@ -5879,32 +5279,19 @@ pub struct Participant {
 
 pub fn cmp_utf16_props(a: Text, b: Text) -> Int
   uses {}
-  ensures match outcome {
-    Ok(r) => -1 <= r && r <= 1 && r == -Text.compare_utf16(lhs: b, rhs: a) && ((r == 0) == (a == b)),
-    Fail(_) => false,
-  }
 = Text.compare_utf16(lhs: a, rhs: b)
 
 pub fn cmp_scalar_props(a: Text, b: Text) -> Int
   uses {}
-  ensures match outcome {
-    Ok(r) => -1 <= r && r <= 1 && r == -Text.compare_scalar(lhs: b, rhs: a) && ((r == 0) == (a == b)),
-    Fail(_) => false,
-  }
 = Text.compare_scalar(lhs: a, rhs: b)
 
 pub fn cmp_self_zero(a: Text) -> Bool
   uses {}
-  ensures match outcome { Ok(r) => r == true, Fail(_) => false }
 = Text.compare_utf16(lhs: a, rhs: a) == 0 && Text.compare_scalar(lhs: a, rhs: a) == 0
 
 pub fn sort_participants(xs: Array(Participant)) -> Array(Participant)
   uses {}
   requires Array.len(xs) <= 20
-  ensures match outcome {
-    Ok(res) => Array.len(res) == Array.len(xs),
-    Fail(_) => false,
-  }
 = sort_loop(xs: xs, idx: 0)
 
 fn sort_loop(xs: Array(Participant), idx: Int) -> Array(Participant)
@@ -5912,10 +5299,6 @@ fn sort_loop(xs: Array(Participant), idx: Int) -> Array(Participant)
   requires Array.len(xs) <= 20
   requires 0 <= idx && idx <= Array.len(xs)
   decreases Array.len(xs) - idx
-  ensures match outcome {
-    Ok(res) => Array.len(res) == Array.len(xs),
-    Fail(_) => false,
-  }
 = if idx + 1 >= Array.len(xs) {
   xs
 } else {
@@ -5932,19 +5315,16 @@ fn sort_loop(xs: Array(Participant), idx: Int) -> Array(Participant)
 
 pub fn bad_cmp_eq_two(a: Text, b: Text) -> Int
   uses {}
-  ensures match outcome { Ok(r) => r == 2, Fail(_) => false }
 = Text.compare_utf16(lhs: a, rhs: b)
 
 pub fn bad_cmp_eq_one_when_same(a: Text, b: Text) -> Int
   uses {}
   requires a == b
-  ensures match outcome { Ok(r) => r == 1, Fail(_) => false }
 = Text.compare_utf16(lhs: a, rhs: b)
 
 pub fn bad_scalar_eq_neg_when_same(a: Text, b: Text) -> Int
   uses {}
   requires a == b
-  ensures match outcome { Ok(r) => r == -1, Fail(_) => false }
 = Text.compare_scalar(lhs: a, rhs: b)
 
 pub fn bad_cmp_branch_leak(a: Text, b: Text, flag: Bool) -> Int
@@ -5953,6 +5333,38 @@ pub fn bad_cmp_branch_leak(a: Text, b: Text, flag: Bool) -> Int
   Text.compare_utf16(lhs: a, rhs: b)
 } else {
   100 / 0
+}
+
+summary rule "cmp utf16 props" for cmp_utf16_props {
+  -1 <= result && result <= 1 && result == -Text.compare_utf16(lhs: b, rhs: a) && ((result == 0) == (a == b))
+}
+
+summary rule "cmp scalar props" for cmp_scalar_props {
+  -1 <= result && result <= 1 && result == -Text.compare_scalar(lhs: b, rhs: a) && ((result == 0) == (a == b))
+}
+
+summary rule "cmp self zero" for cmp_self_zero {
+  result == true
+}
+
+summary rule "sort participants" for sort_participants {
+  Array.len(result) == Array.len(xs)
+}
+
+summary rule "sort loop" for sort_loop {
+  Array.len(result) == Array.len(xs)
+}
+
+summary rule "bad cmp eq two" for bad_cmp_eq_two {
+  result == 2
+}
+
+summary rule "bad cmp eq one when same" for bad_cmp_eq_one_when_same {
+  result == 1
+}
+
+summary rule "bad scalar eq neg when same" for bad_scalar_eq_neg_when_same {
+  result == -1
 }
 "#
         let rep = verify_source("src/Gap12/TextCompare.tt", src, opts)?
@@ -5982,7 +5394,6 @@ test "gap013_text_utf16_len_int53_bound_and_concat_soundness" {
     provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
         let opts = VerifyOptions.default()
         let src = r#"module Gap13.TextLen
-level L3
 realm shared
 
 import Core.Array
@@ -5990,18 +5401,10 @@ import Core.Text
 
 pub fn len_direct_int53(s: Text) -> Int
   uses {}
-  ensures match outcome {
-    Ok(n) => 0 <= n && n <= 9007199254740991,
-    Fail(_) => false,
-  }
 = Text.utf16_len(s)
 
 pub fn len_plus_one_ok(s: Text) -> Int
   uses {}
-  ensures match outcome {
-    Ok(n) => n == Text.utf16_len(s) + 1 && n >= 1,
-    Fail(_) => false,
-  }
 = {
   let n = Text.utf16_len(s)
   n + 1
@@ -6009,26 +5412,14 @@ pub fn len_plus_one_ok(s: Text) -> Int
 
 pub fn len_sum_two_ok(a: Text, b: Text) -> Int
   uses {}
-  ensures match outcome {
-    Ok(n) => n == Text.utf16_len(a) + Text.utf16_len(b),
-    Fail(_) => false,
-  }
 = Text.utf16_len(a) + Text.utf16_len(b)
 
 pub fn scalars_len_ok(s: Text) -> Int
   uses {}
-  ensures match outcome {
-    Ok(n) => 0 <= n && n <= Text.utf16_len(s),
-    Fail(_) => false,
-  }
 = Array.len(Text.scalars(s))
 
 pub fn concat_len_ok(a: Text, b: Text) -> Int
   uses {}
-  ensures match outcome {
-    Ok(n) => n == Text.utf16_len(a) + Text.utf16_len(b),
-    Fail(_) => false,
-  }
 = Text.utf16_len(a ++ b)
 
 pub fn bad_concat_no_contradiction(a: Text, b: Text) -> Int
@@ -6052,11 +5443,31 @@ pub fn bad_concat_branch_leak(a: Text, b: Text, flag: Bool) -> Int
 
 pub fn bad_len_too_small_claim(s: Text) -> Int
   uses {}
-  ensures match outcome {
-    Ok(n) => n <= 100,
-    Fail(_) => false,
-  }
 = Text.utf16_len(s)
+
+summary rule "len direct int53" for len_direct_int53 {
+  0 <= result && result <= 9007199254740991
+}
+
+summary rule "len plus one ok" for len_plus_one_ok {
+  result == Text.utf16_len(s) + 1 && result >= 1
+}
+
+summary rule "len sum two ok" for len_sum_two_ok {
+  result == Text.utf16_len(a) + Text.utf16_len(b)
+}
+
+summary rule "scalars len ok" for scalars_len_ok {
+  0 <= result && result <= Text.utf16_len(s)
+}
+
+summary rule "concat len ok" for concat_len_ok {
+  result == Text.utf16_len(a) + Text.utf16_len(b)
+}
+
+summary rule "bad len too small claim" for bad_len_too_small_claim {
+  result <= 100
+}
 "#
         let rep = verify_source("src/Gap13/TextLen.tt", src, opts)?
         let fns = rep.functions.view_of()
@@ -6075,7 +5486,6 @@ test "gap020_domain_unbox_preserves_bounds" {
     provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
         let opts = VerifyOptions.default()
         let src = r#"module Gap20.DomainUnbox
-level L3
 realm shared
 
 pub domain Cents = Int in -100_000_000..=100_000_000
@@ -6084,75 +5494,75 @@ pub domain Rate = Decimal53(2) in 0.00d..=100.00d
 
 pub fn cents_to_int_bounds(c: Cents) -> Int
   uses {}
-  ensures match outcome {
-    Ok(n) => n >= -100_000_000 && n <= 100_000_000,
-    Fail(_) => false,
-  }
 = Cents.to_int(c)
 
 pub fn cents_pipe_to_int_bounds(c: Cents) -> Int
   uses {}
-  ensures match outcome {
-    Ok(n) => n >= -100_000_000 && n <= 100_000_000,
-    Fail(_) => false,
-  }
 = c |> Cents.to_int
 
 pub fn cents_unwrap_plus_one(c: Cents) -> Int
   uses {}
-  ensures match outcome {
-    Ok(n) => n >= -99_999_999 && n <= 100_000_001,
-    Fail(_) => false,
-  }
 = Cents.unwrap(c) + 1
 
 pub fn small_to_int32_bounds(s: Small) -> Int32
   uses {}
-  ensures match outcome {
-    Ok(n) => n >= -1000 && n <= 1000,
-    Fail(_) => false,
-  }
 = Small.to_int32(s)
 
 pub fn rate_to_decimal_bounds(r: Rate) -> Decimal53(2)
   uses {}
-  ensures match outcome {
-    Ok(d) => d >= 0.00d && d <= 100.00d,
-    Fail(_) => false,
-  }
 = Rate.to_decimal(r)
 
 pub fn rate_pipe_unwrap_bounds(r: Rate) -> Decimal53(2)
   uses {}
-  ensures match outcome {
-    Ok(d) => d >= 0.00d && d <= 100.00d,
-    Fail(_) => false,
-  }
 = r |> Rate.unwrap
 
 pub fn bad_cents_false_upper(c: Cents) -> Int
   uses {}
-  ensures match outcome {
-    Ok(n) => n > 100_000_000,
-    Fail(_) => false,
-  }
 = Cents.to_int(c)
 
 pub fn bad_cents_tight_bound(c: Cents) -> Int
   uses {}
-  ensures match outcome {
-    Ok(n) => n <= 50_000_000,
-    Fail(_) => false,
-  }
 = Cents.to_int(c)
 
 pub fn bad_rate_false_upper(r: Rate) -> Decimal53(2)
   uses {}
-  ensures match outcome {
-    Ok(d) => d > 100.00d,
-    Fail(_) => false,
-  }
 = Rate.to_decimal(r)
+
+summary rule "cents to int bounds" for cents_to_int_bounds {
+  result >= -100_000_000 && result <= 100_000_000
+}
+
+summary rule "cents pipe to int bounds" for cents_pipe_to_int_bounds {
+  result >= -100_000_000 && result <= 100_000_000
+}
+
+summary rule "cents unwrap plus one" for cents_unwrap_plus_one {
+  result >= -99_999_999 && result <= 100_000_001
+}
+
+summary rule "small to int32 bounds" for small_to_int32_bounds {
+  result >= -1000 && result <= 1000
+}
+
+summary rule "rate to decimal bounds" for rate_to_decimal_bounds {
+  result >= 0.00d && result <= 100.00d
+}
+
+summary rule "rate pipe unwrap bounds" for rate_pipe_unwrap_bounds {
+  result >= 0.00d && result <= 100.00d
+}
+
+summary rule "bad cents false upper" for bad_cents_false_upper {
+  result > 100_000_000
+}
+
+summary rule "bad cents tight bound" for bad_cents_tight_bound {
+  result <= 50_000_000
+}
+
+summary rule "bad rate false upper" for bad_rate_false_upper {
+  result > 100.00d
+}
 "#
         let rep = verify_source("src/Gap20/DomainUnbox.tt", src, opts)?
         let fns = rep.functions.view_of()
@@ -6165,5 +5575,123 @@ pub fn bad_rate_false_upper(r: Rate) -> Decimal53(2)
         assert EvidenceStatus.as_str(test_fn_status(fns, "bad_cents_false_upper")) == "Refuted"
         assert EvidenceStatus.as_str(test_fn_status(fns, "bad_cents_tight_bound")) == "Refuted"
         assert EvidenceStatus.as_str(test_fn_status(fns, "bad_rate_false_upper")) == "Refuted"
+    }
+}
+
+test "shared SMT terms stay linear and construction limits never prove a goal" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let sess = Z3Session.open(Z3SessionOptions.default())?
+        let p = SmtPool.new()
+        let x = smt_sym(mut p, "x")
+        let term = x
+        let i = 0u32
+        while i < 40u32 {
+            term = smt_add(mut p, term, term)
+            i = i + 1u32
+        }
+        let sc = SmtScript.new()
+        sc.omit_options = true
+        sc.decls.push(smt_declare_const("x", p.int_sort))
+        let scaled = smt_mul(mut p, smt_int(mut p, 1099511627776i64), x)
+        sc.assertions.push(smt_not(mut p, smt_eq(mut p, term, scaled)))
+        let text = serialize_script(p, sc)
+        assert text.len() < 4096u64
+        assert text.contains("(let ((@taut!")
+        let res = Z3Session.check(mut sess, z3_query("dag", text, false, 0u64))
+        assert res.status is Z3SatStatus.Unsat
+        while i < 520u32 {
+            term = smt_add(mut p, term, x)
+            i = i + 1u32
+        }
+        sc.assertions.push(smt_eq(mut p, term, x))
+        let blocked = Z3Session.check(mut sess, z3_query("limit", serialize_script(p, sc), false, 0u64))
+        assert blocked.status is Z3SatStatus.Unknown
+        assert sess.first_error.len() == 0u64
+        Z3Session.close(move sess)
+    }
+}
+
+
+test "ordered tree induction checks standard library implementations" {
+    provide { std.sys.SystemFs } {
+        let src = std.sys.Fs.read_text("../std/Core/Map.tt")?
+        let map = taut_syntax.parse_module(src, false)?
+        let set = taut_syntax.parse_module(std.sys.Fs.read_text("../std/Core/Set.tt")?, false)?
+        assert check_map_laws(map)
+        assert check_set_laws(set)
+        // Wrong ordering, stale sizes, changed rotation children and
+        // partial operations must each invalidate the induction.
+        let before: [str; 5] = [
+            "get(left, key: key)", "1 + size(left) + size(right)", "left: lr, right: right",
+            "Int.div_euclid(lhs: sl, rhs: 3)", "let sr = size(right)",
+        ]
+        let after: [str; 5] = [
+            "get(right, key: key)", "1 + size(left) + size(left)", "left: ll, right: right",
+            "Int.div_euclid(lhs: sl, rhs: 0)",
+            "let ignored = mk_node(key: key, value: value, left: left, right: left)\n    let sr = size(right)",
+        ]
+        let i = 0u64
+        while i < before.len() {
+            let pos = 0u64
+            while pos < src.len() && !src[pos..src.len()].starts_with(before[i]) { pos = pos + 1u64 }
+            assert pos < src.len()
+            let broken = replace_first_at(src, pos, before[i], after[i])
+            assert !check_map_laws(taut_syntax.parse_module(broken, false)?)
+            i = i + 1u64
+        }
+    }
+}
+
+test "restated_body_is_told_apart_from_an_independent_property" {
+    provide { std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live } {
+        let src = r#"module App.Restate
+realm shared
+
+pub struct Pair { a: Int, b: Int }
+
+
+pub fn plain(x: Int) -> Int
+  requires x < 100
+= x + 1
+pub fn swapped(x: Int) -> Int
+  requires x < 100
+= x + 1
+pub fn built(x: Int) -> Pair = Pair { a: x, b: 0 }
+pub fn branchy(x: Int) -> Int = if x > 0 { x } else { 0 }
+pub fn bounded(x: Int) -> Int = if x > 0 { x } else { 0 }
+pub fn mixed(x: Int) -> Int = if x > 0 { x } else { 0 }
+pub error E = | Bad
+pub fn guarded(x: Int) -> Int fails E = {
+  let y = x
+  if y < 0 { fail Bad }
+  y
+}
+
+summary rule "a" for plain { result == x + 1 }
+summary rule "b" for swapped { (x + 1) == result }
+summary rule "c" for built { result.a == x && result.b == 0 }
+summary rule "d" for branchy { if x > 0 { result == x } else { result == 0 } }
+summary rule "e" for bounded { result >= 0 }
+summary rule "f" for mixed { result == (if x > 0 { x } else { 0 }) && result >= x }
+summary rule "g" for guarded {
+  match outcome {
+    Ok(_) => true,
+    Fail(_) => true,
+  } && outcome == {
+    let y = x
+    if y < 0 { Fail(Bad) } else { Ok(y) }
+  }
+}
+"#
+        let mrep = verify_source("src/App/Restate.tt", src, VerifyOptions.default())?
+        let seen: Vec<str> = Vec.new()
+        for f in mrep.functions.view_of() {
+            seen.push("${f.fn_name}:${f.spec_mirrors_body.mirrors_body}:${f.spec_mirrors_body.has_independent_ensures}")
+        }
+        for want in ["plain:true:false", "swapped:true:false", "built:true:false", "branchy:true:false", "bounded:false:true", "mixed:true:true", "guarded:true:true"] {
+            let found = false
+            for have in seen.view_of() { if have == want { found = true } }
+            assert found
+        }
     }
 }

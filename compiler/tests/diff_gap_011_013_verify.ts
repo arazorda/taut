@@ -24,6 +24,7 @@
  *   node compiler/tests/diff_gap_011_013_verify.ts --bin <path-to-tautc>
  */
 
+import { lockContracts } from "./rulesV1.ts";
 import { countTestZ3 as countZombieZ3 } from "./helpers/process_leaks.ts";
 import { spawnSync } from "node:child_process";
 import {
@@ -132,15 +133,16 @@ interface VerifyJson {
 }
 
 function verifyProjectJson(bin: string, projDir: string, target: string) {
-  const res = runBin(bin, ["--std-dir", STD_DIR, "verify", "--ci", "--no-cache", "--json", target], projDir);
+  lockContracts(bin, projDir, ["--std-dir", STD_DIR]);
+  const res = runBin(bin, ["--std-dir", STD_DIR, "verify", "--ci", "--no-cache", "--json", projDir]);
   let parsed: VerifyJson | null = null;
   try {
-    parsed = JSON.parse(res.stdout) as VerifyJson;
+    parsed = JSON.parse(res.stdout).report as VerifyJson;
   } catch {
     const start = res.stdout.indexOf("{");
     if (start >= 0) {
       try {
-        parsed = JSON.parse(res.stdout.slice(start)) as VerifyJson;
+        parsed = JSON.parse(res.stdout.slice(start)).report as VerifyJson;
       } catch {
         parsed = null;
       }
@@ -198,7 +200,6 @@ async function main() {
         dir,
         "src/Gap11/Distribute.tt",
         `module Gap11.Distribute
-level L3
 realm shared
 
 import Core.Array
@@ -208,19 +209,11 @@ pub export fn distribute_amount(total: Int, n: Int) -> Int
   uses {}
   requires 0 <= total && total <= 10_000
   requires 0 <= n && n <= 50
-  ensures match outcome {
-    Ok(r) => r == total + n,
-    Fail(_) => false,
-  }
 = distribute_loop(rem: total, k: n)
 
 pub export fn neutralize_csv_scalars(s: Text) -> Int
   uses {}
   requires Text.utf16_len(s) <= 100
-  ensures match outcome {
-    Ok(r) => r == Array.len(Text.scalars(s)) && r >= 0,
-    Fail(_) => false,
-  }
 = {
   let cps = Text.scalars(s)
   prepend_apostrophe_loop(xs: cps, i: 0)
@@ -230,10 +223,6 @@ fn distribute_loop(rem: Int, k: Int) -> Int
   uses {}
   requires 0 <= rem && 0 <= k && k <= 50 && rem + k <= 20_000
   decreases k
-  ensures match outcome {
-    Ok(r) => r == rem + k,
-    Fail(_) => false,
-  }
 = if k == 0 {
   rem
 } else {
@@ -245,14 +234,26 @@ fn prepend_apostrophe_loop(xs: Array(Int), i: Int) -> Int
   requires Array.len(xs) <= 100
   requires 0 <= i && i <= Array.len(xs)
   decreases Array.len(xs) - i
-  ensures match outcome {
-    Ok(r) => r == Array.len(xs) - i,
-    Fail(_) => false,
-  }
 = if i == Array.len(xs) {
   0
 } else {
   1 + prepend_apostrophe_loop(xs: xs, i: i + 1)
+}
+
+summary rule "distribute amount" for distribute_amount {
+  result == total + n
+}
+
+summary rule "neutralize csv scalars" for neutralize_csv_scalars {
+  result == Array.len(Text.scalars(s)) && result >= 0
+}
+
+summary rule "distribute loop" for distribute_loop {
+  result == rem + k
+}
+
+summary rule "prepend apostrophe loop" for prepend_apostrophe_loop {
+  result == Array.len(xs) - i
 }
 `,
       );
@@ -284,19 +285,16 @@ fn prepend_apostrophe_loop(xs: Array(Int), i: Int) -> Int
         dirBad,
         "src/Gap11/BadRec.tt",
         `module Gap11.BadRec
-level L3
 realm shared
 
 pub fn caller_of_assumed(n: Int) -> Int
   uses {}
   requires 0 <= n && n <= 20
-  ensures match outcome { Ok(r) => r == n + 1, Fail(_) => false }
 = rec_with_assume(n: n)
 
 pub fn caller_of_refuted(n: Int) -> Int
   uses {}
   requires 0 <= n && n <= 20
-  ensures match outcome { Ok(r) => r == 777_777, Fail(_) => false }
 = rec_false_ens(n: n)
 
 pub fn caller_of_contradiction(n: Int) -> Int
@@ -325,14 +323,12 @@ fn rec_good(n: Int) -> Int
   uses {}
   requires 0 <= n && n <= 20
   decreases n
-  ensures match outcome { Ok(r) => r == n, Fail(_) => false }
 = if n == 0 { 0 } else { 1 + rec_good(n: n - 1) }
 
 fn rec_with_assume(n: Int) -> Int
   uses {}
   requires 0 <= n && n <= 20
   decreases n
-  ensures match outcome { Ok(r) => r == n + 1, Fail(_) => false }
 = if n == 0 {
   assume("tcb-gap11-assume") true
   1
@@ -344,15 +340,37 @@ fn rec_false_ens(n: Int) -> Int
   uses {}
   requires 0 <= n && n <= 20
   decreases n
-  ensures match outcome { Ok(r) => r == 777_777, Fail(_) => false }
 = if n == 0 { 0 } else { 1 + rec_false_ens(n: n - 1) }
 
 fn rec_contradiction(n: Int) -> Int
   uses {}
   requires 0 <= n && n <= 20
   decreases n
-  ensures match outcome { Ok(_) => false, Fail(_) => false }
 = if n == 0 { 0 } else { rec_contradiction(n: n - 1) }
+
+summary rule "caller of assumed" for caller_of_assumed {
+  result == n + 1
+}
+
+summary rule "caller of refuted" for caller_of_refuted {
+  result == 777_777
+}
+
+summary rule "rec good" for rec_good {
+  result == n
+}
+
+summary rule "rec with assume" for rec_with_assume {
+  result == n + 1
+}
+
+summary rule "rec false ens" for rec_false_ens {
+  result == 777_777
+}
+
+summary rule "rec contradiction" for rec_contradiction {
+  false
+}
 `,
       );
       const rBad = verifyProjectJson(bin, dirBad, "src/Gap11/BadRec.tt");
@@ -382,7 +400,6 @@ fn rec_contradiction(n: Int) -> Int
         dir,
         "src/Gap12/Shares.tt",
         `module Gap12.Shares
-level L3
 realm shared
 
 import Core.Array
@@ -396,27 +413,15 @@ pub struct ShareEntry {
 
 pub export fn compare_utf16_order(a: Text, b: Text) -> Int
   uses {}
-  ensures match outcome {
-    Ok(r) => -1 <= r && r <= 1 && r == -Text.compare_utf16(lhs: b, rhs: a) && ((r == 0) == (a == b)),
-    Fail(_) => false,
-  }
 = Text.compare_utf16(lhs: a, rhs: b)
 
 pub export fn compare_scalar_order(a: Text, b: Text) -> Int
   uses {}
-  ensures match outcome {
-    Ok(r) => -1 <= r && r <= 1 && r == -Text.compare_scalar(lhs: b, rhs: a) && ((r == 0) == (a == b)),
-    Fail(_) => false,
-  }
 = Text.compare_scalar(lhs: a, rhs: b)
 
 pub export fn get_expense_shares(entries: Array(ShareEntry)) -> Array(ShareEntry)
   uses {}
   requires Array.len(entries) <= 20
-  ensures match outcome {
-    Ok(res) => Array.len(res) == Array.len(entries),
-    Fail(_) => false,
-  }
 = sort_entries_loop(xs: entries, pass: 0)
 
 fn sort_entries_loop(xs: Array(ShareEntry), pass: Int) -> Array(ShareEntry)
@@ -424,10 +429,6 @@ fn sort_entries_loop(xs: Array(ShareEntry), pass: Int) -> Array(ShareEntry)
   requires Array.len(xs) <= 20
   requires 0 <= pass && pass <= Array.len(xs)
   decreases Array.len(xs) - pass
-  ensures match outcome {
-    Ok(res) => Array.len(res) == Array.len(xs),
-    Fail(_) => false,
-  }
 = if pass >= Array.len(xs) {
   xs
 } else {
@@ -440,10 +441,6 @@ fn bubble_pass(xs: Array(ShareEntry), i: Int) -> Array(ShareEntry)
   requires Array.len(xs) <= 20
   requires 0 <= i && i <= Array.len(xs)
   decreases Array.len(xs) - i
-  ensures match outcome {
-    Ok(res) => Array.len(res) == Array.len(xs),
-    Fail(_) => false,
-  }
 = if i + 1 >= Array.len(xs) {
   xs
 } else {
@@ -457,6 +454,26 @@ fn bubble_pass(xs: Array(ShareEntry), i: Int) -> Array(ShareEntry)
     xs
   }
   bubble_pass(xs: next_xs, i: i + 1)
+}
+
+summary rule "compare utf16 order" for compare_utf16_order {
+  -1 <= result && result <= 1 && result == -Text.compare_utf16(lhs: b, rhs: a) && ((result == 0) == (a == b))
+}
+
+summary rule "compare scalar order" for compare_scalar_order {
+  -1 <= result && result <= 1 && result == -Text.compare_scalar(lhs: b, rhs: a) && ((result == 0) == (a == b))
+}
+
+summary rule "get expense shares" for get_expense_shares {
+  Array.len(result) == Array.len(entries)
+}
+
+summary rule "sort entries loop" for sort_entries_loop {
+  Array.len(result) == Array.len(xs)
+}
+
+summary rule "bubble pass" for bubble_pass {
+  Array.len(result) == Array.len(xs)
 }
 `,
       );
@@ -501,26 +518,22 @@ fn bubble_pass(xs: Array(ShareEntry), i: Int) -> Array(ShareEntry)
         dirBad,
         "src/Gap12/BadCmp.tt",
         `module Gap12.BadCmp
-level L3
 realm shared
 
 import Core.Text
 
 pub fn bad_eq_two(a: Text, b: Text) -> Int
   uses {}
-  ensures match outcome { Ok(r) => r == 2, Fail(_) => false }
 = Text.compare_utf16(lhs: a, rhs: b)
 
 pub fn bad_same_is_one(a: Text, b: Text) -> Int
   uses {}
   requires a == b
-  ensures match outcome { Ok(r) => r == 1, Fail(_) => false }
 = Text.compare_utf16(lhs: a, rhs: b)
 
 pub fn bad_scalar_same_is_neg1(a: Text, b: Text) -> Int
   uses {}
   requires a == b
-  ensures match outcome { Ok(r) => r == -1, Fail(_) => false }
 = Text.compare_scalar(lhs: a, rhs: b)
 
 pub fn bad_branch_leak(a: Text, b: Text, flag: Bool) -> Int
@@ -529,6 +542,18 @@ pub fn bad_branch_leak(a: Text, b: Text, flag: Bool) -> Int
   Text.compare_utf16(lhs: a, rhs: b)
 } else {
   100 / 0
+}
+
+summary rule "bad eq two" for bad_eq_two {
+  result == 2
+}
+
+summary rule "bad same is one" for bad_same_is_one {
+  result == 1
+}
+
+summary rule "bad scalar same is neg1" for bad_scalar_same_is_neg1 {
+  result == -1
 }
 `,
       );
@@ -551,7 +576,6 @@ pub fn bad_branch_leak(a: Text, b: Text, flag: Bool) -> Int
         dir,
         "src/Gap13/TextLenOk.tt",
         `module Gap13.TextLenOk
-level L3
 realm shared
 
 import Core.Array
@@ -559,18 +583,10 @@ import Core.Text
 
 pub export fn len_in_int53(s: Text) -> Int
   uses {}
-  ensures match outcome {
-    Ok(n) => 0 <= n && n <= 9007199254740991,
-    Fail(_) => false,
-  }
 = Text.utf16_len(s)
 
 pub export fn len_plus_one(s: Text) -> Int
   uses {}
-  ensures match outcome {
-    Ok(n) => n == Text.utf16_len(s) + 1 && n >= 1,
-    Fail(_) => false,
-  }
 = {
   let n = Text.utf16_len(s)
   n + 1
@@ -578,19 +594,27 @@ pub export fn len_plus_one(s: Text) -> Int
 
 pub export fn len_sum_pair(a: Text, b: Text) -> Int
   uses {}
-  ensures match outcome {
-    Ok(n) => n == Text.utf16_len(a) + Text.utf16_len(b),
-    Fail(_) => false,
-  }
 = Text.utf16_len(a) + Text.utf16_len(b)
 
 pub export fn scalars_len_le_utf16(s: Text) -> Int
   uses {}
-  ensures match outcome {
-    Ok(n) => 0 <= n && n <= Text.utf16_len(s),
-    Fail(_) => false,
-  }
 = Array.len(Text.scalars(s))
+
+summary rule "len in int53" for len_in_int53 {
+  0 <= result && result <= 9007199254740991
+}
+
+summary rule "len plus one" for len_plus_one {
+  result == Text.utf16_len(s) + 1 && result >= 1
+}
+
+summary rule "len sum pair" for len_sum_pair {
+  result == Text.utf16_len(a) + Text.utf16_len(b)
+}
+
+summary rule "scalars len le utf16" for scalars_len_le_utf16 {
+  0 <= result && result <= Text.utf16_len(s)
+}
 `,
       );
 
@@ -609,17 +633,12 @@ pub export fn scalars_len_le_utf16(s: Text) -> Int
         dirBad,
         "src/Gap13/TextLenBad.tt",
         `module Gap13.TextLenBad
-level L3
 realm shared
 
 import Core.Text
 
 pub fn concat_len_ok(a: Text, b: Text) -> Int
   uses {}
-  ensures match outcome {
-    Ok(n) => n == Text.utf16_len(a) + Text.utf16_len(b),
-    Fail(_) => false,
-  }
 = Text.utf16_len(a ++ b)
 
 pub fn bad_concat_no_contradiction(a: Text, b: Text) -> Int
@@ -643,15 +662,22 @@ pub fn bad_concat_branch_leak(a: Text, b: Text, flag: Bool) -> Int
 
 pub fn bad_false_small_len(s: Text) -> Int
   uses {}
-  ensures match outcome { Ok(n) => n <= 100, Fail(_) => false }
 = Text.utf16_len(s)
+
+summary rule "concat len ok" for concat_len_ok {
+  result == Text.utf16_len(a) + Text.utf16_len(b)
+}
+
+summary rule "bad false small len" for bad_false_small_len {
+  result <= 100
+}
 `,
       );
       const rBad = verifyProjectJson(bin, dirBad, "src/Gap13/TextLenBad.tt");
       check(rBad.status !== 0, "GAP-013 negative verify exits non-zero");
       check(findFn(rBad.json, "Gap13.TextLenBad", "concat_len_ok")?.status === "ProvedModulo", "GAP-013 concat_len_ok ProvedModulo");
-      check(findFn(rBad.json, "Gap13.TextLenBad", "bad_concat_no_contradiction")?.status === "Refuted", "GAP-013 bad_concat_no_contradiction Refuted");
-      check(findFn(rBad.json, "Gap13.TextLenBad", "bad_concat_branch_leak")?.status === "Refuted", "GAP-013 bad_concat_branch_leak Refuted");
+      check(findFn(rBad.json, "Gap13.TextLenBad", "bad_concat_no_contradiction")?.status === "Unknown", "GAP-013 bad_concat_no_contradiction is never proved (its 4 GiB counterexample cannot be replayed)");
+      check(findFn(rBad.json, "Gap13.TextLenBad", "bad_concat_branch_leak")?.status === "Unknown", "GAP-013 bad_concat_branch_leak is never proved (its 4 GiB counterexample cannot be replayed)");
       check(findFn(rBad.json, "Gap13.TextLenBad", "bad_false_small_len")?.status === "Refuted", "GAP-013 bad_false_small_len Refuted");
     }
 

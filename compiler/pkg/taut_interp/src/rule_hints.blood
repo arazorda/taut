@@ -1,0 +1,186 @@
+namespace taut_interp
+
+// Sampling hints only. The interpreter still validates every generated
+// argument against the original invariants and guard before counting it.
+struct SampleBounds {
+    lo: i64,
+    hi: i64,
+}
+
+fn open_bounds() -> SampleBounds {
+    SampleBounds { lo: -9007199254740991i64, hi: 9007199254740991i64 }
+}
+
+fn hint_path(m: view CoreModule, id: CoreId) -> str {
+    match m.exprs[id.raw.to_u64()] {
+        CoreExpr.Var { name } => name.clone(),
+        CoreExpr.Path { segs } => {
+            let s = ""
+            let j = 0u64
+            while j < segs.len() {
+                if j > 0u64 { s = "${s}." }
+                s = "${s}${segs[j]}"
+                j = j + 1u64
+            }
+            s
+        },
+        CoreExpr.Field { target, field } => "${hint_path(m, target)}.${field}",
+        CoreExpr.Call { callee, args, .. } => {
+            if args.len == 1u32 && hint_path(m, callee) == "Array.len" {
+                return hint_path(m, m.args[args.start.to_u64()].value)
+            }
+            ""
+        },
+        _ => "",
+    }
+}
+
+fn hint_literal(m: view CoreModule, id: CoreId) -> Option<i64> {
+    match m.exprs[id.raw.to_u64()] {
+        CoreExpr.LitInt { raw } => {
+            let n = 0i64
+            let i = 0u64
+            while i < raw.len() {
+                let c = raw.byte(i)
+                if c != 95u8 {
+                    if c < 48u8 || c > 57u8 || n > 900719925474099i64 { return .None }
+                    n = n * 10i64 + (c - 48u8).to_i64()
+                }
+                i = i + 1u64
+            }
+            if n > 9007199254740991i64 { return .None }
+            .Some(n)
+        },
+        CoreExpr.Unary { op: taut_syntax.UnOp.Neg, operand } => match hint_literal(m, operand) {
+            .Some(v) => .Some(-v), .None => .None,
+        },
+        _ => .None,
+    }
+}
+
+fn collect_bounds(m: view CoreModule, id: CoreId, prefix: view str, mut limits: std.Map<str, SampleBounds>) {
+    match m.exprs[id.raw.to_u64()] {
+        CoreExpr.Binary { op, left, right } => {
+            if op == taut_syntax.BinOp.And {
+                collect_bounds(m, left, prefix, mut limits)
+                collect_bounds(m, right, prefix, mut limits)
+                return
+            }
+            let reversed = false
+            let n = match hint_literal(m, right) {
+                .Some(v) => v,
+                .None => {
+                    reversed = true
+                    match hint_literal(m, left) { .Some(v) => v, .None => return }
+                },
+            }
+            let path = hint_path(m, if reversed { right } else { left })
+            if path.len() == 0u64 { return }
+            let key = if prefix.len() > 0u64 && path.starts_with("self.") { "${prefix}${path[4u64..path.len()]}" } else { path }
+            let b = match limits.get_view_str(key) { .Some(v) => SampleBounds { lo: v.lo, hi: v.hi }, .None => open_bounds() }
+            if op == taut_syntax.BinOp.Eq { b.lo = n; b.hi = n }
+            if op == taut_syntax.BinOp.LtEq || op == taut_syntax.BinOp.GtEq || op == taut_syntax.BinOp.Lt || op == taut_syntax.BinOp.Gt {
+                let extra = if op == taut_syntax.BinOp.Lt || op == taut_syntax.BinOp.Gt { 1i64 } else { 0i64 }
+                if (op == taut_syntax.BinOp.Lt || op == taut_syntax.BinOp.LtEq) != reversed {
+                    if n - extra < b.hi { b.hi = n - extra }
+                } else if n + extra > b.lo { b.lo = n + extra }
+            }
+            limits.insert(key, b)
+        },
+        _ => {},
+    }
+}
+
+fn struct_bounds(rt: view Interp, ty: taut_typecheck.TypeId, path: view str, depth: u32, mut limits: std.Map<str, SampleBounds>) {
+    if depth > 8u32 { return }
+    match rt.env.pool.kind(ty) {
+        taut_typecheck.TypeKind.Struct { def, .. } => {
+            let idx = match rt.find_struct_by_def(def.raw) { .Some(v) => v, .None => return }
+            let s = rt.structs[idx]
+            let i = 0u64
+            while i < s.invariants.len() {
+                collect_bounds(rt.modules[s.mod_idx.to_u64()], s.invariants[i], path, mut limits)
+                i = i + 1u64
+            }
+            i = 0u64
+            while i < s.field_names.len() {
+                struct_bounds(rt, s.field_types[i], "${path}.${s.field_names[i]}", depth + 1u32, mut limits)
+                i = i + 1u64
+            }
+        },
+        _ => {},
+    }
+}
+
+fn rule_bounds(rt: view Interp, mi: u32, fi: u32) -> std.Map<str, SampleBounds> {
+    let m = rt.modules[mi.to_u64()]
+    let f = m.fns[fi.to_u64()]
+    let limits: std.Map<str, SampleBounds> = std.Map.new()
+    let i = 0u64
+    while i < f.params.len() {
+        struct_bounds(rt, f.param_tys[i], f.params[i], 0u32, mut limits)
+        i = i + 1u64
+    }
+    let j = 0u32
+    while j < f.req_clauses.len {
+        collect_bounds(m, m.id_at(f.req_clauses, j), "", mut limits)
+        j = j + 1u32
+    }
+    limits
+}
+
+fn guided_int(b: view SampleBounds, attempt: u64, state: u64, original: i64) -> i64 {
+    if attempt >= 326u64 && attempt % 8u64 == 7u64 && b.lo <= b.hi && b.lo >= 0i64 { return b.lo }
+    if b.lo > b.hi { return original }
+    // Start with small cases before spending the quick plan on long traversals.
+    if attempt < 128u64 && b.hi - b.lo > 64i64 && b.hi >= 8i64 && (original < b.lo || original > b.hi || original > 256i64) {
+        let small = if b.lo < 0i64 { 0i64 } else { b.lo }
+        return small + ((state >> 8u64) % 9u64).to_i64()
+    }
+    if b.lo <= original && original <= b.hi { return original }
+    if attempt % 8u64 == 0u64 { return b.lo }
+    if attempt % 8u64 == 1u64 { return b.hi }
+    let width = (b.hi - b.lo + 1i64).to_u64()
+    let span = if width > 9u64 && attempt % 4u64 != 3u64 { 9u64 } else { width }
+    let base = if b.lo <= 0i64 && b.hi >= 8i64 && span < width { 0i64 } else { b.lo }
+    base + ((state >> 8u64) % span).to_i64()
+}
+
+// A random tuple almost never lies on a fixed-sum hyperplane. Partition
+// the target among distinct integer binders and validate the whole guard.
+fn sum_binders(m: view CoreModule, id: CoreId, mut names: Vec<str>) -> bool {
+    match m.exprs[id.raw.to_u64()] {
+        CoreExpr.Var { name } => { names.push(name.clone()); true },
+        CoreExpr.Binary { op: taut_syntax.BinOp.Add, left, right } =>
+            sum_binders(m, left, mut names) && sum_binders(m, right, mut names),
+        _ => false,
+    }
+}
+
+fn partition_sum(m: view CoreModule, f: view CoreFn, id: CoreId, mut vp: ValPool, mut args: Vec<ValId>, seed: u64) {
+    match m.exprs[id.raw.to_u64()] {
+        CoreExpr.Binary { op: taut_syntax.BinOp.And, left, right } => {
+            partition_sum(m, f, left, mut vp, mut args, seed)
+            partition_sum(m, f, right, mut vp, mut args, seed)
+        },
+        CoreExpr.Binary { op: taut_syntax.BinOp.Eq, left, right } => {
+            let n = match hint_literal(m, right) { .Some(v) => v, .None => return }
+            if n < 0i64 { return }
+            let names: Vec<str> = Vec.new()
+            if !sum_binders(m, left, mut names) || names.len() < 2u64 { return }
+            let word = seed
+            let i = 0u64
+            while i < names.len() {
+                let j = 0u64
+                while j < f.params.len() && f.params[j] != names[i] { j = j + 1u64 }
+                if j >= args.len() || !(vp.vals[args[j].raw.to_u64()] is Value.Int53) { return }
+                word = next_rule_word(word)
+                let part = if i + 1u64 == names.len() { n } else { (word % (n.to_u64() + 1u64)).to_i64() }
+                args[j] = vp.mk_int(part)
+                n = n - part
+                i = i + 1u64
+            }
+        },
+        _ => {},
+    }
+}

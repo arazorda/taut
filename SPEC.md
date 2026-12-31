@@ -6,6 +6,8 @@
 > **Initial Product Wedge (v1):** Verified Decision Cores embedded in TypeScript/React applications (billing, ledgers, inventory, RBAC, AI-agent guardrails, headless UI state machines), expanding to full headless services in Phase 3 and native verified UI (`Taut UI`) post-Phase 3
 > **Target-Neutrality Contract:** Core operational semantics and Verification IR are strictly target-agnostic so a future native (C + Perceus RC) or WebAssembly backend can be added without altering source semantics
 
+> **Verification amended by [RFC-0003](research/RFC-0003-verification.md):** executable rules replace the L0–L3 ladder, `ensures` on ordinary functions, `@complete`, `unspecified`, check erasure and automatic approval. The compiler follows the RFC wherever this frozen text differs.
+
 ---
 
 ## 1. Executive Charter, Formal Guarantee & Explicit Non-Goals

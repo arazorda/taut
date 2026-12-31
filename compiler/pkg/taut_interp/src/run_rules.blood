@@ -1,0 +1,470 @@
+namespace taut_interp
+
+// The expressions are the checked machine wiring, lowered by the same pass
+// as ordinary functions. No application transition is supplied by a rule.
+pub struct RunRoot {
+    observer: u32,
+    entry: u32,
+    goal: CoreId,
+    guard: CoreId,
+    predicate: CoreId,
+    machine: u32,
+    performer: u32,
+    init: CoreId,
+    update: CoreId,
+    server: CoreId,
+    arity: u32,
+    pair: bool,
+}
+
+pub fn lower_run(mut rt: Interp, mi: u32, ast: taut_syntax.Ast, rule: taut_syntax.RuleDecl,
+    target: taut_typecheck.RunEntry, wiring: taut_syntax.Ast) -> RunRoot {
+    let entry = target.mod_idx
+    let predicate = lower_expr(mut rt.modules[mi.to_u64()], ast, rule.predicate)
+    let goal = lower_expr(mut rt.modules[mi.to_u64()], ast, rule.run.goal)
+    let guard = lower_expr(mut rt.modules[mi.to_u64()], ast, rule.run.guard)
+    if target.kind == taut_typecheck.DECL_KIND_MACHINE {
+        let m = rt.env.machines[target.idx.to_u64()]
+        let md = entry.to_u64()
+        let ty = rt.modules[md].src_expr_tys[m.init_expr.to_u64()]
+        let arity = NO_VAL
+        match rt.env.pool.kind(ty) {
+            taut_typecheck.TypeKind.Fn { params, ret, .. } => { arity = params.len; ty = ret },
+            _ => {},
+        }
+        let init = lower_expr(mut rt.modules[md], wiring, m.init_expr)
+        let update = lower_expr(mut rt.modules[md], wiring, m.update_expr)
+        let server = lower_expr(mut rt.modules[md], wiring, m.on_server_expr)
+        let performer = if target.app == taut_typecheck.NO_DEF { NO_VAL } else { rt.env.apps[target.app.to_u64()].perform_fn_idx }
+        return RunRoot { observer: mi, entry, goal, guard, predicate, performer, machine: target.idx, init, update, server, arity,
+            pair: !taut_typecheck.type_eq_strict(rt.env.pool, ty, m.state_ty) }
+    }
+    let missing = CoreId { raw: NO_CORE }
+    RunRoot { observer: mi, entry, goal, guard, predicate, performer: NO_VAL, machine: NO_VAL, init: missing, update: missing, server: missing, arity: NO_VAL, pair: false }
+}
+
+fn incomplete(reason: view str) -> InterpTrap {
+    InterpTrap.new(TrapKind.Internal, reason)
+}
+
+fn search_limit(reason: view str) -> InterpTrap {
+    InterpTrap.new(TrapKind.SearchLimit, reason)
+}
+
+fn stopped_run(kind: TrapKind) -> str {
+    if kind is TrapKind.SearchLimit || kind is TrapKind.StackOverflow { "ResourceLimit" } else { "Unknown" }
+}
+
+// Every dimension is a complete finite domain. A prefix of a product
+// cannot stand in for the full set of legal messages.
+fn run_product(mut rt: Interp, types: [taut_typecheck.TypeId], depth: u32) -> Vec<Vec<ValId>> fails { InterpTrap } {
+    let rows: Vec<Vec<ValId>> = Vec.new()
+    rows.push(Vec.new())
+    let i = 0u64
+    while i < types.len() {
+        let domain = run_domain(mut rt, types[i], depth + 1u32)?
+        if domain.len() * rows.len() > 4096u64 { fail search_limit("Input product exceeds 4096 values") }
+        let next: Vec<Vec<ValId>> = Vec.new()
+        let j = 0u64
+        while j < rows.len() {
+            let k = 0u64
+            while k < domain.len() {
+                let row = rows[j].clone()
+                row.push(domain[k])
+                next.push(row)
+                k = k + 1u64
+            }
+            j = j + 1u64
+        }
+        rows = next
+        i = i + 1u64
+    }
+    rows
+}
+
+fn run_domain(mut rt: Interp, ty: taut_typecheck.TypeId, depth: u32) -> Vec<ValId> fails { InterpTrap } {
+    if depth > 12u32 || rt.vp.vals.len() > 65536u64 { fail search_limit("Input domain construction limit") }
+    let out: Vec<ValId> = Vec.new()
+    match rt.env.pool.kind(ty) {
+        taut_typecheck.TypeKind.Never => {},
+        taut_typecheck.TypeKind.Unit => out.push(V_UNIT),
+        taut_typecheck.TypeKind.Bool => { out.push(V_FALSE); out.push(V_TRUE) },
+        taut_typecheck.TypeKind.Tuple { elems } => {
+            let types: Vec<taut_typecheck.TypeId> = Vec.new()
+            let i = 0u32
+            while i < elems.len { types.push(rt.env.pool.id_at(elems, i)); i = i + 1u32 }
+            let rows = run_product(mut rt, types.view_of(), depth)?
+            let j = 0u64
+            while j < rows.len() { out.push(rt.vp.mk_tuple(rows[j].view_of())); j = j + 1u64 }
+        },
+        taut_typecheck.TypeKind.Domain { def, .. } => {
+            let i = 0u64
+            while i < rt.domains.len() && rt.domains[i].def_id != def.raw { i = i + 1u64 }
+            if i == rt.domains.len() { fail incomplete("Unknown input domain") }
+            let (lo, hi) = domain_interval(rt.domains[i])?
+            if hi - lo >= 4096i64 { fail search_limit("Input interval exceeds 4096 values") }
+            let n = lo
+            while n <= hi {
+                out.push(domain_value(mut rt, i, n)?)
+                n = n + 1i64
+            }
+        },
+        taut_typecheck.TypeKind.Struct { def, args } => {
+            if args.len != 0u32 { fail incomplete("Generic input record") }
+            let idx = match rt.find_struct_by_def(def.raw) {
+                .Some(v) => v.to_u64(), .None => fail incomplete("Unknown input record"),
+            }
+            let types = rt.structs[idx].field_types.clone()
+            let rows = run_product(mut rt, types.view_of(), depth)?
+            let j = 0u64
+            while j < rows.len() {
+                let v = rt.vp.mk_struct(rt.structs[idx].qname, def.raw, rt.structs[idx].field_names.view_of(), rows[j].view_of())
+                out.push(v)
+                j = j + 1u64
+            }
+        },
+        taut_typecheck.TypeKind.Adt { def, args, is_open } => {
+            if args.len != 0u32 || is_open { fail incomplete("Expected a closed monomorphic input type") }
+            let idx = match rt.env.adt_by_def.get_view(def.raw) {
+                .Some(v) => v.to_u64(), .None => fail incomplete("Unknown message type"),
+            }
+            let a = rt.env.adts[idx].clone()
+            let owner = "${rt.env.modules[a.mod_idx.to_u64()].name}.${a.name}"
+            let i = 0u64
+            while i < a.variants.len() {
+                let v = a.variants[i]
+                let rows = if v.is_record { run_product(mut rt, v.field_types.view_of(), depth)? }
+                    else { run_product(mut rt, v.tuple_types.view_of(), depth)? }
+                if rows.len() + out.len() > 4096u64 { fail search_limit("Input sum exceeds 4096 values") }
+                let j = 0u64
+                while j < rows.len() {
+                    let id = if v.is_record { rt.vp.mk_variant_record(owner, 0u32, v.name, v.field_names.view_of(), rows[j].view_of()) }
+                        else if v.is_tuple { rt.vp.mk_variant_tuple(owner, 0u32, v.name, rows[j].view_of()) }
+                        else { rt.vp.mk_variant_nullary(owner, 0u32, v.name) }
+                    out.push(id)
+                    j = j + 1u64
+                }
+                i = i + 1u64
+            }
+        },
+        _ => fail incomplete("Cannot enumerate this input domain exactly"),
+    }
+    out
+}
+
+pub struct SchedulePlan {
+    pub seed: u64,
+    pub completed: u64,
+    pub steps: u64,
+}
+
+struct RunNode {
+    depth: u64,
+    state: ValId,
+    count: u64,
+    parent: u32,
+    input: ValId,
+    server: bool,
+}
+
+struct RunGraph {
+    nodes: Vec<RunNode>,
+    seen: std.Map<str, u32>,
+    edges: u64,
+    observed: bool,
+}
+
+fn run_value(mut rt: Interp, expr: CoreId, invoke: bool, move args: Vec<ValId>) -> ValId fails { InterpTrap } {
+    let frame = rt.push_env(NO_VAL)
+    let sig = rt.eval_expr(expr, frame, false)?
+    if sig.kind != 0u8 { fail incomplete("Machine wiring failed") }
+    if !invoke { return sig.val }
+    let cl = match rt.vp.vals[sig.val.raw.to_u64()] {
+        Value.Closure { info_idx } => info_idx,
+        _ => fail incomplete("Missing machine closure"),
+    }
+    let result = rt.call_closure(cl, args)?
+    if result.kind != 0u8 { fail incomplete("Machine step failed") }
+    result.val
+}
+
+fn run_tag(vp: ValPool, v: ValId, tag: view str) -> bool fails { InterpTrap } {
+    match vp.vals[v.raw.to_u64()] {
+        Value.Variant { tag: t, .. } => t == tag,
+        _ => fail incomplete("Expected a constructor at the observation"),
+    }
+}
+
+// Restrict state identity to immutable first-order data. In particular,
+// neither redacted secrets nor signed floating zero identify a node.
+fn check_run_state(vp: ValPool, id: ValId, depth: u32) fails { InterpTrap } {
+    if depth > 64u32 { fail search_limit("State depth exceeds 64") }
+    let range = ValRange { start: 0u32, len: 0u32 }
+    let fields = false
+    match vp.vals[id.raw.to_u64()] {
+        Value.Unit | Value.Int53 { .. } | Value.Int32 { .. } | Value.Wrap32 { .. } | Value.BigInt { .. }
+        | Value.Bool { .. } | Value.Text { .. } | Value.Dec53 { .. } | Value.DecBig { .. } => return,
+        Value.Domain { inner, .. } => return check_run_state(vp, inner, depth + 1u32)?,
+        Value.Opaque { inner, def_id, .. } => {
+            if def_id == 4294967294u32 { fail incomplete("Mutable Ref in a snapshot or task result") }
+            return check_run_state(vp, inner, depth + 1u32)?
+        },
+        Value.Array { elems } | Value.Tuple { elems } => range = elems,
+        Value.Struct { fields: f, .. } | Value.Record { fields: f } => { range = f; fields = true },
+        Value.Variant { payload, .. } => match payload {
+            VariantPayload.Nullary => return,
+            VariantPayload.Tuple { args } => range = args,
+            VariantPayload.Record { fields: f } => { range = f; fields = true },
+        },
+        _ => fail incomplete("Unsupported state identity"),
+    }
+    let i = 0u32
+    while i < range.len {
+        let child = if fields { vp.fields[(range.start + i).to_u64()].val } else { vp.id_at(range, i) }
+        check_run_state(vp, child, depth + 1u32)?
+        i = i + 1u32
+    }
+}
+
+fn run_trace(vp: ValPool, graph: RunGraph, node: RunNode) -> str {
+    let reversed: Vec<u32> = Vec.new()
+    let p = node.parent
+    while p != NO_VAL { reversed.push(p); p = graph.nodes[p.to_u64()].parent }
+    let out = std.bytes.Bytes.new()
+    out.push_str("[")
+    let i = reversed.len()
+    loop {
+        let n = if i == 0u64 { node } else { graph.nodes[reversed[i - 1u64].to_u64()] }
+        if i != reversed.len() { out.push_str(",") }
+        let channel = if n.parent == NO_VAL { "init" } else if n.server { "server" } else { "input" }
+        out.push_str("{\"channel\":\"${channel}\",\"input\":")
+        dump_tagged_val(mut out, vp, n.input)
+        out.push_str(",\"state\":")
+        dump_tagged_val(mut out, vp, n.state)
+        out.push_str(",\"count\":${n.count}}")
+        if i == 0u64 { break }
+        i = i - 1u64
+    }
+    out.push_str("]")
+    try { out.into_str()? } catch { _ => "[]" }
+}
+
+fn observe_run(mut rt: Interp, observer: u32, expr: CoreId, name: view str, value: ValId) -> bool fails { InterpTrap } {
+    let old_module = rt.cur_mod_idx
+    let old_fn = rt.cur_fn_idx
+    rt.cur_mod_idx = observer
+    rt.cur_fn_idx = NO_VAL
+    let frame = rt.push_env(NO_VAL)
+    let memo: std.Map<u32, u32> = std.Map.new()
+    let cv = to_contract_val(mut rt.vp, value, mut memo)
+    rt.bind(frame, name, cv)
+    rt.in_contract = true
+    let result = rule_bool(mut rt, expr, frame)?
+    rt.in_contract = false
+    rt.cur_mod_idx = old_module
+    rt.cur_fn_idx = old_fn
+    result
+}
+
+fn machine_output(mut rt: Interp, result: ValId, pair: bool) -> (ValId, ValId, ValRange) fails { InterpTrap } {
+    let state = result
+    let output = V_UNIT
+    let cmds = ValRange { start: 0u32, len: 0u32 }
+    if pair {
+        let pair_ids = match rt.vp.vals[result.raw.to_u64()] {
+            Value.Tuple { elems } => elems,
+            _ => fail incomplete("Expected a machine step"),
+        }
+        if pair_ids.len != 2u32 { fail incomplete("Invalid machine output") }
+        state = rt.vp.id_at(pair_ids, 0u32)
+        let arr = rt.vp.id_at(pair_ids, 1u32)
+        output = arr
+        cmds = match rt.vp.vals[arr.raw.to_u64()] {
+            Value.Array { elems } => elems,
+            _ => fail incomplete("Expected output commands"),
+        }
+    }
+    let visited: std.Set<u32> = std.Set.new()
+    rt.validate_val_invs(result, mut visited, false)?
+    check_run_state(rt.vp, state, 0u32)?
+    if !pair {
+        let empty: Vec<ValId> = Vec.new()
+        output = rt.vp.mk_array(empty.view_of())
+    }
+    (state, output, cmds)
+}
+
+fn machine_snapshot(mut vp: ValPool, state: ValId, output: ValId) -> ValId {
+    let names: [str; 2] = ["state", "cmds"]
+    let vals: [ValId; 2] = [state, output]
+    vp.mk_record(names, vals)
+}
+
+// Observe every edge before deduplication. The count is part of the
+// product for at_most, including emissions at the zero-length prefix.
+fn visit_run(mut rt: Interp, mut graph: RunGraph, mut report: RuleRun, spec: taut_syntax.RunSpec,
+    root: RunRoot, parent: u32, input: ValId, server: bool, result: ValId, pair: bool) -> bool fails { InterpTrap } {
+    let (state, output, cmds) = machine_output(mut rt, result, pair)?
+    let count = if parent == NO_VAL { 0u64 } else { graph.nodes[parent.to_u64()].count }
+    let bad = false
+    if spec.kind == "always" {
+        let snapshot = machine_snapshot(mut rt.vp, state, output)
+        bad = !observe_run(mut rt, root.observer, root.predicate, "snapshot", snapshot)?
+    } else if spec.target == "Cmd" {
+        let i = 0u32
+        while i < cmds.len {
+            if run_tag(rt.vp, rt.vp.id_at(cmds, i), spec.tag)? { count = count + 1u64 }
+            i = i + 1u32
+        }
+        bad = count > spec.bound
+    } else {
+        let hit = run_tag(rt.vp, state, spec.tag)?
+        if hit { graph.observed = true }
+        if spec.kind == "never" { bad = hit }
+        else if parent != NO_VAL {
+            let old = graph.nodes[parent.to_u64()].state
+            if run_tag(rt.vp, old, spec.tag)? { bad = !val_eq_checked(rt.vp, state, old, true)? }
+        }
+    }
+    let depth = if parent == NO_VAL { 0u64 } else { graph.nodes[parent.to_u64()].depth + 1u64 }
+    let node = RunNode { depth, state, count, parent, input, server }
+    if bad {
+        report.status = "Refuted"
+        report.inputs = run_trace(rt.vp, graph, node)
+        report.detail = if spec.kind == "always" { "Snapshot predicate failed on ${spec.root}" } else { "${spec.kind} ${spec.target}.${spec.tag} failed on ${spec.root}" }
+        return false
+    }
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("${count}:")
+    dump_tagged_val(mut buf, rt.vp, state)
+    let key = try { buf.into_str()? } catch { _ => fail incomplete("Cannot encode state") }
+    match graph.seen.get_view_str(key) {
+        .Some(old) => {
+            // An unscoped safety schedule ends on first re-entry into
+            // the explored product. No edge cut short counts as complete.
+            if parent != NO_VAL { report.completed = report.completed + 1u64 }
+            if !val_eq_checked(rt.vp, graph.nodes[old.to_u64()].state, state, true)? {
+                fail incomplete("State key collision")
+            }
+        },
+        .None => {
+            if graph.nodes.len() >= 16384u64 { fail search_limit("Search stopped at 16384 states") }
+            graph.seen.insert(key, graph.nodes.len().to_u32())
+            graph.nodes.push(node)
+        },
+    }
+    true
+}
+
+// Both run modes start from exactly the same legal inputs and execute
+// the original initializer. A guard never filters subsequent transitions.
+fn machine_flags(mut rt: Interp, root: RunRoot) -> Vec<ValId> fails { InterpTrap } {
+    if root.arity == 1u32 {
+        let ty = rt.env.machines[root.machine.to_u64()].flags_ty
+        return run_domain(mut rt, ty, 0u32)?
+    }
+    let vs: Vec<ValId> = Vec.new()
+    vs.push(V_UNIT)
+    vs
+}
+
+fn machine_start(mut rt: Interp, root: RunRoot, flag: ValId, mut r: RuleRun) -> ValId fails { InterpTrap } {
+    let visited: std.Set<u32> = std.Set.new()
+    if !rt.admit_candidate(flag, mut visited)? ||
+        (root.guard.raw != NO_CORE && !observe_run(mut rt, root.observer, root.guard, "flags", flag)?) {
+        r.rejected = r.rejected + 1u64
+        return ValId { raw: NO_VAL }
+    }
+    let args: Vec<ValId> = Vec.new()
+    if root.arity == 1u32 { args.push(flag) }
+    let result = run_value(mut rt, root.init, root.arity != NO_VAL, move args)?
+    r.admitted = r.admitted + 1u64
+    result
+}
+
+// Decide message legality once, before choosing edges. Invalid payloads
+// cannot consume a schedule or make a genuinely closed search incomplete.
+fn legal_messages(mut rt: Interp, ty: taut_typecheck.TypeId, mut r: RuleRun) -> Vec<ValId> fails { InterpTrap } {
+    let legal: Vec<ValId> = Vec.new()
+    let messages = run_domain(mut rt, ty, 0u32)?
+    for v in move messages {
+        let visited: std.Set<u32> = std.Set.new()
+        if rt.admit_candidate(v, mut visited)? { legal.push(v) }
+        else { r.rejected = r.rejected + 1u64 }
+    }
+    legal
+}
+
+fn explore_run(mut rt: Interp, root: RunRoot, spec: taut_syntax.RunSpec, mut graph: RunGraph, mut report: RuleRun,
+    prove: bool, key: view str, plan: SchedulePlan) fails { InterpTrap } {
+    if root.machine == NO_VAL { fail incomplete("Missing machine root") }
+    let m = rt.env.machines[root.machine.to_u64()].clone()
+    reset_rule_case(mut rt, m.mod_idx, NO_VAL)
+    let flags = machine_flags(mut rt, root)?
+    for flag in move flags {
+        let result = machine_start(mut rt, root, flag, mut report)?
+        if result.raw == NO_VAL { continue }
+        if !visit_run(mut rt, mut graph, mut report, spec, root, NO_VAL, flag, false, result, root.pair)? { return }
+    }
+    let i = 0u64
+    if graph.nodes.len() == 0u64 { report.status = "Vacuous"; report.detail = "No admissible initial state"; return }
+    let ui = if spec.channel == "server_msg" { Vec.new() } else { legal_messages(mut rt, m.msg_ty, mut report)? }
+    let server = if m.is_split && spec.channel != "ui_msg" { legal_messages(mut rt, m.server_msg_ty, mut report)? } else { Vec.new() }
+    let word = rule_seed(key, plan.seed)
+    let cursor = 0u64
+    while cursor < graph.nodes.len() {
+        let state = graph.nodes[cursor].state
+        let width = ui.len() + server.len()
+        word = next_rule_word(word)
+        if width == 0u64 { report.completed = report.completed + 1u64 }
+        i = 0u64
+        while i < width {
+            if !prove && report.completed >= plan.completed {
+                report.status = "Bounded"
+                report.detail = "Completed ${report.completed} schedules, unvisited choices remain"
+                return
+            }
+            if !prove && graph.nodes[cursor].depth >= plan.steps {
+                report.status = "ResourceLimit"
+                report.detail = "Incomplete schedule at ${plan.steps} steps, ${report.completed} completed"
+                return
+            }
+            if graph.edges >= 65536u64 || rt.vp.vals.len() > 1000000u64 {
+                report.status = "ResourceLimit"
+                report.detail = "Incomplete graph after ${graph.edges} steps"
+                return
+            }
+            let choice = if prove { i } else { (i + word) % width }
+            let second = choice >= ui.len()
+            let msg = if second { server[choice - ui.len()] } else { ui[choice] }
+            let args: Vec<ValId> = Vec.new()
+            args.push(state)
+            args.push(msg)
+            let expr = if second { root.server } else { root.update }
+            let result = run_value(mut rt, expr, true, move args)?
+            graph.edges = graph.edges + 1u64
+            report.admitted = report.admitted + 1u64
+            if !visit_run(mut rt, mut graph, mut report, spec, root, cursor.to_u32(), msg, second, result, true)? { return }
+            i = i + 1u64
+        }
+        cursor = cursor + 1u64
+    }
+    report.exhausted = true
+    report.detail = "Closed graph of ${graph.nodes.len()} states and ${graph.edges} steps from ${spec.root}"
+    report.status = if spec.kind == "final" && !graph.observed { "Vacuous" } else if prove { "Proved" } else { "Bounded" }
+}
+
+pub fn execute_run(mut rt: Interp, root: RunRoot, spec: taut_syntax.RunSpec, prove: bool, key: view str, plan: SchedulePlan) -> RuleRun {
+    let graph = RunGraph { nodes: Vec.new(), seen: std.Map.new(), edges: 0u64, observed: false }
+    let r = RuleRun { states: 0u64, steps: 0u64, completed: 0u64, status: "Unknown", admitted: 0u64, rejected: 0u64, exhausted: false, detail: "", trap: "", inputs: "[]" }
+    try { explore_run(mut rt, root, spec, mut graph, mut r, prove, key, plan)? } catch {
+        InterpTrap { kind, message } => {
+            r.status = stopped_run(kind)
+            r.trap = TrapKind.as_str(kind)
+            r.detail = "${r.trap} after ${graph.edges} steps: ${message}"
+        },
+    }
+    r.states = graph.nodes.len()
+    r.steps = graph.edges
+    r
+}

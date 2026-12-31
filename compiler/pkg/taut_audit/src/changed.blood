@@ -1,0 +1,259 @@
+namespace taut_audit
+
+// Every declaration whose tokens differ between two source trees. This
+// answers "what should I read", never "is it safe". Comments and layout
+// are not part of a declaration.
+pub struct ChangedDecl {
+    pub change: str,
+    pub kind: str,
+    pub module: str,
+    pub symbol: str,
+    pub file: str,
+    pub line: u32,
+}
+
+struct DeclText {
+    kind: str,
+    name: str,
+    start: u32,
+    end: u32,
+    line: u32,
+    text: str,
+}
+
+fn decl_text(kind: view str, name: view str, span: taut_syntax.NodeSpan) -> DeclText {
+    DeclText { kind: kind.to_owned(), name: name.to_owned(), start: span.start, end: span.end, line: span.line, text: "" }
+}
+
+fn describe_decl(ast: taut_syntax.Ast, d: taut_syntax.TopDecl) -> DeclText {
+    match d {
+        taut_syntax.TopDecl.Domain(v) => decl_text("domain", ast.idents[v.name.to_u64()].name, v.span),
+        taut_syntax.TopDecl.Opaque(v) => decl_text("type", ast.idents[v.name.to_u64()].name, v.span),
+        taut_syntax.TopDecl.Struct(v) => decl_text("struct", ast.idents[v.name.to_u64()].name, v.span),
+        taut_syntax.TopDecl.Adt(v) => decl_text("type", ast.idents[v.name.to_u64()].name, v.span),
+        taut_syntax.TopDecl.Error(v) => decl_text("error", ast.idents[v.name.to_u64()].name, v.span),
+        taut_syntax.TopDecl.Cap(v) => decl_text("cap", ast.idents[v.name.to_u64()].name, v.span),
+        taut_syntax.TopDecl.Auth(v) => decl_text("auth", ast.idents[v.name.to_u64()].name, v.span),
+        taut_syntax.TopDecl.Fn(v) => {
+            let kind = if v.modifier is taut_syntax.FnModifier.Remote { "remote" }
+                else if !(v.modifier is taut_syntax.FnModifier.Fn) { "proof" }
+                else if v.is_pub || v.is_export { "fn" } else { "private fn" }
+            decl_text(kind, ast.idents[v.name.to_u64()].name, v.span)
+        },
+        taut_syntax.TopDecl.View(v) => decl_text("view", ast.idents[v.name.to_u64()].name, v.span),
+        taut_syntax.TopDecl.Let(v) => decl_text("let", ast.idents[v.name.to_u64()].name, v.span),
+        taut_syntax.TopDecl.ForeignNpm(v) => decl_text("foreign npm", ast.idents[v.binding.to_u64()].name, v.span),
+        taut_syntax.TopDecl.ForeignFn(v) => decl_text("foreign fn", ast.path_str(v.target), v.span),
+        taut_syntax.TopDecl.ForeignComponent(v) => decl_text("foreign component", ast.idents[v.name.to_u64()].name, v.span),
+        taut_syntax.TopDecl.ForeignElement(v) => decl_text("foreign element", ast.idents[v.name.to_u64()].name, v.span),
+        taut_syntax.TopDecl.ForeignSurface(v) => decl_text("foreign surface", ast.idents[v.name.to_u64()].name, v.span),
+        taut_syntax.TopDecl.Assume(v) => decl_text("assume", ast.idents[v.name.to_u64()].name, v.span),
+        taut_syntax.TopDecl.Machine(v) => decl_text("machine", ast.idents[v.name.to_u64()].name, v.span),
+        taut_syntax.TopDecl.App(v) => decl_text("app", ast.idents[v.name.to_u64()].name, v.span),
+        taut_syntax.TopDecl.Widget(v) => decl_text("widget", ast.idents[v.name.to_u64()].name, v.span),
+        taut_syntax.TopDecl.Layer(v) => decl_text("layer", ast.idents[v.name.to_u64()].name, v.span),
+        taut_syntax.TopDecl.Test(v) => decl_text("test", v.name, v.span),
+        taut_syntax.TopDecl.Simulate(v) => decl_text("test", v.name, v.span),
+    }
+}
+
+// Attribute each token to the declaration that ends after it. Attributes
+// and modifiers therefore belong to the declaration they precede.
+fn declaration_texts(ast: taut_syntax.Ast, src: view str) -> Vec<DeclText> {
+    let out: Vec<DeclText> = Vec.new()
+    let i = 0u64
+    while i < ast.decls.len() {
+        let d = describe_decl(ast, ast.decls[i])
+        // Parsing lowers an input rule to a law with an unspellable name.
+        if !d.name.starts_with("rule: ") { out.push(d) }
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < ast.rules.len() {
+        out.push(decl_text("rule", ast.rules[i].label, ast.rules[i].span))
+        i = i + 1u64
+    }
+    // Declarations and rules were collected separately. Restore source order.
+    let ordered: Vec<DeclText> = Vec.new()
+    while ordered.len() < out.len() {
+        let from = if ordered.len() == 0u64 { 0u32 } else { ordered[ordered.len() - 1u64].start + 1u32 }
+        let best = out.len()
+        i = 0u64
+        while i < out.len() {
+            if out[i].start >= from && (best == out.len() || out[i].start < out[best].start) { best = i }
+            i = i + 1u64
+        }
+        if best == out.len() { break }
+        ordered.push(out[best].clone())
+    }
+    out = ordered
+    let ts = try { taut_syntax.tokenize(src)? } catch { _ => return out }
+    let k = 0u64
+    // The module header and imports precede the first declaration.
+    let body = ast.header.span.end
+    i = 0u64
+    while i < ast.imports.len() {
+        if ast.imports[i].span.end > body { body = ast.imports[i].span.end }
+        i = i + 1u64
+    }
+    while k < ts.tokens.len() && ts.tokens[k].start < body { k = k + 1u64 }
+    i = 0u64
+    while i < out.len() {
+        let text = std.bytes.Bytes.new()
+        while k < ts.tokens.len() && ts.tokens[k].start < out[i].end {
+            text.push_str(ts.text_of(ts.tokens[k], src))
+            text.push_byte(31u8)
+            k = k + 1u64
+        }
+        out[i].text = try { text.into_str()? } catch { _ => "" }
+        i = i + 1u64
+    }
+    out
+}
+
+fn find_decl_text(items: Vec<DeclText>, d: DeclText) -> Option<u64> {
+    let i = 0u64
+    while i < items.len() {
+        if items[i].name == d.name && (items[i].kind == "rule") == (d.kind == "rule")
+            && (items[i].kind == "test") == (d.kind == "test") { return .Some(i) }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub struct SourceModule {
+    pub path: str,
+    pub source: str,
+    pub ast: taut_syntax.Ast,
+}
+
+fn module_index(items: Vec<SourceModule>, name: view str) -> Option<u64> {
+    let i = 0u64
+    while i < items.len() {
+        if items[i].ast.path_str(items[i].ast.header.name) == name { return .Some(i) }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn changed_declarations(old: Vec<SourceModule>, current: Vec<SourceModule>) -> Vec<ChangedDecl> {
+    let out: Vec<ChangedDecl> = Vec.new()
+    let i = 0u64
+    while i < current.len() {
+        let m = current[i]
+        i = i + 1u64
+        let name = m.ast.path_str(m.ast.header.name)
+        let after = declaration_texts(m.ast, m.source)
+        let before: Vec<DeclText> = Vec.new()
+        match module_index(old, name) {
+            .Some(k) => {
+                if old[k].source == m.source { continue }
+                before = declaration_texts(old[k].ast, old[k].source)
+            },
+            .None => {},
+        }
+        let j = 0u64
+        while j < after.len() {
+            let d = after[j]
+            j = j + 1u64
+            let change = match find_decl_text(before, d) {
+                .Some(k) => if before[k].text == d.text && before[k].text.len() > 0u64 { continue } else { "changed" },
+                .None => "added",
+            }
+            out.push(ChangedDecl { change, kind: d.kind.clone(), module: name.clone(), symbol: d.name.clone(), file: m.path.clone(), line: d.line })
+        }
+        j = 0u64
+        while j < before.len() {
+            let d = before[j]
+            j = j + 1u64
+            if find_decl_text(after, d) is Option.None {
+                out.push(ChangedDecl { change: "removed", kind: d.kind.clone(), module: name.clone(), symbol: d.name.clone(), file: m.path.clone(), line: 0u32 })
+            }
+        }
+    }
+    i = 0u64
+    while i < old.len() {
+        let m = old[i]
+        i = i + 1u64
+        let name = m.ast.path_str(m.ast.header.name)
+        if module_index(current, name) is Option.None {
+            out.push(ChangedDecl { change: "removed", kind: "module", module: name.clone(), symbol: name, file: m.path.clone(), line: 0u32 })
+        }
+    }
+    out
+}
+
+fn is_observable_surface(kind: view str) -> bool {
+    kind != "fn" && kind != "private fn" && kind != "let" && kind != "proof" && kind != "rule" && kind != "test"
+        && kind != "domain" && kind != "type" && kind != "struct" && kind != "error"
+}
+
+// Comparing public functions settles equality only when every changed
+// declaration was compared, or can be observed through nothing else. A
+// view or a private helper rendered by a view is neither.
+pub fn functions_cover_changes(changed: Vec<ChangedDecl>, old: Vec<SourceModule>, current: Vec<SourceModule>) -> bool {
+    let indirect = false
+    let i = 0u64
+    while i < changed.len() {
+        let kind: view str = changed[i].kind
+        if is_observable_surface(kind) { return false }
+        if kind != "fn" && kind != "rule" && kind != "proof" && kind != "test" { indirect = true }
+        i = i + 1u64
+    }
+    if !indirect { return true }
+    !has_observable_surface(old) && !has_observable_surface(current)
+}
+
+fn has_observable_surface(items: Vec<SourceModule>) -> bool {
+    let i = 0u64
+    while i < items.len() {
+        let j = 0u64
+        while j < items[i].ast.decls.len() {
+            let d = describe_decl(items[i].ast, items[i].ast.decls[j])
+            if is_observable_surface(d.kind) { return true }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+pub fn dump_changed_json(items: [ChangedDecl]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(91u8)
+    let i = 0u64
+    while i < items.len() {
+        let c = items[i]
+        if i > 0u64 { out.push_byte(44u8) }
+        out.push_str("{\"change\":\"${c.change}\",\"kind\":\"${c.kind}\",\"module\":")
+        push_json_str(mut out, c.module)
+        out.push_str(",\"symbol\":")
+        push_json_str(mut out, c.symbol)
+        out.push_str(",\"file\":")
+        push_json_str(mut out, c.file)
+        out.push_str(",\"line\":${c.line}}")
+        i = i + 1u64
+    }
+    out.push_byte(93u8)
+    out
+}
+
+test "changed declarations ignore layout and cover views, helpers and rules" {
+    let head = "module A.B\nrealm shared\n\n"
+    let old_src = "${head}pub fn f(b: Bool) -> Bool = !b\n\nfn g(b: Bool) -> Bool = b\n\npub view v(b: Bool) -> View(Never) content { Flow } = { p() { if b { \"yes\" } else { \"no\" } } }\n\nsummary rule \"negates\" for f { result == !b }\n"
+    let same_src = "${head}-- note\npub fn f(b: Bool)\n  -> Bool = !b\n\nfn g(b: Bool) -> Bool = b\n\npub view v(b: Bool) -> View(Never) content { Flow } = { p() { if b { \"yes\" } else { \"no\" } } }\n\nsummary rule \"negates\" for f { result == !b }\n"
+    let new_src = "${head}pub fn f(b: Bool) -> Bool = !b\n\nfn g(b: Bool) -> Bool = !b\n\npub view v(b: Bool) -> View(Never) content { Flow } = { p() { if b { \"no\" } else { \"yes\" } } }\n\nsummary rule \"negates\" for f { result != b }\n"
+    let old: Vec<SourceModule> = Vec.new()
+    old.push(SourceModule { path: "a.tt", source: old_src.clone(), ast: try { taut_syntax.parse_module(old_src, false)? } catch { _ => { assert false; return } } })
+    let same: Vec<SourceModule> = Vec.new()
+    same.push(SourceModule { path: "a.tt", source: same_src.clone(), ast: try { taut_syntax.parse_module(same_src, false)? } catch { _ => { assert false; return } } })
+    let new: Vec<SourceModule> = Vec.new()
+    new.push(SourceModule { path: "a.tt", source: new_src.clone(), ast: try { taut_syntax.parse_module(new_src, false)? } catch { _ => { assert false; return } } })
+    assert changed_declarations(old, same).len() == 0u64
+    let c = changed_declarations(old, new)
+    assert c.len() == 3u64
+    assert c[0u64].symbol == "g" && c[0u64].kind == "private fn"
+    assert c[1u64].symbol == "v" && c[1u64].kind == "view"
+    assert c[2u64].symbol == "negates" && c[2u64].kind == "rule"
+    assert !functions_cover_changes(c, old, new)
+}

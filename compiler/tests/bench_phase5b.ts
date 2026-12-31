@@ -10,6 +10,7 @@
  *   bun run compiler/tests/bench_phase5b.ts --bin <path-to-tautc>
  */
 
+import { lockContracts } from "./rulesV1.ts";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -18,7 +19,7 @@ import { fileURLToPath } from "node:url";
 
 const THIS_DIR = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(THIS_DIR, "../..");
-const CORES_DIR = resolve(REPO_ROOT, "phase0/0b-verify/cores");
+const CORES_DIR = resolve(REPO_ROOT, "compiler/tests/cores");
 
 function parseArg(flag: string): string | null {
   const idx = process.argv.indexOf(flag);
@@ -39,6 +40,7 @@ try {
     const out = join(tmp, `${name}_out`);
     mkdirSync(dirname(join(dir, rel)), { recursive: true });
     writeFileSync(join(dir, rel), readFileSync(join(CORES_DIR, file), "utf8"), "utf8");
+    lockContracts(BIN, dir);
     const r = spawnSync(BIN, ["build", "--c", "--verified", "--opt", "--ci", dir, "--out", out], { encoding: "utf8" });
     if (r.status !== 0) throw new Error(`emitCore(${name}) failed:\n${r.stderr}\n${r.stdout}`);
     return out;

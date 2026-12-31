@@ -1,10 +1,9 @@
 -- Taut Standard Library — Std.Ui.Pending (Gate 0, RFC-0001 §5.2)
--- Pure L3, realm shared layered optimistic rebase stack keyed by `Std.Ui.OpKey`.
+-- Pure realm shared layered optimistic rebase stack keyed by `Std.Ui.OpKey`.
 -- Supports deterministic ordered replay (`over`), server acknowledgement
 -- watermarks (`ack_through`) preventing double-application, exact settlement/drop,
 -- and uncertain-outcome preservation (`mark_uncertain`).
 module Std.Ui.Pending
-level L3
 realm shared
 
 import Core.Array
@@ -37,10 +36,6 @@ pub fn empty(
   _ install_id: Text,
 ) -> Stack(op)
   requires !Text.is_empty(install_id)
-  ensures match outcome {
-    Ok(s) => s.next_key.install_id == install_id && s.next_key.seq == 0 && Array.len(s.entries) == 0,
-    Fail(_) => false,
-  }
 = Stack { next_key: Std.Ui.OpKey.initial(install_id), entries: [] }
 
 -- Appends a new `InFlight` optimistic operation, allocating the next monotonic
@@ -51,10 +46,6 @@ pub fn add(
 ) -> (Stack(op), Std.Ui.OpKey.OpKey)
   requires stack.next_key.seq < 9_007_199_254_740_991
   requires Array.len(stack.entries) < 1_000_000
-  ensures match outcome {
-    Ok((next_stack, assigned)) => assigned.install_id == stack.next_key.install_id && assigned.seq == stack.next_key.seq && next_stack.next_key.install_id == stack.next_key.install_id && next_stack.next_key.seq == stack.next_key.seq + 1 && Array.len(next_stack.entries) == Array.len(stack.entries) + 1,
-    Fail(_) => false,
-  }
 = {
   let key = stack.next_key
   let entry = Entry { key: key, op: op, status: OpStatus.InFlight }
@@ -69,10 +60,6 @@ pub fn ack_through(
   _ stack: Stack(op),
   seq: Int,
 ) -> Stack(op)
-  ensures match outcome {
-    Ok(next) => next.next_key.install_id == stack.next_key.install_id && next.next_key.seq == stack.next_key.seq && Array.len(next.entries) <= Array.len(stack.entries),
-    Fail(_) => false,
-  }
 = Stack { next_key: stack.next_key, entries: Array.filter(stack.entries, fn(entry) => entry.key.seq > seq) }
 
 -- Removes the entry matching `key` after definite server acceptance.
@@ -80,10 +67,6 @@ pub fn settle(
   _ stack: Stack(op),
   key: Std.Ui.OpKey.OpKey,
 ) -> Stack(op)
-  ensures match outcome {
-    Ok(next) => next.next_key.install_id == stack.next_key.install_id && next.next_key.seq == stack.next_key.seq && Array.len(next.entries) <= Array.len(stack.entries),
-    Fail(_) => false,
-  }
 = Stack { next_key: stack.next_key, entries: Array.filter(stack.entries, fn(entry) => !Std.Ui.OpKey.same_attempt(entry.key, key)) }
 
 -- Drops the entry matching `key` after definite domain refusal (`next_key`
@@ -92,10 +75,6 @@ pub fn drop(
   _ stack: Stack(op),
   key: Std.Ui.OpKey.OpKey,
 ) -> Stack(op)
-  ensures match outcome {
-    Ok(next) => next.next_key.install_id == stack.next_key.install_id && next.next_key.seq == stack.next_key.seq && Array.len(next.entries) <= Array.len(stack.entries),
-    Fail(_) => false,
-  }
 = settle(stack, key: key)
 
 -- Marks the entry matching `key` as `Uncertain` (e.g. timeout / 504 / dropped
@@ -104,10 +83,6 @@ pub fn mark_uncertain(
   _ stack: Stack(op),
   key: Std.Ui.OpKey.OpKey,
 ) -> Stack(op)
-  ensures match outcome {
-    Ok(next) => next.next_key.install_id == stack.next_key.install_id && next.next_key.seq == stack.next_key.seq && Array.len(next.entries) == Array.len(stack.entries),
-    Fail(_) => false,
-  }
 = Stack {
   next_key: stack.next_key,
   entries: Array.map(
@@ -133,14 +108,9 @@ pub fn has_uncertain(
 )
 
 -- Returns the number of unacknowledged pending entries in `stack`.
-@complete
 pub fn pending_count(
   _ stack: Stack(op),
 ) -> Int
-  ensures match outcome {
-    Ok(n) => n == Array.len(stack.entries) && n >= 0,
-    Fail(_) => false,
-  }
 = Array.len(stack.entries)
 
 -- Extracts the resulting state from any `ReplayResult(a)` variant.
@@ -163,3 +133,39 @@ pub fn over(
   apply: fn(a, op) -> ReplayResult(a),
 ) -> a
 = Array.fold(stack.entries, init: base, invariant (i, _acc) => i >= 0, step: fn(acc, entry) => replay_value(apply(acc, entry.op)))
+
+-- An empty result and the exact append step determine the entire
+-- sequence, including order and duplicate operations.
+rule "acknowledged operations never replay" for stack: Stack(Int), seq: Int, row: Entry(Int)
+  when Array.len(stack.entries) < 4_294_967_295 {
+  let base = Stack { ..stack, entries: [] }
+  let prefix = ack_through(stack, seq: seq)
+  let after = ack_through(Stack { ..stack, entries: Array.push(stack.entries, value: row) }, seq: seq)
+  ack_through(base, seq: seq) == base &&
+    after == Stack { ..stack, entries: if row.key.seq <= seq { prefix.entries } else { Array.push(prefix.entries, value: row) } }
+}
+
+rule "settling removes only that operation" for stack: Stack(Int), row: Entry(Int), other: Entry(Int)
+  when Array.len(stack.entries) < 4_294_967_295 {
+  let base = Stack { ..stack, entries: [] }
+  let prefix = settle(stack, key: row.key)
+  let hit = Stack { ..stack, entries: Array.push(stack.entries, value: row) }
+  let next = Stack { ..stack, entries: Array.push(stack.entries, value: other) }
+  settle(base, key: row.key) == base && prefix.next_key == stack.next_key &&
+    settle(hit, key: row.key) == prefix &&
+    (Std.Ui.OpKey.same_attempt(other.key, row.key) ||
+      settle(next, key: row.key) == Stack { ..stack, entries: Array.push(prefix.entries, value: other) })
+}
+
+rule "an uncertain operation keeps its place" for stack: Stack(Int), row: Entry(Int), other: Entry(Int)
+  when Array.len(stack.entries) < 4_294_967_295 {
+  let base = Stack { ..stack, entries: [] }
+  let prefix = mark_uncertain(stack, key: row.key)
+  let hit = Stack { ..stack, entries: Array.push(stack.entries, value: row) }
+  let next = Stack { ..stack, entries: Array.push(stack.entries, value: other) }
+  let marked = Entry { ..row, status: OpStatus.Uncertain }
+  mark_uncertain(base, key: row.key) == base &&
+    mark_uncertain(hit, key: row.key) == Stack { ..stack, entries: Array.push(prefix.entries, value: marked) } &&
+    (Std.Ui.OpKey.same_attempt(other.key, row.key) ||
+      mark_uncertain(next, key: row.key) == Stack { ..stack, entries: Array.push(prefix.entries, value: other) })
+}

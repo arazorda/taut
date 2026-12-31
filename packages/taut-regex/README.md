@@ -11,8 +11,8 @@ taut-regex = { path = "../packages/taut-regex", version = "0.1.0" }
 
 ## Modules
 
-- **`Regex.Limits`** (`level L3`, `realm shared`, `uses {}`) — Bare Z3-`Proved` safety budgets (`MAX_PATTERN_LEN = 256`, `MAX_STATES = 512`, `MAX_REPEAT = 64`, `MAX_GROUP_DEPTH = 32`) and typed `RegexError` taxonomy.
-- **`Regex.Nfa`** (`level L1`, `realm shared`, `uses {}`) — Pure `.tt` RE2-subset parser, continuation-passing Thompson NFA compiler, 50-bit zero-allocation fast path (`<= 50` states), 512-bit `BitSet512` general path (`<= 512` states), and leftmost-longest `find_first`:
+- **`Regex.Limits`** (`realm shared`, `uses {}`) — Safety budgets (`MAX_PATTERN_LEN = 256`, `MAX_STATES = 512`, `MAX_REPEAT = 64`, `MAX_GROUP_DEPTH = 32`) and typed `RegexError` taxonomy.
+- **`Regex.Nfa`** (`realm shared`, `uses {}`) — Pure `.tt` RE2-subset parser, continuation-passing Thompson NFA compiler, 50-bit zero-allocation fast path (`<= 50` states), 512-bit `BitSet512` general path (`<= 512` states), and leftmost-longest `find_first`:
   - **Supported:** literals, escapes (`\d`, `\D`, `\w`, `\W`, `\s`, `\S`, `\n`, `\r`, `\t`, metacharacter escapes), `.`, character classes `[a-z0-9_-]`, negated classes `[^...]`, `*`, `+`, `?`, bounded `{m}`, `{m,}`, `{m,n}` (`<= 64`), `|`, `(...)` & `(?:...)` grouping, and `^` / `$` anchors.
   - **Rejected with typed `RegexError` (never traps or OOMs):** backreferences (`\1`..`\9`), lookarounds (`(?=`, `(?!`, `(?<=`, `(?<!`), over-budget patterns (`> 256` scalars), over-budget repetitions (`> 64`), deep nesting (`> 32`), and over-budget NFAs (`> 512` states).
   - **Zero ReDoS:** `(a+)+$` on `"a".repeat(100_000) + "!"` executes in linear time (`< 50 ms` on both Bun and Node).

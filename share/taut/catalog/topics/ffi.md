@@ -5,7 +5,6 @@ Use `foreign npm` to call browser APIs or JS/npm libraries from Taut with explic
 ## 1. Declaring `foreign npm` & `foreign fn`
 ```taut
 module App.HostClipboard
-level L1
 realm client
 
 import Core.Outcome
@@ -27,8 +26,8 @@ foreign fn ClipboardRt.write_text_raw(
   - `access read | write` and `idempotent true | false`
 - **Trust & Realm:**
   - Put browser FFI (`navigator.*`, DOM APIs) in `realm client` and Node/Bun FFI (`node:*`, DB drivers) in `realm server`.
-  - Any function calling a `foreign fn` is tracked as `ProvedModulo` (never silently erased as bare `Proved`).
-  - Keep `L3` domain logic pure (`uses {}`) and push `foreign fn` to thin `L1` edge modules.
+  - Any function calling a `foreign fn` is tracked as `ProvedModulo` and names the assumption (never bare `Proved`).
+  - Keep domain logic pure (`uses {}`) and push `foreign fn` to thin edge modules.
 
 ## 2. Boundary Validation Rules
 - **Hostile-JS ingress:** Every `pub export fn`, `pub view`, and `remote fn` auto-validates JS arguments (rejects `NaN`, `-0`, precision loss, `Proxy`, `__proto__`, sparse arrays, lone surrogates, >32 MiB payloads).

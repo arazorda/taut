@@ -1,16 +1,15 @@
 -- Taut Tier-2 Package — TautPg.Outbox (RFC-0002 Stage 3 / Phase 7A)
--- `level L1`, `realm server` transactional Outbox helpers over BOTH:
+-- `realm server` transactional Outbox helpers over BOTH:
 --   1. Synchronous SQLite (`Std.Sql.Db`)
 --   2. Asynchronous PostgreSQL (`Std.SqlAsync.AsyncDb`)
 --
 -- Delegates all state transitions, lease checks, retry/DLQ thresholds, and
--- consumer deduplication decisions to the Z3-proved `level L3` `Std.Outbox` core.
+-- consumer deduplication decisions to the `Std.Outbox` core.
 -- Enforces unique 4-tuple event identity `(tenant, op_key, event_type, event_seq)`
 -- (supporting multi-event transactions) + optional nullable `trace_ctx` column
 -- for `SpanLink` correlation + `_taut_outbox_dlq` poison isolation +
 -- `_taut_outbox_consumer_dedup` consumer deduplication.
 module TautPg.Outbox
-level L1
 realm server
 
 import Core.Array
@@ -33,6 +32,7 @@ pub struct OutboxRow {
   status_code: Int,
   attempts: Int,
   max_retries: Int,
+  fencing_token: Int,
   lease_until_ms: Int,
   available_at_ms: Int,
   worker_id: Text,
@@ -74,13 +74,13 @@ fn trace_ctx_param(
 -- Migrations (Separate SQLite & Postgres DDL; 64-bit BIGINT for epoch ms)
 -- ---------------------------------------------------------------------------
 pub fn sqlite_migrations() -> Array(Std.Sql.Migration)
-= [Std.Sql.Migration { version: 1001, name: "taut_outbox_table", sql: "CREATE TABLE IF NOT EXISTS _taut_outbox (id INTEGER PRIMARY KEY AUTOINCREMENT, tenant TEXT NOT NULL, op_key TEXT NOT NULL, event_type TEXT NOT NULL, event_seq INTEGER NOT NULL, payload_json TEXT NOT NULL, trace_ctx TEXT NULL, status_code INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0, max_retries INTEGER NOT NULL DEFAULT 5, lease_until_ms BIGINT NOT NULL DEFAULT 0, available_at_ms BIGINT NOT NULL DEFAULT 0, worker_id TEXT NOT NULL DEFAULT '', last_error TEXT NOT NULL DEFAULT '', created_at_ms BIGINT NOT NULL, UNIQUE (tenant, op_key, event_type, event_seq))" }, Std.Sql.Migration { version: 1002, name: "taut_outbox_dlq_table", sql: "CREATE TABLE IF NOT EXISTS _taut_outbox_dlq (id INTEGER PRIMARY KEY AUTOINCREMENT, outbox_id BIGINT NOT NULL, tenant TEXT NOT NULL, op_key TEXT NOT NULL, event_type TEXT NOT NULL, event_seq INTEGER NOT NULL, payload_json TEXT NOT NULL, trace_ctx TEXT NULL, attempts INTEGER NOT NULL, last_error TEXT NOT NULL, failed_at_ms BIGINT NOT NULL)" }, Std.Sql.Migration { version: 1003, name: "taut_outbox_consumer_dedup", sql: "CREATE TABLE IF NOT EXISTS _taut_outbox_consumer_dedup (consumer_id TEXT NOT NULL, tenant TEXT NOT NULL, op_key TEXT NOT NULL, event_type TEXT NOT NULL, event_seq INTEGER NOT NULL, processed_at_ms BIGINT NOT NULL, PRIMARY KEY (consumer_id, tenant, op_key, event_type, event_seq))" }]
+= [Std.Sql.Migration { version: 1001, name: "taut_outbox_table", sql: "CREATE TABLE IF NOT EXISTS _taut_outbox (id INTEGER PRIMARY KEY AUTOINCREMENT, tenant TEXT NOT NULL, op_key TEXT NOT NULL, event_type TEXT NOT NULL, event_seq INTEGER NOT NULL, payload_json TEXT NOT NULL, trace_ctx TEXT NULL, status_code INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0, max_retries INTEGER NOT NULL DEFAULT 5, lease_until_ms BIGINT NOT NULL DEFAULT 0, available_at_ms BIGINT NOT NULL DEFAULT 0, worker_id TEXT NOT NULL DEFAULT '', last_error TEXT NOT NULL DEFAULT '', created_at_ms BIGINT NOT NULL, UNIQUE (tenant, op_key, event_type, event_seq))" }, Std.Sql.Migration { version: 1002, name: "taut_outbox_dlq_table", sql: "CREATE TABLE IF NOT EXISTS _taut_outbox_dlq (id INTEGER PRIMARY KEY AUTOINCREMENT, outbox_id BIGINT NOT NULL, tenant TEXT NOT NULL, op_key TEXT NOT NULL, event_type TEXT NOT NULL, event_seq INTEGER NOT NULL, payload_json TEXT NOT NULL, trace_ctx TEXT NULL, attempts INTEGER NOT NULL, last_error TEXT NOT NULL, failed_at_ms BIGINT NOT NULL)" }, Std.Sql.Migration { version: 1003, name: "taut_outbox_consumer_dedup", sql: "CREATE TABLE IF NOT EXISTS _taut_outbox_consumer_dedup (consumer_id TEXT NOT NULL, tenant TEXT NOT NULL, op_key TEXT NOT NULL, event_type TEXT NOT NULL, event_seq INTEGER NOT NULL, processed_at_ms BIGINT NOT NULL, PRIMARY KEY (consumer_id, tenant, op_key, event_type, event_seq))" }, Std.Sql.Migration { version: 1004, name: "taut_outbox_fence", sql: "ALTER TABLE _taut_outbox ADD COLUMN fencing_token BIGINT NOT NULL DEFAULT 0" }]
 
 pub fn migrations() -> Array(Std.Sql.Migration)
 = sqlite_migrations()
 
 pub fn pg_migrations() -> Array(Std.Sql.Migration)
-= [Std.Sql.Migration { version: 1001, name: "taut_outbox_table", sql: "CREATE TABLE IF NOT EXISTS _taut_outbox (id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, tenant TEXT NOT NULL, op_key TEXT NOT NULL, event_type TEXT NOT NULL, event_seq INTEGER NOT NULL, payload_json TEXT NOT NULL, trace_ctx TEXT NULL, status_code INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0, max_retries INTEGER NOT NULL DEFAULT 5, lease_until_ms BIGINT NOT NULL DEFAULT 0, available_at_ms BIGINT NOT NULL DEFAULT 0, worker_id TEXT NOT NULL DEFAULT '', last_error TEXT NOT NULL DEFAULT '', created_at_ms BIGINT NOT NULL, UNIQUE (tenant, op_key, event_type, event_seq))" }, Std.Sql.Migration { version: 1002, name: "taut_outbox_dlq_table", sql: "CREATE TABLE IF NOT EXISTS _taut_outbox_dlq (id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, outbox_id BIGINT NOT NULL, tenant TEXT NOT NULL, op_key TEXT NOT NULL, event_type TEXT NOT NULL, event_seq INTEGER NOT NULL, payload_json TEXT NOT NULL, trace_ctx TEXT NULL, attempts INTEGER NOT NULL, last_error TEXT NOT NULL, failed_at_ms BIGINT NOT NULL)" }, Std.Sql.Migration { version: 1003, name: "taut_outbox_consumer_dedup", sql: "CREATE TABLE IF NOT EXISTS _taut_outbox_consumer_dedup (consumer_id TEXT NOT NULL, tenant TEXT NOT NULL, op_key TEXT NOT NULL, event_type TEXT NOT NULL, event_seq INTEGER NOT NULL, processed_at_ms BIGINT NOT NULL, PRIMARY KEY (consumer_id, tenant, op_key, event_type, event_seq))" }]
+= [Std.Sql.Migration { version: 1001, name: "taut_outbox_table", sql: "CREATE TABLE IF NOT EXISTS _taut_outbox (id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, tenant TEXT NOT NULL, op_key TEXT NOT NULL, event_type TEXT NOT NULL, event_seq INTEGER NOT NULL, payload_json TEXT NOT NULL, trace_ctx TEXT NULL, status_code INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0, max_retries INTEGER NOT NULL DEFAULT 5, lease_until_ms BIGINT NOT NULL DEFAULT 0, available_at_ms BIGINT NOT NULL DEFAULT 0, worker_id TEXT NOT NULL DEFAULT '', last_error TEXT NOT NULL DEFAULT '', created_at_ms BIGINT NOT NULL, UNIQUE (tenant, op_key, event_type, event_seq))" }, Std.Sql.Migration { version: 1002, name: "taut_outbox_dlq_table", sql: "CREATE TABLE IF NOT EXISTS _taut_outbox_dlq (id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, outbox_id BIGINT NOT NULL, tenant TEXT NOT NULL, op_key TEXT NOT NULL, event_type TEXT NOT NULL, event_seq INTEGER NOT NULL, payload_json TEXT NOT NULL, trace_ctx TEXT NULL, attempts INTEGER NOT NULL, last_error TEXT NOT NULL, failed_at_ms BIGINT NOT NULL)" }, Std.Sql.Migration { version: 1003, name: "taut_outbox_consumer_dedup", sql: "CREATE TABLE IF NOT EXISTS _taut_outbox_consumer_dedup (consumer_id TEXT NOT NULL, tenant TEXT NOT NULL, op_key TEXT NOT NULL, event_type TEXT NOT NULL, event_seq INTEGER NOT NULL, processed_at_ms BIGINT NOT NULL, PRIMARY KEY (consumer_id, tenant, op_key, event_type, event_seq))" }, Std.Sql.Migration { version: 1004, name: "taut_outbox_fence", sql: "ALTER TABLE _taut_outbox ADD COLUMN fencing_token BIGINT NOT NULL DEFAULT 0" }]
 
 -- ===========================================================================
 -- 1. Synchronous SQLite Transactional Outbox Helpers (`Std.Sql.Db`)
@@ -161,6 +161,9 @@ pub fn sqlite_enqueue(
   uses { Std.Sql.Db, Write }
 = {
   let _ = _tx
+  if max_retries < 1 || max_retries > 20 || now_ms < 0 || now_ms > 4_000_000_000_000 {
+    fail Std.Sql.SqlError.DriverError("Invalid outbox retry limit or enqueue timestamp")
+  }
   let q = Std.Sql.write(sql: "INSERT INTO _taut_outbox (tenant, op_key, event_type, event_seq, payload_json, trace_ctx, status_code, attempts, max_retries, lease_until_ms, available_at_ms, worker_id, last_error, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, 0, 0, ?, 0, ?, '', '', ?) RETURNING id", params: [Std.Sql.SqlParam.Text(key.tenant), Std.Sql.SqlParam.Text(key.op_key), Std.Sql.SqlParam.Text(key.event_type), Std.Sql.SqlParam.Int(key.event_seq), Std.Sql.SqlParam.Text(payload_json), trace_ctx_param(trace_ctx), Std.Sql.SqlParam.Int(max_retries), Std.Sql.SqlParam.Int(now_ms), Std.Sql.SqlParam.Int(now_ms)])
   let ids = Std.Sql.all_writing(q: q, row: Int.schema)?
   if Array.len(ids) == 0 {
@@ -180,17 +183,21 @@ fn sqlite_claim_rows_loop(
 ) -> Array(OutboxRow)
   fails OutboxTxAbort
   uses { Std.Sql.Db, Write }
+  requires Array.len(acc) <= idx
 = if idx >= Array.len(cands) {
   acc
 } else {
   let row = Array.get(cands, idx)
+  if row.fencing_token < 0 || row.fencing_token >= 9_007_199_254_740_991 || row.attempts < 0 || row.attempts > 20 || row.max_retries < 1 || row.max_retries > 20 || row.lease_until_ms < 0 || row.available_at_ms < 0 || now_ms < 0 || now_ms > 4_000_000_000_000 {
+    fail wrap_sql_err(Std.Sql.SqlError.Decode("Invalid outbox claim metadata"))
+  }
   let st = match Std.Outbox.status_from_code(row.status_code) {
     Core.Option.Option.Some(s) => s,
     Core.Option.Option.None => Std.Outbox.OutboxStatus.DeadLettered,
   }
   let next_acc = match Std.Outbox.decide_claim(status: st, lease_until_ms: row.lease_until_ms, available_at_ms: row.available_at_ms, now_ms: now_ms, cfg: cfg) {
     Std.Outbox.ClaimDecision.Claimable { next_lease_until_ms } => if row.attempts >= row.max_retries {
-      let dlq_upd = Std.Sql.write(sql: "UPDATE _taut_outbox SET status_code = 3, lease_until_ms = 0, last_error = ? WHERE id = ? AND status_code = ? AND lease_until_ms = ?", params: [Std.Sql.SqlParam.Text("lease_expired_max_retries"), Std.Sql.SqlParam.Int(row.id), Std.Sql.SqlParam.Int(row.status_code), Std.Sql.SqlParam.Int(row.lease_until_ms)])
+      let dlq_upd = Std.Sql.write(sql: "UPDATE _taut_outbox SET status_code = 3, lease_until_ms = 0, last_error = ? WHERE id = ? AND status_code = ? AND lease_until_ms = ? AND fencing_token = ?", params: [Std.Sql.SqlParam.Text("lease_expired_max_retries"), Std.Sql.SqlParam.Int(row.id), Std.Sql.SqlParam.Int(row.status_code), Std.Sql.SqlParam.Int(row.lease_until_ms), Std.Sql.SqlParam.Int(row.fencing_token)])
       let moved = sqlite_exec_abort(q: dlq_upd)?
       if moved == 1 {
         let dlq_ins = Std.Sql.write(sql: "INSERT INTO _taut_outbox_dlq (outbox_id, tenant, op_key, event_type, event_seq, payload_json, trace_ctx, attempts, last_error, failed_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", params: [Std.Sql.SqlParam.Int(row.id), Std.Sql.SqlParam.Text(row.tenant), Std.Sql.SqlParam.Text(row.op_key), Std.Sql.SqlParam.Text(row.event_type), Std.Sql.SqlParam.Int(row.event_seq), Std.Sql.SqlParam.Text(row.payload_json), trace_ctx_param(row.trace_ctx), Std.Sql.SqlParam.Int(row.attempts), Std.Sql.SqlParam.Text("lease_expired_max_retries"), Std.Sql.SqlParam.Int(now_ms)])
@@ -202,10 +209,11 @@ fn sqlite_claim_rows_loop(
       acc
     } else {
       let next_attempts = row.attempts + 1
-      let upd = Std.Sql.write(sql: "UPDATE _taut_outbox SET status_code = 1, attempts = ?, lease_until_ms = ?, worker_id = ? WHERE id = ? AND status_code = ? AND lease_until_ms = ?", params: [Std.Sql.SqlParam.Int(next_attempts), Std.Sql.SqlParam.Int(next_lease_until_ms), Std.Sql.SqlParam.Text(worker_id), Std.Sql.SqlParam.Int(row.id), Std.Sql.SqlParam.Int(row.status_code), Std.Sql.SqlParam.Int(row.lease_until_ms)])
+      let token = row.fencing_token + 1
+      let upd = Std.Sql.write(sql: "UPDATE _taut_outbox SET status_code = 1, attempts = ?, fencing_token = ?, lease_until_ms = ?, worker_id = ? WHERE id = ? AND status_code = ? AND lease_until_ms = ? AND fencing_token = ?", params: [Std.Sql.SqlParam.Int(next_attempts), Std.Sql.SqlParam.Int(token), Std.Sql.SqlParam.Int(next_lease_until_ms), Std.Sql.SqlParam.Text(worker_id), Std.Sql.SqlParam.Int(row.id), Std.Sql.SqlParam.Int(row.status_code), Std.Sql.SqlParam.Int(row.lease_until_ms), Std.Sql.SqlParam.Int(row.fencing_token)])
       let claimed_n = sqlite_exec_abort(q: upd)?
       if claimed_n == 1 {
-        let updated = OutboxRow { id: row.id, tenant: row.tenant, op_key: row.op_key, event_type: row.event_type, event_seq: row.event_seq, payload_json: row.payload_json, trace_ctx: row.trace_ctx, status_code: 1, attempts: next_attempts, max_retries: row.max_retries, lease_until_ms: next_lease_until_ms, available_at_ms: row.available_at_ms, worker_id: worker_id, last_error: row.last_error }
+        let updated = OutboxRow { id: row.id, tenant: row.tenant, op_key: row.op_key, event_type: row.event_type, event_seq: row.event_seq, payload_json: row.payload_json, trace_ctx: row.trace_ctx, status_code: 1, attempts: next_attempts, max_retries: row.max_retries, fencing_token: token, lease_until_ms: next_lease_until_ms, available_at_ms: row.available_at_ms, worker_id: worker_id, last_error: row.last_error }
         Array.push(acc, value: updated)
       } else {
         acc
@@ -248,7 +256,7 @@ pub fn sqlite_claim_batch(
   uses { Std.Sql.Db, Write }
 = run_sqlite_tx(
   body: fn(_tx) => {
-    let cand_q = Std.Sql.read(sql: "SELECT id, tenant, op_key, event_type, event_seq, payload_json, trace_ctx, status_code, attempts, max_retries, lease_until_ms, available_at_ms, worker_id, last_error FROM _taut_outbox WHERE (status_code = 0 AND available_at_ms <= ?) OR (status_code = 1 AND lease_until_ms <= ?) ORDER BY id ASC LIMIT ?", params: [Std.Sql.SqlParam.Int(now_ms), Std.Sql.SqlParam.Int(now_ms), Std.Sql.SqlParam.Int(cfg.batch_size)])
+    let cand_q = Std.Sql.read(sql: "SELECT id, tenant, op_key, event_type, event_seq, payload_json, trace_ctx, status_code, attempts, max_retries, fencing_token, lease_until_ms, available_at_ms, worker_id, last_error FROM _taut_outbox WHERE (status_code = 0 AND available_at_ms <= ?) OR (status_code = 1 AND lease_until_ms <= ?) ORDER BY id ASC LIMIT ?", params: [Std.Sql.SqlParam.Int(now_ms), Std.Sql.SqlParam.Int(now_ms), Std.Sql.SqlParam.Int(cfg.batch_size)])
     let cands = sqlite_all_abort(q: cand_q)?
     let init_claimed: Array(OutboxRow) = []
     sqlite_claim_rows_loop(cands: cands, idx: 0, worker_id: worker_id, now_ms: now_ms, cfg: cfg, acc: init_claimed)?
@@ -259,24 +267,27 @@ pub fn sqlite_claim_batch(
 pub fn sqlite_ack(
   id: Int,
   worker_id: Text,
+  fencing_token: Int,
   now_ms: Int,
 ) -> Std.Outbox.AckDecision
   fails Std.Sql.SqlError
   uses { Std.Sql.Db, Write }
 = run_sqlite_tx(
   body: fn(_tx) => {
-    let sel = Std.Sql.read(sql: "SELECT id, tenant, op_key, event_type, event_seq, payload_json, trace_ctx, status_code, attempts, max_retries, lease_until_ms, available_at_ms, worker_id, last_error FROM _taut_outbox WHERE id = ?", params: [Std.Sql.SqlParam.Int(id)])
+    let sel = Std.Sql.read(sql: "SELECT id, tenant, op_key, event_type, event_seq, payload_json, trace_ctx, status_code, attempts, max_retries, fencing_token, lease_until_ms, available_at_ms, worker_id, last_error FROM _taut_outbox WHERE id = ?", params: [Std.Sql.SqlParam.Int(id)])
     match sqlite_maybe_one_abort(q: sel)? {
       Core.Option.Option.None => Std.Outbox.AckDecision.AckRejectedWrongStatus,
-      Core.Option.Option.Some(row) => {
+      Core.Option.Option.Some(row) => if now_ms < 0 || row.lease_until_ms < 0 {
+        Std.Outbox.AckDecision.AckRejectedStaleLease
+      } else {
         let st = match Std.Outbox.status_from_code(row.status_code) {
           Core.Option.Option.Some(s) => s,
           Core.Option.Option.None => Std.Outbox.OutboxStatus.DeadLettered,
         }
-        let dec = Std.Outbox.decide_ack(status: st, owner_worker: row.worker_id, caller_worker: worker_id, lease_until_ms: row.lease_until_ms, now_ms: now_ms)
+        let dec = Std.Outbox.decide_ack(status: st, owner_worker: row.worker_id, caller_worker: worker_id, current_token: row.fencing_token, claim_token: fencing_token, lease_until_ms: row.lease_until_ms, now_ms: now_ms)
         match dec {
           Std.Outbox.AckDecision.AckAccepted => {
-            let upd = Std.Sql.write(sql: "UPDATE _taut_outbox SET status_code = 2 WHERE id = ? AND status_code = 1 AND worker_id = ? AND lease_until_ms > ?", params: [Std.Sql.SqlParam.Int(id), Std.Sql.SqlParam.Text(worker_id), Std.Sql.SqlParam.Int(now_ms)])
+            let upd = Std.Sql.write(sql: "UPDATE _taut_outbox SET status_code = 2 WHERE id = ? AND status_code = 1 AND worker_id = ? AND fencing_token = ? AND lease_until_ms > ?", params: [Std.Sql.SqlParam.Int(id), Std.Sql.SqlParam.Text(worker_id), Std.Sql.SqlParam.Int(fencing_token), Std.Sql.SqlParam.Int(now_ms)])
             let changed = sqlite_exec_abort(q: upd)?
             if changed == 1 {
               Std.Outbox.AckDecision.AckAccepted
@@ -298,6 +309,7 @@ pub fn sqlite_ack(
 pub fn sqlite_fail_or_dlq(
   id: Int,
   worker_id: Text,
+  fencing_token: Int,
   error_msg: Text,
   now_ms: Int,
   cfg: Std.Outbox.OutboxConfig,
@@ -306,25 +318,21 @@ pub fn sqlite_fail_or_dlq(
   uses { Std.Sql.Db, Write }
 = run_sqlite_tx(
   body: fn(_tx) => {
-    let sel = Std.Sql.read(sql: "SELECT id, tenant, op_key, event_type, event_seq, payload_json, trace_ctx, status_code, attempts, max_retries, lease_until_ms, available_at_ms, worker_id, last_error FROM _taut_outbox WHERE id = ?", params: [Std.Sql.SqlParam.Int(id)])
+    let sel = Std.Sql.read(sql: "SELECT id, tenant, op_key, event_type, event_seq, payload_json, trace_ctx, status_code, attempts, max_retries, fencing_token, lease_until_ms, available_at_ms, worker_id, last_error FROM _taut_outbox WHERE id = ?", params: [Std.Sql.SqlParam.Int(id)])
     match sqlite_maybe_one_abort(q: sel)? {
       Core.Option.Option.None => Std.Outbox.FailureDecision.FailureIgnored,
-      Core.Option.Option.Some(row) => if row.status_code != 1 || row.worker_id != worker_id || row.lease_until_ms <= now_ms {
+      Core.Option.Option.Some(row) => if row.status_code != 1 || now_ms < 0 || now_ms > 4_000_000_000_000 || row.lease_until_ms < 0 || row.attempts < 1 || row.attempts > 20 || row.max_retries < 1 || row.max_retries > 20 || Std.Outbox.decide_ack(status: Std.Outbox.OutboxStatus.Leased, owner_worker: row.worker_id, caller_worker: worker_id, current_token: row.fencing_token, claim_token: fencing_token, lease_until_ms: row.lease_until_ms, now_ms: now_ms) != Std.Outbox.AckDecision.AckAccepted {
         Std.Outbox.FailureDecision.FailureIgnored
       } else {
         let st = match Std.Outbox.status_from_code(row.status_code) {
           Core.Option.Option.Some(s) => s,
           Core.Option.Option.None => Std.Outbox.OutboxStatus.DeadLettered,
         }
-        let prior_attempts = if row.attempts > 0 {
-          row.attempts - 1
-        } else {
-          0
-        }
+        let prior_attempts = row.attempts - 1
         let dec = Std.Outbox.decide_failure(cfg: cfg, status: st, attempts: prior_attempts, max_retries: row.max_retries, now_ms: now_ms)
         match dec {
           Std.Outbox.FailureDecision.ScheduleRetry { next_attempts, available_at_ms } => {
-            let upd = Std.Sql.write(sql: "UPDATE _taut_outbox SET status_code = 0, attempts = ?, available_at_ms = ?, lease_until_ms = 0, worker_id = '', last_error = ? WHERE id = ? AND status_code = 1 AND worker_id = ? AND lease_until_ms > ?", params: [Std.Sql.SqlParam.Int(next_attempts), Std.Sql.SqlParam.Int(available_at_ms), Std.Sql.SqlParam.Text(error_msg), Std.Sql.SqlParam.Int(id), Std.Sql.SqlParam.Text(worker_id), Std.Sql.SqlParam.Int(now_ms)])
+            let upd = Std.Sql.write(sql: "UPDATE _taut_outbox SET status_code = 0, attempts = ?, available_at_ms = ?, lease_until_ms = 0, worker_id = '', last_error = ? WHERE id = ? AND status_code = 1 AND worker_id = ? AND fencing_token = ? AND lease_until_ms > ?", params: [Std.Sql.SqlParam.Int(next_attempts), Std.Sql.SqlParam.Int(available_at_ms), Std.Sql.SqlParam.Text(error_msg), Std.Sql.SqlParam.Int(id), Std.Sql.SqlParam.Text(worker_id), Std.Sql.SqlParam.Int(fencing_token), Std.Sql.SqlParam.Int(now_ms)])
             let changed = sqlite_exec_abort(q: upd)?
             if changed == 1 {
               Std.Outbox.FailureDecision.ScheduleRetry { next_attempts: next_attempts, available_at_ms: available_at_ms }
@@ -333,7 +341,7 @@ pub fn sqlite_fail_or_dlq(
             }
           },
           Std.Outbox.FailureDecision.MoveToDlq { final_attempts } => {
-            let upd = Std.Sql.write(sql: "UPDATE _taut_outbox SET status_code = 3, attempts = ?, lease_until_ms = 0, last_error = ? WHERE id = ? AND status_code = 1 AND worker_id = ? AND lease_until_ms > ?", params: [Std.Sql.SqlParam.Int(final_attempts), Std.Sql.SqlParam.Text(error_msg), Std.Sql.SqlParam.Int(id), Std.Sql.SqlParam.Text(worker_id), Std.Sql.SqlParam.Int(now_ms)])
+            let upd = Std.Sql.write(sql: "UPDATE _taut_outbox SET status_code = 3, attempts = ?, lease_until_ms = 0, last_error = ? WHERE id = ? AND status_code = 1 AND worker_id = ? AND fencing_token = ? AND lease_until_ms > ?", params: [Std.Sql.SqlParam.Int(final_attempts), Std.Sql.SqlParam.Text(error_msg), Std.Sql.SqlParam.Int(id), Std.Sql.SqlParam.Text(worker_id), Std.Sql.SqlParam.Int(fencing_token), Std.Sql.SqlParam.Int(now_ms)])
             let changed = sqlite_exec_abort(q: upd)?
             if changed == 1 {
               let ins = Std.Sql.write(sql: "INSERT INTO _taut_outbox_dlq (outbox_id, tenant, op_key, event_type, event_seq, payload_json, trace_ctx, attempts, last_error, failed_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", params: [Std.Sql.SqlParam.Int(row.id), Std.Sql.SqlParam.Text(row.tenant), Std.Sql.SqlParam.Text(row.op_key), Std.Sql.SqlParam.Text(row.event_type), Std.Sql.SqlParam.Int(row.event_seq), Std.Sql.SqlParam.Text(row.payload_json), trace_ctx_param(row.trace_ctx), Std.Sql.SqlParam.Int(final_attempts), Std.Sql.SqlParam.Text(error_msg), Std.Sql.SqlParam.Int(now_ms)])
@@ -401,6 +409,9 @@ pub fn pg_enqueue(
   fails Std.Sql.SqlError
   uses { Std.SqlAsync.AsyncDb, Write, Async }
 = {
+  if max_retries < 1 || max_retries > 20 || now_ms < 0 || now_ms > 4_000_000_000_000 {
+    fail Std.Sql.SqlError.DriverError("Invalid outbox retry limit or enqueue timestamp")
+  }
   let q = Std.SqlAsync.write(sql: "INSERT INTO _taut_outbox (tenant, op_key, event_type, event_seq, payload_json, trace_ctx, status_code, attempts, max_retries, lease_until_ms, available_at_ms, worker_id, last_error, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, 0, 0, ?, 0, ?, '', '', ?) RETURNING id", params: [Std.Sql.SqlParam.Text(key.tenant), Std.Sql.SqlParam.Text(key.op_key), Std.Sql.SqlParam.Text(key.event_type), Std.Sql.SqlParam.Int(key.event_seq), Std.Sql.SqlParam.Text(payload_json), trace_ctx_param(trace_ctx), Std.Sql.SqlParam.Int(max_retries), Std.Sql.SqlParam.Int(now_ms), Std.Sql.SqlParam.Int(now_ms)])
   let ids = Std.SqlAsync.tx_all_writing(tx: tx, q: q, row: Int.schema).await?
   if Array.len(ids) == 0 {
@@ -421,17 +432,21 @@ fn pg_claim_rows_loop(
 ) -> Array(OutboxRow)
   fails Std.Sql.SqlError
   uses { Std.SqlAsync.AsyncDb, Write, Async }
+  requires Array.len(acc) <= idx
 = if idx >= Array.len(cands) {
   acc
 } else {
   let row = Array.get(cands, idx)
+  if row.fencing_token < 0 || row.fencing_token >= 9_007_199_254_740_991 || row.attempts < 0 || row.attempts > 20 || row.max_retries < 1 || row.max_retries > 20 || row.lease_until_ms < 0 || row.available_at_ms < 0 || now_ms < 0 || now_ms > 4_000_000_000_000 {
+    fail Std.Sql.SqlError.Decode("Invalid outbox claim metadata")
+  }
   let st = match Std.Outbox.status_from_code(row.status_code) {
     Core.Option.Option.Some(s) => s,
     Core.Option.Option.None => Std.Outbox.OutboxStatus.DeadLettered,
   }
   let next_acc = match Std.Outbox.decide_claim(status: st, lease_until_ms: row.lease_until_ms, available_at_ms: row.available_at_ms, now_ms: now_ms, cfg: cfg) {
     Std.Outbox.ClaimDecision.Claimable { next_lease_until_ms } => if row.attempts >= row.max_retries {
-      let dlq_upd = Std.SqlAsync.write(sql: "UPDATE _taut_outbox SET status_code = 3, lease_until_ms = 0, last_error = ? WHERE id = ? AND status_code = ? AND lease_until_ms = ?", params: [Std.Sql.SqlParam.Text("lease_expired_max_retries"), Std.Sql.SqlParam.Int(row.id), Std.Sql.SqlParam.Int(row.status_code), Std.Sql.SqlParam.Int(row.lease_until_ms)])
+      let dlq_upd = Std.SqlAsync.write(sql: "UPDATE _taut_outbox SET status_code = 3, lease_until_ms = 0, last_error = ? WHERE id = ? AND status_code = ? AND lease_until_ms = ? AND fencing_token = ?", params: [Std.Sql.SqlParam.Text("lease_expired_max_retries"), Std.Sql.SqlParam.Int(row.id), Std.Sql.SqlParam.Int(row.status_code), Std.Sql.SqlParam.Int(row.lease_until_ms), Std.Sql.SqlParam.Int(row.fencing_token)])
       let moved = Std.SqlAsync.tx_execute(tx: tx, q: dlq_upd).await?
       if moved == 1 {
         let dlq_ins = Std.SqlAsync.write(sql: "INSERT INTO _taut_outbox_dlq (outbox_id, tenant, op_key, event_type, event_seq, payload_json, trace_ctx, attempts, last_error, failed_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", params: [Std.Sql.SqlParam.Int(row.id), Std.Sql.SqlParam.Text(row.tenant), Std.Sql.SqlParam.Text(row.op_key), Std.Sql.SqlParam.Text(row.event_type), Std.Sql.SqlParam.Int(row.event_seq), Std.Sql.SqlParam.Text(row.payload_json), trace_ctx_param(row.trace_ctx), Std.Sql.SqlParam.Int(row.attempts), Std.Sql.SqlParam.Text("lease_expired_max_retries"), Std.Sql.SqlParam.Int(now_ms)])
@@ -443,10 +458,11 @@ fn pg_claim_rows_loop(
       acc
     } else {
       let next_attempts = row.attempts + 1
-      let upd = Std.SqlAsync.write(sql: "UPDATE _taut_outbox SET status_code = 1, attempts = ?, lease_until_ms = ?, worker_id = ? WHERE id = ? AND status_code = ? AND lease_until_ms = ?", params: [Std.Sql.SqlParam.Int(next_attempts), Std.Sql.SqlParam.Int(next_lease_until_ms), Std.Sql.SqlParam.Text(worker_id), Std.Sql.SqlParam.Int(row.id), Std.Sql.SqlParam.Int(row.status_code), Std.Sql.SqlParam.Int(row.lease_until_ms)])
+      let token = row.fencing_token + 1
+      let upd = Std.SqlAsync.write(sql: "UPDATE _taut_outbox SET status_code = 1, attempts = ?, fencing_token = ?, lease_until_ms = ?, worker_id = ? WHERE id = ? AND status_code = ? AND lease_until_ms = ? AND fencing_token = ?", params: [Std.Sql.SqlParam.Int(next_attempts), Std.Sql.SqlParam.Int(token), Std.Sql.SqlParam.Int(next_lease_until_ms), Std.Sql.SqlParam.Text(worker_id), Std.Sql.SqlParam.Int(row.id), Std.Sql.SqlParam.Int(row.status_code), Std.Sql.SqlParam.Int(row.lease_until_ms), Std.Sql.SqlParam.Int(row.fencing_token)])
       let claimed_n = Std.SqlAsync.tx_execute(tx: tx, q: upd).await?
       if claimed_n == 1 {
-        let updated = OutboxRow { id: row.id, tenant: row.tenant, op_key: row.op_key, event_type: row.event_type, event_seq: row.event_seq, payload_json: row.payload_json, trace_ctx: row.trace_ctx, status_code: 1, attempts: next_attempts, max_retries: row.max_retries, lease_until_ms: next_lease_until_ms, available_at_ms: row.available_at_ms, worker_id: worker_id, last_error: row.last_error }
+        let updated = OutboxRow { id: row.id, tenant: row.tenant, op_key: row.op_key, event_type: row.event_type, event_seq: row.event_seq, payload_json: row.payload_json, trace_ctx: row.trace_ctx, status_code: 1, attempts: next_attempts, max_retries: row.max_retries, fencing_token: token, lease_until_ms: next_lease_until_ms, available_at_ms: row.available_at_ms, worker_id: worker_id, last_error: row.last_error }
         Array.push(acc, value: updated)
       } else {
         acc
@@ -467,7 +483,7 @@ pub fn pg_claim_batch(
 = {
   let res = Std.SqlAsync.transaction(
     body: fn(tx) => {
-      let cand_q = Std.SqlAsync.write(sql: "SELECT id, tenant, op_key, event_type, event_seq, payload_json, trace_ctx, status_code, attempts, max_retries, lease_until_ms, available_at_ms, worker_id, last_error FROM _taut_outbox WHERE (status_code = 0 AND available_at_ms <= ?) OR (status_code = 1 AND lease_until_ms <= ?) ORDER BY id ASC LIMIT ? FOR UPDATE SKIP LOCKED", params: [Std.Sql.SqlParam.Int(now_ms), Std.Sql.SqlParam.Int(now_ms), Std.Sql.SqlParam.Int(cfg.batch_size)])
+      let cand_q = Std.SqlAsync.write(sql: "SELECT id, tenant, op_key, event_type, event_seq, payload_json, trace_ctx, status_code, attempts, max_retries, fencing_token, lease_until_ms, available_at_ms, worker_id, last_error FROM _taut_outbox WHERE (status_code = 0 AND available_at_ms <= ?) OR (status_code = 1 AND lease_until_ms <= ?) ORDER BY id ASC LIMIT ? FOR UPDATE SKIP LOCKED", params: [Std.Sql.SqlParam.Int(now_ms), Std.Sql.SqlParam.Int(now_ms), Std.Sql.SqlParam.Int(cfg.batch_size)])
       let cands = Std.SqlAsync.tx_all_writing(tx: tx, q: cand_q, row: OutboxRow.schema).await?
       let empty_acc: Array(OutboxRow) = []
       let claimed = pg_claim_rows_loop(tx: tx, cands: cands, idx: 0, worker_id: worker_id, now_ms: now_ms, cfg: cfg, acc: empty_acc).await?
@@ -485,6 +501,7 @@ pub fn pg_claim_batch(
 pub fn pg_ack(
   id: Int,
   worker_id: Text,
+  fencing_token: Int,
   now_ms: Int,
 ) -> Std.Outbox.AckDecision
   fails Std.Sql.SqlError
@@ -492,18 +509,20 @@ pub fn pg_ack(
 = {
   let res = Std.SqlAsync.transaction(
     body: fn(tx) => {
-      let sel = Std.SqlAsync.read(sql: "SELECT id, tenant, op_key, event_type, event_seq, payload_json, trace_ctx, status_code, attempts, max_retries, lease_until_ms, available_at_ms, worker_id, last_error FROM _taut_outbox WHERE id = ?", params: [Std.Sql.SqlParam.Int(id)])
+      let sel = Std.SqlAsync.read(sql: "SELECT id, tenant, op_key, event_type, event_seq, payload_json, trace_ctx, status_code, attempts, max_retries, fencing_token, lease_until_ms, available_at_ms, worker_id, last_error FROM _taut_outbox WHERE id = ?", params: [Std.Sql.SqlParam.Int(id)])
       let dec = match Std.SqlAsync.tx_maybe_one(tx: tx, q: sel, row: OutboxRow.schema).await? {
         Core.Option.Option.None => Std.Outbox.AckDecision.AckRejectedWrongStatus,
-        Core.Option.Option.Some(row) => {
+        Core.Option.Option.Some(row) => if now_ms < 0 || row.lease_until_ms < 0 {
+          Std.Outbox.AckDecision.AckRejectedStaleLease
+        } else {
           let st = match Std.Outbox.status_from_code(row.status_code) {
             Core.Option.Option.Some(s) => s,
             Core.Option.Option.None => Std.Outbox.OutboxStatus.DeadLettered,
           }
-          let d = Std.Outbox.decide_ack(status: st, owner_worker: row.worker_id, caller_worker: worker_id, lease_until_ms: row.lease_until_ms, now_ms: now_ms)
+          let d = Std.Outbox.decide_ack(status: st, owner_worker: row.worker_id, caller_worker: worker_id, current_token: row.fencing_token, claim_token: fencing_token, lease_until_ms: row.lease_until_ms, now_ms: now_ms)
           match d {
             Std.Outbox.AckDecision.AckAccepted => {
-              let upd = Std.SqlAsync.write(sql: "UPDATE _taut_outbox SET status_code = 2 WHERE id = ? AND status_code = 1 AND worker_id = ? AND lease_until_ms > ?", params: [Std.Sql.SqlParam.Int(id), Std.Sql.SqlParam.Text(worker_id), Std.Sql.SqlParam.Int(now_ms)])
+              let upd = Std.SqlAsync.write(sql: "UPDATE _taut_outbox SET status_code = 2 WHERE id = ? AND status_code = 1 AND worker_id = ? AND fencing_token = ? AND lease_until_ms > ?", params: [Std.Sql.SqlParam.Int(id), Std.Sql.SqlParam.Text(worker_id), Std.Sql.SqlParam.Int(fencing_token), Std.Sql.SqlParam.Int(now_ms)])
               let changed = Std.SqlAsync.tx_execute(tx: tx, q: upd).await?
               if changed == 1 {
                 Std.Outbox.AckDecision.AckAccepted
@@ -530,6 +549,7 @@ pub fn pg_ack(
 pub fn pg_fail_or_dlq(
   id: Int,
   worker_id: Text,
+  fencing_token: Int,
   error_msg: Text,
   now_ms: Int,
   cfg: Std.Outbox.OutboxConfig,
@@ -539,25 +559,21 @@ pub fn pg_fail_or_dlq(
 = {
   let res = Std.SqlAsync.transaction(
     body: fn(tx) => {
-      let sel = Std.SqlAsync.read(sql: "SELECT id, tenant, op_key, event_type, event_seq, payload_json, trace_ctx, status_code, attempts, max_retries, lease_until_ms, available_at_ms, worker_id, last_error FROM _taut_outbox WHERE id = ?", params: [Std.Sql.SqlParam.Int(id)])
+      let sel = Std.SqlAsync.read(sql: "SELECT id, tenant, op_key, event_type, event_seq, payload_json, trace_ctx, status_code, attempts, max_retries, fencing_token, lease_until_ms, available_at_ms, worker_id, last_error FROM _taut_outbox WHERE id = ?", params: [Std.Sql.SqlParam.Int(id)])
       let dec = match Std.SqlAsync.tx_maybe_one(tx: tx, q: sel, row: OutboxRow.schema).await? {
         Core.Option.Option.None => Std.Outbox.FailureDecision.FailureIgnored,
-        Core.Option.Option.Some(row) => if row.status_code != 1 || row.worker_id != worker_id || row.lease_until_ms <= now_ms {
+        Core.Option.Option.Some(row) => if row.status_code != 1 || now_ms < 0 || now_ms > 4_000_000_000_000 || row.lease_until_ms < 0 || row.attempts < 1 || row.attempts > 20 || row.max_retries < 1 || row.max_retries > 20 || Std.Outbox.decide_ack(status: Std.Outbox.OutboxStatus.Leased, owner_worker: row.worker_id, caller_worker: worker_id, current_token: row.fencing_token, claim_token: fencing_token, lease_until_ms: row.lease_until_ms, now_ms: now_ms) != Std.Outbox.AckDecision.AckAccepted {
           Std.Outbox.FailureDecision.FailureIgnored
         } else {
           let st = match Std.Outbox.status_from_code(row.status_code) {
             Core.Option.Option.Some(s) => s,
             Core.Option.Option.None => Std.Outbox.OutboxStatus.DeadLettered,
           }
-          let prior_attempts = if row.attempts > 0 {
-            row.attempts - 1
-          } else {
-            0
-          }
+          let prior_attempts = row.attempts - 1
           let d = Std.Outbox.decide_failure(cfg: cfg, status: st, attempts: prior_attempts, max_retries: row.max_retries, now_ms: now_ms)
           match d {
             Std.Outbox.FailureDecision.ScheduleRetry { next_attempts, available_at_ms } => {
-              let upd = Std.SqlAsync.write(sql: "UPDATE _taut_outbox SET status_code = 0, attempts = ?, available_at_ms = ?, lease_until_ms = 0, worker_id = '', last_error = ? WHERE id = ? AND status_code = 1 AND worker_id = ? AND lease_until_ms > ?", params: [Std.Sql.SqlParam.Int(next_attempts), Std.Sql.SqlParam.Int(available_at_ms), Std.Sql.SqlParam.Text(error_msg), Std.Sql.SqlParam.Int(id), Std.Sql.SqlParam.Text(worker_id), Std.Sql.SqlParam.Int(now_ms)])
+              let upd = Std.SqlAsync.write(sql: "UPDATE _taut_outbox SET status_code = 0, attempts = ?, available_at_ms = ?, lease_until_ms = 0, worker_id = '', last_error = ? WHERE id = ? AND status_code = 1 AND worker_id = ? AND fencing_token = ? AND lease_until_ms > ?", params: [Std.Sql.SqlParam.Int(next_attempts), Std.Sql.SqlParam.Int(available_at_ms), Std.Sql.SqlParam.Text(error_msg), Std.Sql.SqlParam.Int(id), Std.Sql.SqlParam.Text(worker_id), Std.Sql.SqlParam.Int(fencing_token), Std.Sql.SqlParam.Int(now_ms)])
               let changed = Std.SqlAsync.tx_execute(tx: tx, q: upd).await?
               if changed == 1 {
                 Std.Outbox.FailureDecision.ScheduleRetry { next_attempts: next_attempts, available_at_ms: available_at_ms }
@@ -566,7 +582,7 @@ pub fn pg_fail_or_dlq(
               }
             },
             Std.Outbox.FailureDecision.MoveToDlq { final_attempts } => {
-              let upd = Std.SqlAsync.write(sql: "UPDATE _taut_outbox SET status_code = 3, attempts = ?, lease_until_ms = 0, last_error = ? WHERE id = ? AND status_code = 1 AND worker_id = ? AND lease_until_ms > ?", params: [Std.Sql.SqlParam.Int(final_attempts), Std.Sql.SqlParam.Text(error_msg), Std.Sql.SqlParam.Int(id), Std.Sql.SqlParam.Text(worker_id), Std.Sql.SqlParam.Int(now_ms)])
+              let upd = Std.SqlAsync.write(sql: "UPDATE _taut_outbox SET status_code = 3, attempts = ?, lease_until_ms = 0, last_error = ? WHERE id = ? AND status_code = 1 AND worker_id = ? AND fencing_token = ? AND lease_until_ms > ?", params: [Std.Sql.SqlParam.Int(final_attempts), Std.Sql.SqlParam.Text(error_msg), Std.Sql.SqlParam.Int(id), Std.Sql.SqlParam.Text(worker_id), Std.Sql.SqlParam.Int(fencing_token), Std.Sql.SqlParam.Int(now_ms)])
               let changed = Std.SqlAsync.tx_execute(tx: tx, q: upd).await?
               if changed == 1 {
                 let ins = Std.SqlAsync.write(sql: "INSERT INTO _taut_outbox_dlq (outbox_id, tenant, op_key, event_type, event_seq, payload_json, trace_ctx, attempts, last_error, failed_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", params: [Std.Sql.SqlParam.Int(row.id), Std.Sql.SqlParam.Text(row.tenant), Std.Sql.SqlParam.Text(row.op_key), Std.Sql.SqlParam.Text(row.event_type), Std.Sql.SqlParam.Int(row.event_seq), Std.Sql.SqlParam.Text(row.payload_json), trace_ctx_param(row.trace_ctx), Std.Sql.SqlParam.Int(final_attempts), Std.Sql.SqlParam.Text(error_msg), Std.Sql.SqlParam.Int(now_ms)])

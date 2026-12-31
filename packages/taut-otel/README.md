@@ -9,7 +9,7 @@ Tier-2 optional ecosystem package delivering **zero-dependency OTLP/HTTP JSON v1
 taut-otel = { path = "../packages/taut-otel", version = "0.1.0" }
 ```
 
-## Taut Modules (All `level L3`, 100% Z3 `Proved`)
+## Taut Modules
 
 - **`Otel.Policy`** (`realm shared`) — Relay exact 2-path allowlist (`POST /v1/traces`, `POST /v1/logs`, `GET /api/otlp/status`), fail-closed `64 KiB` body / `content-encoding` / Origin / daily-budget gating, `<= 64` item & attribute caps, `<= 48 KiB` keepalive chunk rule, `> 1 KiB` gzip rule, single-flight status cache policy, non-replaying `partialSuccess` accounting, and client attribute guard.
 - **`Otel.Client`** (`realm client`) — Browser-realm traces + logs policy (no browser metrics, no `beforeunload`, no `CompressionStream` inside `pagehide`, no `taut.lock_sha256` / `op_key`). Statically blocked from `realm server`.

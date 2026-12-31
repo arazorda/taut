@@ -1,0 +1,81 @@
+-- Design B (Pruned Graded Assurance: L1 checked / L2 safe default / L3 verified)
+-- Shows exact representative source for Checkout.Pricing + Checkout.Payment + UiKit.Popover
+-- under a conservative SPARK-style repair of Taut's existing assurance ladder.
+
+-- 1) UiKit.Popover moves from L3 -> L2 (AoRTE safe; 0 ensures required, 0 @complete!)
+module UiKit.Popover
+level L2
+realm shared
+
+import Core.Text
+
+pub type PopoverPlacement = | Top | Bottom | Left | Right
+pub type PopoverState = | Hidden | Shown { anchor_id: Text, placement: PopoverPlacement }
+pub type PopoverMsg =
+  | Show { anchor_id: Text, placement: PopoverPlacement }
+  | Hide
+  | Toggle { anchor_id: Text, placement: PopoverPlacement }
+
+pub fn initial() -> PopoverState = Hidden
+pub fn is_shown(_ state: PopoverState) -> Bool = match state { Hidden => false, Shown { .. } => true }
+pub fn anchor_of(_ state: PopoverState) -> Option(Text) = match state { Hidden => None, Shown { anchor_id, .. } => Some(anchor_id) }
+pub fn transition(_ state: PopoverState, _ msg: PopoverMsg) -> PopoverState = match msg {
+  Show { anchor_id, placement } => if !Text.is_empty(anchor_id) { Shown { anchor_id: anchor_id, placement: placement } } else { state },
+  Hide => Hidden,
+  Toggle { anchor_id, placement } => match state {
+    Hidden => if !Text.is_empty(anchor_id) { Shown { anchor_id: anchor_id, placement: placement } } else { Hidden },
+    Shown { .. } => Hidden,
+  },
+}
+
+-- 2) Checkout.Pricing stays L3 (or L2 if relying on semantic body diff), dropping `@complete` body clone:
+-- Notice limitation of Design B: `Checkout.Domain` still needs `make_order_id` / `order_id_int` boilerplate
+-- unless opaque synthesis is added, and putting `Pricing` at L3 still requires `ensures` on `pub fn`s in the module.
+module Checkout.Pricing
+level L3
+realm shared
+
+import Core.Array
+import Core.Decimal
+import Checkout.Domain
+
+pub export fn subtotal(items: Array(Checkout.Domain.LineItem)) -> Checkout.Domain.Usd
+  requires Array.len(items) <= 5
+  ensures match outcome {
+    Ok(sub) => sub >= 0.00d,
+    Fail(_) => false,
+  }
+= {
+  let sub = Array.fold(
+    items,
+    init: 0.00d,
+    invariant (i, acc) => acc >= 0.00d && acc <= Decimal.mul_int(100_000.00d, i),
+    step: fn(acc, l) => acc + Decimal.mul_int(l.unit_price, l.qty),
+  )
+  Checkout.Domain.Usd.from_decimal(sub)
+}
+
+-- 3) Checkout.Payment stays L3, drops `@complete` & trivial helper ensures (`@transparent`), keeps partial safety ensures:
+module Checkout.Payment
+level L3
+realm shared
+
+-- Helpers marked `@transparent` so `on_ui`/`on_server` specs can call them without duplicating their bodies:
+@transparent
+pub fn is_paid(state: State) -> Bool = match state { Paid { .. } => true, _ => false }
+
+pub export fn on_ui(state: State, msg: UiMsg) -> (State, Array(Cmd))
+  ensures match outcome {
+    Ok((next, cmds)) =>
+      (!is_paid(state: state) => !is_paid(state: next))
+      && match state {
+        Uncertain(_) => Array.all(cmds, fn(c) => match c { Cmd.Submit(_) => false, Cmd.LookUp(_) => true }),
+        _ => true,
+      },
+    Fail(_) => false,
+  }
+= match state {
+  Ready(i) => match msg { PayPressed => (Sending(i), [Submit(i)]), CheckStatus => (state, []) },
+  Uncertain(i) => match msg { CheckStatus => (Sending(i), [LookUp(i)]), PayPressed => (state, []) },
+  Sending(_) | Paid { .. } | Declined { .. } => (state, []),
+}

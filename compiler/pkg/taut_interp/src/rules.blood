@@ -1,0 +1,677 @@
+namespace taut_interp
+
+// Versioned, rule-local stream. The multiplication fits u64 for every u32
+// state. An edit to a sibling declaration cannot move this rule's stream.
+pub struct RulePlan {
+    pub seed: u64,
+    pub admitted: u64,
+    pub attempts: u64,
+}
+
+pub struct RuleRun {
+    pub states: u64,
+    pub steps: u64,
+    pub completed: u64,
+    pub status: str,
+    pub admitted: u64,
+    pub rejected: u64,
+    pub exhausted: bool,
+    pub detail: str,
+    pub trap: str,
+    pub inputs: str,
+}
+
+fn rule_seed(key: view str, seed: u64) -> u64 {
+    let h = seed
+    let i: u64 = 0u64
+    while i < key.len() {
+        h = (h * 16777619u64 + key.byte(i).to_u64()) % 4294967296u64
+        i = i + 1u64
+    }
+    h
+}
+
+fn next_rule_word(state: u64) -> u64 {
+    (1664525u64 * state + 1013904223u64) % 4294967296u64
+}
+
+fn sample_int(attempt: u64, position: u64, state: u64, bound: i64) -> i64 {
+    if attempt < 8u64 {
+        return match (attempt + position) % 8u64 {
+            0u64 => 0i64, 1u64 => 1i64, 2u64 => -1i64, 3u64 => bound,
+            4u64 => -bound, 5u64 => bound - 1i64, 6u64 => 2i64, _ => -2i64,
+        }
+    }
+    // Pairs of independent random values almost never coincide. Probe
+    // equality, adjacency in both orders and straddling a power of two.
+    // Interleave the relations so small plans see several kinds of edges.
+    let width = if bound == 2147483647i64 { 31u64 } else { 53u64 }
+    if attempt - 8u64 < width * 6u64 {
+        let slot = attempt - 8u64
+        let edge = 1i64 << (slot / 6u64).to_i64()
+        let left = position % 2u64 == 0u64
+        return match slot % 6u64 {
+            0u64 => if left { edge - 1i64 } else { edge + 1i64 },
+            1u64 => if left { edge } else { edge + 1i64 },
+            2u64 => if left { edge } else { edge - 1i64 },
+            3u64 => edge,
+            4u64 => if left { -edge } else { 1i64 - edge },
+            _ => if left { 1i64 - edge } else { -edge },
+        }
+    }
+    if attempt % 8u64 == 3u64 { return 1i64 }
+    if attempt % 8u64 == 5u64 { return 1i64 }
+    if attempt % 8u64 == 7u64 { return 0i64 }
+    // Small independent counts and indices exercise invariant-constrained records.
+    if attempt % 8u64 == 0u64 { return position.to_i64() }
+    if attempt % 4u64 == 0u64 { return ((state >> 16u64) % 9u64).to_i64() }
+    if attempt % 8u64 == 2u64 {
+        return match (state >> 17u64) % 6u64 {
+            0u64 => 0i64, 1u64 => 1i64, 2u64 => 2i64, 3u64 => 10i64, 4u64 => 1000i64, _ => 1024i64,
+        }
+    }
+    let bits = state * 4194304u64 + (next_rule_word(state) >> 10u64)
+    if attempt % 2u64 == 0u64 { (bits % 2049u64).to_i64() - 1024i64 }
+    else { (bits % (bound.to_u64() * 2u64 + 1u64)).to_i64() - bound }
+}
+
+// Fractions, both zeros and the exact integer edge, then integers and halves.
+fn sample_float(attempt: u64, position: u64, state: u64) -> f64 {
+    match attempt + position {
+        0u64 => 0.0, 1u64 => 1.0, 2u64 => -1.0, 3u64 => 0.5, 4u64 => -0.0, 5u64 => 0.1,
+        6u64 => 9007199254740991.0, 7u64 => 1.7976931348623157e308, 8u64 => 5.0e-324,
+        _ => sample_int(attempt, position, state, 9007199254740991i64).to_f64() / (if attempt % 3u64 == 0u64 { 2.0 } else { 1.0 }),
+    }
+}
+
+fn domain_interval(d: DomainRuntime) -> (i64, i64) fails { InterpTrap } {
+    let lo = try { d.min_big.to_i64_checked()? } catch { _ => fail incomplete("Large lower bound") }
+    let hi = try { d.max_big.to_i64_checked()? } catch { _ => fail incomplete("Large upper bound") }
+    if lo < -9007199254740991i64 || hi > 9007199254740991i64 || lo > hi { fail incomplete("Large input domain") }
+    (lo, hi)
+}
+
+fn domain_value(mut rt: Interp, i: u64, n: i64) -> ValId fails { InterpTrap } {
+    let b = taut_base.BigInt.from_i64(n)
+    let value = if rt.domains[i].has_scale { rt.vp.mk_dec_big(b, rt.domains[i].scale) } else { rt.vp.mk_math_int(b) }
+    let inner = rt.coerce_val_to_ty(value, rt.domains[i].base_ty)?
+    check_domain_bounds(rt.vp, rt.domains[i], inner)?
+    rt.vp.mk_domain(rt.domains[i].qname, rt.domains[i].def_id, inner)
+}
+
+fn sample_variant(mut rt: Interp, owner: str, variants: Vec<taut_typecheck.VariantInfo>,
+    params: Vec<str>, actual: Vec<taut_typecheck.TypeId>, attempt: u64, pos: u64, state: u64, depth: u32) -> ValId fails { InterpTrap } {
+    if variants.len() == 0u64 { fail incomplete("Empty sum type") }
+    let ix = if attempt < variants.len() { (attempt + pos) % variants.len() } else { (state >> 9u64) % variants.len() }
+    if depth >= 6u32 {
+        let k = 0u64
+        while k < variants.len() {
+            if !variants[k].is_tuple && !variants[k].is_record { ix = k; break }
+            k = k + 1u64
+        }
+    }
+    let v = variants[ix]
+    let fields = if v.is_record { v.field_types.clone() } else { v.tuple_types.clone() }
+    let values: Vec<ValId> = Vec.new()
+    let i = 0u64
+    let word = state ^ (0x9e3779b9u64 + depth.to_u64())
+    while i < fields.len() {
+        word = next_rule_word(word)
+        let ty = interp_subst_ty(mut rt.env.pool, fields[i], params, actual, 0u32)
+        values.push(rule_value(mut rt, ty, attempt, pos + i, word, depth + 1u32)?)
+        i = i + 1u64
+    }
+    if v.is_record { rt.vp.mk_variant_record(owner, 0u32, v.name, v.field_names.view_of(), values.view_of()) }
+    else if v.is_tuple { rt.vp.mk_variant_tuple(owner, 0u32, v.name, values.view_of()) }
+    else { rt.vp.mk_variant_nullary(owner, 0u32, v.name) }
+}
+
+// Maps and sets hide a cached size, an ordering and a balance. Build them
+// through the library's own `empty` and `insert`, never from arbitrary nodes.
+// `types` holds the key type and, for a map, the value type.
+fn sample_collection(mut rt: Interp, owner: u32, types: Vec<taut_typecheck.TypeId>,
+    attempt: u64, pos: u64, state: u64, depth: u32) -> ValId fails { InterpTrap } {
+    let (empty, insert) = match (rt.modules[owner.to_u64()].find_fn("empty"), rt.modules[owner.to_u64()].find_fn("insert")) {
+        (.Some(e), .Some(n)) => (e, n), _ => fail incomplete("Missing collection constructor"),
+    }
+    let made = rt.call_fn(owner, empty, Vec.new())?
+    if made.kind != 0u8 { fail incomplete("Collection construction failed") }
+    let value = made.val
+    let word = next_rule_word(state)
+    let entries = if attempt < 4u64 { attempt } else { (word >> 11u64) % 5u64 }
+    if depth >= 3u32 && entries > 1u64 { entries = 1u64 }
+    if depth >= 5u32 { entries = 0u64 }
+    let i = 0u64
+    while i < entries {
+        let operands: Vec<ValId> = [value]
+        let t = 0u64
+        while t < types.len() {
+            word = next_rule_word(word)
+            operands.push(rule_value(mut rt, types[t], attempt, pos + i + t * 7u64, word, depth + 1u32)?)
+            t = t + 1u64
+        }
+        let r = rt.call_fn(owner, insert, operands)?
+        if r.kind != 0u8 { fail incomplete("Collection construction failed") }
+        value = r.val
+        i = i + 1u64
+    }
+    value
+}
+
+fn rule_value(mut rt: Interp, ty: taut_typecheck.TypeId, attempt: u64, pos: u64, state: u64, depth: u32) -> ValId fails { InterpTrap } {
+    let empty: std.Map<str, SampleBounds> = std.Map.new()
+    guided_value(mut rt, ty, attempt, pos, state, depth, empty, "")?
+}
+
+fn guided_value(mut rt: Interp, ty: taut_typecheck.TypeId, attempt: u64, pos: u64, state: u64, depth: u32,
+    limits: view std.Map<str, SampleBounds>, path: view str) -> ValId fails { InterpTrap } {
+    if depth > 8u32 { fail InterpTrap.new(TrapKind.Internal, "Unsupported recursive input") }
+    match rt.env.pool.kind(ty) {
+        taut_typecheck.TypeKind.Unit => V_UNIT,
+        taut_typecheck.TypeKind.RoundingMode => rt.vp.mk_rounding_mode(match (attempt + pos) % 4u64 {
+            0u64 => taut_base.RoundingMode.HalfEven, 1u64 => taut_base.RoundingMode.Floor,
+            2u64 => taut_base.RoundingMode.Ceil, _ => taut_base.RoundingMode.Trunc,
+        }),
+        taut_typecheck.TypeKind.BigInt => rt.vp.mk_bigint(taut_base.BigInt.from_i64(sample_int(attempt, pos, state, 9007199254740991i64))),
+        taut_typecheck.TypeKind.Tuple { elems } => {
+            let vs: Vec<ValId> = Vec.new()
+            let i = 0u32
+            let word = state ^ (0x9e3779b9u64 + depth.to_u64())
+            while i < elems.len {
+                let field = rt.env.pool.id_at(elems, i)
+                word = next_rule_word(word)
+                vs.push(rule_value(mut rt, field, attempt, pos + i.to_u64(), word, depth + 1u32)?)
+                i = i + 1u32
+            }
+            rt.vp.mk_tuple(vs.view_of())
+        },
+        taut_typecheck.TypeKind.Opaque { def, args } => {
+            let i = 0u64
+            while i < rt.opaques.len() && rt.opaques[i].def_id != def.raw { i = i + 1u64 }
+            if args.len > 0u32 || i == rt.opaques.len() { fail incomplete("Unsupported opaque input") }
+            let base = rt.opaques[i].base_ty
+            let inner = if attempt >= 326u64 && attempt % 2u64 == 1u64 && rt.env.pool.kind(base) is taut_typecheck.TypeKind.Int {
+                rt.vp.mk_int(if attempt % 8u64 == 3u64 { 1i64 } else { 1i64 + ((state >> 11u64) % 3u64).to_i64() })
+            } else { rule_value(mut rt, base, attempt, pos, state, depth + 1u32)? }
+            rt.vp.mk_opaque(rt.opaques[i].qname, def.raw, inner)
+        },
+        taut_typecheck.TypeKind.Error { def } => {
+            let idx = match rt.env.error_by_def.get_view(def.raw) {
+                .Some(v) => v.to_u64(), .None => fail incomplete("Unknown error type"),
+            }
+            let e = rt.env.errors[idx]
+            let owner = "${rt.env.modules[e.mod_idx.to_u64()].name}.${e.name}"
+            let variants = e.variants.clone()
+            sample_variant(mut rt, owner, variants, Vec.new(), Vec.new(), attempt, pos, state, depth)?
+        },
+        taut_typecheck.TypeKind.Adt { def, args, is_open } => {
+            // The built-in Outcome has no user ADT declaration. Probe both
+            // branches at the same payload boundary, including Fail(0).
+            if def.raw == rt.env.outcome_def.raw && args.len == 2u32 {
+                let ok = (attempt + pos) % 2u64 == 0u64
+                let ty_arg = rt.env.pool.id_at(args, if ok { 0u32 } else { 1u32 })
+                let value = rule_value(mut rt, ty_arg, attempt / 2u64, pos, next_rule_word(state), depth + 1u32)?
+                let one: [ValId; 1] = [value]
+                return rt.vp.mk_variant_tuple("Core.Outcome", 0u32, if ok { "Ok" } else { "Fail" }, one)
+            }
+            if is_open { fail incomplete("Expected closed concrete input type") }
+            let idx = match rt.env.adt_by_def.get_view(def.raw) {
+                .Some(v) => v.to_u64(), .None => fail incomplete("Unknown input sum"),
+            }
+            let a = rt.env.adts[idx].clone()
+            let owner = "${rt.env.modules[a.mod_idx.to_u64()].name}.${a.name}"
+            let actual: Vec<taut_typecheck.TypeId> = Vec.new()
+            let ai = 0u32
+            while ai < args.len {
+                actual.push(rt.env.pool.id_at(args, ai))
+                ai = ai + 1u32
+            }
+            if owner == "Core.Map.Map" && rt.env.modules[a.mod_idx.to_u64()].is_std && actual.len() == 2u64 {
+                return sample_collection(mut rt, a.mod_idx, actual, attempt, pos, state, depth)?
+            }
+            sample_variant(mut rt, owner, a.variants, a.type_params, actual, attempt, pos, state, depth)?
+        },
+        taut_typecheck.TypeKind.Bool => rt.vp.mk_bool(if pos < 63u64 && attempt < 256u64 { ((attempt >> pos) & 1u64) != 0u64 } else { state >= 2147483648u64 }),
+        // A concrete instance supplies a witness only. The proof
+        // still quantifies over the type.
+        taut_typecheck.TypeKind.TypeVar { is_infer: false, .. } => rt.vp.mk_int(sample_int(attempt, pos, state, 9007199254740991i64)),
+        taut_typecheck.TypeKind.Int => {
+            let raw = sample_int(attempt, pos, state, 9007199254740991i64)
+            let n = match limits.get_view_str(path) {
+                .Some(b) => if attempt < 2u64 { raw } else { guided_int(b, attempt, state, raw) },
+                .None => raw,
+            }
+            rt.vp.mk_int(n)
+        },
+        taut_typecheck.TypeKind.Int32 => rt.vp.mk_int32(if attempt == 4u64 { -2147483648i64 } else { sample_int(attempt, pos, state, 2147483647i64) }),
+        taut_typecheck.TypeKind.Decimal53 { scale } => rt.vp.mk_dec53(sample_int(attempt, pos, state, 9007199254740991i64), scale.to_u32()),
+        taut_typecheck.TypeKind.DecimalBig { scale } => rt.vp.mk_dec_big(taut_base.BigInt.from_i64(sample_int(attempt, pos, state, 9007199254740991i64)), scale),
+        taut_typecheck.TypeKind.Text | taut_typecheck.TypeKind.StaticText => {
+            let text = match attempt {
+                0u64 => "", 1u64 => "a", 2u64 => " ", 3u64 => "é", 4u64 => "e\u{301}",
+                5u64 => ".", 6u64 => "..", 7u64 => "𝄞",
+                _ => if attempt % 5u64 == 0u64 { "x" } else { "${state}" },
+            }
+            rt.vp.mk_text(text)
+        },
+        taut_typecheck.TypeKind.Array { elem } => {
+            // Keep the product of nested lengths bounded independently of
+            // the per-case evaluation step budget.
+            let length = if depth >= 3u32 { attempt % 2u64 } else if attempt < 5u64 { attempt } else { state % 9u64 }
+            if attempt >= 38u64 && attempt % 8u64 == 3u64 { length = 0u64 }
+            if attempt >= 38u64 && attempt % 8u64 == 5u64 { length = 2u64 }
+            if attempt >= 38u64 && attempt % 8u64 == 7u64 { length = 1u64 }
+            match limits.get_view_str(path) {
+                .Some(b) => {
+                    if b.lo == b.hi && b.lo >= 0i64 && b.hi <= 256i64 && depth <= 3u32 { length = b.lo.to_u64() }
+                },
+                .None => {},
+            }
+            let vs: Vec<ValId> = Vec.new()
+            let i = 0u64
+            let word = state ^ (0x9e3779b9u64 + depth.to_u64())
+            while i < length {
+                word = next_rule_word(word)
+                let v = rule_value(mut rt, elem, attempt + i, pos + i, word, depth + 1u32)?
+                vs.push(v)
+                i = i + 1u64
+            }
+            rt.vp.mk_array(vs.view_of())
+        },
+        taut_typecheck.TypeKind.Struct { def, args } => {
+            let actual: Vec<taut_typecheck.TypeId> = Vec.new()
+            let ai = 0u32
+            while ai < args.len {
+                actual.push(rt.env.pool.id_at(args, ai))
+                ai = ai + 1u32
+            }
+            let params = match rt.env.struct_by_def.get_view(def.raw) {
+                .Some(v) => rt.env.structs[v.to_u64()].type_params.clone(),
+                .None => fail incomplete("Unknown input record"),
+            }
+            let idx = match rt.find_struct_by_def(def.raw) {
+                .Some(v) => v.to_u64(),
+                .None => fail InterpTrap.new(TrapKind.Internal, "Unknown input struct"),
+            }
+            if actual.len() == 1u64 && rt.structs[idx].qname == "Core.Set.Set" {
+                let owner = match rt.env.struct_by_def.get_view(def.raw) {
+                    .Some(v) => rt.env.structs[v.to_u64()].mod_idx, .None => fail incomplete("Unknown input record"),
+                }
+                if rt.env.modules[owner.to_u64()].is_std {
+                    return sample_collection(mut rt, owner, actual, attempt, pos, state, depth)?
+                }
+            }
+            let vs: Vec<ValId> = Vec.new()
+            let i: u64 = 0u64
+            let word = state ^ (0x9e3779b9u64 + depth.to_u64())
+            while i < rt.structs[idx].field_types.len() {
+                word = next_rule_word(word)
+                // Align fields of repeated record types on selected edge
+                // cases. Independent random IDs rarely exercise equality
+                // between a parameter and a record nested in another one.
+                let field_pos = if attempt == 3u64 || attempt == 7u64 || attempt == 9u64 { i } else { pos + i }
+                let child = "${path}.${rt.structs[idx].field_names[i]}"
+                let field_ty = if actual.len() == 0u64 { rt.structs[idx].field_types[i] }
+                    else { interp_subst_ty(mut rt.env.pool, rt.structs[idx].field_types[i], params, actual, 0u32) }
+                let v = guided_value(mut rt, field_ty, attempt, field_pos, word, depth + 1u32, limits, child)?
+                vs.push(v)
+                i = i + 1u64
+            }
+            rt.vp.mk_struct(rt.structs[idx].qname, def.raw, rt.structs[idx].field_names.view_of(), vs.view_of())
+        },
+        taut_typecheck.TypeKind.Domain { def, .. } => {
+            let i: u64 = 0u64
+            while i < rt.domains.len() && rt.domains[i].def_id != def.raw { i = i + 1u64 }
+            if i == rt.domains.len() { fail InterpTrap.new(TrapKind.Internal, "Unknown domain") }
+            if attempt >= 38u64 {
+                let bounds: Option<(i64, i64)> = try { .Some(domain_interval(rt.domains[i])?) } catch { _ => .None }
+                match bounds {
+                    .Some(pair) => {
+                        let (lo, hi) = pair
+                        match limits.get_view_str(path) {
+                            .Some(b) => {
+                                if b.lo > lo && b.lo <= hi { lo = b.lo }
+                                if b.hi < hi && b.hi >= lo { hi = b.hi }
+                            },
+                            .None => {},
+                        }
+                        if attempt % 8u64 == 3u64 || attempt % 8u64 == 7u64 || attempt % 8u64 == 2u64 {
+                            return domain_value(mut rt, i, if (state >> 12u64) % 3u64 == 0u64 { hi } else { lo })?
+                        }
+                        if attempt % 8u64 == 5u64 { return domain_value(mut rt, i, if (state >> 13u64) % 3u64 == 0u64 { lo } else { hi })? }
+                        if attempt % 4u64 == 0u64 { return domain_value(mut rt, i, if state < 2147483648u64 { lo } else { hi })? }
+                        let bits = state * 4194304u64 + (next_rule_word(state) >> 10u64)
+                        return domain_value(mut rt, i, lo + (bits % (hi - lo + 1i64).to_u64()).to_i64())?
+                    },
+                    .None => {},
+                }
+            }
+            let inner = if attempt <= 1u64 {
+                let b = if attempt == 0u64 { rt.domains[i].min_big.clone_val() } else { rt.domains[i].max_big.clone_val() }
+                let value = if rt.domains[i].has_scale { rt.vp.mk_dec_big(b, rt.domains[i].scale) } else { rt.vp.mk_math_int(b) }
+                rt.coerce_val_to_ty(value, rt.domains[i].base_ty)?
+            } else { rule_value(mut rt, rt.domains[i].base_ty, attempt, pos, state, depth + 1u32)? }
+            check_domain_bounds(rt.vp, rt.domains[i], inner)?
+            rt.vp.mk_domain(rt.domains[i].qname, def.raw, inner)
+        },
+        taut_typecheck.TypeKind.WrapInt32 => {
+            let n = if attempt == 4u64 { -2147483648i64 } else { sample_int(attempt, pos, state, 2147483647i64) }
+            rt.vp.mk_wrap32(n.to_i32())
+        },
+        taut_typecheck.TypeKind.FiniteFloat => rt.vp.mk_finite_f64(sample_float(attempt, pos, state)),
+        taut_typecheck.TypeKind.Float64 => rt.vp.mk_f64(match (attempt + pos) % 16u64 {
+            13u64 => 0.0 / 0.0, 14u64 => 1.0 / 0.0, 15u64 => -1.0 / 0.0, _ => sample_float(attempt, pos, state),
+        }),
+        taut_typecheck.TypeKind.Record { fields } => {
+            let names: Vec<str> = Vec.new()
+            let vs: Vec<ValId> = Vec.new()
+            let i = 0u32
+            let word = state ^ (0x9e3779b9u64 + depth.to_u64())
+            while i < fields.len {
+                let name = rt.env.interner.resolve(rt.env.pool.field_at(fields, i).name).to_owned()
+                let field_ty = rt.env.pool.field_at(fields, i).ty
+                word = next_rule_word(word)
+                let child = "${path}.${name}"
+                vs.push(guided_value(mut rt, field_ty, attempt, pos + i.to_u64(), word, depth + 1u32, limits, child)?)
+                names.push(name)
+                i = i + 1u32
+            }
+            rt.vp.mk_record(names.view_of(), vs.view_of())
+        },
+        _ => fail InterpTrap.new(TrapKind.Internal, "No generator for this input type"),
+    }
+}
+
+// Reuse the checked code, never the previous sample's values, closures,
+// conditional facts, or resource budget.
+fn reset_rule_case(mut rt: Interp, mi: u32, fi: u32) {
+    reset_case_frame(mut rt, mi, fi, 3u64, 0u64, 0u64)
+}
+
+fn reset_case_frame(mut rt: Interp, mi: u32, fi: u32, vals: u64, fields: u64, ids: u64) {
+    rt.vp.vals.truncate(vals)
+    rt.vp.fields.truncate(fields)
+    rt.vp.id_pool.truncate(ids)
+    rt.vp.closures.truncate(0u64)
+    rt.vp.builders.truncate(0u64)
+    rt.refs.truncate(0u64)
+    rt.envs.truncate(0u64)
+    rt.prefix_cache.truncate(0u64)
+    rt.measures.truncate(0u64)
+    rt.globals = std.Map.new()
+    rt.let_inited = std.Set.new()
+    rt.poly_zero_ids = std.Set.new()
+    rt.rule_active = true
+    rt.step_count = 0u64
+    rt.eval_depth = 0u32
+    rt.call_depth = 0u32
+    rt.in_contract = false
+    rt.tail_active = false
+    rt.cur_mod_idx = mi
+    rt.cur_fn_idx = fi
+    rt.pending_expect_ty = taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE }
+}
+
+fn rule_bool(mut rt: Interp, expr: CoreId, frame: u32) -> bool fails { InterpTrap } {
+    let sig = rt.eval_expr(expr, frame, false)?
+    if sig.kind != 0u8 { fail InterpTrap.new(TrapKind.PostconditionFailed, "Failure propagated from rule") }
+    match rt.vp.vals[sig.val.raw.to_u64()] {
+        Value.Bool { val } => val,
+        _ => fail InterpTrap.new(TrapKind.Internal, "Rule did not evaluate to Bool"),
+    }
+}
+
+fn run_case(mut rt: Interp, mi: u32, fi: u32, args: [ValId], guard_only: bool) -> u8 fails { InterpTrap } {
+    let visited: std.Set<u32> = std.Set.new()
+    let memo: std.Map<u32, u32> = std.Map.new()
+    let frame = rt.push_env(NO_VAL)
+    let i: u64 = 0u64
+    while i < args.len() {
+        if !rt.admit_candidate(args[i], mut visited)? { return 0u8 }
+        let cv = to_contract_val(mut rt.vp, args[i], mut memo)
+        rt.bind(frame, rt.modules[mi.to_u64()].fns[fi.to_u64()].params[i], cv)
+        i = i + 1u64
+    }
+    rt.in_contract = true
+    let req = rt.modules[mi.to_u64()].fns[fi.to_u64()].req_clauses
+    let ens = rt.modules[mi.to_u64()].fns[fi.to_u64()].ens_clauses
+    let ri = 0u32
+    while ri < req.len {
+        let g = rt.modules[mi.to_u64()].id_at(req, ri)
+        ri = ri + 1u32
+        if !rule_bool(mut rt, g, frame)? { return 0u8 }
+    }
+    if guard_only { return 1u8 }
+    if !rt.modules[mi.to_u64()].fns[fi.to_u64()].is_proof {
+        // Keep the original inputs even if the application uses tail calls.
+        let actual: Vec<ValId> = Vec.new()
+        let k = 0u64
+        while k < args.len() { actual.push(args[k]); k = k + 1u64 }
+        rt.in_contract = false
+        let sig = rt.call_fn(mi, fi, actual)?
+        if !rt.modules[mi.to_u64()].fns[fi.to_u64()].has_rule_summary { return 1u8 }
+        let ok = sig.kind == 0u8
+        rt.rule_coverage = rt.rule_coverage | (if ok { 1u64 } else { 2u64 })
+        rt.in_contract = true
+        let payload = to_contract_val(mut rt.vp, if ok { sig.val } else { sig.err }, mut memo)
+        let one: [ValId; 1] = [payload]
+        let outcome = rt.vp.mk_variant_tuple("Core.Outcome", 0u32, if ok { "Ok" } else { "Fail" }, one)
+        rt.bind(frame, "outcome", outcome)
+    }
+    let e = rt.modules[mi.to_u64()].id_at(ens, 0u32)
+    if rule_bool(mut rt, e, frame)? { 1u8 } else { 2u8 }
+}
+
+fn show_rule_args(rt: Interp, args: [ValId]) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("[")
+    let i: u64 = 0u64
+    while i < args.len() {
+        if i > 0u64 { b.push_str(",") }
+        dump_tagged_val(mut b, rt.vp, args[i])
+        i = i + 1u64
+    }
+    b.push_str("]")
+    try { b.into_str()? } catch { _ => "[]" }
+}
+
+pub fn execute_rule(mut rt: Interp, mi: u32, fi: u32, key: view str, plan: RulePlan, guard_only: bool, required: u64, candidate: RuleModel) -> RuleRun {
+    run_rule_plan(mut rt, mi, fi, key, plan, guard_only, required, candidate, false)
+}
+
+// Defer an expensive universal candidate until we know whether another
+// rule already requires a proof pass. This is never a passing result.
+pub fn quick_rule(mut rt: Interp, mi: u32, fi: u32, key: view str, plan: RulePlan, required: u64) -> RuleRun {
+    run_rule_plan(mut rt, mi, fi, key, plan, false, required, RuleModel.empty(), true)
+}
+
+priv fn run_rule_plan(mut rt: Interp, mi: u32, fi: u32, key: view str, plan: RulePlan, guard_only: bool, required: u64, candidate: RuleModel, quick: bool) -> RuleRun {
+    let r = RuleRun { states: 0u64, steps: 0u64, completed: 0u64, status: "Unknown", admitted: 0u64, rejected: 0u64, exhausted: false, detail: "", trap: "", inputs: "[]" }
+    rt.rule_coverage = 0u64
+    let types = rt.modules[mi.to_u64()].fns[fi.to_u64()].param_tys.clone()
+    let closed = types.len() == 0u64 && rt.modules[mi.to_u64()].fns[fi.to_u64()].is_proof
+    reset_rule_case(mut rt, mi, fi)
+    let rows = try { run_product(mut rt, types.view_of(), 0u32)? } catch { _ => Vec.new() }
+    let count = rows.len()
+    let finite = count > 0u64
+    if !finite { reset_rule_case(mut rt, mi, fi) }
+    let nv = rt.vp.vals.len()
+    let nf = rt.vp.fields.len()
+    let ni = rt.vp.id_pool.len()
+    let limits = rule_bounds(rt, mi, fi)
+    let state = rule_seed(key, plan.seed)
+    let n: u64 = 0u64
+    let generated = 0u64
+    let work = 0u64
+    while n < plan.attempts && (count == 0u64 || n < count) {
+        if quick && work >= 2000000u64 {
+            r.status = "Deferred"
+            return r
+        }
+        reset_case_frame(mut rt, mi, fi, nv, nf, ni)
+        let args = if n == 0u64 && candidate.terms.len() == types.len() && (!finite || plan.attempts == 1u64) {
+            try { decode_model_args(mut rt, candidate, types.view_of())? } catch { _ => Vec.new() }
+        } else { Vec.new() }
+        if finite && args.len() == 0u64 { args = rows[n].clone() }
+        let result = try {
+            let i = args.len()
+            // A solver candidate must not consume the first generated
+            // case (empty text, zero, empty collections).
+            let attempt = generated
+            if i < types.len() { generated = generated + 1u64 }
+            while i < types.len() {
+                state = next_rule_word(state)
+                let path = rt.modules[mi.to_u64()].fns[fi.to_u64()].params[i].clone()
+                let v = guided_value(mut rt, types[i], attempt, i, state, 0u32, limits, path)?
+                args.push(v)
+                i = i + 1u64
+            }
+            if !finite && generated > 0u64 && attempt % 4u64 != 0u64 {
+                let m = rt.modules[mi.to_u64()]
+                let f = m.fns[fi.to_u64()]
+                let j = 0u32
+                while j < f.req_clauses.len {
+                    partition_sum(m, f, m.id_at(f.req_clauses, j), mut rt.vp, mut args, state)
+                    j = j + 1u32
+                }
+            }
+            run_case(mut rt, mi, fi, args.view_of(), guard_only && required == 0u64)?
+        } catch {
+            InterpTrap { kind, message } => {
+                if args.len() < types.len() && kind is TrapKind.DomainBounds { 0u8 }
+                else {
+                    r.detail = message
+                    r.trap = TrapKind.as_str(kind)
+                    if kind is TrapKind.Internal || kind is TrapKind.TypeError || kind is TrapKind.StackOverflow { 3u8 } else { 2u8 }
+                }
+            },
+        }
+        work = work + rt.step_count
+        n = n + 1u64
+        if result == 0u8 { r.rejected = r.rejected + 1u64; continue }
+        if result >= 2u8 {
+            if result == 2u8 && r.trap.len() == 0u64 && !finite && !guard_only && candidate.terms.len() == 0u64 {
+                shrink_predicate(mut rt, mi, fi, mut args)
+            }
+            r.inputs = show_rule_args(rt, args.view_of())
+            if result == 2u8 { r.status = "Refuted" }
+            if r.detail.len() == 0u64 { r.detail = "Predicate returned false" }
+            return r
+        }
+        r.admitted = r.admitted + 1u64
+        if guard_only && (rt.rule_coverage & required) == required {
+            r.status = "Witness"
+            r.inputs = show_rule_args(rt, args.view_of())
+            return r
+        }
+        if r.admitted == plan.admitted || closed { break }
+    }
+    r.exhausted = finite && n == count
+    if !closed && (rt.rule_coverage & required) != required {
+        r.detail = "Missing required Ok or Fail witness"
+        if r.exhausted { r.status = "Vacuous" }
+    } else if r.admitted > 0u64 && (r.exhausted || r.admitted == plan.admitted) {
+        r.status = if closed { "Evaluated" } else { "Tested" }
+    } else {
+        r.detail = "Insufficient admitted inputs"
+        if r.exhausted && r.admitted == 0u64 { r.status = "Vacuous" }
+    }
+    r
+}
+
+// Proof bodies remain ghost code. For an explicit ground rule instance,
+// test the domain and guard at the actual operands when replaying a rule.
+fn check_rule_instance(mut rt: Interp, expr: CoreId, env_id: u32) fails { InterpTrap } {
+    let mi = rt.cur_mod_idx
+    let (callee, args) = match rt.modules[mi.to_u64()].exprs[expr.raw.to_u64()] {
+        CoreExpr.Call { callee, args, .. } => (callee, args),
+        _ => return,
+    }
+    let owner = mi
+    let name = match rt.modules[mi.to_u64()].exprs[callee.raw.to_u64()] {
+        CoreExpr.Var { name } => name.clone(),
+        CoreExpr.Field { target, field } => {
+            if !field.starts_with("rule: ") { return }
+            let ns = match rt.field_chain_ns(target, env_id, false) {
+                .Some(v) => v, .None => fail incomplete("Unresolved rule qualifier"),
+            }
+            owner = match rt.resolve_mod_idx(ns) {
+                .Some(v) => v, .None => fail incomplete("Unresolved rule module"),
+            }
+            field.clone()
+        },
+        _ => return,
+    }
+    if !name.starts_with("rule: ") { return }
+    let fi = match rt.modules[owner.to_u64()].find_fn(name) {
+        .Some(v) => v,
+        .None => fail InterpTrap.new(TrapKind.Internal, "Unresolved rule instance"),
+    }
+    let values: Vec<ValId> = Vec.new()
+    let k = 0u32
+    while k < args.len {
+        let arg = rt.modules[mi.to_u64()].args[(args.start + k).to_u64()].value
+        let sig = rt.eval_expr(arg, env_id, false)?
+        if sig.kind != 0u8 { fail InterpTrap.new(TrapKind.PreconditionFailed, "Failed rule argument") }
+        let ty = rt.modules[owner.to_u64()].fns[fi.to_u64()].param_tys[k.to_u64()]
+        rt.in_contract = false
+        let value = rt.coerce_val_to_ty(sig.val, ty)?
+        rt.in_contract = true
+        values.push(value)
+        k = k + 1u32
+    }
+    rt.cur_mod_idx = owner
+    let admitted = run_case(mut rt, owner, fi, values.view_of(), true)?
+    rt.cur_mod_idx = mi
+    if admitted == 0u8 {
+        fail InterpTrap.new(TrapKind.PreconditionFailed, "Guard failed for ${name}")
+    }
+}
+
+// Shrink a predicate failure only when the identical executable claim
+// returns false again. A rejected guard, trap or exhausted run can never
+// replace the original concrete input.
+fn shrink_predicate(mut rt: Interp, mi: u32, fi: u32, mut args: Vec<ValId>) {
+    let work = 0u64
+    let i = 0u64
+    while i < args.len() && work < 128u64 {
+        let original = rt.vp.vals[args[i].raw.to_u64()].clone()
+        let size = match original {
+            Value.Int53 { val } | Value.Int32 { val } => if val < 0i64 { -val } else { val },
+            Value.Array { elems } => elems.len.to_i64(),
+            Value.Text { val } => if val.len() > 0u64 { 1i64 } else { 0i64 },
+            Value.Bool { val } => if val { 1i64 } else { 0i64 },
+            _ => 0i64,
+        }
+        let lo = 0i64
+        let hi = size
+        let first = true
+        while lo < hi && work < 128u64 {
+            let mid = if first { 0i64 } else { lo + (hi - lo) / 2i64 }
+            first = false
+            let previous = args[i]
+            let trial = match original {
+                Value.Int53 { val } => rt.vp.mk_int(if val < 0i64 { -mid } else { mid }),
+                Value.Int32 { val } => rt.vp.mk_int32(if val < 0i64 { -mid } else { mid }),
+                Value.Array { elems } => {
+                    let vs: Vec<ValId> = Vec.new()
+                    let j = 0u32
+                    while j < mid.to_u32() { vs.push(rt.vp.id_at(elems, j)); j = j + 1u32 }
+                    rt.vp.mk_array(vs.view_of())
+                },
+                Value.Text { .. } => rt.vp.mk_text(""),
+                _ => V_FALSE,
+            }
+            let nv = rt.vp.vals.len()
+            let nf = rt.vp.fields.len()
+            let ni = rt.vp.id_pool.len()
+            args[i] = trial
+            reset_case_frame(mut rt, mi, fi, nv, nf, ni)
+            let failed = try { run_case(mut rt, mi, fi, args.view_of(), false)? == 2u8 } catch { _ => false }
+            reset_case_frame(mut rt, mi, fi, nv, nf, ni)
+            work = work + 1u64
+            if failed { hi = mid } else { args[i] = previous; lo = mid + 1i64 }
+        }
+        i = i + 1u64
+    }
+}

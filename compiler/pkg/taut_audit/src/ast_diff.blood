@@ -945,16 +945,6 @@ pub fn diff_module_asts(
     let findings: Vec<AuditFinding> = Vec.new()
     let remote_refs = collect_both_remote_refs(base_ast, cur_ast)
 
-    // 1. Module assurance level downgrade.
-    if level_rank(cur_ast.header.level) < level_rank(base_ast.header.level) {
-        let d = std.bytes.Bytes.new()
-        d.push_str(base_ast.header.level.as_str())
-        d.push_str(" -> ")
-        d.push_str(cur_ast.header.level.as_str())
-        let detail = try { std.bytes.Bytes.into_str(move d)? } catch { std.Malformed { .. } => "" }
-        findings.push(make_finding("LevelDowngraded", mod_name, mod_name, cur_file, cur_ast.header.span.line, detail))
-    }
-
     // 2. Module realm widening / exposure (e.g., server -> shared/client, client -> shared).
     let base_realm = taut_core.effective_realm_of(base_ast.header)
     let cur_realm = taut_core.effective_realm_of(cur_ast.header)
@@ -1119,6 +1109,7 @@ pub fn diff_module_asts(
                     .None => {
                         if cvd.is_pub {
                             findings.push(make_finding("ViewBehaviorChanged", mod_name, vname, cur_file, cvd.span.line, "added pub view"))
+                            findings.push(make_finding("ExposureIncreased", mod_name, vname, cur_file, cvd.span.line, "added pub view"))
                         }
                         if cur_trusted {
                             findings.push(make_finding("TrustIncreased", mod_name, vname, cur_file, cvd.span.line, "added view using Html.trusted"))
@@ -1128,6 +1119,14 @@ pub fn diff_module_asts(
                         let base_trusted = scan_has_html_trusted(base_ast, bvd.body, 0u32)
                         if !base_trusted && cur_trusted {
                             findings.push(make_finding("TrustIncreased", mod_name, vname, cur_file, cvd.span.line, "added Html.trusted in view"))
+                        }
+                        if bvd.is_pub != cvd.is_pub {
+                            let kind = if cvd.is_pub { "ExposureIncreased" } else { "SignatureChanged" }
+                            findings.push(make_finding(kind, mod_name, vname, cur_file, cvd.span.line, "view visibility changed"))
+                        }
+                        if cvd.is_pub && (params_text(base_ast, bvd.params) != params_text(cur_ast, cvd.params)
+                            || type_text(base_ast, bvd.ret_type) != type_text(cur_ast, cvd.ret_type)) {
+                            findings.push(make_finding("SignatureChanged", mod_name, vname, cur_file, cvd.span.line, "view parameters or message type changed"))
                         }
                         let content_changed: bool = false
                         let widened: bool = false
@@ -1178,6 +1177,12 @@ pub fn diff_module_asts(
                         let c_body_fp = if cvd.body != taut_syntax.NO_ID { hash_view_body_sha256(cur_ast, cvd.body) } else { "" }
                         let witnesses_changed = !witness_rows_equal(brows.view_of(), crows.view_of())
                         let body_changed = b_body_fp != c_body_fp
+                        if cvd.is_pub && !same_wiring(brows.view_of(), crows.view_of()) {
+                            findings.push(make_finding("ViewWitnessChanged", mod_name, vname, cur_file, cvd.span.line, "controls send different messages or appear in different states"))
+                        }
+                        if cvd.is_pub && content_changed && !widened {
+                            findings.push(make_finding("SignatureChanged", mod_name, vname, cur_file, cvd.span.line, "view content labels changed"))
+                        }
                         if content_changed || witnesses_changed || body_changed {
                             let detail: str = if content_changed {
                                 let d = std.bytes.Bytes.new()
@@ -1199,6 +1204,13 @@ pub fn diff_module_asts(
             }
             taut_syntax.TopDecl.Fn(cfd) => {
                 let fname = cur_ast.idents[cfd.name.to_u64()].name
+                if scan_has_html_trusted(cur_ast, cfd.body, 0u32) {
+                    let had = match find_fn_decl(base_ast, fname) {
+                        .Some(prior) => scan_has_html_trusted(base_ast, prior.body, 0u32),
+                        .None => false,
+                    }
+                    if !had { findings.push(make_finding("TrustIncreased", mod_name, fname, cur_file, cfd.span.line, "added Html.trusted in function")) }
+                }
                 let cur_unchecked = attr_is(cur_ast, cfd.attrs, "unchecked_export")
                 let cur_is_remote = cfd.modifier is taut_syntax.FnModifier.Remote
                 match find_fn_decl(base_ast, fname) {
@@ -1663,6 +1675,7 @@ pub fn diff_module_asts(
                     let bvname = base_ast.idents[bvd.name.to_u64()].name
                     if find_view_decl(cur_ast, bvname) is .None {
                         findings.push(make_finding("ViewBehaviorChanged", mod_name, bvname, cur_file, bvd.span.line, "removed pub view"))
+                        findings.push(make_finding("SignatureChanged", mod_name, bvname, cur_file, bvd.span.line, "removed pub view"))
                     }
                 }
             }
@@ -1838,7 +1851,7 @@ pub fn dump_audit_diff_json(findings: [AuditFinding]) -> std.bytes.Bytes {
 test "ast_diff_deep_ast_no_depth96_truncation" {
     // M6: Deep expression (> 120 depth) MUST still detect Html.trusted AND rest-pattern sites!
     let b1 = std.bytes.Bytes.new()
-    b1.push_str("module Deep.Aud\nlevel L1\nrealm shared\npub struct Item { a: Int, b: Int }\npub fn f(x: Item) -> Int = ")
+    b1.push_str("module Deep.Aud\nrealm shared\npub struct Item { a: Int, b: Int }\npub fn f(x: Item) -> Int = ")
     let d: u32 = 0u32
     while d < 120u32 { b1.push_str("if true { "); d = d + 1u32 }
     b1.push_str("match x { Item { a, .. } => { let _ = Html.trusted(\"x\")\n a } }")

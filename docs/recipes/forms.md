@@ -2,10 +2,9 @@
 
 `Std.Ui.Form` separates browser-owned editing buffers (`DraftField`) from parsed domain inputs (`ModelField(a)`), and proves `Decimal53` inputs NEVER emit `type="number"`.
 
-## 1. Pure L3 Form State & Validation (`src/App/ExpenseForm.tt` — Taut)
+## 1. Pure Form State & Validation (`src/App/ExpenseForm.tt` — Taut)
 ```taut
 module App.ExpenseForm
-level L3
 realm shared
 
 import Core.Array
@@ -85,4 +84,4 @@ pub view amount_input(state: FormState) -> View(FormMsg)
   }
 }
 ```
-Why never `type="number"`? Browsers strip trailing decimals, permit scientific notation (`1e5`), and corrupt exact currency entry on scroll wheel events. `Std.Ui.Form.html_input_type` proves `s != "number"` at L3.
+Why never `type="number"`? Browsers strip trailing decimals, permit scientific notation (`1e5`), and corrupt exact currency entry on scroll wheel events. `Std.Ui.Form.html_input_type` proves `s != "number"` at .

@@ -49,3 +49,5 @@ pub remote fn create_item(user: Api.UserPrincipal, input: Api.CreateItem) -> Api
 ## Outbound HTTP (`Std.HttpClient`, `realm server`)
 - SSRF-protected by default (blocks private/loopback/metadata IPs, non-HTTP(S), bad redirects); bounded `Core.Bytes` bodies, per-attempt/total deadlines, `Retry-After`, `OpKey` idempotency, `TracePropagation`.
 - OpenAPI 3.1: `tautc openapi <proj>` (export) | `tautc tool path taut-import-openapi` (import).
+
+Share a single `Std.HttpClient.new_breaker(cfg: cfg)` handle across requests to an upstream. Reconfigure only while idle.

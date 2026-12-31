@@ -130,7 +130,6 @@ async function main(): Promise<void> {
     // =========================================================================
     const posProj = mkProj("g2_http_pos");
     const apiSrc = `module Poll.Api
-level L1
 realm shared
 
 pub domain PollId = Int in 1..=1000000
@@ -204,7 +203,6 @@ pub remote fn stream_room(scope: Scope(r), id: PollId) -> Stream(r, RoomEvent)
 `;
 
     const srvSrc = `module Poll.Server
-level L1
 realm server
 
 import Poll.Api
@@ -466,127 +464,127 @@ pub remote fn stream_room(scope: Scope(r), id: Api.PollId) -> Stream(r, Api.Room
     const negSingle: Array<[string, string, string]> = [
       [
         "auth_in_server_realm",
-        `module Neg.AuthSrv\nlevel L1\nrealm server\npub struct U { id: Text }\npub error Unauth = | No\npub auth UserAuth -> U fails Unauth\n`,
+        `module Neg.AuthSrv\nrealm server\npub struct U { id: Text }\npub error Unauth = | No\npub auth UserAuth -> U fails Unauth\n`,
         "AuthRealmViolation",
       ],
       [
         "missing_remote_auth_http",
-        `module Neg.MissAuth\nlevel L1\nrealm shared\npub remote fn ping() -> Int\n  http GET "/api/ping"\n`,
+        `module Neg.MissAuth\nrealm shared\npub remote fn ping() -> Int\n  http GET "/api/ping"\n`,
         "MissingRemoteAuth",
       ],
       [
         "missing_remote_auth_with_policy_in_mod",
-        `module Neg.MissAuthMod\nlevel L1\nrealm shared\npub struct U { id: Text }\npub error Unauth = | No\npub auth UserAuth -> U fails Unauth\npub remote fn ping() -> Int\n`,
+        `module Neg.MissAuthMod\nrealm shared\npub struct U { id: Text }\npub error Unauth = | No\npub auth UserAuth -> U fails Unauth\npub remote fn ping() -> Int\n`,
         "MissingRemoteAuth",
       ],
       [
         "missing_auth_failure_error",
-        `module Neg.MissAuthErr\nlevel L1\nrealm shared\npub struct U { id: Text }\npub error Unauth = | No\npub auth UserAuth -> U fails Unauth\npub remote fn me() -> Int\n  http GET "/api/me"\n  auth UserAuth\n`,
+        `module Neg.MissAuthErr\nrealm shared\npub struct U { id: Text }\npub error Unauth = | No\npub auth UserAuth -> U fails Unauth\npub remote fn me() -> Int\n  http GET "/api/me"\n  auth UserAuth\n`,
         "MissingAuthFailureError",
       ],
       [
         "invalid_http_path_no_slash",
-        `module Neg.NoSlash\nlevel L1\nrealm shared\npub remote fn f() -> Int\n  http GET "api/no-slash"\n  auth public\n`,
+        `module Neg.NoSlash\nrealm shared\npub remote fn f() -> Int\n  http GET "api/no-slash"\n  auth public\n`,
         "InvalidHttpPath",
       ],
       [
         "duplicate_path_param",
-        `module Neg.DupPP\nlevel L1\nrealm shared\npub remote fn f(id: Int) -> Int\n  http GET "/api/{id}/sub/{id}"\n  auth public\n`,
+        `module Neg.DupPP\nrealm shared\npub remote fn f(id: Int) -> Int\n  http GET "/api/{id}/sub/{id}"\n  auth public\n`,
         "DuplicatePathParam",
       ],
       [
         "unknown_path_param",
-        `module Neg.UnkPP\nlevel L1\nrealm shared\npub remote fn f(id: Int) -> Int\n  http GET "/api/{other}"\n  auth public\n`,
+        `module Neg.UnkPP\nrealm shared\npub remote fn f(id: Int) -> Int\n  http GET "/api/{other}"\n  auth public\n`,
         "UnknownPathParam",
       ],
       [
         "invalid_path_param_struct",
-        `module Neg.BadPP\nlevel L1\nrealm shared\npub struct Obj { a: Int }\npub remote fn f(o: Obj) -> Int\n  http GET "/api/{o}"\n  auth public\n`,
+        `module Neg.BadPP\nrealm shared\npub struct Obj { a: Int }\npub remote fn f(o: Obj) -> Int\n  http GET "/api/{o}"\n  auth public\n`,
         "InvalidPathParamType",
       ],
       [
         "invalid_query_param_struct",
-        `module Neg.BadQP\nlevel L1\nrealm shared\npub struct Filter { a: Int }\npub remote fn f(flt: Filter) -> Int\n  http GET "/api/list"\n  auth public\n`,
+        `module Neg.BadQP\nrealm shared\npub struct Filter { a: Int }\npub remote fn f(flt: Filter) -> Int\n  http GET "/api/list"\n  auth public\n`,
         "InvalidPathParamType",
       ],
       [
         "invalid_204_non_unit",
-        `module Neg.Bad204\nlevel L1\nrealm shared\npub remote fn f() -> Int\n  http DELETE "/api/item"\n  auth public\n  status { ok: 204 }\n`,
+        `module Neg.Bad204\nrealm shared\npub remote fn f() -> Int\n  http DELETE "/api/item"\n  auth public\n  status { ok: 204 }\n`,
         "InvalidHttpStatus",
       ],
       [
         "invalid_ok_202",
-        `module Neg.Bad202\nlevel L1\nrealm shared\npub remote fn f() -> Int\n  http POST "/api/item"\n  auth public\n  status { ok: 202 }\n`,
+        `module Neg.Bad202\nrealm shared\npub remote fn f() -> Int\n  http POST "/api/item"\n  auth public\n  status { ok: 202 }\n`,
         "InvalidHttpStatus",
       ],
       [
         "unmapped_error_variant",
-        `module Neg.Unmap\nlevel L1\nrealm shared\npub error E = | BadReq | Gone\npub remote fn f() -> Int\n  fails E\n  http GET "/api/x"\n  auth public\n  status { BadReq: 400 }\n`,
+        `module Neg.Unmap\nrealm shared\npub error E = | BadReq | Gone\npub remote fn f() -> Int\n  fails E\n  http GET "/api/x"\n  auth public\n  status { BadReq: 400 }\n`,
         "UnmappedRemoteErrorStatus",
       ],
       [
         "duplicate_error_status",
-        `module Neg.DupSt\nlevel L1\nrealm shared\npub error E = | BadReq\npub remote fn f() -> Int\n  fails E\n  http GET "/api/x"\n  auth public\n  status { BadReq: 400, E.BadReq: 422 }\n`,
+        `module Neg.DupSt\nrealm shared\npub error E = | BadReq\npub remote fn f() -> Int\n  fails E\n  http GET "/api/x"\n  auth public\n  status { BadReq: 400, E.BadReq: 422 }\n`,
         "DuplicateRemoteErrorStatus",
       ],
       [
         "ambiguous_bare_error_variant",
-        `module Neg.AmbSt\nlevel L1\nrealm shared\npub error E1 = | Clash\npub error E2 = | Clash\npub remote fn f() -> Int\n  fails { E1, E2 }\n  http GET "/api/x"\n  auth public\n  status { Clash: 400 }\n`,
+        `module Neg.AmbSt\nrealm shared\npub error E1 = | Clash\npub error E2 = | Clash\npub remote fn f() -> Int\n  fails { E1, E2 }\n  http GET "/api/x"\n  auth public\n  status { Clash: 400 }\n`,
         "AmbiguousRemoteErrorStatus",
       ],
       [
         "get_forbids_write",
-        `module Neg.GetW\nlevel L1\nrealm shared\npub remote fn f() -> Int\n  uses { Write }\n  http GET "/api/x"\n  auth public\n`,
+        `module Neg.GetW\nrealm shared\npub remote fn f() -> Int\n  uses { Write }\n  http GET "/api/x"\n  auth public\n`,
         "HttpReadMethodEffectForbidden",
       ],
       [
         "head_forbids_non_idempotent",
-        `module Neg.HeadNI\nlevel L1\nrealm shared\npub remote fn f() -> Int\n  uses { NonIdempotent }\n  http HEAD "/api/x"\n  auth public\n`,
+        `module Neg.HeadNI\nrealm shared\npub remote fn f() -> Int\n  uses { NonIdempotent }\n  http HEAD "/api/x"\n  auth public\n`,
         "HttpReadMethodEffectForbidden",
       ],
       [
         "get_forbids_idempotent_false",
-        `module Neg.GetIdemFalse\nlevel L1\nrealm shared\npub remote fn f() -> Int\n  http GET "/api/x"\n  auth public\n  idempotent false\n`,
+        `module Neg.GetIdemFalse\nrealm shared\npub remote fn f() -> Int\n  http GET "/api/x"\n  auth public\n  idempotent false\n`,
         "HttpReadMethodEffectForbidden",
       ],
       [
         "sse_requires_get",
-        `module Neg.SsePost\nlevel L1\nrealm shared\npub struct Ev { n: Int }\npub remote fn f(scope: Scope(r)) -> Stream(r, Ev)\n  http POST "/api/ev"\n  auth public\n`,
+        `module Neg.SsePost\nrealm shared\npub struct Ev { n: Int }\npub remote fn f(scope: Scope(r)) -> Stream(r, Ev)\n  http POST "/api/ev"\n  auth public\n`,
         "SseRequiresGet",
       ],
       [
         "sse_unbound_region",
-        `module Neg.SseUnb\nlevel L1\nrealm shared\npub struct Ev { n: Int }\npub remote fn f() -> Stream(r, Ev)\n  http GET "/api/ev"\n  auth public\n`,
+        `module Neg.SseUnb\nrealm shared\npub struct Ev { n: Int }\npub remote fn f() -> Stream(r, Ev)\n  http GET "/api/ev"\n  auth public\n`,
         "UnboundStreamRegion",
       ],
       [
         "sse_mismatched_region",
-        `module Neg.SseMis\nlevel L1\nrealm shared\npub struct Ev { n: Int }\npub remote fn f(scope: Scope(s)) -> Stream(r, Ev)\n  http GET "/api/ev"\n  auth public\n`,
+        `module Neg.SseMis\nrealm shared\npub struct Ev { n: Int }\npub remote fn f(scope: Scope(s)) -> Stream(r, Ev)\n  http GET "/api/ev"\n  auth public\n`,
         "UnboundStreamRegion",
       ],
       [
         "secret_in_remote_param",
-        `module Neg.SecParam\nlevel L1\nrealm shared\npub remote fn f(tok: Secret(Text)) -> Int\n  http POST "/api/sec"\n  auth public\n`,
+        `module Neg.SecParam\nrealm shared\npub remote fn f(tok: Secret(Text)) -> Int\n  http POST "/api/sec"\n  auth public\n`,
         "SecretInRemoteSignature",
       ],
       [
         "fn_in_remote_signature",
-        `module Neg.FnSig\nlevel L1\nrealm shared\npub remote fn f(cb: fn(Int) -> Int) -> Int\n  http POST "/api/fn"\n  auth public\n`,
+        `module Neg.FnSig\nrealm shared\npub remote fn f(cb: fn(Int) -> Int) -> Int\n  http POST "/api/fn"\n  auth public\n`,
         "SecretInRemoteSignature",
       ],
       [
         "view_in_remote_signature",
-        `module Neg.ViewSig\nlevel L1\nrealm shared\npub type M = | Click\npub remote fn f() -> View(M)\n  http GET "/api/view"\n  auth public\n`,
+        `module Neg.ViewSig\nrealm shared\npub type M = | Click\npub remote fn f() -> View(M)\n  http GET "/api/view"\n  auth public\n`,
         "SecretInRemoteSignature",
       ],
       [
         "auth_principal_in_wire_signature",
-        `module Neg.PrincWire\nlevel L1\nrealm shared\npub struct UserPrincipal { id: Text }\npub error Unauth = | No\npub auth User -> UserPrincipal fails Unauth\npub remote fn forge(u: UserPrincipal) -> Int\n  http POST "/api/forge"\n  auth public\n`,
+        `module Neg.PrincWire\nrealm shared\npub struct UserPrincipal { id: Text }\npub error Unauth = | No\npub auth User -> UserPrincipal fails Unauth\npub remote fn forge(u: UserPrincipal) -> Int\n  http POST "/api/forge"\n  auth public\n`,
         "SchemaForbiddenType",
       ],
       [
         "ambiguous_http_route_dynamic",
-        `module Neg.AmbRt\nlevel L1\nrealm shared\npub remote fn a(id: Int) -> Int\n  http GET "/api/polls/{id}"\n  auth public\npub remote fn b(slug: Text) -> Int\n  http GET "/api/polls/{slug}"\n  auth public\n`,
+        `module Neg.AmbRt\nrealm shared\npub remote fn a(id: Int) -> Int\n  http GET "/api/polls/{id}"\n  auth public\npub remote fn b(slug: Text) -> Int\n  http GET "/api/polls/{slug}"\n  auth public\n`,
         "AmbiguousHttpRoute",
       ],
     ];
@@ -609,12 +607,12 @@ pub remote fn stream_room(scope: Scope(r), id: Api.PollId) -> Stream(r, Api.Room
       writeProjFile(
         p,
         "src/Api.tt",
-        `module Api\nlevel L1\nrealm shared\npub struct UserPrincipal { id: Text }\npub error Unauth = | No\npub auth User -> UserPrincipal fails Unauth\npub remote fn me(x: Int) -> Int\n  fails Unauth\n  http GET "/api/me"\n  auth User\n  status { Unauth: 401 }\n`,
+        `module Api\nrealm shared\npub struct UserPrincipal { id: Text }\npub error Unauth = | No\npub auth User -> UserPrincipal fails Unauth\npub remote fn me(x: Int) -> Int\n  fails Unauth\n  http GET "/api/me"\n  auth User\n  status { Unauth: 401 }\n`,
       );
       writeProjFile(
         p,
         "src/Srv.tt",
-        `module Srv\nlevel L1\nrealm server\nimport Api\npub remote fn me(x: Int) -> Int fails Api.Unauth = x\n`,
+        `module Srv\nrealm server\nimport Api\npub remote fn me(x: Int) -> Int fails Api.Unauth = x\n`,
       );
       const r = checkProjectDiags(bin, p);
       check(
@@ -629,12 +627,12 @@ pub remote fn stream_room(scope: Scope(r), id: Api.PollId) -> Stream(r, Api.Room
       writeProjFile(
         p,
         "src/Api.tt",
-        `module Api\nlevel L1\nrealm shared\npub struct UserPrincipal { id: Text }\npub error Unauth = | No\npub auth User -> UserPrincipal fails Unauth\npub remote fn me() -> Int\n  fails Unauth\n  http GET "/api/me"\n  auth User\n  status { Unauth: 401 }\n`,
+        `module Api\nrealm shared\npub struct UserPrincipal { id: Text }\npub error Unauth = | No\npub auth User -> UserPrincipal fails Unauth\npub remote fn me() -> Int\n  fails Unauth\n  http GET "/api/me"\n  auth User\n  status { Unauth: 401 }\n`,
       );
       writeProjFile(
         p,
         "src/Srv.tt",
-        `module Srv\nlevel L1\nrealm server\nimport Api\npub fn serve(routes: { me: fn(Api.UserPrincipal) -> Int fails Api.Unauth }, auth: {}) -> Int = 0\npub remote fn me(u: Api.UserPrincipal) -> Int fails Api.Unauth = 1\npub fn boot() -> Int = serve(routes: { me: me }, auth: {})\n`,
+        `module Srv\nrealm server\nimport Api\npub fn serve(routes: { me: fn(Api.UserPrincipal) -> Int fails Api.Unauth }, auth: {}) -> Int = 0\npub remote fn me(u: Api.UserPrincipal) -> Int fails Api.Unauth = 1\npub fn boot() -> Int = serve(routes: { me: me }, auth: {})\n`,
       );
       const r = checkProjectDiags(bin, p);
       check(
@@ -649,12 +647,12 @@ pub remote fn stream_room(scope: Scope(r), id: Api.PollId) -> Stream(r, Api.Room
       writeProjFile(
         p,
         "src/Api.tt",
-        `module Api\nlevel L1\nrealm shared\npub struct UserPrincipal { id: Text }\npub error Unauth = | No\npub auth User -> UserPrincipal fails Unauth\npub remote fn me() -> Int\n  fails Unauth\n  http GET "/api/me"\n  auth User\n  status { Unauth: 401 }\n`,
+        `module Api\nrealm shared\npub struct UserPrincipal { id: Text }\npub error Unauth = | No\npub auth User -> UserPrincipal fails Unauth\npub remote fn me() -> Int\n  fails Unauth\n  http GET "/api/me"\n  auth User\n  status { Unauth: 401 }\n`,
       );
       writeProjFile(
         p,
         "src/Srv.tt",
-        `module Srv\nlevel L1\nrealm server\nimport Api\n@auth_verifier(Api.User)\npub fn verify_u(t: Text) -> Api.UserPrincipal fails Api.Unauth uses { Write } = Api.UserPrincipal { id: t }\npub remote fn me(u: Api.UserPrincipal) -> Int fails Api.Unauth = 1\n`,
+        `module Srv\nrealm server\nimport Api\n@auth_verifier(Api.User)\npub fn verify_u(t: Text) -> Api.UserPrincipal fails Api.Unauth uses { Write } = Api.UserPrincipal { id: t }\npub remote fn me(u: Api.UserPrincipal) -> Int fails Api.Unauth = 1\n`,
       );
       const r = checkProjectDiags(bin, p);
       check(
@@ -689,7 +687,7 @@ pub remote fn stream_room(scope: Scope(r), id: Api.PollId) -> Stream(r, Api.Room
       writeProjFile(baseP, "src/Poll/Server.tt", srvSrc);
       writeProjFile(curP, "src/Poll/Api.tt", apiSrc.replace('"/api/polls"', '"/api/v2/polls"'));
       writeProjFile(curP, "src/Poll/Server.tt", srvSrc);
-      const ar = runTautc(bin, ["audit", "--diff", baseP, "--z3", "--json", curP]);
+      const ar = runTautc(bin, ["audit", "--diff", baseP, "--json", curP]);
       check(ar.status !== 0, `audit --diff blocks path change (status=${ar.status}, stdout=${ar.stdout})`);
       check(ar.stdout.includes("RemoteSurfaceChanged"), `audit --diff path change reports RemoteSurfaceChanged: ${ar.stdout}`);
     }
@@ -698,15 +696,15 @@ pub remote fn stream_room(scope: Scope(r), id: Api.PollId) -> Stream(r, Api.Room
     {
       const baseP = mkProj("g2_audit_auth_base");
       const curP = mkProj("g2_audit_auth_pub");
-      const baseApi = `module A\nlevel L1\nrealm shared\npub struct UserPrincipal { id: Text }\npub error Unauth = | No\npub auth User -> UserPrincipal fails Unauth\npub remote fn op(x: Int) -> Int\n  fails Unauth\n  http POST "/api/op"\n  auth User\n  status { ok: 200, Unauth: 401 }\n  idempotent false\n`;
+      const baseApi = `module A\nrealm shared\npub struct UserPrincipal { id: Text }\npub error Unauth = | No\npub auth User -> UserPrincipal fails Unauth\npub remote fn op(x: Int) -> Int\n  fails Unauth\n  http POST "/api/op"\n  auth User\n  status { ok: 200, Unauth: 401 }\n  idempotent false\n`;
       const curApi = baseApi.replace("  auth User", "  auth public");
       writeProjFile(baseP, "src/A.tt", baseApi);
       writeProjFile(curP, "src/A.tt", curApi);
-      const ar = runTautc(bin, ["audit", "--diff", baseP, "--z3", "--json", curP]);
+      const ar = runTautc(bin, ["audit", "--diff", baseP, "--json", curP]);
       check(ar.status !== 0, "audit --diff blocks auth Policy -> public");
       check(
-        ar.stdout.includes("AuthVerifierChanged") && ar.stdout.includes("TrustIncreased") && ar.stdout.includes("CODEOWNERS APPROVAL REQUIRED"),
-        `audit --diff auth weakening reports AuthVerifierChanged + TrustIncreased + CODEOWNERS: ${ar.stdout}`,
+        ar.stdout.includes("AuthVerifierChanged") && ar.stdout.includes("TrustIncreased") && ar.stdout.includes("ReviewRequired"),
+        `audit --diff auth weakening reports AuthVerifierChanged + TrustIncreased: ${ar.stdout}`,
       );
     }
 
@@ -714,11 +712,11 @@ pub remote fn stream_room(scope: Scope(r), id: Api.PollId) -> Stream(r, Api.Room
     {
       const baseP = mkProj("g2_audit_idem_base");
       const curP = mkProj("g2_audit_idem_true");
-      const baseApi = `module A\nlevel L1\nrealm shared\npub remote fn op(x: Int) -> Int\n  http POST "/api/op"\n  auth public\n  idempotent false\n`;
+      const baseApi = `module A\nrealm shared\npub remote fn op(x: Int) -> Int\n  http POST "/api/op"\n  auth public\n  idempotent false\n`;
       const curApi = baseApi.replace("idempotent false", "idempotent true");
       writeProjFile(baseP, "src/A.tt", baseApi);
       writeProjFile(curP, "src/A.tt", curApi);
-      const ar = runTautc(bin, ["audit", "--diff", baseP, "--z3", "--json", curP]);
+      const ar = runTautc(bin, ["audit", "--diff", baseP, "--json", curP]);
       check(ar.status !== 0, "audit --diff blocks idempotent false -> true");
       check(
         ar.stdout.includes("RemoteSurfaceChanged") && ar.stdout.includes("TrustIncreased"),
@@ -738,7 +736,7 @@ pub remote fn stream_room(scope: Scope(r), id: Api.PollId) -> Stream(r, Api.Room
         "src/Poll/Server.tt",
         srvSrc.replace('if token == ""', 'if token == "never-empty"'),
       );
-      const ar = runTautc(bin, ["audit", "--diff", baseP, "--z3", "--json", curP]);
+      const ar = runTautc(bin, ["audit", "--diff", baseP, "--json", curP]);
       check(ar.status !== 0, "audit --diff blocks verifier body change");
       check(
         ar.stdout.includes("AuthVerifierChanged") && ar.stdout.includes("TrustIncreased"),
@@ -754,7 +752,7 @@ pub remote fn stream_room(scope: Scope(r), id: Api.PollId) -> Stream(r, Api.Room
       writeProjFile(
         cHttpProj,
         "src/HttpC.tt",
-        `module HttpC\nlevel L1\nrealm shared\npub remote fn ping() -> Int\n  http GET "/api/ping"\n  auth public\n`,
+        `module HttpC\nrealm shared\npub remote fn ping() -> Int\n  http GET "/api/ping"\n  auth public\n`,
       );
       const cr = runTautc(bin, ["build", "--c", cHttpProj, "--out", join(cHttpProj, "out_c")]);
       const combined = `${cr.stdout}\n${cr.stderr}`;
@@ -765,7 +763,7 @@ pub remote fn stream_room(scope: Scope(r), id: Api.PollId) -> Stream(r, Api.Room
       writeProjFile(
         cSseProj,
         "src/SseC.tt",
-        `module SseC\nlevel L1\nrealm shared\npub struct Ev { n: Int }\npub remote fn evs(scope: Scope(r)) -> Stream(r, Ev)\n  http GET "/api/evs"\n  auth public\n`,
+        `module SseC\nrealm shared\npub struct Ev { n: Int }\npub remote fn evs(scope: Scope(r)) -> Stream(r, Ev)\n  http GET "/api/evs"\n  auth public\n`,
       );
       const cr = runTautc(bin, ["build", "--c", cSseProj, "--out", join(cSseProj, "out_c")]);
       const combined = `${cr.stdout}\n${cr.stderr}`;
@@ -776,7 +774,7 @@ pub remote fn stream_room(scope: Scope(r), id: Api.PollId) -> Stream(r, Api.Room
       writeProjFile(
         cAuthProj,
         "src/AuthC.tt",
-        `module AuthC\nlevel L1\nrealm shared\npub struct UserPrincipal { id: Text }\npub error Unauth = | No\npub auth User -> UserPrincipal fails Unauth\npub export fn ok(x: Int) -> Int = x + 1\n`,
+        `module AuthC\nrealm shared\npub struct UserPrincipal { id: Text }\npub error Unauth = | No\npub auth User -> UserPrincipal fails Unauth\npub export fn ok(x: Int) -> Int = x + 1\n`,
       );
       const cr = runTautc(bin, ["build", "--c", cAuthProj, "--out", join(cAuthProj, "out_c")]);
       const combined = `${cr.stdout}\n${cr.stderr}`;

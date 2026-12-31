@@ -162,7 +162,7 @@ async function main(): Promise<void> {
 
       const bytesTt = readFileSync(join(STD_DIR, "Core/Bytes.tt"), "utf8");
       check(bytesTt.includes("module Core.Bytes"), "§0 Core/Bytes.tt must declare module Core.Bytes");
-      check(bytesTt.includes("level L3"), "§0 Core/Bytes.tt must stay level L3");
+
       check(bytesTt.includes("realm shared"), "§0 Core/Bytes.tt must stay realm shared");
 
       const rtBuf = readFileSync(join(STD_DIR, "runtime/_taut_bytes.mjs"));
@@ -177,7 +177,6 @@ async function main(): Promise<void> {
         pureProj,
         "src/App/NoBytes.tt",
         `module App.NoBytes
-level L3
 realm shared
 pub export fn inc(x: Int) -> Int = x + 1
 `,
@@ -197,7 +196,7 @@ pub export fn inc(x: Int) -> Int = x + 1
       const pureJs = readFileSync(join(pureOut, "_internal/App.NoBytes.mjs"), "utf8");
       check(!pureJs.includes("_taut_bytes.mjs"), "§0 pure project must NOT import _taut_bytes.mjs");
 
-      console.log(`  [§0] fmt --check, level L3/realm shared, _taut_bytes.mjs (${rtBuf.length} B raw / ${gzLen} B gz9, ${ENGINE}): OK`);
+      console.log(`  [§0] fmt --check, realm shared, _taut_bytes.mjs (${rtBuf.length} B raw / ${gzLen} B gz9, ${ENGINE}): OK`);
     }
 
     // -------------------------------------------------------------------------
@@ -212,7 +211,6 @@ pub export fn inc(x: Int) -> Int = x + 1
       proj,
       "src/App/ClientBytes.tt",
       `module App.ClientBytes
-level L3
 realm client
 
 import Core.Bytes
@@ -227,7 +225,6 @@ pub export fn client_roundtrip_utf8(s: Text) -> Outcome(Text, Core.Bytes.BytesEr
       proj,
       "src/App/BytesHarness.tt",
       `module App.BytesHarness
-level L1
 realm server
 
 import Core.Array

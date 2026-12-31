@@ -45,7 +45,6 @@ function parseBin(): string {
 interface ParseOk {
   ok: true;
   module: string;
-  level: string;
   realm: string | null;
   imports: string[];
   decls: Array<{ kind: string; name: string }>;
@@ -116,7 +115,6 @@ function main(): void {
     // -------------------------------------------------------------------------
     {
       const src = `module Workshop.Auth
-level L1
 realm shared
 
 pub struct Facilitator {
@@ -167,7 +165,6 @@ auth Internal fails { Unauthorized, Forbidden }
     // -------------------------------------------------------------------------
     {
       const src = `module Workshop.Api
-level L1
 realm shared
 
 pub auth Facilitator fails Unauthorized
@@ -263,7 +260,6 @@ auth TrailingPolicy fails Unauthorized
     // -------------------------------------------------------------------------
     {
       const src = `module Workshop.Comments
-level L1
 realm shared
 
 -- auth policy doc
@@ -295,7 +291,6 @@ pub remote fn create_poll(input: CreatePollInput) -> PollDetail
     // -------------------------------------------------------------------------
     {
       const src = `module Workshop.CtxKeywords
-level L1
 realm shared
 
 pub struct HttpResp {
@@ -352,112 +347,112 @@ pub remote fn check(status: Int, http: Int, auth: Int) -> Bool
     const badCases: Array<{ id: string; src: string; expectCode: string }> = [
       {
         id: "auth-lowercase-name",
-        src: "module M\nlevel L1\nrealm shared\npub auth admin fails Unauthorized\n",
+        src: "module M\nrealm shared\npub auth admin fails Unauthorized\n",
         expectCode: "ExpectedToken",
       },
       {
         id: "auth-missing-fails",
-        src: "module M\nlevel L1\nrealm shared\npub auth Admin\n",
+        src: "module M\nrealm shared\npub auth Admin\n",
         expectCode: "ExpectedToken",
       },
       {
         id: "auth-empty-fails",
-        src: "module M\nlevel L1\nrealm shared\npub auth Admin fails {}\n",
+        src: "module M\nrealm shared\npub auth Admin fails {}\n",
         expectCode: "ExpectedToken",
       },
       {
         id: "auth-row-var",
-        src: "module M\nlevel L1\nrealm shared\npub auth Admin fails e\n",
+        src: "module M\nrealm shared\npub auth Admin fails e\n",
         expectCode: "UnexpectedToken",
       },
       {
         id: "http-invalid-method-options",
-        src: 'module M\nlevel L1\nrealm shared\npub remote fn f() -> Int\n  http OPTIONS "/x"\n  auth public\n',
+        src: 'module M\nrealm shared\npub remote fn f() -> Int\n  http OPTIONS "/x"\n  auth public\n',
         expectCode: "UnexpectedToken",
       },
       {
         id: "http-lowercase-method",
-        src: 'module M\nlevel L1\nrealm shared\npub remote fn f() -> Int\n  http get "/x"\n  auth public\n',
+        src: 'module M\nrealm shared\npub remote fn f() -> Int\n  http get "/x"\n  auth public\n',
         expectCode: "UnexpectedToken",
       },
       {
         id: "http-missing-string-path",
-        src: "module M\nlevel L1\nrealm shared\npub remote fn f() -> Int\n  http GET /api/x\n  auth public\n",
+        src: "module M\nrealm shared\npub remote fn f() -> Int\n  http GET /api/x\n  auth public\n",
         expectCode: "ExpectedToken",
       },
       {
         id: "auth-clause-invalid-lowercase",
-        src: 'module M\nlevel L1\nrealm shared\npub remote fn f() -> Int\n  http GET "/x"\n  auth private\n',
+        src: 'module M\nrealm shared\npub remote fn f() -> Int\n  http GET "/x"\n  auth private\n',
         expectCode: "ExpectedToken",
       },
       {
         id: "status-lowercase-key",
-        src: 'module M\nlevel L1\nrealm shared\npub remote fn f() -> Int\n  http GET "/x"\n  auth public\n  status { notFound: 404 }\n',
+        src: 'module M\nrealm shared\npub remote fn f() -> Int\n  http GET "/x"\n  auth public\n  status { notFound: 404 }\n',
         expectCode: "ExpectedToken",
       },
       {
         id: "status-code-too-low",
-        src: 'module M\nlevel L1\nrealm shared\npub remote fn f() -> Int\n  http GET "/x"\n  auth public\n  status { Err: 99 }\n',
+        src: 'module M\nrealm shared\npub remote fn f() -> Int\n  http GET "/x"\n  auth public\n  status { Err: 99 }\n',
         expectCode: "UnexpectedToken",
       },
       {
         id: "status-code-too-high",
-        src: 'module M\nlevel L1\nrealm shared\npub remote fn f() -> Int\n  http GET "/x"\n  auth public\n  status { Err: 600 }\n',
+        src: 'module M\nrealm shared\npub remote fn f() -> Int\n  http GET "/x"\n  auth public\n  status { Err: 600 }\n',
         expectCode: "UnexpectedToken",
       },
       {
         id: "status-code-duration-literal",
-        src: 'module M\nlevel L1\nrealm shared\npub remote fn f() -> Int\n  http GET "/x"\n  auth public\n  status { Err: 500_ms }\n',
+        src: 'module M\nrealm shared\npub remote fn f() -> Int\n  http GET "/x"\n  auth public\n  status { Err: 500_ms }\n',
         expectCode: "UnexpectedToken",
       },
       {
         id: "status-code-string",
-        src: 'module M\nlevel L1\nrealm shared\npub remote fn f() -> Int\n  http GET "/x"\n  auth public\n  status { Err: "404" }\n',
+        src: 'module M\nrealm shared\npub remote fn f() -> Int\n  http GET "/x"\n  auth public\n  status { Err: "404" }\n',
         expectCode: "ExpectedToken",
       },
       {
         id: "status-duplicate-ok",
-        src: 'module M\nlevel L1\nrealm shared\npub remote fn f() -> Int\n  http GET "/x"\n  auth public\n  status { ok: 200, ok: 201 }\n',
+        src: 'module M\nrealm shared\npub remote fn f() -> Int\n  http GET "/x"\n  auth public\n  status { ok: 200, ok: 201 }\n',
         expectCode: "DuplicateClause",
       },
       {
         id: "status-multiline-missing-trailing-comma",
-        src: 'module M\nlevel L1\nrealm shared\npub remote fn f() -> Int\n  http GET "/x"\n  auth public\n  status {\n    Err: 404\n  }\n',
+        src: 'module M\nrealm shared\npub remote fn f() -> Int\n  http GET "/x"\n  auth public\n  status {\n    Err: 404\n  }\n',
         expectCode: "MissingTrailingComma",
       },
       {
         id: "idempotent-missing-bool",
-        src: 'module M\nlevel L1\nrealm shared\npub remote fn f() -> Int\n  http GET "/x"\n  auth public\n  idempotent\n',
+        src: 'module M\nrealm shared\npub remote fn f() -> Int\n  http GET "/x"\n  auth public\n  idempotent\n',
         expectCode: "ExpectedToken",
       },
       {
         id: "idempotent-non-bool",
-        src: 'module M\nlevel L1\nrealm shared\npub remote fn f() -> Int\n  http GET "/x"\n  auth public\n  idempotent yes\n',
+        src: 'module M\nrealm shared\npub remote fn f() -> Int\n  http GET "/x"\n  auth public\n  idempotent yes\n',
         expectCode: "ExpectedToken",
       },
       {
         id: "duplicate-http-clause",
-        src: 'module M\nlevel L1\nrealm shared\npub remote fn f() -> Int\n  http GET "/a"\n  http POST "/b"\n  auth public\n',
+        src: 'module M\nrealm shared\npub remote fn f() -> Int\n  http GET "/a"\n  http POST "/b"\n  auth public\n',
         expectCode: "DuplicateClause",
       },
       {
         id: "duplicate-auth-clause",
-        src: "module M\nlevel L1\nrealm shared\npub remote fn f() -> Int\n  auth public\n  auth Admin\n",
+        src: "module M\nrealm shared\npub remote fn f() -> Int\n  auth public\n  auth Admin\n",
         expectCode: "DuplicateClause",
       },
       {
         id: "duplicate-status-clause",
-        src: "module M\nlevel L1\nrealm shared\npub remote fn f() -> Int\n  status { ok: 200 }\n  status { ok: 201 }\n",
+        src: "module M\nrealm shared\npub remote fn f() -> Int\n  status { ok: 200 }\n  status { ok: 201 }\n",
         expectCode: "DuplicateClause",
       },
       {
         id: "duplicate-idempotent-clause",
-        src: "module M\nlevel L1\nrealm shared\npub remote fn f() -> Int\n  idempotent true\n  idempotent false\n",
+        src: "module M\nrealm shared\npub remote fn f() -> Int\n  idempotent true\n  idempotent false\n",
         expectCode: "DuplicateClause",
       },
       {
         id: "http-on-non-remote-fn",
-        src: 'module M\nlevel L1\nrealm shared\npub fn plain() -> Int\n  http GET "/x"\n= 1\n',
+        src: 'module M\nrealm shared\npub fn plain() -> Int\n  http GET "/x"\n= 1\n',
         expectCode: "ExpectedToken",
       },
     ];
@@ -473,7 +468,6 @@ pub remote fn check(status: Int, http: Int, auth: Int) -> Bool
     // Multiline status missing trailing comma collects lint in --collect-lints mode
     {
       const mlSrc = `module M
-level L1
 realm shared
 pub remote fn f() -> Int
   http GET "/x"
@@ -493,9 +487,9 @@ pub remote fn f() -> Int
     // §6. Byte-Identical Regression Check on Existing Phase 0B Cores
     // -------------------------------------------------------------------------
     const existingCores = [
-      resolve(REPO_ROOT, "phase0/0b-verify/cores/ledger.tt"),
-      resolve(REPO_ROOT, "phase0/0b-verify/cores/inventory.tt"),
-      resolve(REPO_ROOT, "phase0/0b-verify/cores/invoice.tt"),
+      resolve(REPO_ROOT, "compiler/tests/cores/ledger.tt"),
+      resolve(REPO_ROOT, "compiler/tests/cores/inventory.tt"),
+      resolve(REPO_ROOT, "compiler/tests/cores/invoice.tt"),
     ];
     for (const corePath of existingCores) {
       if (!existsSync(corePath)) continue;

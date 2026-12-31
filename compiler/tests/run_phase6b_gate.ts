@@ -18,7 +18,7 @@
  *          `diff_phase6f_sql.ts`, `diff_phase6e_syntax.ts`
  *   6. FULL Phase 6A / 6.0 / 5B / 4 / 3B / 3A / 2 / 1 regression suites on BOTH Bun & Node:
  *        - `diff_phase6a.ts`, `diff_phase6a_sidecar.ts`, `diff_phase6a_caps.ts`,
- *          `diff_phase6a_rows.ts`, `diff_phase6a_fp7.ts`, `diff_phase6_0.ts`,
+ *          `diff_phase6a_rows.ts`, `diff_rule_cache.ts`, `diff_phase6_0.ts`,
  *          `diff_phase5b.ts`, `diff_phase4.ts`, `diff_phase3b.ts`, `diff_phase3a.ts`,
  *          `diff_verify.ts`, `diff_typecheck.ts`, `diff_l1_trust.ts`,
  *          `diff_cache.ts`, `diff_audit_cli.ts`, `diff_js_boundary.ts`, `diff_syntax.ts`
@@ -28,6 +28,7 @@
  *   bun run test:phase6b [--json-out <path>]
  */
 
+import { checkLibcOnly, MAX_OPT3_BYTES, MAX_OPTZ_BYTES } from "./helpers/release.ts";
 import { countTestZ3 as countZombieZ3 } from "./helpers/process_leaks.ts";
 import { spawnSync } from "node:child_process";
 import { existsSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -41,8 +42,6 @@ const REPO_ROOT = resolve(THIS_DIR, "../..");
 const COMPILER_DIR = resolve(REPO_ROOT, "compiler");
 const STD_DIR = resolve(REPO_ROOT, "std");
 
-const MAX_OPT3_BYTES = 12 * 1024 * 1024; // 12.00 MiB Phase 6 libc-only cap at --opt 3
-const MAX_OPTZ_BYTES = 8 * 1024 * 1024;  // 8.00 MiB compact libc-only cap at --opt z
 
 const BLOOD_DEFAULT = resolve(homedir(), ".blood/bin/blood");
 const BLOOD_BIN = process.env.BLOOD_BIN
@@ -147,29 +146,6 @@ function runStep(
     `${ok ? "PASS" : "FAIL"}  [${phase.padEnd(7)}] ${name.padEnd(44)} ${Math.round(elapsedMs).toString().padStart(6)} ms  ${detail}`,
   );
   return { res, stdout: r.stdout ?? "", stderr: r.stderr ?? "" };
-}
-
-function checkLibcOnly(binPath: string): { libcOnly: boolean; libs: string[] } {
-  if (!existsSync(binPath)) return { libcOnly: false, libs: [] };
-  if (process.platform === "darwin") {
-    const ot = spawnSync("otool", ["-L", binPath], { encoding: "utf8" });
-    const libs = ot.stdout
-      .split("\n")
-      .slice(1)
-      .map((l) => l.trim().split(" ")[0])
-      .filter(Boolean);
-    const libcOnly = libs.length === 1 && libs[0].includes("libSystem.B.dylib");
-    return { libcOnly, libs };
-  }
-  if (process.platform === "linux") {
-    const ld = spawnSync("ldd", [binPath], { encoding: "utf8" });
-    const libs = ld.stdout.split("\n").map((l) => l.trim()).filter(Boolean);
-    const libcOnly = libs.every((l) =>
-      /libc\.so|libm\.so|libdl\.so|libpthread\.so|ld-linux|linux-vdso/.test(l),
-    );
-    return { libcOnly, libs };
-  }
-  return { libcOnly: true, libs: [] };
 }
 
 function collectStdTtFiles(): string[] {
@@ -331,7 +307,7 @@ function main(): void {
       ["P6A", "diff_phase6a_sidecar.ts"],
       ["P6A", "diff_phase6a_caps.ts"],
       ["P6A", "diff_phase6a_rows.ts"],
-      ["P6A", "diff_phase6a_fp7.ts"],
+      ["P6A", "diff_rule_cache.ts"],
       ["P6.0", "diff_phase6_0.ts"],
     ];
     for (const [phase, file] of phase6aSuites) {

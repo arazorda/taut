@@ -118,7 +118,6 @@ async function main(): Promise<void> {
         proj,
         "src/App/SpanSpawn.tt",
         `module App.SpanSpawn
-level L1
 realm server
 
 import Std.Trace
@@ -190,7 +189,6 @@ pub export fn spawn_and_join_in_span() -> Int uses { Async } = {
         badProj,
         "src/App/BadSpan.tt",
         `module App.BadSpan
-level L1
 realm server
 
 import Std.Trace
@@ -230,7 +228,6 @@ pub fn bad() -> Int uses { Async, Trace.Trace } = {
         optProj,
         "src/App/BadOpt.tt",
         `module App.BadOpt
-level L1
 realm server
 
 import Core.Option
@@ -253,7 +250,6 @@ pub fn bad() -> Option(Int) uses { Async } = {
 
       // Stdin matrix covering every builtin & forwarding path
       const syncHdr = `module App.R013
-level L1
 realm server
 import Core.Array
 
@@ -428,7 +424,6 @@ pub fn bad() -> Int = run_sync(fn() => Schedule.retry(2, fn() => {
       const wlOk = typecheckStdin(
         bin,
         `module App.R013WlOk
-level L1
 realm server
 pub cap Clock in realm server {
   pub fn now() -> Int
@@ -450,25 +445,25 @@ pub fn ok() -> Int = run_any(fn() => with_layer(FixedClock, fn() => Clock.now())
     // -------------------------------------------------------------------------
     {
       const refNegs: Array<[string, string]> = [
-        ["l1_top_level_ref_new", `module R04.RefL1\nlevel L1\nrealm server\nlet counter = Ref.new(0)\n`],
-        ["l0_top_level_ref_new", `module R04.RefL0\nlevel L0\nrealm server\nlet counter = Ref.new(0)\n`],
-        ["l2_top_level_ref_new", `module R04.RefL2\nlevel L2\nrealm server\nlet counter = Ref.new(0)\n`],
-        ["l3_top_level_ref_new", `module R04.RefL3\nlevel L3\nrealm server\nlet counter = Ref.new(0)\n`],
+        ["l1_top_level_ref_new", `module R04.RefL1\nrealm server\nlet counter = Ref.new(0)\n`],
+        ["l0_top_level_ref_new", `module R04.RefL0\nrealm server\nlet counter = Ref.new(0)\n`],
+        ["l2_top_level_ref_new", `module R04.RefL2\nrealm server\nlet counter = Ref.new(0)\n`],
+        ["l3_top_level_ref_new", `module R04.RefL3\nrealm server\nlet counter = Ref.new(0)\n`],
         [
           "l1_indirect_top_level_ref",
-          `module R04.RefInd\nlevel L1\nrealm server\nfn mk() -> Ref(Int) = Ref.new(0)\nlet g = mk()\n`,
+          `module R04.RefInd\nrealm server\nfn mk() -> Ref(Int) = Ref.new(0)\nlet g = mk()\n`,
         ],
         [
           "l1_record_wrapped_top_level_ref",
-          `module R04.RefRec\nlevel L1\nrealm server\nfn mk() -> Ref(Int) = Ref.new(0)\nlet g = { c: mk() }\n`,
+          `module R04.RefRec\nrealm server\nfn mk() -> Ref(Int) = Ref.new(0)\nlet g = { c: mk() }\n`,
         ],
         [
           "l1_array_wrapped_top_level_ref",
-          `module R04.RefArr\nlevel L1\nrealm server\nfn mk() -> Ref(Int) = Ref.new(0)\nlet g = [mk()]\n`,
+          `module R04.RefArr\nrealm server\nfn mk() -> Ref(Int) = Ref.new(0)\nlet g = [mk()]\n`,
         ],
         [
           "l1_closure_block_top_level_ref",
-          `module R04.RefClos\nlevel L1\nrealm server\nlet inc = {\n  let r = Ref.new(0)\n  fn() => {\n    Ref.set(r, Ref.get(r) + 1)\n    Ref.get(r)\n  }\n}\n`,
+          `module R04.RefClos\nrealm server\nlet inc = {\n  let r = Ref.new(0)\n  fn() => {\n    Ref.set(r, Ref.get(r) + 1)\n    Ref.get(r)\n  }\n}\n`,
         ],
       ];
       for (const [name, src] of refNegs) {
@@ -483,7 +478,6 @@ pub fn ok() -> Int = run_any(fn() => with_layer(FixedClock, fn() => Clock.now())
       const refPos = typecheckStdin(
         bin,
         `module R04.RefLocalOk
-level L1
 realm server
 pub fn local_counter() -> Int = {
   let c = Ref.new(10)
@@ -509,7 +503,6 @@ simulate "local_ref_sim" uses { Async } = {
         [
           "empty_uses_foreign_fn_requires_host_at_caller",
           `module R04.FfiNoHost
-level L1
 realm server
 foreign npm "ext" as Ext
 foreign fn Ext.read(x: Int) -> Int
@@ -522,7 +515,6 @@ pub fn pure_fn() -> Int = Ext.read(x: 1)
         [
           "empty_uses_foreign_fn_forbidden_in_shared",
           `module R04.FfiShared
-level L1
 realm shared
 foreign npm "ext" as Ext
 foreign fn Ext.read(x: Int) -> Int
@@ -534,7 +526,6 @@ foreign fn Ext.read(x: Int) -> Int
         [
           "pure_foreign_rejects_access_write",
           `module R04.PfW
-level L1
 realm server
 foreign npm "ext" as Ext
 @pure_foreign
@@ -546,7 +537,6 @@ foreign fn Ext.put(x: Int) -> Int
         [
           "pure_foreign_rejects_idempotent_false",
           `module R04.PfNI
-level L1
 realm server
 foreign npm "ext" as Ext
 @pure_foreign
@@ -558,7 +548,6 @@ foreign fn Ext.fire(x: Int) -> Int
         [
           "pure_foreign_rejects_via_promise",
           `module R04.PfProm
-level L1
 realm server
 foreign npm "ext" as Ext
 @pure_foreign
@@ -570,7 +559,6 @@ foreign fn Ext.fetch(x: Int) -> Int
         [
           "pure_foreign_rejects_uses_clause",
           `module R04.PfUses
-level L1
 realm server
 foreign npm "ext" as Ext
 @pure_foreign
@@ -582,7 +570,6 @@ foreign fn Ext.u(x: Int) -> Int
         [
           "pure_foreign_rejected_on_normal_fn",
           `module R04.PfNormalFn
-level L1
 realm server
 @pure_foreign
 pub fn f(x: Int) -> Int = x
@@ -592,7 +579,6 @@ pub fn f(x: Int) -> Int = x
         [
           "layer_calling_impure_foreign_fn_without_host_rejected",
           `module R04.LayerFfiNoHost
-level L1
 realm server
 pub cap Store in realm server {
   pub fn get() -> Int
@@ -612,7 +598,6 @@ pub layer BadLayer provides { Store } uses { Raw } = provide {
         [
           "layer_referencing_impure_foreign_fn_value_without_host_rejected",
           `module R04.LayerFfiValNoHost
-level L1
 realm server
 pub cap Store in realm server {
   pub fn get() -> Int
@@ -632,7 +617,6 @@ pub layer BadLayer provides { Store } uses { Raw } = provide {
         [
           "with_layer_host_layer_cannot_discharge_to_pure",
           `module R04.LayerHostNoDischarge
-level L1
 realm server
 pub cap Store in realm server {
   pub fn get() -> Int
@@ -663,7 +647,6 @@ pub fn bad_pure() -> Int = with_layer(LiveStore, fn() => Store.get())
       const ffiPos = typecheckStdin(
         bin,
         `module R04.FfiPos
-level L1
 realm server
 pub cap Store in realm server {
   pub fn get() -> Int
@@ -695,7 +678,6 @@ pub fn pure_ok() -> Int = with_layer(PureStore, fn() => Store.get()) + Ext.pure_
         pfProj,
         "src/App/PureFfi.tt",
         `module App.PureFfi
-level L1
 realm server
 foreign npm "./pure_mod.mjs" as PureMod
 @pure_foreign

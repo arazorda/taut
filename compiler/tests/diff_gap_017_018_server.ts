@@ -256,7 +256,6 @@ async function main(): Promise<void> {
         negGetProj,
         "src/Neg/Api.tt",
         `module Neg.Api
-level L1
 realm shared
 
 pub remote fn bad_get() -> Int
@@ -269,7 +268,6 @@ pub remote fn bad_get() -> Int
         negGetProj,
         "src/Neg/Srv.tt",
         `module Neg.Srv
-level L1
 realm server
 
 import Neg.Api
@@ -295,7 +293,6 @@ pub remote fn bad_get() -> Int
         negMissProj,
         "src/Neg/Api.tt",
         `module Neg.Api
-level L1
 realm shared
 
 pub remote fn create_x(name: Text) -> Int
@@ -308,7 +305,6 @@ pub remote fn create_x(name: Text) -> Int
         negMissProj,
         "src/Neg/Srv.tt",
         `module Neg.Srv
-level L1
 realm server
 
 import Neg.Api
@@ -349,7 +345,6 @@ taut-sql-pg = { path = "${PKG_PG_DIR.replace(/\\/g, "/")}" }
       appRoot,
       "src/App/Api.tt",
       `module App.Api
-level L1
 realm shared
 
 pub struct NowReply {
@@ -391,7 +386,6 @@ pub remote fn create_item(
       appRoot,
       "src/App/Server.tt",
       `module App.Server
-level L1
 realm server
 
 import App.Api
@@ -491,7 +485,6 @@ pub remote fn create_item(
       appRoot,
       "src/App/Main.tt",
       `module App.Main
-level L1
 realm server
 
 import Core.Option

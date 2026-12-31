@@ -319,6 +319,8 @@
 [taut-money] Money.Allocate.allocate_weighted :: pub export fn allocate_weighted(total: Int, weights: Array(Int)) -> Array(Int) uses {}
 [taut-money] Money.Allocate.discount_capped :: pub export fn discount_capped(amount: Cents, discount: Cents, max_discount: Cents) -> Cents uses {}
 [taut-money] Money.Allocate.discount_rate_capped :: pub export fn discount_rate_capped(amount: Cents, rate: Rate, max_discount: Cents) -> Cents uses {}
+[taut-money] Money.Allocate.fn :: pub spec fn count_if_equal(
+[taut-money] Money.Allocate.fn :: pub spec fn distributed(
 [taut-money] Money.Allocate.minor_to_cents :: pub export fn minor_to_cents(units: MinorUnits) -> Cents uses {}
 [taut-money] Money.Allocate.split_bps_2 :: pub export fn split_bps_2(total: Int, bps0: Int, bps1: Int) -> Array(Int) uses {}
 [taut-money] Money.Allocate.split_bps_3 :: pub export fn split_bps_3(total: Int, bps0: Int, bps1: Int, bps2: Int) -> Array(Int) uses {}
@@ -496,7 +498,7 @@
 [taut-regex] Regex.Limits.max_repeat :: pub export fn max_repeat() -> Int uses {}
 [taut-regex] Regex.Limits.max_states :: pub export fn max_states() -> Int uses {}
 [taut-regex] Regex.Nfa.CharRange :: pub struct CharRange { lo: Int, hi: Int, }
-[taut-regex] Regex.Nfa.CompiledRegex :: pub opaque type CompiledRegex = (Text, Array(Int), Array(Int), Array(Int), Array(Int), Array(Int))
+[taut-regex] Regex.Nfa.CompiledRegex :: pub opaque type CompiledRegex = (Text, (Int, Int, Int, Int, Int, Int, Int, Int, Int, Int), Array(Int), Array(Int), Array(Int), Array(Int))
 [taut-regex] Regex.Nfa.MatchSpan :: pub struct MatchSpan { start: Int, end: Int, text: Text, }
 [taut-regex] Regex.Nfa.NfaState :: pub struct NfaState { kind_tag: Int, code: Int, negated: Bool, ranges: Array(CharRange), out1: Int, out2: Int, }
 [taut-regex] Regex.Nfa.compile :: pub export fn compile(pattern: Text) -> CompiledRegex fails Regex.Limits.RegexError uses {}
@@ -513,6 +515,12 @@
 [taut-sql-check] TautSqlCheck.Model.combine_status :: pub fn combine_status(a: CheckStatus, b: CheckStatus) -> CheckStatus
 [taut-sql-check] TautSqlCheck.Model.param_count_matches :: pub fn param_count_matches(expected: Int, actual: Int) -> Bool
 [taut-sql-check] TautSqlCheck.Model.plan_when_enumeration :: pub fn plan_when_enumeration(branch_count: Int, max_variants: Int) -> BranchEnumerationPlan
+[taut-sql-pg] TautPg.Delivery.Action :: pub type Action = | ClaimA | ClaimB | AckA | AckB | Expire | LateAck | LateFailure | FailCurrent
+[taut-sql-pg] TautPg.Delivery.PoisonEvent :: pub type PoisonEvent = | TryA | TryB | ExpireEarly | RejectDelivery
+[taut-sql-pg] TautPg.Delivery.World :: pub struct World { owner: Text, row: Std.Outbox.OutboxStatus, token: Int, expired_owner: Text, expired_token: Int, deadline: Int, clock: Int, stale: Bool, }
+[taut-sql-pg] TautPg.Delivery.init :: pub export fn init() -> World
+[taut-sql-pg] TautPg.Delivery.poison_step :: pub export fn poison_step(s: World, a: PoisonEvent) -> (Bool, World)
+[taut-sql-pg] TautPg.Delivery.step :: pub export fn step(s: World, a: Action) -> (Bool, World)
 [taut-sql-pg] TautPg.Driver.LivePg :: pub layer LivePg(scope: Scope(r)) provides { Std.SqlAsync.AsyncDb } uses { Host } fails Std.Sql.SqlError =
 [taut-sql-pg] TautPg.Driver.PgError :: pub error PgError = | InvalidConfig(Text) | DriverUnavailable(Text) | ConnectionFailed(Text)
 [taut-sql-pg] TautPg.Driver.SimPg :: pub layer SimPg(scope: Scope(r)) provides { Std.SqlAsync.AsyncDb } uses { Host } fails Std.Sql.SqlError =
@@ -540,20 +548,20 @@
 [taut-sql-pg] TautPg.Lexer.is_valid_read_statement_lead :: pub fn is_valid_read_statement_lead(lead: PgReadLead, kw1: Text, saw_select_or_values: Bool) -> Bool
 [taut-sql-pg] TautPg.Lexer.to_ascii_lower :: pub fn to_ascii_lower(_ c: Int) -> Int
 [taut-sql-pg] TautPg.Outbox.DlqRow :: pub struct DlqRow { id: Int, outbox_id: Int, tenant: Text, op_key: Text, event_type: Text, event_seq: Int, payload_json: Text, trace_ctx: Core.Option.Option(Text), attempts: Int, last_error: Text, failed_at_ms: Int, }
-[taut-sql-pg] TautPg.Outbox.OutboxRow :: pub struct OutboxRow { id: Int, tenant: Text, op_key: Text, event_type: Text, event_seq: Int, payload_json: Text, trace_ctx: Core.Option.Option(Text), status_code: Int, attempts: Int, max_retries: Int, lease_until_ms:...
+[taut-sql-pg] TautPg.Outbox.OutboxRow :: pub struct OutboxRow { id: Int, tenant: Text, op_key: Text, event_type: Text, event_seq: Int, payload_json: Text, trace_ctx: Core.Option.Option(Text), status_code: Int, attempts: Int, max_retries: Int, fencing_token: ...
 [taut-sql-pg] TautPg.Outbox.migrations :: pub fn migrations() -> Array(Std.Sql.Migration)
-[taut-sql-pg] TautPg.Outbox.pg_ack :: pub fn pg_ack(id: Int, worker_id: Text, now_ms: Int) -> Std.Outbox.AckDecision fails Std.Sql.SqlError uses { Std.SqlAsync.AsyncDb, Write, Async }
+[taut-sql-pg] TautPg.Outbox.pg_ack :: pub fn pg_ack(id: Int, worker_id: Text, fencing_token: Int, now_ms: Int) -> Std.Outbox.AckDecision fails Std.Sql.SqlError uses { Std.SqlAsync.AsyncDb, Write, Async }
 [taut-sql-pg] TautPg.Outbox.pg_claim_batch :: pub fn pg_claim_batch(worker_id: Text, now_ms: Int, cfg: Std.Outbox.OutboxConfig) -> Array(OutboxRow) fails Std.Sql.SqlError uses { Std.SqlAsync.AsyncDb, Write, Async }
 [taut-sql-pg] TautPg.Outbox.pg_enqueue :: pub fn pg_enqueue(tx: Std.SqlAsync.AsyncTx(r), key: Std.Outbox.OutboxKey, payload_json: Text, trace_ctx: Core.Option.Option(Text), max_retries: Int, now_ms: Int) -> Int fails Std.Sql.SqlError uses { Std.SqlAsync.Async...
-[taut-sql-pg] TautPg.Outbox.pg_fail_or_dlq :: pub fn pg_fail_or_dlq(id: Int, worker_id: Text, error_msg: Text, now_ms: Int, cfg: Std.Outbox.OutboxConfig) -> Std.Outbox.FailureDecision fails Std.Sql.SqlError uses { Std.SqlAsync.AsyncDb, Write, Async }
+[taut-sql-pg] TautPg.Outbox.pg_fail_or_dlq :: pub fn pg_fail_or_dlq(id: Int, worker_id: Text, fencing_token: Int, error_msg: Text, now_ms: Int, cfg: Std.Outbox.OutboxConfig) -> Std.Outbox.FailureDecision fails Std.Sql.SqlError uses { Std.SqlAsync.AsyncDb, Write, ...
 [taut-sql-pg] TautPg.Outbox.pg_list_dlq :: pub fn pg_list_dlq() -> Array(DlqRow) fails Std.Sql.SqlError uses { Std.SqlAsync.AsyncDb, Async }
 [taut-sql-pg] TautPg.Outbox.pg_migrations :: pub fn pg_migrations() -> Array(Std.Sql.Migration)
 [taut-sql-pg] TautPg.Outbox.pg_record_consumer_dedup :: pub fn pg_record_consumer_dedup(consumer_id: Text, key: Std.Outbox.OutboxKey, now_ms: Int) -> Std.Outbox.DedupDecision fails Std.Sql.SqlError uses { Std.SqlAsync.AsyncDb, Write, Async }
 [taut-sql-pg] TautPg.Outbox.pg_record_consumer_dedup_tx :: pub fn pg_record_consumer_dedup_tx(tx: Std.SqlAsync.AsyncTx(r), consumer_id: Text, key: Std.Outbox.OutboxKey, now_ms: Int) -> Std.Outbox.DedupDecision fails Std.Sql.SqlError uses { Std.SqlAsync.AsyncDb, Write, Async }
-[taut-sql-pg] TautPg.Outbox.sqlite_ack :: pub fn sqlite_ack(id: Int, worker_id: Text, now_ms: Int) -> Std.Outbox.AckDecision fails Std.Sql.SqlError uses { Std.Sql.Db, Write }
+[taut-sql-pg] TautPg.Outbox.sqlite_ack :: pub fn sqlite_ack(id: Int, worker_id: Text, fencing_token: Int, now_ms: Int) -> Std.Outbox.AckDecision fails Std.Sql.SqlError uses { Std.Sql.Db, Write }
 [taut-sql-pg] TautPg.Outbox.sqlite_claim_batch :: pub fn sqlite_claim_batch(worker_id: Text, now_ms: Int, cfg: Std.Outbox.OutboxConfig) -> Array(OutboxRow) fails Std.Sql.SqlError uses { Std.Sql.Db, Write }
 [taut-sql-pg] TautPg.Outbox.sqlite_enqueue :: pub fn sqlite_enqueue(_tx: Std.Sql.Tx(r), key: Std.Outbox.OutboxKey, payload_json: Text, trace_ctx: Core.Option.Option(Text), max_retries: Int, now_ms: Int) -> Int fails Std.Sql.SqlError uses { Std.Sql.Db, Write }
-[taut-sql-pg] TautPg.Outbox.sqlite_fail_or_dlq :: pub fn sqlite_fail_or_dlq(id: Int, worker_id: Text, error_msg: Text, now_ms: Int, cfg: Std.Outbox.OutboxConfig) -> Std.Outbox.FailureDecision fails Std.Sql.SqlError uses { Std.Sql.Db, Write }
+[taut-sql-pg] TautPg.Outbox.sqlite_fail_or_dlq :: pub fn sqlite_fail_or_dlq(id: Int, worker_id: Text, fencing_token: Int, error_msg: Text, now_ms: Int, cfg: Std.Outbox.OutboxConfig) -> Std.Outbox.FailureDecision fails Std.Sql.SqlError uses { Std.Sql.Db, Write }
 [taut-sql-pg] TautPg.Outbox.sqlite_list_dlq :: pub fn sqlite_list_dlq() -> Array(DlqRow) fails Std.Sql.SqlError uses { Std.Sql.Db }
 [taut-sql-pg] TautPg.Outbox.sqlite_migrations :: pub fn sqlite_migrations() -> Array(Std.Sql.Migration)
 [taut-sql-pg] TautPg.Outbox.sqlite_record_consumer_dedup :: pub fn sqlite_record_consumer_dedup(consumer_id: Text, key: Std.Outbox.OutboxKey, now_ms: Int) -> Std.Outbox.DedupDecision fails Std.Sql.SqlError uses { Std.Sql.Db, Write }
@@ -585,14 +593,7 @@
 [taut-ui-kit] UiKit.Menu.on_key :: pub fn on_key(_ state: MenuState, key: Text) -> MenuState
 [taut-ui-kit] UiKit.Menu.open_menu :: pub fn open_menu(_ state: MenuState) -> MenuState
 [taut-ui-kit] UiKit.Menu.select_highlighted :: pub fn select_highlighted(_ state: MenuState) -> MenuState
-[taut-ui-kit] UiKit.Popover.PopoverMsg :: pub type PopoverMsg = | Show { anchor_id: Text, placement: PopoverPlacement } | Hide | Toggle { anchor_id: Text, placement: PopoverPlacement }
-[taut-ui-kit] UiKit.Popover.PopoverPlacement :: pub type PopoverPlacement = | Top | Bottom | Left | Right
-[taut-ui-kit] UiKit.Popover.PopoverState :: pub type PopoverState = | Hidden | Shown { anchor_id: Text, placement: PopoverPlacement }
-[taut-ui-kit] UiKit.Popover.anchor_of :: pub fn anchor_of(_ state: PopoverState) -> Option(Text)
-[taut-ui-kit] UiKit.Popover.anchored_popover :: pub view anchored_popover(popover_id: Text, trigger_label: Text, content_text: Text, state: PopoverState, on_toggle_msg: m) -> View(m) content { Flow, Phrasing, Interactive }
-[taut-ui-kit] UiKit.Popover.initial :: pub fn initial() -> PopoverState
-[taut-ui-kit] UiKit.Popover.is_shown :: pub fn is_shown(_ state: PopoverState) -> Bool
-[taut-ui-kit] UiKit.Popover.transition :: pub fn transition(_ state: PopoverState, _ msg: PopoverMsg) -> PopoverState
+[taut-ui-kit] UiKit.Popover.anchored_popover :: pub view anchored_popover(popover_id: Text, trigger_label: Text, content_text: Text) -> View(m) content { Flow, Phrasing, Interactive }
 [taut-ui-kit] UiKit.Tabs.TabItem :: pub struct TabItem(m) { index: Int, label: Text, on_select: m, }
 [taut-ui-kit] UiKit.Tabs.TabState :: pub struct TabState { active: Int, count: Int, }
 [taut-ui-kit] UiKit.Tabs.first_tab :: pub fn first_tab(_ state: TabState) -> TabState

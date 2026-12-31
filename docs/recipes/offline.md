@@ -6,10 +6,9 @@ Install `taut-local` (`tautc add taut-local`) and materialize `storage` in `taut
 runtime_units = ["storage"]
 ```
 
-## 1. Pure L3 Offline State & Multi-Tab Logic (`src/App/Offline.tt` — Taut)
+## 1. Pure Offline State & Multi-Tab Logic (`src/App/Offline.tt` — Taut)
 ```taut
 module App.Offline
-level L3
 realm shared
 
 import Std.Ui.OpKey

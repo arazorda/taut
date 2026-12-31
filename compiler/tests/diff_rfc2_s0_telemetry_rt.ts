@@ -321,7 +321,7 @@ async function main(): Promise<void> {
       check(st1M.dropped_count === 0 && st1M.buffered_count === 0, `§2b expected 0 drops on 1M spans, got ${JSON.stringify(st1M)}`);
 
       // 2c. Single-flight async trace exporter & 256x flush storm protection + bounded drop
-      const traceDeferreds: Array<ReturnType<typeof makeDeferred>> = [];
+      const traceDeferreds: Array<ReturnType<typeof makeDeferred<void>>> = [];
       let activeTraceExports = 0;
       let maxConcurrentTraceExports = 0;
       svc.configureTracing({
@@ -399,7 +399,7 @@ async function main(): Promise<void> {
 
       // 2e. Single-flight metrics flush storm (256x flush!) + stale resolve isolation (live & sim)
       for (const mode of ["live", "sim"] as const) {
-        const mDeferreds: Array<ReturnType<typeof makeDeferred>> = [];
+        const mDeferreds: Array<ReturnType<typeof makeDeferred<void>>> = [];
         let activeM = 0;
         let maxConcurrentM = 0;
         const expFn = () => {
@@ -834,7 +834,6 @@ async function main(): Promise<void> {
         negHostProj,
         "src/App/NegLiveTrace.tt",
         `module App.NegLiveTrace
-level L1
 realm server
 import TelStd.Trace
 import TelStd.Host.Server
@@ -855,7 +854,6 @@ pub fn bad_live_trace() -> Int =
         clientProj,
         "src/App/ClientTelemetry.tt",
         `module App.ClientTelemetry
-level L1
 realm client
 import TelStd.Log
 import TelStd.Trace
@@ -889,7 +887,6 @@ pub export fn client_check() -> (Bool, Int) uses { Host } =
         e2eProj,
         "src/App/TelemetryE2e.tt",
         `module App.TelemetryE2e
-level L1
 realm server
 
 import TelStd.Log

@@ -2,35 +2,22 @@
 
 Taut compiles human-auditable, Z3-verified modules to boundary-safe ES Modules (`.mjs` + `.d.mts` + sourcemaps), SPAs (`--spa`), C99 (`--c`), native binaries (`--native`), and WebAssembly (`--wasm`).
 
-## Mini-Program (`src/App/Ledger.tt`)
+## Default project (`src/App/Search.tt`)
+
 ```taut
-module App.Ledger
-level L3
+module App.Search
 realm shared
 
-pub domain Cents = Int in 0..=1_000_000_000
-pub error TransferErr = | Insufficient { available: Cents, requested: Cents } | Overflow
-pub struct Pair { from: Cents, to: Cents }
+pub export fn midpoint(lo: Int, hi: Int) -> Int
+  requires 0 <= lo && lo <= hi
+= lo + (hi - lo) / 2
 
-pub export fn transfer(from: Cents, to: Cents, amount: Cents) -> Pair
-  fails TransferErr
-  uses {}
-  requires amount > 0
-  ensures match outcome {
-    Ok(p) => p.from + p.to == from + to,
-    Fail(_) => true,
-  }
-= {
-  if from < amount { fail Insufficient { available: from, requested: amount } }
-  if to > Cents.max - amount { fail Overflow }
-  Pair { from: from - amount, to: to + amount }
+summary rule "midpoint rounds down even near Int.max" for midpoint {
+  result == (lo + hi) / 2
 }
-
-test "conserves total" = try {
-  let p = transfer(from: 100, to: 25, amount: 40)?
-  p.from == 60 && p.to == 65
-} catch { Insufficient { .. } => false, Overflow => false }
 ```
+
+The contract evaluates the sum in exact arithmetic. The implementation avoids overflowing a program `Int` even when both endpoints are near its upper limit.
 
 ## 5 Core Laws
 1. **Exact Math:** `Int` is checked 53-bit signed; `Decimal53(s)` is exact fixed-scale (explicit `round: HalfEven`). No silent overflow or float money.
@@ -41,11 +28,16 @@ test "conserves total" = try {
 
 ## Edit / Verify Workflow
 ```sh
-tautc init my-app --template fullstack   # core | async | ui | spa | fullstack
-tautc check && tautc verify && tautc test
-tautc build --js --verified --opt        # dist/*.mjs + .d.mts + _taut_artifacts.json
-tautc audit --ci --diff main             # semantic + contract + wire + interaction diff
+tautc init my-app
+cd my-app
+tautc check
+tautc test
+tautc lock                              # Review the candidate policy
+tautc verify --ci
+tautc build --js --verified
 ```
+
+Use `tautc docs rules` for examples. Use `--template core` for a ledger. Other templates include `async`, `ui`, `spa` and `fullstack`.
 
 ## Key Commands
 - `tautc docs` (map) | `tautc docs "<query>"` (search std/pkgs/runtime/traps)

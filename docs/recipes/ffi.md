@@ -29,7 +29,6 @@ export async function read_text_raw() {
 ## 2. Capability-Scoped Taut Wrapper (`src/App/Clipboard.tt` — Taut)
 ```taut
 module App.Clipboard
-level L1
 realm client
 
 import Core.Outcome

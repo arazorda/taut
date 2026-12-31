@@ -15,6 +15,7 @@
  *   bun run compiler/tests/diff_matrix.ts --tautc <path-to-tautc>
  */
 
+import { oracleInput, tautInput } from "./oracleInput.ts";
 import { execFileSync, spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -66,7 +67,7 @@ function runTautcAsync(bin: string, args: string[], stdin?: string): Promise<{ s
     child.on("close", (code) => resolve({ status: code ?? -1, stdout, stderr }));
     child.on("error", (err) => resolve({ status: -1, stdout, stderr: String(err) }));
     if (stdin !== undefined) {
-      child.stdin.write(stdin);
+      child.stdin.write(tautInput(stdin));
     }
     child.stdin.end();
   });
@@ -75,7 +76,7 @@ function runTautcAsync(bin: string, args: string[], stdin?: string): Promise<{ s
 function runTautcSync(bin: string, args: string[], stdin?: string): { status: number; stdout: string; stderr: string } {
   try {
     const stdout = execFileSync(bin, args, {
-      input: stdin,
+      input: stdin === undefined ? undefined : tautInput(stdin),
       encoding: "utf8",
       stdio: ["pipe", "pipe", "pipe"],
       maxBuffer: 64 * 1024 * 1024,
@@ -168,7 +169,7 @@ async function runRuntimeMatrix(
       const singleSrc = `module ${mod.modName}\n${mod.header}\n${mod.extraDecls ?? ""}\n${fn.srcBody}\n`;
       let checked: ReturnType<typeof typecheckModule>;
       try {
-        checked = typecheckModule(parseModule(singleSrc));
+        checked = typecheckModule(parseModule(oracleInput(singleSrc)));
       } catch (err) {
         oracleRejected++;
         rejectedFns.push({ fn, singleSrc, oraErr: err instanceof Error ? err.message : String(err) });
@@ -261,7 +262,7 @@ async function runRuntimeMatrix(
     // Confirm combined module also typechecks in Phase 0A; fall back to per-fn if needed.
     let combinedOk = true;
     try {
-      typecheckModule(parseModule(combinedSrc));
+      typecheckModule(parseModule(oracleInput(combinedSrc)));
     } catch {
       combinedOk = false;
     }
@@ -326,7 +327,7 @@ async function runRuntimeMatrix(
     const evalDir = makeTempDir(`dm-ev-${mod.modName}-`);
     writeFileSync(join(evalDir, "taut.toml"), `[project]\nname = "dm"\n`);
     mkdirSync(join(evalDir, "src"), { recursive: true });
-    writeFileSync(join(evalDir, "src", `${mod.modName}.tt`), combinedSrc);
+    writeFileSync(join(evalDir, "src", `${mod.modName}.tt`), tautInput(combinedSrc));
 
     // 5. Execute all functions in `taut_interp` (default & specs) and `taut_js` (default & specs).
     await mapLimit(validFns, CONCURRENCY, async ({ fn, oracleDefault, oracleSpecs }) => {
@@ -408,7 +409,6 @@ function fmtOut(o: EvalOutcome): string {
 // =========================================================================
 function buildContextShapeMatrix(): MatrixModule[] {
   const HDR = [
-    `level L1`,
     `realm shared`,
     `import Core.Array`,
     `import Core.ArrayBuilder`,
@@ -603,7 +603,6 @@ function buildContextShapeMatrix(): MatrixModule[] {
 // =========================================================================
 function buildOpaqueMatrix(): MatrixModule[] {
   const HDR = [
-    `level L1`,
     `realm shared`,
     `import Core.Array`,
     `pub opaque type Pos = Int`,
@@ -702,7 +701,6 @@ async function runBuilderAliasMatrix(
   filter: string | null,
 ): Promise<{ total: number; failures: Failure[] }> {
   const HDR = [
-    `level L1`,
     `realm shared`,
     `import Core.Array`,
     `import Core.ArrayBuilder`,
@@ -805,7 +803,7 @@ async function runBuilderAliasMatrix(
     let oraOk = true;
     let oraErr = "";
     try {
-      typecheckModule(parseModule(src));
+      typecheckModule(parseModule(oracleInput(src)));
     } catch (err) {
       oraOk = false;
       oraErr = err instanceof Error ? err.message : String(err);
@@ -861,7 +859,6 @@ async function runBuilderAliasMatrix(
 // =========================================================================
 function buildCommit86Matrix(): MatrixModule[] {
   const HDR = [
-    `level L1`,
     `realm shared`,
     `import Core.Array`,
     `import Core.ArrayBuilder`,
@@ -909,7 +906,6 @@ function buildCommit86Matrix(): MatrixModule[] {
 // =========================================================================
 function buildEqualityMatrix(): MatrixModule[] {
   const HDR = [
-    `level L1`,
     `realm shared`,
     `import Core.Array`,
     `pub domain D = Int in 0..=10`,
@@ -962,7 +958,6 @@ function buildEqualityMatrix(): MatrixModule[] {
 // =========================================================================
 function buildCommit87Matrix(): MatrixModule[] {
   const HDR = [
-    `level L1`,
     `realm shared`,
     `import Core.Array`,
     `import Core.ArrayBuilder`,
@@ -1581,7 +1576,7 @@ function buildCommit87Matrix(): MatrixModule[] {
   }
   const staticTextMod: MatrixModule = {
     modName: "DM6_C98_ST",
-    header: [`level L1`, `realm shared`, `import Core.Array`, `fn sql_c98(q: StaticText) -> Int = 1`, `fn sql_len100(q: StaticText) -> Int = 8`, `fn step_st99(a: StaticText, s: Text) -> Text = s`, `fn g_text100(a: Text, v: Text) -> Text = a ++ v`, `fn g_st101(a: Text, v: Text) -> StaticText = "x"`].join("\n"),
+    header: [`realm shared`, `import Core.Array`, `fn sql_c98(q: StaticText) -> Int = 1`, `fn sql_len100(q: StaticText) -> Int = 8`, `fn step_st99(a: StaticText, s: Text) -> Text = s`, `fn g_text100(a: Text, v: Text) -> Text = a ++ v`, `fn g_st101(a: Text, v: Text) -> StaticText = "x"`].join("\n"),
     fns: [
       {
         id: "m6/c98/b2-rej-statictext-map",
@@ -1785,7 +1780,7 @@ function buildCommit87Matrix(): MatrixModule[] {
   pushC98(`m6/c103/outcome-ok-struct-rest`, `let os: Outcome(S102, E100) = Ok(S102 { n: n, c: Color101.Red101 })\n  match os { Ok(S102 { n: x, .. }) => x, Fail(E100.EA) | Fail(E100.EB) => 0, }`);
   const c103RmMod: MatrixModule = {
     modName: "DM6_C103_RM",
-    header: [`level L1`, `realm shared`, `pub type Dir = | Floor(Int) | Ceil`].join("\n"),
+    header: [`realm shared`, `pub type Dir = | Floor(Int) | Ceil`].join("\n"),
     fns: [
       { id: "m6/c103/rm-rej-bogus-ceil", fnName: "rm_b", arg: 6, srcBody: `pub export fn rm_b(n: Int) -> Int = { let m: RoundingMode = Ceil\n  match m { Bogus.Ceil => 3, HalfEven => 1, Floor => 2, Trunc => 4, } }` },
       { id: "m6/c103/rm-rej-dir-floor-payload", fnName: "rm_d", arg: 6, srcBody: `pub export fn rm_d(n: Int) -> Int = { let m: RoundingMode = Ceil\n  match (Dir.Ceil, m) { (Ceil, Floor(1)) => 99, (Ceil, HalfEven) => 1, (Ceil, Floor) => 2, (Ceil, Ceil) => 3, (Ceil, Trunc) => 4, (Floor(_), _) => 5, } }` },
@@ -1795,7 +1790,7 @@ function buildCommit87Matrix(): MatrixModule[] {
   // Isolated modules for bare Ok/Fail/Ceil/Floor on user ADT & error types.
   const c101HealthMod: MatrixModule = {
     modName: "DM6_C101_H",
-    header: [`level L1`, `realm shared`, `pub type Health = | Ok | Down`, `pub type Dir = | Ceil | Floor`].join("\n"),
+    header: [`realm shared`, `pub type Health = | Ok | Down`, `pub type Dir = | Ceil | Floor`].join("\n"),
     fns: [
       { id: "m6/c101/user-health-ok", fnName: "h_ok", arg: 6, srcBody: `pub export fn h_ok(n: Int) -> Int = { let h: Health = Ok\n  match h { Ok => 200, Down => 503, } }` },
       { id: "m6/c101/user-ceil-floor", fnName: "h_cf", arg: 6, srcBody: `pub export fn h_cf(n: Int) -> Int = { let d: Dir = Ceil\n  match d { Ceil => 11, Floor => 22, } }` },
@@ -1804,7 +1799,7 @@ function buildCommit87Matrix(): MatrixModule[] {
   };
   const c101ResMod: MatrixModule = {
     modName: "DM6_C101_R",
-    header: [`level L1`, `realm shared`, `pub type Res = | Ok(Int) | Err(Int)`].join("\n"),
+    header: [`realm shared`, `pub type Res = | Ok(Int) | Err(Int)`].join("\n"),
     fns: [
       { id: "m6/c101/user-res-ok-payload", fnName: "r_ok", arg: 6, srcBody: `pub export fn r_ok(n: Int) -> Int = match Res.Ok(42) { Ok(x) => x + 1, Err(y) => y, }` },
     ],
@@ -1812,7 +1807,6 @@ function buildCommit87Matrix(): MatrixModule[] {
   const c101ErrMod: MatrixModule = {
     modName: "DM6_C101_E",
     header: [
-      `level L1`,
       `realm shared`,
       `pub error UE = | Boom | Ok`,
       `pub error UE2 = | Boom2 | Ok2(Int)`,
@@ -1834,7 +1828,6 @@ async function runOpaqueBuilderMatrix(
   filter: string | null,
 ): Promise<{ total: number; failures: Failure[] }> {
   const HDR = [
-    `level L1`,
     `realm shared`,
     `import Core.Array`,
     `import Core.ArrayBuilder`,
@@ -1925,7 +1918,7 @@ async function runOpaqueBuilderMatrix(
     let oraOk = true;
     let oraErr = "";
     try {
-      typecheckModule(parseModule(src));
+      typecheckModule(parseModule(oracleInput(src)));
     } catch (err) {
       oraOk = false;
       oraErr = err instanceof Error ? err.message : String(err);

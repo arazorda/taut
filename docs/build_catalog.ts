@@ -94,7 +94,6 @@ interface ParsedIntrinsic {
 
 interface ParsedDecl {
   module: string;
-  level: string;
   realm: "shared" | "client" | "server";
   declKind: string;
   name: string;
@@ -330,7 +329,7 @@ const PACKAGE_META: Record<string, PackageMetadata> = {
     kind: "package",
     category: "UI, Browser & Local-First",
     realm: "shared",
-    summary: "2026 Baseline <dialog closedby=any>, popover, commandfor, and Z3-proved Dialog/Menu/Popover/Tabs/Toast statecharts (0 B React)",
+    summary: "2026 Baseline <dialog closedby=any>, popover, commandfor, and Z3-proved Dialog/Menu/Tabs/Toast statecharts (0 B React)",
     keywords: "ui,modal,dialog,dropdown,menu,popover,tabs,toast,radix,overlay,a11y",
     related: "topic.browser,topic.packages,recipe.packages",
   },
@@ -659,18 +658,15 @@ function extractTtDecls(
   absPath: string,
   relPath: string,
   pkgName: string | null,
-): { module: string; level: string; realm: "shared" | "client" | "server"; decls: ParsedDecl[] } {
+): { module: string; realm: "shared" | "client" | "server"; decls: ParsedDecl[] } {
   const src = readFileSync(absPath, "utf8");
   const lines = src.split(/\r?\n/);
 
   let modName = "";
-  let level = "L1";
   let realm: "shared" | "client" | "server" = "shared";
   for (const line of lines.slice(0, 40)) {
     const mm = line.match(/^module\s+([A-Za-z0-9_.]+)/);
     if (mm) modName = mm[1];
-    const lm = line.match(/^level\s+(L[0-3])/);
-    if (lm) level = lm[1];
     const rm = line.match(/^realm\s+(shared|client|server)/);
     if (rm) realm = rm[1] as "shared" | "client" | "server";
   }
@@ -790,7 +786,6 @@ function extractTtDecls(
 
     decls.push({
       module: modName,
-      level,
       realm,
       declKind,
       name,
@@ -801,7 +796,7 @@ function extractTtDecls(
     });
   }
 
-  return { module: modName, level, realm, decls };
+  return { module: modName, realm, decls };
 }
 
 // ---------------------------------------------------------------------------
@@ -1063,14 +1058,14 @@ function buildHostEntries(): IndexEntry[] {
 
 function buildCliCommandEntries(): IndexEntry[] {
   const cmds: [string, string, string, string, string][] = [
-    ["init", "tautc init [<dir>] [--template core|async|ui|spa|fullstack] [--agents] [--no-agent-files]", "Scaffold a Taut project with AGENTS.md/CLAUDE.md onboarding", "init,scaffold,template,fullstack,spa,new", "topic.overview,topic.fullstack,recipe.fullstack"],
+    ["init", "tautc init [<dir>] [--template core|rules|async|ui|spa|fullstack] [--agents] [--no-agent-files]", "Scaffold a Taut project (rules by default) with AGENTS.md/CLAUDE.md onboarding", "init,scaffold,template,fullstack,spa,new", "topic.overview,topic.fullstack,recipe.fullstack"],
     ["check", "tautc check [--fix] [--locked] [--emit-sql-manifest <path>] [--json] [<dir>]", "Parse, resolve, typecheck, and enforce realms/effects/sinks", "check,typecheck,lint,fix,sql manifest", "topic.overview,pkg.taut-sql-check"],
-    ["verify", "tautc verify [--ci] [--rlimit <N>] [--seed <N>] [--json] [<path>]", "Run deterministic Z3 SMT verification with offline .tmi FP7 caching", "verify,z3,smt,proof,contracts,ci", "topic.verification,cmd.mutate-spec"],
+    ["verify", "tautc verify [--ci] [--rlimit <N>] [--json] [<path>]", "Check executable rules and safety obligations", "verify,z3,smt,proof,contracts,ci", "topic.verification,cmd.mutate-spec"],
     ["test", "tautc test [--sim] [--dpor] [--shrink] [--faults] [--runtime bun|node] [--json] [<dir>]", "Run inline test blocks or deterministic DPOR+shrinking simulate tests", "test,simulate,dpor,shrink,faults,bun,node", "topic.testing,pkg.taut-prop"],
     ["build", "tautc build [--js|--spa|--c|--native|--wasm] [--verified] [--opt] [--link-runtime] [--runtime-unit <id>] [--out <dir>]", "Compile Taut to ES Modules + .d.mts + _taut_artifacts.json, SPA, C99, native binary, or WebAssembly", "build,compile,js,spa,c99,native,wasm,runtime_units,bundle", "topic.overview,topic.fullstack,topic.ssr"],
     ["run", "tautc run <dir> --fn <Mod.fn> [--args <json>] [--json]", "Execute a Taut function directly via the reference interpreter", "run,exec,interp,eval", "topic.overview"],
     ["fmt", "tautc fmt [--check|--write] [<path>]", "Format Taut .tt source files canonically", "fmt,format,style", "topic.overview"],
-    ["audit", "tautc audit [--interactions] [--witnesses] [--filmstrip] [--separated] [--ci --diff <base>] [--json] [<path>]", "Inspect UI interactions, witnesses, filmstrips, wire ABI, and Z3 semantic contract diffs", "audit,interactions,witnesses,filmstrip,separated,diff,ci,review", "topic.audit,cmd.query"],
+    ["audit", "tautc audit [--interactions] [--witnesses] [--filmstrip] [--ci --diff <base>] [--json] [<path>]", "Inspect UI interactions, witnesses, filmstrips, wire ABI and rule policy changes", "audit,migration,interactions,witnesses,filmstrip,separated,diff,ci,review", "topic.audit,cmd.query"],
     ["query", "tautc query [--emitted|--lowered|--cost] <pattern> [--json] [<dir>]", "Search your project declarations (multiline signatures), emitted JS symbols, Core IR, and costs", "query,search,project,emitted,lowered,cost,symbols", "topic.audit,cmd.docs"],
     ["docs", "tautc docs [<id...>|\"<query>\"] [-s <query>] [--kind <k>] [--realm <r>] [--example] [--json]", "Offline Taut capability map, topic cards, stdlib/package/runtime search, and runnable recipes", "docs,help,search,catalog,discover,topics,recipes", "topic.overview,cmd.skill,cmd.tool"],
     ["add", "tautc add <pkg...> [--dry-run] [--json] [--project <dir>]", "Vendor official offline Taut packages into .taut/vendor/ (with transitive deps) and update taut.toml + taut.lock", "add,install,vendor,package,dependencies", "topic.packages,recipe.packages"],
@@ -1110,7 +1105,7 @@ function buildSkillMd(counts: Record<string, number>, topics: TopicMeta[]): stri
 
   const md = `---
 name: taut
-description: Author, verify, test, audit, and ship Taut applications (Z3-verified L0-L3 language compiling to boundary-safe JS/ESM, SPA, C99, native, and Wasm).
+description: Author, verify, test, audit, and ship Taut applications (executable rules, boundary-safe JS/ESM, SPA, C99, native, and Wasm).
 ---
 
 # Taut Engineering Skill
@@ -1125,14 +1120,21 @@ Before writing helper functions, adding npm dependencies, or claiming Taut lacks
    - \`pkg.sig\` (${counts.pkg_decls} official package signatures across ${counts.packages} packages)
    - \`runtime.sig\` (${counts.runtime_units} runtime units & host/compiler/sim exports)
 
+## Choose evidence
+
+Start with checked code. Use \`tautc docs rules\` to choose executable claims and understand which evidence each command produces.
+
+Write a rule when it catches a plausible fault that examples miss or replaces repeated checks. Express the observation independently of the implementation. Keep tests for different behavior or execution layers. For example, check tab navigation across the wrap and exercise focus in a browser. A simple view helper needs no extra rule by default.
+
 ## Edit / Verify / Ship Loop
 \`\`\`sh
-tautc check                              # parse, resolve, typecheck, realm & sink checks
-tautc verify --ci                        # Z3 SMT contracts + offline .tmi FP7 proof cache
-tautc test                               # unit tests (add --sim --dpor --shrink for simulate)
-tautc build --js --verified --opt        # emit dist/*.mjs + .d.mts + dist/_taut_artifacts.json
-tautc audit --ci --diff main             # verify contracts not weakened & wire ABI intact
+tautc check
+tautc test
+tautc verify --ci
+tautc build --js --verified
 \`\`\`
+
+Generate candidate policy with \`tautc lock --contracts\`. Review protected changes with \`tautc audit --diff <trusted-base-directory>\`. Rewriting the lock cannot approve the change.
 
 ## Write | Not Table (TS / JS / React / Rust -> Taut)
 | Write (Taut) | Not (TS / JS / Rust) |
@@ -1152,12 +1154,12 @@ tautc audit --ci --diff main             # verify contracts not weakened & wire 
 | \`ClassList.of("btn")\` + \`style_vars\` | raw \`style\` / \`innerHTML\` |
 
 ## Full-Stack Map (\`tautc init --template fullstack\`)
-- **Domain** (\`L3 shared\`): \`domain\` bounds, \`opaque\` types, struct \`invariant\`s, pure math
-- **Machine** (\`L3 shared\`): split-channel \`machine\` (\`ui_msg\`, \`server_msg\`, \`cmd\`, \`on_ui\`, \`on_server\`)
-- **Api** (\`L1 shared\`): \`pub auth\`, \`pub remote fn\` HTTP/SSE contracts + wire errors
-- **Server** (\`L1 server\`): \`@auth_verifier\`, \`remote fn\` handlers (emits \`__tautHttpRoutes\` + \`__tautAuthVerifiers\`)
-- **View** (\`L2 shared\`): \`pub view\` (emits \`<view>Ssr\`, \`<view>Block\`, \`__tautSsrMeta\`)
-- **Client** (\`L1 client\`): \`pub export app\` + thin JS host (\`_taut_hydrate.mjs\`, \`_taut_router.mjs\`, \`_taut_storage.mjs\`)
+- **Domain** (\`shared\`): \`domain\` bounds, \`opaque\` types, struct \`invariant\`s, pure math
+- **Machine** (\`shared\`): split-channel \`machine\` (\`ui_msg\`, \`server_msg\`, \`cmd\`, \`on_ui\`, \`on_server\`)
+- **Api** (\`shared\`): \`pub auth\`, \`pub remote fn\` HTTP/SSE contracts + wire errors
+- **Server** (\`server\`): \`@auth_verifier\`, \`remote fn\` handlers (emits \`__tautHttpRoutes\` + \`__tautAuthVerifiers\`)
+- **View** (\`shared\`): \`pub view\` (emits \`<view>Ssr\`, \`<view>Block\`, \`__tautSsrMeta\`)
+- **Client** (\`client\`): \`pub export app\` + thin JS host (\`_taut_hydrate.mjs\`, \`_taut_router.mjs\`, \`_taut_storage.mjs\`)
 - **Materialize host runtimes in \`taut.toml\`:** \`[build] runtime_units = ["ssr", "hydrate", "router", "storage", "http_server"]\`
 
 ## Honesty Reminders (Zero Overclaiming!)
@@ -1209,7 +1211,8 @@ function buildCapabilitiesMd(
 
 ## 1. Compiler Backends & Verification Surfaces
 - **Backends:** Reference interpreter (\`run\`), ES Modules + \`.d.mts\` + VLQ sourcemaps (\`--js\`), zero-React static SPA (\`--spa\`), C99 (\`--c\`), standalone libc-only binary (\`--native\`), WebAssembly 1.0 MVP (\`--wasm\`).
-- **Verification & Audit:** \`L0\`–\`L3\` levels, Z3 SMT (\`verify --ci\`) with \`.tmi\` FP7 proof cache, spec mutation (\`mutate-spec\`), deterministic DPOR + shrinking (\`test --sim --dpor --shrink --faults\`), UI witnesses/interactions/filmstrips & separated semantic+wire diffs (\`audit --ci --diff\`), LSP 3.17 (\`lsp\`), OpenAPI 3.1 export (\`openapi\`), JSX migration (\`import-jsx\`).
+- **Executable rules** — \`tautc init demo\` starts a package with rules. Express one property over actual inputs, returns or machine runs. Generate a candidate with \`tautc lock\` and enforce it with \`tautc verify --ci\`.
+- **Verification & Audit:** executable rules, Z3 SMT (\`verify --ci\`) with local proof reuse, spec mutation (\`mutate-spec\`), deterministic DPOR + shrinking (\`test --sim --dpor --shrink --faults\`), UI witnesses/interactions/filmstrips & separated semantic+wire diffs (\`audit --ci --diff\`), LSP 3.17 (\`lsp\`), OpenAPI 3.1 export (\`openapi\`), JSX migration (\`import-jsx\`).
 - **Compiled View & HTTP Exports:** \`<view>Ssr\`, \`<view>Block\` (with in-place SSR \`.hydrate()\` via \`hydrateDirect\`), \`__tautSsrMeta\`, \`__tautHttpRoutes\` (\`isStream: true\` for SSE), \`__tautAuthVerifiers\` (plus hand-written JS \`__tautSseRoutes\` host convention in \`serveModules\`). Closed HTML5/SVG view registry: ${htmlCounts.htmlElems} HTML elements, ${htmlCounts.svgElems} SVG elements, ${htmlCounts.events} typed events.
 
 ## 2. Standard Library & Intrinsics (${counts.intrinsics} Intrinsics · ${counts.std_decls} Public Decls)
@@ -1374,7 +1377,7 @@ function main(): void {
       summary: d.summary,
       import_or_cmd: `import ${d.module}`,
       signature: d.signature,
-      keywords: `${d.module.toLowerCase()},${d.name.toLowerCase()},${d.declKind},${d.level.toLowerCase()}`,
+      keywords: `${d.module.toLowerCase()},${d.name.toLowerCase()},${d.declKind}`,
       related: d.module.startsWith("Std.Ui.") ? "topic.browser,topic.std" : "topic.std",
       file_or_example: d.relPath,
     });

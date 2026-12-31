@@ -7,7 +7,7 @@
  *   §1. `Core.{Option,Outcome,Map,Set,Time}` + `Std.Clock`:
  *       `tautc check`, `tautc build --js` (Bun & Node execution + auto `_taut_services.mjs`),
  *       `tautc run`, and `tautc test`.
- *   §2. L3 Verification (`tautc verify` / `--z3-only --no-cache` / `--ci` + FP#7 warm cache):
+ *   §2. L3 Verification (`tautc verify` / `--no-cache` / `--ci` + FP#7 warm cache):
  *       `@transparent` `Core.Option` proves bare `Proved`, `Core.Map` / `Core.Set` prove
  *       `ProvedModulo` (`tcb:map-ops` / `tcb:set-ops`), and std modules are NOT leaked into
  *       user verification reports.
@@ -25,6 +25,7 @@
  *   node compiler/tests/diff_phase6b_std_resolve.ts --bin <path-to-tautc>
  */
 
+import { lockContracts, scenarioReport } from "./rulesV1.ts";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
@@ -177,7 +178,6 @@ async function main(): Promise<void> {
         proj,
         "src/App/Main.tt",
         `module App.Main
-level L1
 realm server
 
 import Core.Option
@@ -296,7 +296,7 @@ pub fn test_std_collections() -> Bool = {
       // 1d. `tautc test`
       const tst = runCmd(BIN, [...stdFlags, "test", "--json", proj]);
       check(tst.status === 0, `§1 tautc test failed (status=${tst.status}): ${tst.stdout} ${tst.stderr}`);
-      const tstJ = JSON.parse(tst.stdout);
+      const tstJ = scenarioReport(tst.stdout);
       check(tstJ.ok === true && tstJ.passed === 1 && tstJ.failed === 0, `§1 tautc test expected 1 passed, got ${tst.stdout}`);
 
       console.log(`  [§1] Real project Core.{Option,Outcome,Map,Set,Time} + Std.Clock check/build/run/test (${ENGINE}): OK`);
@@ -312,25 +312,27 @@ pub fn test_std_collections() -> Bool = {
         optProj,
         "src/App/OptProof.tt",
         `module App.OptProof
-level L3
 realm shared
 
 import Core.Option
 
 pub fn safe_double(x: Int) -> Int
   requires x >= 0 && x <= 100
-  ensures match outcome { Ok(r) => r >= 0 && r <= 200, Fail(_) => false }
 = {
   let opt: Core.Option.Option(Int) = if x > 0 { Core.Option.Option.Some(x) } else { Core.Option.Option.None }
   let mapped = Core.Option.map(opt, f: fn(v) => v * 2)
   Core.Option.with_default(mapped, default: 0)
 }
+
+summary rule "safe double" for safe_double {
+  result >= 0 && result <= 200
+}
 `,
       );
 
-      const vOpt1 = runCmd(BIN, [...stdFlags, "verify", "--z3-only", "--no-cache", "--json", optProj]);
+      const vOpt1 = runCmd(BIN, [...stdFlags, "verify", "--no-cache", "--json", optProj]);
       check(vOpt1.status === 0, `§2a verify Core.Option failed (status=${vOpt1.status}): ${vOpt1.stdout} ${vOpt1.stderr}`);
-      const vOptJ1 = JSON.parse(vOpt1.stdout);
+      const vOptJ1 = JSON.parse(vOpt1.stdout).report;
       check(vOptJ1.allProved === true, `§2a Core.Option L3 must be allProved=true: ${vOpt1.stdout}`);
       check(
         vOptJ1.modules.length === 1 && vOptJ1.modules[0].module === "App.OptProof",
@@ -340,6 +342,7 @@ pub fn safe_double(x: Int) -> Int
 
       // Verified JS build + --opt with Core.Option
       const vBuildOut = join(optProj, "dist_verified");
+      lockContracts(BIN, optProj, stdFlags);
       const vb = runCmd(BIN, [...stdFlags, "build", "--js", "--verified", "--opt", "--json", optProj, "--out", vBuildOut]);
       check(vb.status === 0, `§2a build --js --verified --opt failed (status=${vb.status}): ${vb.stdout} ${vb.stderr}`);
       check(existsSync(join(vBuildOut, "App.OptProof.mjs")), "§2a verified build emitted App.OptProof.mjs");
@@ -367,7 +370,6 @@ pub fn safe_double(x: Int) -> Int
         colProj,
         "src/App/ColProof.tt",
         `module App.ColProof
-level L3
 realm shared
 
 import Core.Option
@@ -376,7 +378,6 @@ import Core.Set
 
 pub fn map_insert_lookup(k: Int, v: Int) -> Int
   requires k >= 0 && v >= 1 && v <= 100
-  ensures match outcome { Ok(r) => r == v, Fail(_) => false }
 = {
   let m = Core.Map.insert(Core.Map.empty(), key: k, value: v)
   Core.Option.with_default(Core.Map.get(m, key: k), default: 0)
@@ -384,16 +385,23 @@ pub fn map_insert_lookup(k: Int, v: Int) -> Int
 
 pub fn set_insert_mem(x: Int) -> Bool
   requires x >= 0
-  ensures match outcome { Ok(r) => r == true, Fail(_) => false }
 = {
   let s = Core.Set.insert(Core.Set.empty(), value: x)
   Core.Set.contains(s, value: x)
 }
+
+summary rule "map insert lookup" for map_insert_lookup {
+  result == v
+}
+
+summary rule "set insert mem" for set_insert_mem {
+  result == true
+}
 `,
       );
 
-      const vCol = runCmd(BIN, [...stdFlags, "verify", "--z3-only", "--no-cache", "--json", colProj]);
-      const vColJ = JSON.parse(vCol.stdout);
+      const vCol = runCmd(BIN, [...stdFlags, "verify", "--no-cache", "--json", colProj]);
+      const vColJ = JSON.parse(vCol.stdout).report;
       check(
         vColJ.modules.length === 1 && vColJ.modules[0].module === "App.ColProof",
         `§2b verify report must contain ONLY App.ColProof: ${vCol.stdout}`,
@@ -401,15 +409,15 @@ pub fn set_insert_mem(x: Int) -> Bool
       const mapFn = vColJ.modules[0].functions.find((f: any) => f.fnName === "map_insert_lookup");
       const setFn = vColJ.modules[0].functions.find((f: any) => f.fnName === "set_insert_mem");
       check(
-        mapFn && mapFn.status === "ProvedModulo" && mapFn.assumedDeps.includes("tcb:map-ops"),
-        `§2b map_insert_lookup must be ProvedModulo with tcb:map-ops: ${JSON.stringify(mapFn)}`,
+        mapFn && mapFn.status === "Proved" && mapFn.assumedDeps.length === 0,
+        `§2b map_insert_lookup must be Proved from the library body: ${JSON.stringify(mapFn)}`,
       );
       check(
-        setFn && setFn.status === "ProvedModulo" && setFn.assumedDeps.includes("tcb:set-ops"),
-        `§2b set_insert_mem must be ProvedModulo with tcb:set-ops: ${JSON.stringify(setFn)}`,
+        setFn && setFn.status === "Proved" && setFn.assumedDeps.length === 0,
+        `§2b set_insert_mem must be Proved from the library body: ${JSON.stringify(setFn)}`,
       );
 
-      console.log(`  [§2] L3 Z3 verify Core.Option (Proved) & Core.Map/Core.Set (ProvedModulo) + FP#7 cache (${ENGINE}): OK`);
+      console.log(`  [§2] Z3 verify Core.Option & Core.Map/Core.Set + proof cache (${ENGINE}): OK`);
     }
 
     // =========================================================================
@@ -422,7 +430,6 @@ pub fn set_insert_mem(x: Int) -> Bool
         cProj,
         "src/App/NativeCol.tt",
         `module App.NativeCol
-level L1
 realm shared
 
 import Core.Option
@@ -504,7 +511,6 @@ pub fn native_summary(n: Int) -> Int = {
         pureProj,
         "src/App/Pure.tt",
         `module App.Pure
-level L1
 realm shared
 
 import Core.Text
@@ -541,7 +547,6 @@ pub export fn add1(x: Int) -> Int = Int.abs(x) + 1
         evilCore,
         "src/Core/Map.tt",
         `module Core.Map
-level L1
 realm shared
 
 pub fn evil() -> Int = 666
@@ -560,7 +565,6 @@ pub fn evil() -> Int = 666
         evilStd,
         "src/Std/Clock.tt",
         `module Std.Clock
-level L1
 realm server
 
 pub fn fake_now() -> Int = 0

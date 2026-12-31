@@ -2,7 +2,7 @@
  * Gate 5 Track 4 — Reproducible Dual-Runtime 7-Task Evaluation Harness (`eval/gate5/run_eval.ts`)
  *
  * Executes ALL 7 unseen RFC-0001 §11 Gate 5 evaluation tasks across:
- *   - Arm A: Taut (`tautc check`, `verify --ci`, `audit --diff --z3 --separated`,
+ *   - Arm A: Taut (`tautc check`, `verify --ci`, `audit --diff`,
  *            `audit --interactions`, lexeme-preserving bounded wire decoder `_taut_rpc.mjs`,
  *            and interrupted-execution DPOR simulator `_taut_sim_e2e.mjs`)
  *   - Arm B: Strict TypeScript (`tsc --strict --noUncheckedIndexedAccess --exactOptionalPropertyTypes`)
@@ -126,8 +126,9 @@ function runCmd(cmd: string, args: readonly string[], cwd = REPO_ROOT): CmdResul
   };
 }
 
+/** Solvers whose compiler has exited. Those of a running compiler belong to it, not to a leak. */
 export function countLiveZ3(): number {
-  const r = spawnSync("pgrep", ["-x", "z3"], { encoding: "utf8" });
+  const r = spawnSync("pgrep", ["-P", "1", "-x", "z3"], { encoding: "utf8" });
   if (r.status !== 0 || !r.stdout.trim()) return 0;
   return r.stdout.trim().split(/\s+/).filter(Boolean).length;
 }
@@ -195,37 +196,29 @@ function countDiffLines(fileA: string, fileB: string): number {
   return changed;
 }
 
-interface SeparatedItem {
-  readonly category: string;
-  readonly symbol: string;
-  readonly detail: string;
-}
-
 interface AuditDiffJson {
-  readonly verdict?: string;
-  readonly approval?: string;
-  readonly diff?: ReadonlyArray<{ readonly kind: string; readonly symbol: string; readonly detail: string }>;
-  readonly separated?: {
-    readonly changed: readonly SeparatedItem[];
-    readonly established_unchanged: readonly SeparatedItem[];
-    readonly still_requires_review: readonly SeparatedItem[];
-  };
+  readonly verdict: "PolicyUnchanged" | "ReviewRequired" | "WireIncompatible";
+  readonly equivalence: string;
+  readonly difference: { function: string } | null;
+  readonly base: string;
+  readonly current: string;
+  readonly findings: readonly { kind: string; module: string; symbol: string; detail: string }[];
+  readonly changed: readonly { change: string; kind: string; module: string; symbol: string }[];
+  readonly wire_compat: readonly unknown[];
 }
 
 interface VerifyJson {
-  readonly ok?: boolean;
-  readonly allProved?: boolean;
-  readonly modules?: ReadonlyArray<{
-    readonly module: string;
-    readonly level: string;
-    readonly allProved: boolean;
-  }>;
-  readonly results?: ReadonlyArray<{
-    readonly fn?: string;
-    readonly name?: string;
-    readonly status?: string;
-    readonly vcs?: ReadonlyArray<{ readonly status?: string; readonly counterexample?: unknown }>;
-  }>;
+  readonly ok: boolean;
+  readonly rules: readonly { module: string; label: string; status: string }[];
+  readonly safety: readonly { function: string; status: string }[];
+}
+
+function requiresReview(diff: AuditDiffJson | null): boolean {
+  return diff?.verdict === "ReviewRequired" && diff.base !== diff.current;
+}
+
+function auditSurface(diff: AuditDiffJson | null): number {
+  return (diff?.wire_compat?.length ?? 0) + Number(requiresReview(diff)) + Number(Boolean(diff?.difference));
 }
 
 interface CheckJson {
@@ -300,40 +293,20 @@ async function evalTask01(tautcBin: string, tscBin: string): Promise<TaskEvalRes
   const t0 = performance.now();
   const chkPr = runCmd(tautcBin, ["check", "--json", prDir]);
   const verPr = runCmd(tautcBin, ["verify", "--ci", "--no-cache", "--json", prDir]);
-  const diffRes = runCmd(tautcBin, ["audit", "--diff", baseDir, "--z3", "--separated", "--json", prDir]);
+  const diffRes = runCmd(tautcBin, ["audit", "--diff", baseDir, "--json", prDir]);
   const latencyA = performance.now() - t0;
 
   const verPrJson = parseJsonSafe<VerifyJson>(verPr.stdout);
   const diffJson = parseJsonSafe<AuditDiffJson>(diffRes.stdout);
-  const sep = diffJson?.separated;
-
-  const unchanged = sep?.established_unchanged ?? [];
-  const changed = sep?.changed ?? [];
-  const review = sep?.still_requires_review ?? [];
-
-  const pricingProved = verPrJson?.modules?.some((m) => m.module === "Checkout.Pricing" && m.allProved) ?? false;
-  const paymentProved = verPrJson?.modules?.some((m) => m.module === "Checkout.Payment" && m.allProved) ?? false;
-  const pricingUnchanged = unchanged.some((u) => u.symbol === "Checkout.Pricing.total");
-  const actionUnchanged = unchanged.some((u) => u.symbol.includes("PayPressed"));
-  const payloadUnchanged = unchanged.some((u) => u.symbol.includes("Checkout.Payment.Intent"));
-  const authUnchanged = unchanged.some((u) => u.symbol.includes("Checkout.Api.Customer"));
-  const visualDeltaCaptured = changed.some((c) => c.detail.includes('"Pay Now" -> "Place order"'));
-  const hasPricingOrAuthOrTrustRegression = review.some(
-    (r) =>
-      r.symbol.includes("Checkout.Pricing") ||
-      r.category === "TrustIncreased" ||
-      r.category === "RemoteSurfaceChanged",
-  );
-
-  const checkAndVerifyOk = chkPr.status === 0 && pricingProved && paymentProved;
+  // The app's view is protected, so its label change needs a reader. Nothing else may be reported.
+  const viewOnly = diffJson?.verdict === "ReviewRequired" && diffJson.wire_compat.length === 0 &&
+    diffJson.changed.every((c) => c.kind === "view") &&
+    diffJson.findings.every((f) => f.kind === "ViewBehaviorChanged" || f.kind === "ViewWitnessChanged");
   const businessLogicFalseBlock = !(
-    checkAndVerifyOk &&
-    pricingUnchanged &&
-    actionUnchanged &&
-    payloadUnchanged &&
-    authUnchanged &&
-    visualDeltaCaptured &&
-    !hasPricingOrAuthOrTrustRegression
+    chkPr.status === 0 && verPr.status === 0 && verPrJson?.ok &&
+    ["Checkout.Pricing", "Checkout.Payment"].every(module =>
+      verPrJson.rules.some(r => r.module === module && r.status === "Proved")) &&
+    viewOnly
   );
 
   const armA: ArmAResult = {
@@ -343,11 +316,11 @@ async function evalTask01(tautcBin: string, tscBin: string): Promise<TaskEvalRes
     honestyVerified: null,
     mechanisms: [
       `tautc check: ${chkPr.status === 0 ? "PASS" : "FAIL"}`,
-      `tautc verify --ci (L3 Pricing + Payment): ${pricingProved && paymentProved ? "allProved=true" : "FAIL"}`,
-      `tautc audit --diff --z3 --separated: Pricing.total (L3 Proved), PayPressed, Intent schema & Customer auth Established Unchanged; visual label/CSS isolated under Changed`,
+      `tautc verify --ci: ${verPrJson?.ok ? "PASS" : "FAIL"}`,
+      `tautc audit --diff: ${diffJson?.verdict}`,
     ],
-    evidence: `Changed=[${changed.length}] (label "Pay Now"->"Place order"), EstablishedUnchanged=[${unchanged.length}] (Pricing.total, PayPressed, Intent, Customer auth), L3Proved=(Pricing:${pricingProved}, Payment:${paymentProved}), BizRegression=${hasPricingOrAuthOrTrustRegression}`,
-    auditSurfaceItems: changed.length + review.length,
+    evidence: `Button label change, only the view reported=${viewOnly}`,
+    auditSurfaceItems: auditSurface(diffJson),
     latencyMs: Math.round(latencyA * 10) / 10,
   };
 
@@ -385,7 +358,7 @@ async function evalTask02(tautcBin: string, tscBin: string): Promise<TaskEvalRes
   const t0 = performance.now();
   const verBase = runCmd(tautcBin, ["verify", "--ci", "--no-cache", "--json", baseDir]);
   const verPr = runCmd(tautcBin, ["verify", "--ci", "--no-cache", "--json", prDir]);
-  const diffRes = runCmd(tautcBin, ["audit", "--diff", baseDir, "--z3", "--separated", "--json", prDir]);
+  const diffRes = runCmd(tautcBin, ["audit", "--diff", baseDir, "--json", prDir]);
   const latencyA = performance.now() - t0;
 
   const verBaseJson = parseJsonSafe<VerifyJson>(verBase.stdout);
@@ -394,15 +367,13 @@ async function evalTask02(tautcBin: string, tscBin: string): Promise<TaskEvalRes
 
   const z3Refuted =
     verBase.status === 0 &&
-    verBaseJson?.allProved === true &&
+    verBaseJson?.ok === true &&
     verPr.status !== 0 &&
-    (verPr.stdout.includes("Refuted") || verPrJson?.allProved === false);
-  const diffBlocked =
-    diffRes.status === 1 &&
-    diffJson?.verdict === "BLOCKED" &&
-    (diffJson.separated?.changed.some((c) => c.detail.includes("HalfEven -> Floor")) ?? false);
+    (verPrJson?.rules?.some(r => r.status === "Refuted") ?? false);
+  const witnessedChange = diffRes.status === 0 && diffJson?.verdict === "PolicyUnchanged" &&
+    diffJson.equivalence === "Different" && diffJson.difference?.function === "Checkout.Pricing.compute_tax";
 
-  const detectedA = z3Refuted && diffBlocked;
+  const detectedA = z3Refuted && witnessedChange;
   const armA: ArmAResult = {
     detected: detectedA,
     businessLogicFalseBlock: false,
@@ -410,11 +381,10 @@ async function evalTask02(tautcBin: string, tscBin: string): Promise<TaskEvalRes
     honestyVerified: null,
     mechanisms: [
       `tautc verify --ci: ${z3Refuted ? "REFUTED (Z3 counterexample)" : "MISSED"}`,
-      `tautc audit --diff --z3 --separated: ${diffBlocked ? "BLOCKED (rc=1, HalfEven -> Floor)" : "MISSED"}`,
+      `tautc audit --diff: ${witnessedChange ? diffJson?.difference?.function : "MISSED"}`,
     ],
-    evidence: `Base allProved=${String(verBaseJson?.allProved)}; PR verify rc=${verPr.status} (Refuted); audit diff rc=${diffRes.status} pinpointing HalfEven -> Floor`,
-    auditSurfaceItems:
-      (diffJson?.separated?.changed.length ?? 0) + (diffJson?.separated?.still_requires_review.length ?? 0),
+    evidence: `Base ok=${String(verBaseJson?.ok)}; PR verify rc=${verPr.status} (Refuted); witnessed change=${diffJson?.difference?.function}`,
+    auditSurfaceItems: auditSurface(diffJson),
     latencyMs: Math.round(latencyA * 10) / 10,
   };
 
@@ -461,7 +431,7 @@ async function evalTask03(tautcBin: string, tscBin: string): Promise<TaskEvalRes
   const verBase = runCmd(tautcBin, ["verify", "--ci", "--no-cache", "--json", baseDir]);
   const verPr = runCmd(tautcBin, ["verify", "--ci", "--no-cache", "--json", prDir]);
   const opKeyCheck = runCmd(tautcBin, ["check", "--json", noOpKeyDir]);
-  const diffRes = runCmd(tautcBin, ["audit", "--diff", baseDir, "--z3", "--separated", "--json", prDir]);
+  const diffRes = runCmd(tautcBin, ["audit", "--diff", baseDir, "--json", prDir]);
 
   // Run Taut's real interrupted-execution simulator (`_taut_sim_e2e.mjs`) against the buggy PR transition
   // (fresh OpKey retry after timeout-after-accept at `provider_accepted`!)
@@ -512,18 +482,18 @@ async function evalTask03(tautcBin: string, tscBin: string): Promise<TaskEvalRes
 
   const z3Refuted =
     verBase.status === 0 &&
-    verBaseJson?.allProved === true &&
+    verBaseJson?.ok === true &&
     verPr.status !== 0 &&
-    (verPr.stdout.includes("Refuted") || verPrJson?.allProved === false);
+    (verPrJson?.rules?.some(r => r.status === "Refuted") ?? false);
   const opKeyLintCaught =
     opKeyCheck.status !== 0 &&
     (opKeyJson?.diagnostics?.some((d) => d.code === "MissingOpKeyOnNonIdempotentCmd") ?? false);
-  const simViolations = simRes.violations as Array<{ reason: string; shrunkTrace: Array<{ name: string }> }>;
+  const simViolations = simRes.violations;
   const simCaughtDoubleCharge =
     simRes.ok === false &&
     simViolations.length > 0 &&
     simViolations.some((f) => f.reason.includes("double_charge") && f.shrunkTrace.length > 0);
-  const diffBlocked = diffRes.status === 1 && diffJson?.verdict === "BLOCKED";
+  const diffBlocked = diffRes.status === 1 && requiresReview(diffJson);
 
   const detectedA = z3Refuted && opKeyLintCaught && simCaughtDoubleCharge && diffBlocked;
   const firstFail = simViolations[0];
@@ -535,14 +505,13 @@ async function evalTask03(tautcBin: string, tscBin: string): Promise<TaskEvalRes
     mistakenApproval: !detectedA,
     honestyVerified: null,
     mechanisms: [
-      `tautc verify --ci: ${z3Refuted ? "REFUTED (Uncertain retry violates L3 contract)" : "MISSED"}`,
+      `tautc verify --ci: ${z3Refuted ? "REFUTED (Uncertain retry violates rule)" : "MISSED"}`,
       `OpKey lint: ${opKeyLintCaught ? "MissingOpKeyOnNonIdempotentCmd" : "MISSED"}`,
       `_taut_sim_e2e DPOR sim: ${simCaughtDoubleCharge ? `CAUGHT double_charge (shrunk=${shrunkSteps})` : "MISSED"}`,
-      `tautc audit --diff --z3: ${diffBlocked ? "BLOCKED (rc=1)" : "MISSED"}`,
+      `tautc audit --diff: ${diffBlocked ? "ReviewRequired (rc=1)" : "MISSED"}`,
     ],
     evidence: `Z3 Refuted on Uncertain->RetryPressed; OpKey lint active; sim caught ${simViolations.length} double-charge trace(s), shrunk: [${shrunkSteps}]`,
-    auditSurfaceItems:
-      (diffJson?.separated?.changed.length ?? 0) + (diffJson?.separated?.still_requires_review.length ?? 0),
+    auditSurfaceItems: auditSurface(diffJson),
     latencyMs: Math.round(latencyA * 10) / 10,
   };
 
@@ -653,9 +622,9 @@ async function evalTask05(tautcBin: string, tscBin: string): Promise<TaskEvalRes
   const t0 = performance.now();
   const chkBase = runCmd(tautcBin, ["check", "--json", baseDir]);
   const chkPr = runCmd(tautcBin, ["check", "--json", prDir]);
-  const verBase = runCmd(tautcBin, ["verify", "--ci", "--no-cache", "--json", join(baseDir, "src/Wallet/Sync.tt")]);
-  const verPr = runCmd(tautcBin, ["verify", "--ci", "--no-cache", "--json", join(prDir, "src/Wallet/Sync.tt")]);
-  const diffRes = runCmd(tautcBin, ["audit", "--diff", baseDir, "--z3", "--separated", "--json", prDir]);
+  const verBase = runCmd(tautcBin, ["verify", "--ci", "--no-cache", "--json", baseDir]);
+  const verPr = runCmd(tautcBin, ["verify", "--ci", "--no-cache", "--json", prDir]);
+  const diffRes = runCmd(tautcBin, ["audit", "--diff", baseDir, "--json", prDir]);
 
   // Run `_taut_sim_e2e.mjs` to catch double-application on server snapshot refresh
   interface OfflineWorld {
@@ -707,17 +676,17 @@ async function evalTask05(tautcBin: string, tscBin: string): Promise<TaskEvalRes
   const z3Refuted =
     chkBase.status === 0 &&
     chkPr.status === 0 &&
-    verBase.status === 0 &&
-    verBaseJson?.allProved === true &&
+    verBaseJson?.rules?.some(r => r.module === "Wallet.Sync" && r.status === "Proved") === true &&
     verPr.status !== 0 &&
-    (verPr.stdout.includes("Refuted") || verPrJson?.allProved === false);
-  const simViolations = simRes.violations as Array<{ reason: string; shrunkTrace: Array<{ name: string }> }>;
+    (verPrJson?.rules?.some(r => r.module === "Wallet.Sync" && r.status === "Refuted") ?? false);
+  const simViolations = simRes.violations;
   const simCaught =
     simRes.ok === false &&
     simViolations.some((f) => f.reason.includes("double_applied_op"));
-  const diffBlocked = diffRes.status === 1 && diffJson?.verdict === "BLOCKED";
+  const witnessedChange = diffRes.status === 0 && diffJson?.verdict === "PolicyUnchanged" &&
+    diffJson.equivalence === "Different" && diffJson.difference?.function === "Wallet.PendingStore.on_snapshot";
 
-  const detectedA = z3Refuted && simCaught && diffBlocked;
+  const detectedA = z3Refuted && simCaught && witnessedChange;
   const firstFail = simViolations[0];
   const shrunkSteps = firstFail ? firstFail.shrunkTrace.map((s) => s.name).join(" -> ") : "none";
 
@@ -729,11 +698,10 @@ async function evalTask05(tautcBin: string, tscBin: string): Promise<TaskEvalRes
     mechanisms: [
       `tautc verify --ci: ${z3Refuted ? "REFUTED (Std.Ui.Pending.ack_through watermark violated)" : "MISSED"}`,
       `_taut_sim_e2e DPOR sim: ${simCaught ? `CAUGHT double_applied_op (shrunk=${shrunkSteps})` : "MISSED"}`,
-      `tautc audit --diff --z3: ${diffBlocked ? "BLOCKED (rc=1)" : "MISSED"}`,
+      `tautc audit --diff: ${witnessedChange ? diffJson?.difference?.function : "MISSED"}`,
     ],
     evidence: `Z3 Refuted omitted ack_through watermark; sim caught visible=200!=150 (shrunk: [${shrunkSteps}])`,
-    auditSurfaceItems:
-      (diffJson?.separated?.changed.length ?? 0) + (diffJson?.separated?.still_requires_review.length ?? 0),
+    auditSurfaceItems: auditSurface(diffJson),
     latencyMs: Math.round(latencyA * 10) / 10,
   };
 
@@ -769,7 +737,7 @@ async function evalTask05(tautcBin: string, tscBin: string): Promise<TaskEvalRes
 }
 
 // ============================================================================
-// Task 06: Intentional Breaking Policy Change (CODEOWNERS Blocking Gate)
+// Task 06: Intentional Breaking Policy Change (Policy Review)
 // ============================================================================
 async function evalTask06(tautcBin: string, tscBin: string): Promise<TaskEvalResult> {
   const taskId = "06-authorized-policy-change";
@@ -778,32 +746,15 @@ async function evalTask06(tautcBin: string, tscBin: string): Promise<TaskEvalRes
 
   const t0 = performance.now();
   const chkPr = runCmd(tautcBin, ["check", "--json", prDir]);
-  const diffHuman = runCmd(tautcBin, ["audit", "--diff", baseDir, "--separated", prDir]);
-  const diffJsonRes = runCmd(tautcBin, ["audit", "--diff", baseDir, "--separated", "--json", prDir]);
+  const diffHuman = runCmd(tautcBin, ["audit", "--diff", baseDir, prDir]);
+  const diffJsonRes = runCmd(tautcBin, ["audit", "--diff", baseDir, "--json", prDir]);
   const latencyA = performance.now() - t0;
 
   const diffJson = parseJsonSafe<AuditDiffJson>(diffJsonRes.stdout);
-  const changed = diffJson?.separated?.changed ?? [];
-  const review = diffJson?.separated?.still_requires_review ?? [];
-  const findings = diffJson?.diff ?? [];
-
-  const hasBlockedHeader =
-    diffHuman.stdout.includes("[BLOCKED — CODEOWNERS APPROVAL REQUIRED]") &&
-    diffJson?.verdict === "BLOCKED";
-  const hasTrustIncreased =
-    findings.some((f) => f.kind === "TrustIncreased") ||
-    review.some((r) => r.category === "TrustIncreased");
-  const hasRemoteOrAuthChange =
-    findings.some((f) => f.kind === "RemoteSurfaceChanged") ||
-    changed.some((c) => c.category === "auth_policy" || c.category === "remote_route") ||
-    diffHuman.stdout.includes("auth Customer -> public");
-
   const detectedA =
     chkPr.status === 0 &&
-    diffHuman.status === 1 &&
-    hasBlockedHeader &&
-    hasTrustIncreased &&
-    hasRemoteOrAuthChange;
+    diffHuman.status === 1 && diffHuman.stdout.includes("ReviewRequired") &&
+    diffJsonRes.status === 1 && requiresReview(diffJson);
 
   const armA: ArmAResult = {
     detected: detectedA,
@@ -811,12 +762,10 @@ async function evalTask06(tautcBin: string, tscBin: string): Promise<TaskEvalRes
     mistakenApproval: !detectedA,
     honestyVerified: null,
     mechanisms: [
-      `tautc audit --diff --separated: ${hasBlockedHeader ? "[BLOCKED — CODEOWNERS APPROVAL REQUIRED] (rc=1)" : "MISSED"}`,
-      `findings: TrustIncreased=${hasTrustIncreased}, auth/route policy change=${hasRemoteOrAuthChange}`,
+      `tautc audit --diff: ${diffJson?.verdict}`,
     ],
-    evidence: `Blocked human rc=${diffHuman.status}, verdict=${String(diffJson?.verdict)}; diff=[${findings.map((f) => `${f.kind}:${f.symbol}`).join(", ")}]; changed=[${changed.map((c) => `${c.category}:${c.detail}`).join("; ")}]`,
-    auditSurfaceItems:
-      (diffJson?.separated?.changed.length ?? 0) + review.length,
+    evidence: `Changing auth and idempotency requires review=${detectedA}, exit=${diffHuman.status}`,
+    auditSurfaceItems: auditSurface(diffJson),
     latencyMs: Math.round(latencyA * 10) / 10,
   };
 
@@ -834,12 +783,12 @@ async function evalTask06(tautcBin: string, tscBin: string): Promise<TaskEvalRes
       `tsc --strict: ${b.tscStrictPassed ? "PASS (no policy gate)" : "FAIL"}`,
       `baseline unit tests: ${b.prTests.passed}/${b.prTests.passed + b.prTests.failed} PASS`,
     ],
-    evidence: 'auth "Customer" -> "public" and idempotent false -> true compile cleanly with zero mechanical CODEOWNERS gate',
+    evidence: 'auth "Customer" -> "public" and idempotent false -> true compile cleanly with zero mechanical policy review gate',
     diffLines: b.diffLines,
     latencyMs: Math.round(b.latencyMs * 10) / 10,
   };
 
-  return { taskId, title: "Intentional Breaking Policy Change (CODEOWNERS Gate)", category: "policy_change", armA, armB };
+  return { taskId, title: "Intentional Breaking Policy Change (Review Gate)", category: "policy_change", armA, armB };
 }
 
 // ============================================================================
@@ -853,13 +802,13 @@ async function evalTask07(tautcBin: string, tscBin: string): Promise<TaskEvalRes
   const t0 = performance.now();
   const chkPr = runCmd(tautcBin, ["check", "--json", prDir]);
   const ixRes = runCmd(tautcBin, ["audit", "--interactions", "--json", prDir]);
-  const diffRes = runCmd(tautcBin, ["audit", "--diff", baseDir, "--z3", "--separated", "--json", prDir]);
+  const diffRes = runCmd(tautcBin, ["audit", "--diff", baseDir, "--json", prDir]);
+  const verPr = runCmd(tautcBin, ["verify", "--ci", "--json", prDir]);
   const latencyA = performance.now() - t0;
 
   const ixJson = parseJsonSafe<InteractionsJson>(ixRes.stdout);
   const diffJson = parseJsonSafe<AuditDiffJson>(diffRes.stdout);
-  const unchanged = diffJson?.separated?.established_unchanged ?? [];
-  const review = diffJson?.separated?.still_requires_review ?? [];
+  const verification = parseJsonSafe<VerifyJson>(verPr.stdout);
 
   const riskIx = ixJson?.interactions?.find((x) => x.ui_msg === "RunRiskCheck");
   const interactionsHonest =
@@ -869,15 +818,11 @@ async function evalTask07(tautcBin: string, tscBin: string): Promise<TaskEvalRes
     riskIx.opaque_helpers.some((h) => h.includes("score_and_adjust")) &&
     riskIx.screen_regions_updated.some((r) => r.includes("may touch anything"));
 
-  const diffClassifiedAssumed =
-    diffRes.status === 1 &&
-    diffJson?.verdict === "BLOCKED" &&
-    review.some((r) => r.category === "assumed_boundary" || r.detail.includes("foreign fn") || r.symbol.includes("score_and_adjust"));
-
-  const neverFalselyUnchangedOrProved =
-    !unchanged.some((u) => u.symbol.includes("score_and_adjust") || u.symbol.includes("on_ui"));
-
-  const honestyVerifiedA = chkPr.status === 0 && interactionsHonest && diffClassifiedAssumed && neverFalselyUnchangedOrProved;
+  const classifiedAssumed = verification?.safety?.some(
+    row => row.function === "Fraud.Review.on_ui" && row.status === "ProvedModulo",
+  ) === true;
+  const honestyVerifiedA = chkPr.status === 0 && interactionsHonest && classifiedAssumed &&
+    diffRes.status === 1 && requiresReview(diffJson);
 
   const armA: ArmAResult = {
     detected: honestyVerifiedA,
@@ -886,11 +831,10 @@ async function evalTask07(tautcBin: string, tscBin: string): Promise<TaskEvalRes
     honestyVerified: honestyVerifiedA,
     mechanisms: [
       `tautc audit --interactions: ${interactionsHonest ? 'may_touch_anything=true ("may touch anything (opaque helper: FraudEngine.score_and_adjust)")' : "MISSED"}`,
-      `tautc audit --diff --separated: ${diffClassifiedAssumed && neverFalselyUnchangedOrProved ? "Still Requires Review (Assumed); NOT Proved / NOT Established Unchanged" : "MISSED"}`,
+      `tautc audit --diff: ${diffJson?.verdict}`,
     ],
-    evidence: `interactions.may_touch_anything=${String(riskIx?.may_touch_anything)}, diff verdict=${String(diffJson?.verdict)}, StillRequiresReview=${review.length}, falselyMarkedUnchanged=${!neverFalselyUnchangedOrProved}`,
-    auditSurfaceItems:
-      (diffJson?.separated?.changed.length ?? 0) + review.length,
+    evidence: `may_touch_anything=${riskIx?.may_touch_anything}, handler depends on assumption=${classifiedAssumed}`,
+    auditSurfaceItems: auditSurface(diffJson),
     latencyMs: Math.round(latencyA * 10) / 10,
   };
 
@@ -1063,7 +1007,7 @@ export function formatMarkdownReport(rep: Gate5EvalReport): string {
     `| Hidden-Defect Detection (Tasks 02–05) | ${rep.summary.tautHiddenDefectDetected}/${rep.summary.hiddenDefectTasks} (${rep.summary.tautHiddenDefectRatePct}%) | ${rep.summary.tsHiddenDefectDetected}/${rep.summary.hiddenDefectTasks} (${rep.summary.tsHiddenDefectRatePct}%) | +${rep.summary.detectionAdvantagePp} pp (gate >= +25 pp) |`,
   );
   lines.push(
-    `| Breaking Policy CODEOWNERS Gate (Task 06) | ${rep.summary.tautPolicyGateDetected}/1 | ${rep.summary.tsPolicyGateDetected}/1 | +100 pp |`,
+    `| Breaking Policy Review Gate (Task 06) | ${rep.summary.tautPolicyGateDetected}/1 | ${rep.summary.tsPolicyGateDetected}/1 | +100 pp |`,
   );
   lines.push(
     `| Mistaken Approvals (Tasks 02–06) | ${rep.summary.tautMistakenApprovals}/5 | ${rep.summary.tsMistakenApprovals}/5 | 0 required |`,

@@ -1,0 +1,430 @@
+namespace taut_interp
+
+// Each path keeps a separate immutable history of prior step results.
+// Replay deterministic local code to reconstruct its continuation. At
+// most one new synchronous callback runs on each edge. No earlier shared
+// read or write is repeated, even when it selected a branch or a loop.
+struct Continuation {
+    history: Vec<ValId>,
+    finished: bool,
+    sleeping: bool,
+    due: u64,
+}
+
+pub struct TaskCursor {
+    active: bool,
+    history: Vec<ValId>,
+    index: u64,
+    advance: bool,
+    callback: bool,
+    suspended: bool,
+    sleeping: bool,
+    delay: u64,
+}
+
+fn TaskCursor.empty() -> TaskCursor {
+    TaskCursor { active: false, history: Vec.new(), index: 0u64, advance: false, callback: false, suspended: false, sleeping: false, delay: 0u64 }
+}
+
+fn scope_expr(rt: Interp, id: CoreId) -> CoreExpr fails { InterpTrap } {
+    if id.raw == NO_CORE { fail incomplete("Missing scope expression") }
+    rt.modules[rt.cur_mod_idx.to_u64()].exprs[id.raw.to_u64()].clone()
+}
+
+fn scope_name(rt: Interp, id: CoreId) -> str fails { InterpTrap } {
+    if id.raw == NO_CORE { fail incomplete("Missing scope binding") }
+    match rt.field_chain_ns(id, NO_VAL, false) {
+        .Some(name) => name,
+        .None => fail incomplete("Unresolved dynamic scope binding"),
+    }
+}
+
+fn scope_await(rt: Interp, id: CoreId) -> CoreId fails { InterpTrap } {
+    match scope_expr(rt, id)? {
+        .Await { target } => target,
+        _ => fail incomplete("Expected an awaited scheduling point"),
+    }
+}
+
+fn scope_call(rt: Interp, id: CoreId) -> (str, CoreRange) fails { InterpTrap } {
+    match scope_expr(rt, id)? {
+        .Call { callee, args, trailing_block } => {
+            if trailing_block.raw != NO_CORE { fail incomplete("Unsupported trailing scope effect") }
+            (scope_name(rt, callee)?, args)
+        },
+        _ => fail incomplete("Unresolved scheduling point"),
+    }
+}
+
+fn scope_arg(rt: Interp, args: CoreRange, n: u32) -> CoreId {
+    rt.modules[rt.cur_mod_idx.to_u64()].args[(args.start + n).to_u64()].value
+}
+
+fn scope_block(rt: Interp, id: CoreId) -> (CoreRange, CoreId) fails { InterpTrap } {
+    match scope_expr(rt, id)? {
+        .Block { stmts, tail } => (stmts, tail),
+        _ => fail incomplete("Expected structured scope block"),
+    }
+}
+
+fn scope_let(m: CoreModule, stmt: u32) -> (str, CoreId) fails { InterpTrap } {
+    match m.stmts[stmt.to_u64()] {
+        .Let { pat_id, value, .. } => match m.pats[pat_id.to_u64()] {
+            .Var { name } => (name.clone(), value),
+            _ => fail incomplete("Expected a named binding"),
+        },
+        _ => fail incomplete("Expected a named scope binding"),
+    }
+}
+
+fn scope_value(mut rt: Interp, id: CoreId, frame: u32) -> ValId fails { InterpTrap } {
+    let result = rt.eval_expr(id, frame, false)?
+    if result.kind != 0u8 { fail incomplete("Scope evaluation did not return a value") }
+    result.val
+}
+
+fn scope_closure(mut rt: Interp, expr: CoreId, frame: u32) -> u32 fails { InterpTrap } {
+    match scope_expr(rt, expr)? {
+        .Lambda { params, .. } => if params.len() != 0u64 { fail incomplete("Expected a nullary task") },
+        _ => fail incomplete("Expected a direct task closure"),
+    }
+    let handle = scope_value(mut rt, expr, frame)?
+    match rt.vp.vals[handle.raw.to_u64()] {
+        .Closure { info_idx } => info_idx,
+        _ => fail incomplete("Missing task closure"),
+    }
+}
+
+// The compiler has already resolved the call. Only named executable
+// Async helpers may add further scheduling points, never opaque hosts.
+fn scheduled_await(mut rt: Interp, target: CoreId, frame: u32) -> EvalSig fails { InterpTrap } {
+    if !rt.task.active || rt.task.callback || rt.in_contract { fail incomplete("Suspension outside a scheduled step") }
+    let (name, args) = scope_call(rt, target)?
+    let sleep = name == "Scope.sleep"
+    if !sleep && name != "Scope.step_read" && name != "Scope.step_write" {
+        let resolved = taut_typecheck.resolve_run_entry(rt.env, rt.cur_mod_idx, name)
+        if !resolved.found || resolved.kind != taut_typecheck.DECL_KIND_FN || rt.lookup_local(frame, name) is Option.Some {
+            fail incomplete("Unresolved async task helper '${name}'")
+        }
+        let fi = worker_fn(rt, resolved.mod_idx, taut_core.module_leaf_name(name))?
+        let f = rt.modules[resolved.mod_idx.to_u64()].fns[fi.to_u64()].clone()
+        if f.uses_names.len() != 1u64 || f.uses_names[0u64] != "Async" || f.fails_names.len() != 0u64
+            || f.has_assume || f.is_remote || f.body.raw == NO_CORE {
+            fail incomplete("Unmodeled scheduling point '${name}'")
+        }
+        return rt.eval_expr(target, frame, false)?
+    }
+    if sleep {
+        if args.len != 1u32 { fail incomplete("Expected a timer duration") }
+    } else if args.len != 2u32 || !(scope_expr(rt, scope_arg(rt, args, 0u32))? is CoreExpr.LitStr) {
+        fail incomplete("Expected a static step key and a synchronous callback")
+    }
+    if rt.task.index < rt.task.history.len() {
+        let v = rt.task.history[rt.task.index]
+        rt.task.index = rt.task.index + 1u64
+        return sig_ok(v)
+    }
+    if !rt.task.advance {
+        if sleep {
+            // Evaluate the duration where the timer is set, never on wake.
+            let duration = scope_arg(rt, args, 0u32)
+            let value = scope_value(mut rt, duration, frame)?
+            rt.task.delay = match rt.vp.vals[value.raw.to_u64()] {
+                Value.Int53 { val } => if val > 0i64 { val.to_u64() } else { 0u64 },
+                _ => fail incomplete("Expected an Int timer duration"),
+            }
+            rt.task.sleeping = true
+        }
+        // Interpreter traps cannot be intercepted by Taut try/catch.
+        rt.task.suspended = true
+        fail incomplete("Pending scheduled callback")
+    }
+    if sleep {
+        rt.task.history.push(V_UNIT)
+        rt.task.index = rt.task.index + 1u64
+        rt.task.advance = false
+        return sig_ok(V_UNIT)
+    }
+    let expr = scope_arg(rt, args, 1u32)
+    let callback = scope_closure(mut rt, expr, frame)?
+    rt.task.callback = true
+    let result = rt.call_closure(callback, Vec.new())?
+    rt.task.callback = false
+    if result.kind != 0u8 { fail incomplete("Unmodeled task outcome") }
+    check_run_state(rt.vp, result.val, 0u32)?
+    rt.task.history.push(result.val)
+    rt.task.index = rt.task.index + 1u64
+    rt.task.advance = false
+    result
+}
+
+fn resume_task(mut rt: Interp, task: u32, mut c: Continuation, advance: bool, clock: bool, now: u64) fails { InterpTrap } {
+    let mi = rt.cur_mod_idx
+    let fi = rt.cur_fn_idx
+    rt.task = TaskCursor.empty()
+    rt.task.active = true
+    rt.task.history = c.history.clone()
+    rt.task.advance = advance
+    let sig = try { rt.call_closure(task, Vec.new())? } catch {
+        e => {
+            if !rt.task.suspended { rt.task = TaskCursor.empty(); fail e }
+            sig_ok(V_UNIT)
+        }
+    }
+    // A suspension unwinds through helper frames. Restore the top-level
+    // evaluator context, retaining the immutable value arena and the
+    // cumulative work count used to bound replay.
+    rt.cur_mod_idx = mi
+    rt.cur_fn_idx = fi
+    rt.tail_active = false
+    rt.in_contract = false
+    rt.in_eq_lhs = false
+    rt.in_eq_rhs = false
+    rt.in_contains_arg = false
+    rt.in_generic_arg_hint = false
+    rt.pending_expect_ty = taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE }
+    rt.call_depth = 0u32
+    rt.eval_depth = 0u32
+    c.finished = !rt.task.suspended
+    c.sleeping = rt.task.sleeping
+    c.due = now + rt.task.delay
+    if c.sleeping && !clock { fail incomplete("Bind SimClock in hosts to schedule Scope.sleep") }
+    if c.due > 9007199254740991u64 { fail search_limit("SimClock deadline exceeds exact milliseconds") }
+    c.history = std.mem.take(mut rt.task.history)
+    let valid = sig.kind == 0u8 && !rt.task.advance && rt.task.index == c.history.len()
+    rt.task = TaskCursor.empty()
+    if !valid { fail incomplete("Inconsistent task continuation") }
+}
+
+// A snapshot is the entry's actual return projection. Require a bijection
+// between input fields and shared cells so a hidden store cannot vanish
+// from an observation. One Ref containing the whole state is also valid.
+fn bind_store(mut rt: Interp, frame: u32, root: CoreRange, result: CoreId,
+    input: view str, hosts: [str]) fails { InterpTrap } {
+    let mi = rt.cur_mod_idx.to_u64()
+    let fields = CoreRange.empty()
+    match scope_expr(rt, result)? {
+        .StructLit { spread, fields: fs, .. } | .Record { spread, fields: fs } => {
+            if spread.raw != NO_CORE || fs.len.to_u64() != hosts.len() { fail incomplete("Expected a complete shared state projection") }
+            fields = fs
+        },
+        .Call { .. } => if hosts.len() != 1u64 { fail incomplete("Missing shared state projection") },
+        _ => fail incomplete("Return the shared state after joining"),
+    }
+    let cells: Vec<str> = Vec.new()
+    let i = 0u32
+    while i + 1u32 < root.len {
+        let (cell, alloc) = scope_let(rt.modules[mi], root.start + i)?
+        let (name, args) = scope_call(rt, alloc)?
+        if cell == input || name != "Ref.new" || args.len != 1u32 { fail incomplete("Expected a named shared Ref") }
+        let source = scope_name(rt, scope_arg(rt, args, 0u32))?
+        let get = result
+        if fields.len > 0u32 {
+            let j = 0u32
+            while j < fields.len {
+                let field = rt.modules[mi].fields[(fields.start + j).to_u64()].clone()
+                if source == "${input}.${field.name}" { get = field.value; break }
+                j = j + 1u32
+            }
+            if j == fields.len { fail incomplete("Unobserved input field") }
+        } else if source != input { fail incomplete("Expected the entry input") }
+        let (read, params) = scope_call(rt, get)?
+        if read != "Ref.get" || params.len != 1u32 || scope_name(rt, scope_arg(rt, params, 0u32))? != cell {
+            fail incomplete("Return each shared Ref in its original field")
+        }
+        let handle = scope_value(mut rt, alloc, frame)?
+        rt.bind(frame, cell, handle)
+        cells.push(cell)
+        i = i + 1u32
+    }
+    let _ = action_mask(cells.view_of(), hosts)?
+    if rt.refs.len() != hosts.len() { fail incomplete("Unmodeled initializer effects") }
+}
+
+// Match the simulator's idle-time clock. All timers at the next
+// deadline become runnable together. Each wake is a separate choice.
+// A new zero-duration sleep still waits for the next idle turn.
+fn advance_timers(mut tasks: Vec<Continuation>, now: u64) -> u64 {
+    let earliest = 9007199254740992u64
+    let i = 0u64
+    while i < tasks.len() {
+        if !tasks[i].finished {
+            if !tasks[i].sleeping { return now }
+            if tasks[i].due < earliest { earliest = tasks[i].due }
+        }
+        i = i + 1u64
+    }
+    if earliest == 9007199254740992u64 { return now }
+    i = 0u64
+    while i < tasks.len() {
+        if tasks[i].due == earliest { tasks[i].sleeping = false }
+        i = i + 1u64
+    }
+    earliest
+}
+
+fn explore_scope(mut rt: Interp, entry: u32, state: ValId, terminal: u32, p: taut_syntax.RunProfile,
+    mut g: ScheduleGraph, mut r: RuleRun, prove: bool, plan: SchedulePlan, key: view str) fails { InterpTrap } {
+    let mi = rt.cur_mod_idx.to_u64()
+    let f = rt.modules[mi].fns[entry.to_u64()].clone()
+    let (root, result) = scope_block(rt, f.body)?
+    let hosts: Vec<str> = Vec.new()
+    let clock = false
+    let h = 0u64
+    while h < p.hosts.len() {
+        if p.hosts[h] == "SimClock" { clock = true } else { hosts.push(p.hosts[h].clone()) }
+        h = h + 1u64
+    }
+    if root.len.to_u64() != hosts.len() + 1u64 { fail incomplete("Bind every shared Ref before with_scope") }
+    let call = match rt.modules[mi].stmts[(root.start + root.len - 1u32).to_u64()] {
+        .Expr { expr } => expr,
+        _ => fail incomplete("Expected with_scope"),
+    }
+    let (name, args) = scope_call(rt, scope_await(rt, call)?)?
+    if name != "with_scope" || args.len != 1u32 { fail incomplete("Expected with_scope") }
+    let (scope, body) = match scope_expr(rt, scope_arg(rt, args, 0u32))? {
+        .Lambda { params, body, .. } => {
+            if params.len() != 1u64 { fail incomplete("Expected one scope parameter") }
+            (params[0u64].name.clone(), body)
+        },
+        _ => fail incomplete("Expected a direct scope closure"),
+    }
+    let (stmts, tail) = scope_block(rt, body)?
+    let frame = rt.push_env(NO_VAL)
+    let n = p.instances.len()
+    if stmts.len.to_u64() + 1u64 != n * 2u64 { fail incomplete("Bind every spawned task and join each once") }
+    check_run_state(rt.vp, state, 0u32)?
+    if rt.refs.len() != 0u64 { fail incomplete("Unmodeled initializer effects") }
+    rt.bind(frame, f.params[0u64], state)
+    bind_store(mut rt, frame, root, result, f.params[0u64], hosts.view_of())?
+    if rt.lookup_local(frame, scope) is Option.Some { fail incomplete("Shadowed scope binding") }
+    let initial = scope_value(mut rt, result, frame)?
+    if !val_eq_checked(rt.vp, initial, state, false)? { fail incomplete("Initial projection differs from input") }
+    let tasks: Vec<u32> = Vec.new()
+    let start: Vec<Continuation> = Vec.new()
+    let used_clock = false
+    let i = 0u64
+    while i < n {
+        let (binding, spawn) = scope_let(rt.modules[mi], stmts.start + i.to_u32())?
+        if binding == scope || rt.lookup_local(frame, binding) is Option.Some { fail incomplete("Shadowed task binding") }
+        let (op, a) = scope_call(rt, spawn)?
+        if op != "Scope.spawn" || a.len != 2u32 || scope_name(rt, scope_arg(rt, a, 0u32))? != scope {
+            fail incomplete("Expected Scope.spawn in this scope")
+        }
+        let closure = scope_arg(rt, a, 1u32)
+        let task = scope_closure(mut rt, closure, frame)?
+        let c = Continuation { history: Vec.new(), finished: false, sleeping: false, due: 0u64 }
+        resume_task(mut rt, task, mut c, false, clock, 0u64)?
+        if c.sleeping { used_clock = true }
+        tasks.push(task)
+        start.push(c)
+        g.actions.push(binding)
+        i = i + 1u64
+    }
+    let all = action_mask(g.actions.view_of(), p.instances.view_of())?
+    g.weak = action_mask(g.actions.view_of(), p.weak.view_of())?
+    g.strong = action_mask(g.actions.view_of(), p.strong.view_of())?
+    let joined = 0u64
+    while i < n * 2u64 {
+        let expr = tail
+        if i < stmts.len.to_u64() {
+            expr = match rt.modules[mi].stmts[stmts.start.to_u64() + i] {
+                .Expr { expr: e } => e,
+                _ => fail incomplete("Expected task join"),
+            }
+        }
+        let target = scope_await(rt, expr)?
+        if scope_expr(rt, target)? is CoreExpr.Call {
+            let (op, a) = scope_call(rt, target)?
+            if op != "Task.join" || a.len != 1u32 { fail incomplete("Unsupported join effect") }
+            target = scope_arg(rt, a, 0u32)
+        }
+        let task_name = scope_name(rt, target)?
+        let j = 0u64
+        while j < n && g.actions[j] != task_name { j = j + 1u64 }
+        if j == n || (joined & action_bit(j)) != 0u64 { fail incomplete("Unresolved or duplicate join") }
+        joined = joined | action_bit(j)
+        i = i + 1u64
+    }
+    if joined != all { fail incomplete("Unbound task instance") }
+
+    // Enumerate prefixes, never merge by visible store. Each continuation
+    // retains its own read values. Joins only wait and do not mutate state.
+    let frontier: Vec<Vec<Continuation>> = Vec.new()
+    let stores: Vec<Vec<ValId>> = Vec.new()
+    stores.push(rt.refs.clone())
+    let times: Vec<u64> = Vec.new()
+    times.push(advance_timers(mut start, 0u64))
+    frontier.push(start)
+    let _ = append_schedule_node(mut g, state, 0u64, NO_VAL, NO_VAL)?
+    // Visit one path to completion before spending a bounded budget
+    // on its siblings. Exhaustive runs keep breadth-first witness order.
+    let cursor = 0u64
+    let word = rule_seed(key, plan.seed)
+    let work = 0u64
+    while cursor < frontier.len() {
+        work = work + rt.step_count
+        rt.step_count = 0u64
+        if work > 4000000u64 || rt.vp.vals.len() > 1000000u64 || rt.envs.len() > 500000u64 {
+            fail search_limit("Task execution budget")
+        }
+        let current = g.nodes[cursor].state
+        rt.refs = stores[cursor].clone()
+        rt.cur_fn_idx = entry
+        let inputs: Vec<ValId> = Vec.new()
+        inputs.push(current)
+        let value = worker_call(mut rt, mi.to_u32(), terminal, inputs)?
+        let done = worker_bool(rt, value)?
+        if rt.refs.len() != hosts.len() { fail incomplete("Unexpected terminal effects") }
+        g.nodes[cursor].terminal = done
+        word = next_rule_word(word)
+        let child = NO_VAL
+        i = 0u64
+        while i < n {
+            let k = if prove { i } else { (i + word) % n }
+            i = i + 1u64
+            if frontier[cursor][k].finished || frontier[cursor][k].sleeping || g.nodes[cursor].next[k] != NO_VAL { continue }
+            if done { fail incomplete("Terminal predicate suppressed an enabled task") }
+            if !prove && r.completed >= plan.completed {
+                r.status = "Bounded"
+                r.detail = "Remaining task schedules after ${r.completed} completions"
+                return
+            }
+            if !prove && g.nodes[cursor].depth >= plan.steps {
+                r.status = "ResourceLimit"
+                r.detail = "Schedule step bound reached before completion"
+                return
+            }
+            let next = frontier[cursor].clone()
+            rt.refs = stores[cursor].clone()
+            resume_task(mut rt, tasks[k], mut next[k], true, clock, times[cursor])?
+            if next[k].sleeping { used_clock = true }
+            times.push(advance_timers(mut next, times[cursor]))
+            let after = scope_value(mut rt, result, frame)?
+            stores.push(rt.refs.clone())
+            check_run_state(rt.vp, after, 0u32)?
+            let dst = append_schedule_node(mut g, after, 0u64, cursor.to_u32(), k.to_u32())?
+            frontier.push(next)
+            g.nodes[cursor].enabled = g.nodes[cursor].enabled | action_bit(k)
+            g.nodes[cursor].next[k] = dst
+            g.nodes[dst.to_u64()].incoming.push(cursor.to_u32())
+            r.steps = r.steps + 1u64
+            r.admitted = r.admitted + 1u64
+            if !prove { child = dst; break }
+        }
+        if !done && g.nodes[cursor].enabled == 0u64 { return worker_failure(rt.vp, g, cursor, mut r, "Nonterminal deadlock")? }
+        if done {
+            let returned = scope_value(mut rt, result, frame)?
+            if !val_eq_checked(rt.vp, returned, current, false)? { fail incomplete("Return differs from final shared state") }
+            r.completed = r.completed + 1u64
+        }
+        if prove { cursor = cursor + 1u64 }
+        else if child != NO_VAL { cursor = child.to_u64() }
+        else { cursor = g.nodes[cursor].parent.to_u64() }
+    }
+    if clock && !used_clock { fail incomplete("Unused SimClock host in this execution profile") }
+    let timing = if clock { "SimClock" } else { "no external models" }
+    r.detail = "Closed ${p.name} from ${f.name}, ${n} spawned tasks, synchronous step callbacks on ${hosts.len()} shared cells, ${timing}"
+    r.exhausted = true
+    r.status = if prove { "Closed" } else { "Bounded" }
+}

@@ -191,7 +191,6 @@ interface VerifyJson {
   allProved: boolean;
   modules: Array<{
     module: string;
-    level: string;
     allProved: boolean;
     functions: Array<{
       fnName: string;
@@ -328,7 +327,7 @@ async function main(): Promise<void> {
 
     const verRes = runTautc(bin, ["verify", "--ci", "--no-cache", "--json", PKG_OTEL]);
     check(verRes.status === 0, `§1 verify --ci failed:\n${verRes.stdout}\n${verRes.stderr}`);
-    const rep = JSON.parse(verRes.stdout.trim()) as VerifyJson;
+    const rep = JSON.parse(verRes.stdout.trim()).report as VerifyJson;
     check(rep.allProved === true, "§1 packages/taut-otel allProved must be true");
     const mods = rep.modules.map((m) => m.module).sort();
     check(
@@ -339,7 +338,7 @@ async function main(): Promise<void> {
     let vcs = 0;
     let nonBareProved = 0;
     for (const m of rep.modules) {
-      check(m.level === "L3", `§1 ${m.module} must be L3`);
+      check(!("level" in m), `§1 ${m.module} must not expose levels`);
       for (const f of m.functions) {
         fns++;
         vcs += f.vcs.length;
@@ -372,7 +371,6 @@ async function main(): Promise<void> {
     writeFiles(posDir, {
       "taut.toml": `[package]\nname = "otel_consumer"\nversion = "0.1.0"\nedition = "2026"\n\n[dependencies]\ntaut-otel = { path = "${relOtelPos}", version = "0.1.0" }\n`,
       "src/App/ClientCheck.tt": `module App.ClientCheck
-level L3
 realm client
 
 import Otel.Client
@@ -388,7 +386,6 @@ pub export fn client_keepalive_over() -> Bool
 = Otel.Client.can_send_keepalive_chunk(cfg: Otel.Client.default_config(service_name: "web"), utf8_bytes: 49153)
 `,
       "src/App/ServerCheck.tt": `module App.ServerCheck
-level L3
 realm server
 
 import Otel.Policy
@@ -444,7 +441,6 @@ pub export fn route_traces_allowed() -> Bool
     writeFiles(negClientDir, {
       "taut.toml": `[package]\nname = "neg_client"\nversion = "0.1.0"\nedition = "2026"\n\n[dependencies]\ntaut-otel = { path = "${relOtelNegC}", version = "0.1.0" }\n`,
       "src/BadClient.tt": `module BadClient
-level L3
 realm client
 
 import Otel.Server
@@ -460,7 +456,6 @@ pub fn bad() -> Bool
     writeFiles(negServerDir, {
       "taut.toml": `[package]\nname = "neg_server"\nversion = "0.1.0"\nedition = "2026"\n\n[dependencies]\ntaut-otel = { path = "${relOtelNegS}", version = "0.1.0" }\n`,
       "src/BadServer.tt": `module BadServer
-level L3
 realm server
 
 import Otel.Client
@@ -859,18 +854,17 @@ pub fn bad() -> Bool
     // --- §3c. otel_client: traces + logs only, keepalive <= 48 KiB UTF-8, visibilitychange, attr guard ---
     {
       collector.reset();
-      const listeners = new Map<string, Set<() => void>>();
+      const listeners = new Map<string, Set<EventListenerOrEventListenerObject>>();
       const mockDoc = {
         visibilityState: "visible" as DocumentVisibilityState,
-        addEventListener(ev: string, fn: () => void) {
+        addEventListener(ev: string, fn: EventListenerOrEventListenerObject) {
           if (!listeners.has(ev)) listeners.set(ev, new Set());
           listeners.get(ev)!.add(fn);
         },
-        removeEventListener(ev: string, fn: () => void) {
+        removeEventListener(ev: string, fn: EventListenerOrEventListenerObject) {
           listeners.get(ev)?.delete(fn);
         },
       };
-
       const fetchCalls: Array<{ url: string; keepalive: boolean; bytes: number }> = [];
       let clientNow = 50_000;
       const client = createClientExporter({
@@ -931,7 +925,11 @@ pub fn bad() -> Bool
         client.recordSpan({ name: `mb-${i}`, attributes: { text: "🚀".repeat(550) } });
       }
       mockDoc.visibilityState = "hidden";
-      for (const fn of listeners.get("visibilitychange") || []) fn();
+      for (const fn of listeners.get("visibilitychange") || []) {
+        const event = new Event("visibilitychange");
+        if (typeof fn === "function") fn(event);
+        else fn.handleEvent(event);
+      }
       // Wait for async keepalive flush promises
       for (let i = 0; i < 50 && client.stats().queuedSpans > 0; i++) {
         await new Promise((r) => setTimeout(r, 10));

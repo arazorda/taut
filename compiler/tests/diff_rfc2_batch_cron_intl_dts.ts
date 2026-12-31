@@ -8,7 +8,7 @@
  * Verifies on BOTH Bun (JSC) and Node (V8):
  *   §1. `tautc fmt --check`, `tautc check`, `_taut_batch.mjs <= 1.5 KiB` gz9, `0 B` unused
  *       runtime tax, `realm shared` client-realm check, `Scope(r)` region-escape rejection,
- *       and `tautc verify --ci --no-cache` on ALL L3 modules (`TautCron.{Clause,Field,Expr,Lease}`,
+ *       and `tautc verify --ci --no-cache` on all pure modules (`TautCron.{Clause,Field,Expr,Lease}`,
  *       `TautIntl.Locale`, `TautDts.Abi`) — 100% bare `Proved`, `0` `ProvedModulo`.
  *   §2. `Std.Batch`: 50 concurrent same-key deduplication -> 1 batch call, macrotask flushing
  *       (non-microtask), multi-key `max_batch_size` chunk splitting, per-key `Outcome` errors,
@@ -16,7 +16,7 @@
  *       cleanup (`0` leaks), under BOTH live runtime and deterministic `--sim` (`SimClock`).
  *   §3. `taut-cron`: 5-field parsing (wildcards, ranges, steps, lists, DOW 7=Sun, invalid specs),
  *       Vixie DOM/DOW matching, `next_tick_epoch_ms` (month rollovers, leap year Feb 29 -> 2028,
- *       DOW), L3 `CronLease` fencing & failover, and 2-node competing runner under `SimClock`
+ *       DOW), `CronLease` fencing & failover, and 2-node competing runner under `SimClock`
  *       (`0` duplicate ticks, `0` leaked stores).
  *   §4. `taut-intl`: explicit `Locale`/`TimeZone`/`CurrencyCode` validation, deterministic
  *       `SimIntl` (currency, decimal, percent, timezone-shifted DateTime, CLDR PluralRules,
@@ -242,23 +242,28 @@ interface VerifyJson {
   allProved: boolean;
   modules: Array<{
     module: string;
-    level: string;
     allProved: boolean;
     functions: Array<{
       fnName: string;
       status: string;
-      vcs: Array<{ id: string; passed: boolean }>;
+      vcs: Array<{ id: string; kind: string; passed: boolean }>;
     }>;
   }>;
 }
 
-function summarizeVerify(rep: VerifyJson, filterLevel?: string) {
+function moduleReport(stdout: string, name: string): VerifyJson {
+  const rep = JSON.parse(stdout.trim()).report as VerifyJson;
+  const modules = rep.modules.filter((m) => m.module === name);
+  check(modules.length === 1, `verify report must cover ${name}`);
+  return { ...rep, allProved: modules.every((m) => m.allProved), modules };
+}
+
+function summarizeVerify(rep: VerifyJson) {
   let mods = 0;
   let fns = 0;
   let vcs = 0;
   const nonBare: string[] = [];
   for (const m of rep.modules) {
-    if (filterLevel && m.level !== filterLevel) continue;
     mods++;
     for (const f of m.functions) {
       fns++;
@@ -284,7 +289,7 @@ async function main(): Promise<void> {
 
   try {
     // =========================================================================
-    // §1. Formatting, Runtime Budget, Static Guards & Z3 L3 Verification
+    // §1. Formatting, Runtime Budget, Static Guards & Z3 verification
     // =========================================================================
     {
       for (const target of [
@@ -313,7 +318,7 @@ async function main(): Promise<void> {
       const pureDir = mkTmp("taut_s5_pure_");
       const pureOut = join(pureDir, "out");
       writeFiles(pureDir, {
-        "src/Pure/Id.tt": `module Pure.Id\nlevel L3\nrealm shared\npub export fn id(x: Int) -> Int = x\n`,
+        "src/Pure/Id.tt": `module Pure.Id\nrealm shared\npub export fn id(x: Int) -> Int = x\n`,
       });
       const bp = runTautc(
         bin,
@@ -335,7 +340,6 @@ async function main(): Promise<void> {
       const escDir = mkTmp("taut_s5_batch_esc_");
       writeFiles(escDir, {
         "src/Neg/Escape.tt": `module Neg.Escape
-level L1
 realm shared
 import Core.Array
 import Core.Outcome
@@ -372,7 +376,6 @@ taut-intl = { path = "${relIntl}", version = "0.1.0" }
 taut-dts-gen = { path = "${relDts}", version = "0.1.0" }
 `,
         "src/Client/Check.tt": `module Client.Check
-level L1
 realm client
 
 import Std.Batch
@@ -393,7 +396,7 @@ pub fn ok_client() -> Int = {
       const cliChk = runTautc(bin, liveStd, ["check", cliDir], { allowUnpinned: true });
       check(cliChk.status === 0, `§1 realm client check failed:\n${cliChk.stdout}\n${cliChk.stderr}`);
 
-      // Z3 L3 Verification (--ci --no-cache): 100% bare Proved, 0 ProvedModulo!
+      // Z3 verification (--ci --no-cache): 100% bare Proved, 0 ProvedModulo!
       const verCron = runTautc(bin, pinStd, [
         "verify",
         "--ci",
@@ -401,30 +404,43 @@ pub fn ok_client() -> Int = {
         "--json",
         PKG_CRON,
       ]);
-      const cronRep = JSON.parse(verCron.stdout.trim()) as VerifyJson;
-      const cronL3 = summarizeVerify(cronRep, "L3");
+      const cron = JSON.parse(verCron.stdout.trim()) as {
+        report: VerifyJson;
+        rules: Array<{ status: string; required: string; cached: boolean; admitted: number }>;
+      };
+      check(verCron.status === 0 && cron.rules.length >= 20 && cron.rules.every(r =>
+        r.required === "Proved" && r.status === "Proved" && !r.cached && r.admitted > 0),
+      "§1 every Cron rule must have an uncached proof and witness");
+      const cronRep = cron.report;
+      // `Runner` performs effects. The other five modules are pure.
+      const cronProofs = summarizeVerify({ ...cronRep, modules: cronRep.modules.filter((m) => m.module !== "TautCron.Runner") });
       check(
-        cronL3.mods === 4 && cronL3.nonBare.length === 0,
-        `§1 TautCron L3 must be 4 modules 100% bare Proved (0 ProvedModulo), got ${JSON.stringify(cronL3)}`,
+        cronProofs.mods === 5 && cronProofs.nonBare.length === 0,
+        `§1 TautCron must be 5 pure modules 100% bare Proved (0 ProvedModulo), got ${JSON.stringify(cronProofs)}`,
       );
-      check(
-        cronL3.fns >= 20 && cronL3.vcs >= 500,
-        `§1 TautCron L3 expected >=20 fns and >=500 VCs, got ${JSON.stringify(cronL3)}`,
-      );
+      // Reusing checked field types can remove many duplicate conditions.
+      // Count the functions with actual postconditions and protect fencing.
+      const proved = new Set(cronRep.modules.flatMap(m => m.functions
+        .filter(f => f.status === "Proved" && f.vcs.some(vc => vc.kind === "Ensures" && vc.passed))
+        .map(f => m.module + "." + f.fnName)));
+      check(cronProofs.fns >= 29 && proved.size >= 20, `§1 incomplete Cron coverage: ${cronProofs.fns} functions, ${proved.size} summaries`);
+      for (const fn of ["mutual_exclusion_holds", "acquire_lease", "renew_lease", "release_lease", "try_claim_tick"]) {
+        check(proved.has("TautCron.Lease." + fn), `§1 missing lease proof for ${fn}`);
+      }
 
       const verIntl = runTautc(bin, pinStd, [
         "verify",
         "--ci",
         "--no-cache",
         "--json",
-        join(PKG_INTL, "src/TautIntl/Locale.tt"),
+        PKG_INTL,
       ]);
       check(verIntl.status === 0, `§1 TautIntl.Locale verify --ci failed: ${verIntl.stderr}`);
-      const intlRep = JSON.parse(verIntl.stdout.trim()) as VerifyJson;
-      const intlL3 = summarizeVerify(intlRep, "L3");
+      const intlRep = moduleReport(verIntl.stdout, "TautIntl.Locale");
+      const intlProofs = summarizeVerify(intlRep);
       check(
-        intlRep.allProved === true && intlL3.nonBare.length === 0,
-        `§1 TautIntl.Locale must be 100% bare Proved, got ${JSON.stringify(intlL3)}`,
+        intlRep.allProved === true && intlProofs.nonBare.length === 0,
+        `§1 TautIntl.Locale must be 100% bare Proved, got ${JSON.stringify(intlProofs)}`,
       );
 
       const verDts = runTautc(bin, pinStd, [
@@ -432,18 +448,18 @@ pub fn ok_client() -> Int = {
         "--ci",
         "--no-cache",
         "--json",
-        join(PKG_DTS, "src/TautDts/Abi.tt"),
+        PKG_DTS,
       ]);
       check(verDts.status === 0, `§1 TautDts.Abi verify --ci failed: ${verDts.stderr}`);
-      const dtsRep = JSON.parse(verDts.stdout.trim()) as VerifyJson;
-      const dtsL3 = summarizeVerify(dtsRep, "L3");
+      const dtsRep = moduleReport(verDts.stdout, "TautDts.Abi");
+      const dtsProofs = summarizeVerify(dtsRep);
       check(
-        dtsRep.allProved === true && dtsL3.nonBare.length === 0,
-        `§1 TautDts.Abi must be 100% bare Proved, got ${JSON.stringify(dtsL3)}`,
+        dtsRep.allProved === true && dtsProofs.nonBare.length === 0,
+        `§1 TautDts.Abi must be 100% bare Proved, got ${JSON.stringify(dtsProofs)}`,
       );
 
       console.log(
-        `  [§1] fmt/check/realm/escape=OK, _taut_batch.mjs=${batchRtBuf.length}B (${batchGz}B gz9), Z3 bare Proved: TautCron (${cronL3.mods} mods, ${cronL3.fns} fns, ${cronL3.vcs} VCs), TautIntl.Locale (${intlL3.fns} fns, ${intlL3.vcs} VCs), TautDts.Abi (${dtsL3.fns} fns, ${dtsL3.vcs} VCs)`,
+        `  [§1] fmt/check/realm/escape=OK, _taut_batch.mjs=${batchRtBuf.length}B (${batchGz}B gz9), Z3 bare Proved: TautCron (${cronProofs.mods} mods, ${cronProofs.fns} fns, ${cronProofs.vcs} VCs), TautIntl.Locale (${intlProofs.fns} fns, ${intlProofs.vcs} VCs), TautDts.Abi (${dtsProofs.fns} fns, ${dtsProofs.vcs} VCs)`,
       );
     }
 
@@ -466,7 +482,6 @@ taut-cron = { path = "${relCron}", version = "0.1.0" }
 taut-intl = { path = "${relIntl}", version = "0.1.0" }
 `,
       "src/Harness/BatchTests.tt": `module Harness.BatchTests
-level L1
 realm shared
 
 import Core.Array
@@ -679,7 +694,6 @@ pub export fn batch_get_stats(
   Std.Batch.stats(batcher: b)
 `,
       "src/Harness/CronTests.tt": `module Harness.CronTests
-level L1
 realm shared
 
 import Core.Array
@@ -898,7 +912,6 @@ pub export fn cron_cas_contention() -> Text uses { Async } =
   })
 `,
       "src/Harness/IntlTests.tt": `module Harness.IntlTests
-level L1
 realm shared
 
 import Core.Int
@@ -1368,7 +1381,7 @@ pub export fn intl_live_suite() -> Text = with_layer(TautIntl.Intl.LiveIntl, fn(
         check(got === expIso, `§3c next('${spec}', '${afterIso}'): expected ${expIso}, got ${String(got)}`);
       }
 
-      // L3 CronLease state machine
+      // CronLease state machine
       const leaseRes = unwrapOk(cronMod.cron_lease_state_machine(), "§3d CronLease state machine");
       check(
         leaseRes === "tokA=1|tokB=2|blocked=node-a|dupA=AlreadyFired|stale=LeaseLost|dupB=AlreadyFired|nextB=600000",
@@ -1512,7 +1525,6 @@ pub export fn intl_live_suite() -> Text = with_layer(TautIntl.Intl.LiveIntl, fn(
       writeFiles(demoProj, {
         "taut.toml": `[package]\nname = "demo_dts_api"\nversion = "0.1.0"\nedition = "2026"\n`,
         "src/Demo/Api.tt": `module Demo.Api
-level L1
 realm shared
 
 import Core.Array
@@ -1602,7 +1614,6 @@ pub export fn checked_qty(qty: Int) -> Int fails OrderError =
       writeFileSync(
         schemaDemoPath,
         `module Demo.SchemaMod
-level L1
 realm shared
 pub struct User { id: Int, raw: Bytes }
 pub schema UserSchema = User

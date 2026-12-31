@@ -1,0 +1,306 @@
+namespace taut_driver
+
+fn rule_policy_error(env: view taut_typecheck.TypeEnv, imports: view DependencySnapshot, required: [str]) -> str {
+    let i: u64 = 0u64
+    while i < required.len() {
+        let found = false
+        let j: u64 = 0u64
+        while j < env.fns.len() {
+            let f = env.fns[j]
+            let m = env.modules[f.mod_idx.to_u64()].name
+            if !env.modules[f.mod_idx.to_u64()].is_std && !imports.includes(env.modules[f.mod_idx.to_u64()].path) && "${m}.${f.name}" == required[i] && !f.is_spec && !f.is_foreign && !f.is_remote && f.uses_names.len() == 0u64 {
+                found = true
+                break
+            }
+            j = j + 1u64
+        }
+        if !found { return "Unknown or ineligible require_safe selection '${required[i]}'" }
+        i = i + 1u64
+    }
+    ""
+}
+
+// A command can create a candidate or check the existing lock. Only
+// verification continues to evaluation after a successful policy check.
+fn check_rule_lock(cmd: view str, target: view str, lock_out: view str, m: view TautManifest,
+    env: view taut_typecheck.TypeEnv, asts: view Vec<taut_syntax.Ast>, index: view std.Map<str, u64>,
+    imports: view DependencySnapshot, json: bool) -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
+    if lock_out.len() == 0u64 && target.ends_with(".tt") {
+        return rule_error(json, false, "A contract lock covers a whole project. Pass the project root instead of '${target}'")?
+    }
+    let path = if lock_out.len() > 0u64 { lock_out.to_owned() } else { "${resolve_real_project_dir(target)}/taut.contracts.lock" }
+    let policy = taut_verify.rule_policy_json(env, asts, index, m.name, m.require_safe.view_of(),
+        m.sample_seed, m.sample_admitted, m.sample_attempts, m.schedule_seed, m.schedule_completed, m.schedule_steps, imports.modes, m.profiles.view_of())
+    if policy.len() == 0u64 { return rule_error(json, false, "Could not construct rule policy")? }
+    let here = target.len() == 0u64 || target == "."
+    let place: str = if here { "" } else { " in ${target}" }
+    let root: str = if here { "" } else { " ${target}" }
+    if cmd == "lock" {
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(policy).view_of())?
+    } else {
+        if !std.sys.Fs.exists(path)? { return rule_error(json, false, "Missing taut.contracts.lock${place}. Run tautc lock --contracts${root}")? }
+        let current = try { std.sys.Fs.read_text(path)? }
+            catch { _ => return rule_error(json, false, "Cannot read taut.contracts.lock")? }
+        if current.trim() != policy { return rule_error(json, false, "Rule policy drift${place}. Review changes and regenerate taut.contracts.lock")? }
+    }
+    if cmd != "verify" {
+        let hash = taut_verify.sha256_hex_safe(policy)
+        let status = if cmd == "lock" { "written" } else { "ok" }
+        let escaped = init_json_escape(path)
+        std.sys.Stdio.write_out(if json { "{\"ok\":true,\"status\":\"${status}\",\"path\":\"${escaped}\",\"hash\":\"${hash}\"}\n" }
+            else { "Rule policy ${status} ${path} (candidate only)\n" })?
+    }
+    0u8
+}
+
+struct AuditSide {
+    policy: str,
+    lock: taut_verify.ContractLockfile,
+    modules: Vec<taut_audit.SourceModule>,
+    asts: Vec<taut_syntax.Ast>,
+    error: str,
+}
+
+fn AuditSide.failed(error: view str) -> AuditSide {
+    AuditSide { policy: "", lock: taut_verify.build_lockfile(Vec.new()), modules: Vec.new(), asts: Vec.new(), error: error.to_owned() }
+}
+
+// Recompute both policies from the two source trees. An edited candidate
+// lock cannot authorize the change that produced it.
+fn rule_audit_inputs(mut versions: Vec<taut_verify.AuditInput>, root: view str, m: view TautManifest, snap: view Option<taut_core.StdSnapshot>) -> AuditSide needs { std.sys.Host } fails { std.sys.IoError } {
+    let imports = load_dependencies(root, m)?
+    if imports.err_msg.len() > 0u64 { return AuditSide.failed(imports.err_msg.clone()) }
+    let loaded = load_tt_inputs_with_src_dir(root, m.src_dir)?
+    if !loaded.ok { return AuditSide.failed(loaded.err_msg.clone()) }
+    let files: Vec<(str, str)> = Vec.new()
+    let i = 0u64
+    while i < loaded.contents.len() {
+        files.push((loaded.rel_paths[i].clone(), loaded.contents[i].clone()))
+        i = i + 1u64
+    }
+    if files.len() == 0u64 { return AuditSide.failed("No modules for rule audit") }
+    let (_, _, std_files) = rule_sources(imports, loaded.rel_paths, loaded.contents, snap)
+    let (tc, asts, index) = taut_typecheck.check_rule_graph(imports.roots.clone(), std_files, files.clone(), taut_syntax.RuleMode.Rules, imports.published)
+    if tc.env.diagnostics.len() > 0u64 {
+        let d = tc.env.diagnostics[0u64]
+        return AuditSide.failed("${root}/${d.file}:${d.line}:${d.col} ${d.message}")
+    }
+    let error = taut_typecheck.validate_profiles(tc.env, asts.view_of(), index, m.profiles.view_of())
+    if error.len() == 0u64 { error = rule_policy_error(tc.env, imports, m.require_safe.view_of()) }
+    if error.len() > 0u64 { return AuditSide.failed(error) }
+    let policy = taut_verify.rule_policy_json(tc.env, asts, index, m.name, m.require_safe.view_of(),
+        m.sample_seed, m.sample_admitted, m.sample_attempts, m.schedule_seed, m.schedule_completed, m.schedule_steps, imports.modes, m.profiles.view_of())
+    if policy.len() == 0u64 { return AuditSide.failed("Failed to construct rule policy") }
+    // Dependencies are part of the program being reviewed. The pinned
+    // standard library is compared by its digest.
+    let modules: Vec<taut_audit.SourceModule> = Vec.new()
+    i = 0u64
+    while i < imports.paths.len() {
+        let source = match imports.published.get_view_str(imports.paths[i]) { .Some(raw) => raw.to_owned(), .None => imports.sources[i].clone() }
+        files.push((imports.paths[i].clone(), source))
+        i = i + 1u64
+    }
+    for (path, source) in move files {
+        let ai = match index.get_view_str(taut_core.normalize_rel_path(path)) {
+            .Some(v) => v,
+            .None => match index.get_view_str(path) { .Some(v) => v, .None => return AuditSide.failed("Missing module in checked graph '${path}'") },
+        }
+        modules.push(taut_audit.SourceModule { path, source, ast: asts[ai].clone() })
+    }
+    versions.push(taut_verify.AuditInput { tc, index })
+    AuditSide { policy: taut_verify.sha256_hex_safe(policy), lock: taut_verify.parse_lockfile(policy), modules, asts, error: "" }
+}
+
+fn audit_asts(modules: Vec<taut_audit.SourceModule>) -> (Vec<taut_syntax.Ast>, Vec<str>) {
+    let asts: Vec<taut_syntax.Ast> = Vec.new()
+    let paths: Vec<str> = Vec.new()
+    let i = 0u64
+    while i < modules.len() {
+        asts.push(modules[i].ast.clone())
+        paths.push(modules[i].path.clone())
+        i = i + 1u64
+    }
+    (asts, paths)
+}
+
+fn push_finding(mut out: Vec<taut_audit.AuditFinding>, move f: taut_audit.AuditFinding) {
+    let i = 0u64
+    while i < out.len() {
+        if out[i].kind == f.kind && out[i].module == f.module && out[i].symbol == f.symbol { return }
+        i = i + 1u64
+    }
+    out.push(f)
+}
+
+// These describe an implementation edit. They need reading, not a policy
+// approval. Every other finding widens trust or changes an interface.
+fn is_body_finding(kind: view str) -> bool { kind == "ViewBehaviorChanged" || kind == "RestPatternAffected" }
+
+fn audit_findings(old: AuditSide, current: AuditSide, changed: [taut_audit.ChangedDecl],
+    old_asts: [taut_syntax.Ast], new_asts: [taut_syntax.Ast], paths: [str]) -> Vec<taut_audit.AuditFinding> {
+    let out: Vec<taut_audit.AuditFinding> = Vec.new()
+    for f in move taut_audit.diff_project_asts(old_asts, new_asts, paths) { push_finding(mut out, move f) }
+    for c in move taut_verify.diff_policies(old.lock, current.lock) {
+        let i = 0u64
+        while i < c.block_reasons.len() {
+            push_finding(mut out, taut_audit.AuditFinding { kind: taut_verify.BlockReason.as_str(c.block_reasons[i]),
+                module: c.module_name.clone(), symbol: c.fn_name.clone(), file: "", line: 0u32, detail: c.summary.clone(), rest_sites: Vec.new() })
+            i = i + 1u64
+        }
+    }
+    if old.policy != current.policy {
+        let explained = false
+        let i = 0u64
+        while i < out.len() {
+            if !is_body_finding(out[i].kind) { explained = true }
+            i = i + 1u64
+        }
+        i = 0u64
+        while i < changed.len() {
+            let c = changed[i]
+            i = i + 1u64
+            if c.kind != "rule" { continue }
+            explained = true
+            push_finding(mut out, taut_audit.AuditFinding { kind: "RuleChanged", module: c.module.clone(), symbol: c.symbol.clone(),
+                file: c.file.clone(), line: c.line, detail: "rule ${c.change}", rest_sites: Vec.new() })
+        }
+        if !explained {
+            push_finding(mut out, taut_audit.AuditFinding { kind: "PolicyChanged", module: "<package>", symbol: "taut.toml", file: "taut.toml",
+                line: 0u32, detail: "verification settings, profiles, dependency modes or referenced spec predicates changed", rest_sites: Vec.new() })
+        }
+    }
+    out
+}
+
+pub struct AuditViews {
+    show_witnesses: bool,
+    show_interactions: bool,
+    show_filmstrip: bool,
+}
+
+fn project_witnesses(asts: [taut_syntax.Ast]) -> Vec<taut_audit.ViewWitnessTable> {
+    let tables: Vec<taut_audit.ViewWitnessTable> = Vec.new()
+    let i = 0u64
+    while i < asts.len() {
+        let name = taut_syntax.Ast.path_str(asts[i], asts[i].header.name)
+        let found = taut_audit.extract_view_witnesses(name, asts[i])
+        for t in move found { tables.push(move t) }
+        i = i + 1u64
+    }
+    tables
+}
+
+// The requested reports for one side of a comparison, as (title, text).
+fn audit_view_reports(views: view AuditViews, asts: [taut_syntax.Ast], root: view str, json: bool) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.new()
+    if views.show_witnesses {
+        let tables = project_witnesses(asts)
+        out.push(("witnesses", if json { taut_audit.format_witnesses_json(tables.view_of()) } else { taut_audit.format_witnesses_human(tables.view_of()) }))
+    }
+    if views.show_interactions {
+        let rep = taut_audit.analyze_project_interactions(asts, root)
+        out.push(("interactions", if json { taut_audit.format_interactions_json(rep) } else { taut_audit.format_interactions_human(rep) }))
+    }
+    if views.show_filmstrip {
+        let rep = taut_audit.extract_project_filmstrip(asts, root)
+        out.push(("filmstrip", if json { taut_audit.format_filmstrip_json(rep) } else { taut_audit.format_filmstrip_human(rep) }))
+    }
+    out
+}
+
+fn audit_rule_policy(
+    base: view str, old: view TautManifest, target: view str, current: view TautManifest, json: bool, views: view AuditViews, snap: view Option<taut_core.StdSnapshot>,
+) -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
+    let versions: Vec<taut_verify.AuditInput> = Vec.new()
+    let before = rule_audit_inputs(mut versions, base, old, snap)?
+    if before.error.len() != 0u64 { return rule_error(json, false, before.error)? }
+    let after = rule_audit_inputs(mut versions, target, current, snap)?
+    if after.error.len() != 0u64 { return rule_error(json, false, after.error)? }
+    // Both sides were rebuilt against this toolchain's library. The base's
+    // committed lock still records the library its proofs relied on.
+    let base_lock = "${resolve_real_project_dir(base)}/taut.contracts.lock"
+    if std.sys.Fs.exists(base_lock)? {
+        let recorded = taut_verify.parse_lockfile(try { std.sys.Fs.read_text(base_lock)? } catch { _ => "" }).std_sha256
+        if recorded.len() > 0u64 { before.lock.std_sha256 = recorded }
+    }
+    let (old_asts, _) = audit_asts(before.modules)
+    let (new_asts, paths) = audit_asts(after.modules)
+    let issues = taut_audit.check_project_wire_compat(old_asts.view_of(), new_asts.view_of())
+    let compatible = !has_wire_incompat_issue(issues.view_of())
+    let changed = taut_audit.changed_declarations(before.modules, after.modules)
+    let findings = audit_findings(before, after, changed.view_of(), old_asts.view_of(), new_asts.view_of(), paths.view_of())
+    let same = before.policy == after.policy && compatible
+    let i = 0u64
+    while i < findings.len() {
+        if !is_body_finding(findings[i].kind) { same = false }
+        i = i + 1u64
+    }
+    let (equivalence, witness, method) = if !same { ("Ineligible", "null", "PolicyChanged") }
+        else if changed.len() == 0u64 { ("Equivalent", "null", "Identical") }
+        else {
+            try { taut_verify.compare_checked_bodies(versions.view_of(), before.asts, after.asts)? }
+                catch { _ => ("Unknown", "null", "SolverUnavailable") }
+        }
+    // Public functions are all the comparison observes. Never extend its
+    // agreement to a changed view, machine, layer or the helpers they use.
+    if equivalence == "Equivalent" && !taut_audit.functions_cover_changes(changed, before.modules, after.modules) {
+        equivalence = "Unknown"
+        method = "UncomparedDeclaration"
+    }
+    let verdict = if !compatible { "WireIncompatible" } else if same { "PolicyUnchanged" } else { "ReviewRequired" }
+    let shown_before = audit_view_reports(views, old_asts.view_of(), base, json)
+    let shown_after = audit_view_reports(views, new_asts.view_of(), target, json)
+    if json {
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"verdict\":\"${verdict}\",\"base\":\"${before.policy}\",\"current\":\"${after.policy}\",\"findings\":")
+        out.push_bytes(taut_audit.dump_audit_diff_json(findings.view_of()).view_of())
+        out.push_str(",\"wire_compat\":")
+        out.push_bytes(taut_audit.dump_wire_compat_json(issues.view_of()).view_of())
+        out.push_str(",\"changed\":")
+        out.push_bytes(taut_audit.dump_changed_json(changed.view_of()).view_of())
+        out.push_str(",\"equivalence\":\"${equivalence}\",\"comparisonMethod\":\"${method}\",\"difference\":${witness}")
+        let v = 0u64
+        while v < shown_after.len() {
+            let (title, now) = shown_after[v]
+            let (_, was) = shown_before[v]
+            out.push_str(",\"${title}\":{\"base\":${was.trim()},\"current\":${now.trim()}}")
+            v = v + 1u64
+        }
+        out.push_str("}\n")
+        std.sys.Stdio.write_out(try { out.into_str()? } catch { _ => return 1u8 })?
+        return if same { 0u8 } else { 1u8 }
+    }
+    std.sys.Stdio.write_out("${verdict} (behavior ${equivalence} via ${method})\n")?
+    if findings.len() + issues.len() > 0u64 { std.sys.Stdio.write_out("  Findings\n")? }
+    i = 0u64
+    while i < findings.len() {
+        let f = findings[i]
+        std.sys.Stdio.write_out("    [${f.kind}] ${f.module}.${f.symbol} ${f.detail}\n")?
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < issues.len() {
+        let w = issues[i]
+        std.sys.Stdio.write_out("    [WireIncompatible] ${w.module}.${w.symbol} ${w.reason}\n")?
+        i = i + 1u64
+    }
+    if changed.len() > 0u64 { std.sys.Stdio.write_out("  Changed declarations to review\n")? }
+    i = 0u64
+    while i < changed.len() {
+        let c = changed[i]
+        let place = if c.line > 0u32 { "${c.file}:${c.line}" } else { c.file.clone() }
+        std.sys.Stdio.write_out("    ${c.change} ${c.kind} ${c.module}.${c.symbol} ${place}\n")?
+        i = i + 1u64
+    }
+    if witness != "null" { std.sys.Stdio.write_out("  Difference ${witness}\n")? }
+    std.sys.Stdio.write_out("  Base ${before.policy}\n  Current ${after.policy}\n")?
+    let v = 0u64
+    while v < shown_after.len() {
+        let (title, now) = shown_after[v]
+        let (_, was) = shown_before[v]
+        if was == now { std.sys.Stdio.write_out("\n${title}, unchanged\n${now}\n")? }
+        else { std.sys.Stdio.write_out("\n${title}, base\n${was}\n\n${title}, current\n${now}\n")? }
+        v = v + 1u64
+    }
+    if same { 0u8 } else { 1u8 }
+}

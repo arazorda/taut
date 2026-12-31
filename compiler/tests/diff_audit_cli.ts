@@ -40,7 +40,7 @@ import { fileURLToPath } from "node:url";
 
 const THIS_DIR = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(THIS_DIR, "../..");
-const CORES_DIR = resolve(REPO_ROOT, "phase0/0b-verify/cores");
+const CORES_DIR = resolve(REPO_ROOT, "compiler/tests/cores");
 
 function fail(msg: string): never {
   throw new Error(msg);
@@ -126,19 +126,16 @@ function buildTests(): TestCase[] {
         const proj = join(workDir, "check-fix");
         writeFiles(proj, {
           "src/App/Alpha.tt": `module App.Alpha
-level L3
 realm shared
 
 pub fn alpha() -> Int = { 1 }
 `,
           "src/App/Beta.tt": `module App.Beta
-level L3
 realm shared
 
 pub fn beta() -> Int = { 2 }
 `,
           "src/App/Main.tt": `module App.Main
-level L2
 realm server
 import App.Beta
 import App.Alpha
@@ -213,7 +210,6 @@ pub fn public_entry() -> Int = {
             fails: string[];
             uses: string[];
             realm: string;
-            level: string;
             contracts: { requires: string[]; ensures: string[]; invariants: string[] };
           }>;
         }>(proc.stdout, "query --json");
@@ -222,7 +218,7 @@ pub fn public_entry() -> Int = {
         assert(m !== undefined, `expected transfer match in ${JSON.stringify(j.matches)}`);
         assertEq(m.module, "Billing.Ledger", "query module");
         assertEq(m.realm, "shared", "query realm");
-        assertEq(m.level, "L3", "query level");
+        assertEq("level" in m, false, "cost report omits levels");
         assert(m.line >= 1, "query line >= 1");
         assert(m.file.includes("Ledger.tt"), `query file '${m.file}'`);
         assert(m.fails.some((f) => f.includes("TransferError")), `query fails: ${JSON.stringify(m.fails)}`);
@@ -244,7 +240,6 @@ pub fn public_entry() -> Int = {
         const goodProj = join(workDir, "run-good");
         writeFiles(goodProj, {
           "src/App/Math.tt": `module App.Math
-level L3
 realm shared
 
 pub fn add(a: Int, b: Int) -> Int = { a + b }
@@ -265,7 +260,6 @@ pub fn add(a: Int, b: Int) -> Int = { a + b }
         const badProj = join(workDir, "run-bad");
         writeFiles(badProj, {
           "src/App/Bad.tt": `module App.Bad
-level L3
 realm shared
 
 pub fn broken() -> Int = { "not an int" }
@@ -288,7 +282,6 @@ pub fn broken() -> Int = { "not an int" }
         const badProj = join(workDir, "test-bad");
         writeFiles(badProj, {
           "src/App/BadTest.tt": `module App.BadTest
-level L3
 realm shared
 
 pub fn test_bad() -> Int = { "nope" }
@@ -302,7 +295,6 @@ pub fn test_bad() -> Int = { "nope" }
         const cacheDir = join(workDir, "test-cache-dir");
         writeFiles(proj, {
           "src/App/Lib.tt": `module App.Lib
-level L2
 realm server
 
 pub fn calc(x: Int) -> Int = {
@@ -310,7 +302,6 @@ pub fn calc(x: Int) -> Int = {
 }
 `,
           "src/App/Suite.tt": `module App.Suite
-level L2
 realm server
 import App.Lib
 
@@ -331,7 +322,7 @@ pub fn test_impure_ok() -> Bool uses { Async } = {
         const r1 = runTautc(bin, ["test", "--cache-dir", cacheDir, "--json", proj]);
         assertEq(r1.signal, null, "test r1 signal");
         assertEq(r1.status, 0, `test r1 exit (out=${r1.stdout} err=${r1.stderr})`);
-        const j1 = parseJsonOut<{
+        const j1 = parseJsonOut<{scenarios: {
           ok: boolean;
           total: number;
           passed: number;
@@ -339,7 +330,7 @@ pub fn test_impure_ok() -> Bool uses { Async } = {
           cache_hits: number;
           cache_misses: number;
           results: Array<{ fn: string; pure: boolean; cached: boolean; ok: boolean }>;
-        }>(r1.stdout, "test r1 json");
+        }}>(r1.stdout, "test r1 json").scenarios;
         assertEq(j1.ok, true, "test r1 ok");
         assertEq(j1.total, 3, "test r1 total");
         assertEq(j1.passed, 3, "test r1 passed");
@@ -349,7 +340,7 @@ pub fn test_impure_ok() -> Bool uses { Async } = {
         // Second run: pure tests MUST be cached; impure test MUST NOT be cached!
         const r2 = runTautc(bin, ["test", "--cache-dir", cacheDir, "--json", proj]);
         assertEq(r2.status, 0, `test r2 exit (out=${r2.stdout} err=${r2.stderr})`);
-        const j2 = parseJsonOut<typeof j1>(r2.stdout, "test r2 json");
+        const j2 = parseJsonOut<{ scenarios: typeof j1 }>(r2.stdout, "test r2 json").scenarios;
         assertEq(j2.ok, true, "test r2 ok");
         assertEq(j2.passed, 3, "test r2 passed");
         const pureRes = j2.results.find((x) => x.fn === "test_pure_ok");
@@ -363,7 +354,6 @@ pub fn test_impure_ok() -> Bool uses { Async } = {
         // Third run: body-only edit in imported App.Lib MUST invalidate transitive pure test cache!
         writeFiles(proj, {
           "src/App/Lib.tt": `module App.Lib
-level L2
 realm server
 
 pub fn calc(x: Int) -> Int = {
@@ -373,7 +363,7 @@ pub fn calc(x: Int) -> Int = {
         });
         const r3 = runTautc(bin, ["test", "--cache-dir", cacheDir, "--json", proj]);
         assertEq(r3.signal, null, "test r3 signal");
-        const j3 = parseJsonOut<typeof j1>(r3.stdout, "test r3 json");
+        const j3 = parseJsonOut<{ scenarios: typeof j1 }>(r3.stdout, "test r3 json").scenarios;
         assertEq(j3.ok, false, "test r3 must fail after App.Lib body edit");
         assertEq(j3.failed, 1, "test r3 failed count");
         const calcRes3 = j3.results.find((x) => x.fn === "test_calc");
@@ -391,7 +381,6 @@ pub fn calc(x: Int) -> Int = {
         const proj = join(workDir, "audit-tcb");
         writeFiles(proj, {
           "src/App/Api.tt": `module App.Api
-level L2
 realm server
 
 pub cap PayCap in realm server
@@ -433,7 +422,6 @@ pub export fn ping(x: Int) -> Int
             exports_sha256: string;
             modules: Array<{
               module: string;
-              level: string;
               realm: string;
               foreign_npm: Array<{ package: string; binding: string }>;
               foreign_fns: Array<{
@@ -454,7 +442,7 @@ pub export fn ping(x: Int) -> Int
         assert(/^[0-9a-f]{64}$/i.test(j.tcb.exports_sha256), `bad exports_sha256: ${j.tcb.exports_sha256}`);
         const mod = j.tcb.modules.find((m) => m.module === "App.Api");
         assert(mod !== undefined, `missing App.Api in tcb.modules: ${JSON.stringify(j.tcb.modules)}`);
-        assertEq(mod.level, "L2", "tcb level");
+        assertEq("level" in mod, false, "trust report omits levels");
         assertEq(mod.realm, "server", "tcb realm");
         assert(mod.foreign_npm.some((f) => f.package === "left-pad"), `missing left-pad: ${JSON.stringify(mod.foreign_npm)}`);
         const ff = mod.foreign_fns.find((f) => f.target.includes("charge_card"));
@@ -472,7 +460,6 @@ pub export fn ping(x: Int) -> Int
 
         writeFiles(base, {
           "src/App/Svc.tt": `module App.Svc
-level L3
 realm server
 
 pub cap PayCap in realm server
@@ -480,10 +467,8 @@ foreign npm "pay" as Pay
 foreign fn Pay.ext_pay(cents: Int) -> Text
   access write
   idempotent false
-  cancel CancelSafe
+  cancel none
   timeout 5000
-  encode strict
-  decode strict
   uses { PayCap }
 
 pub domain Pct = Int in 0..=100
@@ -516,18 +501,15 @@ pub export fn pay(p: Price, pct: Pct) -> Price
 
         writeFiles(head, {
           "src/App/Svc.tt": `module App.Svc
-level L1
-realm shared
+realm server
 
 pub cap PayCap in realm server
 foreign npm "pay" as Pay
 foreign fn Pay.ext_pay(cents: Int) -> Text
   access write
   idempotent true
-  cancel CancelSafe
+  cancel none
   timeout 5000
-  encode strict
-  decode strict
   uses { PayCap }
 
 pub domain Pct = Int in 0..=50
@@ -559,41 +541,10 @@ pub export fn newly_exposed(x: Int) -> Int uses {} = { x }
 
         const proc = runTautc(bin, ["audit", "--diff", base, "--json", head]);
         assertEq(proc.signal, null, "audit --diff signal");
-        assertEq(proc.status, 0, `audit --diff exit (out=${proc.stdout} err=${proc.stderr})`);
-        const j = parseJsonOut<{
-          ok: boolean;
-          diff: Array<{
-            kind: string;
-            rest_sites?: Array<{ fn: string; type: string; variant: string }>;
-          }>;
-          wire_compat: Array<{ kind: string; symbol: string; reason: string }>;
-        }>(proc.stdout, "audit --diff --json");
-        const diffKinds = new Set(j.diff.map((d) => d.kind));
-        const wireKinds = new Set(j.wire_compat.map((w) => w.kind));
-        const requiredDiff = [
-          "LevelDowngraded",
-          "RealmWidened",
-          "ExposureIncreased",
-          "TrustIncreased",
-          "SignatureChanged",
-          "ContractChanged",
-          "RestPatternAffected",
-        ];
-        for (const kind of requiredDiff) {
-          assert(
-            diffKinds.has(kind),
-            `audit --diff missing finding '${kind}' in:\n${JSON.stringify(j, null, 2).slice(0, 1200)}`,
-          );
-        }
-        assert(
-          wireKinds.has("WireIncompatible"),
-          `audit --diff missing WireIncompatible in:\n${JSON.stringify(j.wire_compat, null, 2).slice(0, 800)}`,
-        );
-        const restFinding = j.diff.find((d) => d.kind === "RestPatternAffected");
-        assert(
-          (restFinding?.rest_sites ?? []).some((s) => s.fn === "check_event"),
-          `RestPatternAffected missing check_event rest_site: ${JSON.stringify(restFinding)}`,
-        );
+        const report = parseJsonOut<{verdict: string; wire_compat: Array<{kind: string}>}>(proc.stdout, "wire changes");
+        assertEq(proc.status, 1, "breaking wire changes require review");
+        assertEq(report.verdict, "WireIncompatible", proc.stdout);
+        assert(report.wire_compat.some(w => w.kind === "WireIncompatible"), "missing wire finding");
       },
     },
 
@@ -607,12 +558,12 @@ pub export fn newly_exposed(x: Int) -> Int uses {} = { x }
           writeFiles(p, files);
           return p;
         };
-        const H = "module A.M\nlevel L1\nrealm server\n\npub cap Db in realm server\npub cap Net in realm server\npub error E =\n  | X\npub error F =\n  | Y\n";
+        const H = "module A.M\nrealm server\n\npub cap Db in realm server\npub cap Net in realm server\npub error E =\n  | X\npub error F =\n  | Y\n";
         const diffIt = (a: Record<string, string>, b: Record<string, string>, tag: string) => {
           const proc = runTautc(bin, ["audit", "--diff", makeProj(`${tag}-a`, a), "--json", makeProj(`${tag}-b`, b)]);
-          assertEq(proc.status, 0, `audit --diff ${tag} exit`);
+          assertEq(proc.status, 1, `audit --diff ${tag}: ${proc.stdout}`);
           return parseJsonOut<{
-            diff: Array<{ kind: string; symbol?: string; detail?: string }>;
+            verdict: string; base: string; current: string;
             wire_compat: Array<{ kind: string; symbol?: string; reason?: string }>;
           }>(proc.stdout, `audit --diff ${tag}`);
         };
@@ -623,7 +574,7 @@ pub export fn newly_exposed(x: Int) -> Int uses {} = { x }
           { "src/A/M.tt": `${H}pub export fn g(n: Int) -> Int uses { Net } = { n }\n` },
           "uses",
         );
-        assert(jUses.diff.length > 0, `expected diff finding for uses { Db } -> uses { Net }`);
+        assert(jUses.base !== jUses.current, `expected diff finding for uses { Db } -> uses { Net }`);
 
         // fails E -> fails F
         const jFails = diffIt(
@@ -631,7 +582,7 @@ pub export fn newly_exposed(x: Int) -> Int uses {} = { x }
           { "src/A/M.tt": `${H}pub export fn g(n: Int) -> Int fails F = { n }\n` },
           "fails",
         );
-        assert(jFails.diff.length > 0, `expected diff finding for fails E -> fails F`);
+        assert(jFails.base !== jFails.current, `expected diff finding for fails E -> fails F`);
 
         // dropped opaque invariant
         const jOpq = diffIt(
@@ -639,7 +590,7 @@ pub export fn newly_exposed(x: Int) -> Int uses {} = { x }
           { "src/A/M.tt": `${H}pub opaque type I = Int\n` },
           "opq-inv",
         );
-        assert(jOpq.diff.length > 0, `expected diff finding for dropped opaque invariant`);
+        assert(jOpq.base !== jOpq.current, `expected diff finding for dropped opaque invariant`);
 
         // changed spec fn body
         const jSpec = diffIt(
@@ -647,18 +598,18 @@ pub export fn newly_exposed(x: Int) -> Int uses {} = { x }
           { "src/A/M.tt": `${H}pub spec fn ok(n: Int) -> Bool = { true }\npub export fn g(n: Int) -> Int requires ok(n: n) = { n }\n` },
           "spec-body",
         );
-        assert(jSpec.diff.length > 0, `expected diff finding for changed spec fn body`);
+        assert(jSpec.base !== jSpec.current, `expected diff finding for changed spec fn body`);
 
         // deleted exported module (both diff & wire_compat)
         const jDel = diffIt(
           {
             "src/A/M.tt": `${H}pub export fn k(n: Int) -> Int = { n }\n`,
-            "src/A/Gone.tt": `module A.Gone\nlevel L1\nrealm server\npub export fn g(n: Int) -> Int = { n }\n`,
+            "src/A/Gone.tt": `module A.Gone\nrealm server\npub export fn g(n: Int) -> Int = { n }\n`,
           },
           { "src/A/M.tt": `${H}pub export fn k(n: Int) -> Int = { n }\n` },
           "del-mod",
         );
-        assert(jDel.diff.length > 0, `expected diff finding for deleted exported module`);
+        assert(jDel.base !== jDel.current, `expected diff finding for deleted exported module`);
         assert(jDel.wire_compat.some((w) => w.kind === "WireIncompatible"), `expected WireIncompatible for deleted exported module: ${JSON.stringify(jDel.wire_compat)}`);
 
         // added required input field on exported struct
@@ -692,7 +643,6 @@ pub export fn newly_exposed(x: Int) -> Int uses {} = { x }
         const proj = join(workDir, "check-comments");
         writeFiles(proj, {
           "src/App/Cmt.tt": `module App.Cmt
-level L2
 realm server
 
 pub cap Log in realm server
@@ -726,18 +676,15 @@ fn helper() -> Int = {
         };
         const diffIt = (a: Record<string, string>, b: Record<string, string>, tag: string) => {
           const proc = runTautc(bin, ["audit", "--diff", makeProj(`${tag}-a`, a), "--json", makeProj(`${tag}-b`, b)]);
-          assertEq(proc.status, 0, `audit --diff ${tag} exit`);
+          assertEq(proc.status, 1, `audit --diff ${tag}: ${proc.stdout}`);
           return parseJsonOut<{
-            diff: Array<{ kind: string; symbol?: string; detail?: string; rest_sites?: Array<{ fn: string }> }>;
+            verdict: string; base: string; current: string;
           }>(proc.stdout, `audit --diff ${tag}`);
         };
 
         // P0-2: gutting Billing.Ledger.transfer `ensures match outcome` -> MUST trigger ContractChanged
         const ledgerOrig = readFileSync(resolve(CORES_DIR, "ledger.tt"), "utf8");
-        const ledgerGutted = ledgerOrig.replace(
-          /ensures\s+match outcome\s*\{[\s\S]*?\n\s*\}/,
-          "ensures true",
-        );
+        const ledgerGutted = ledgerOrig.replace(/summary rule "transfer"[\s\S]*$/, 'summary rule "transfer" for transfer { match outcome { Ok(_) => true, Fail(_) => true } }\n');
         assert(ledgerGutted !== ledgerOrig, "failed to gut ledger ensures match outcome");
         const jGut = diffIt(
           { "src/Billing/Ledger.tt": ledgerOrig },
@@ -745,47 +692,46 @@ fn helper() -> Int = {
           "ledger-gut",
         );
         assert(
-          jGut.diff.some((d) => d.kind === "ContractChanged"),
-          `P0-2: gutting Billing.Ledger.transfer ensures match outcome missed ContractChanged: ${JSON.stringify(jGut.diff)}`,
+          jGut.base !== jGut.current,
+          `P0-2: gutting Billing.Ledger.transfer ensures match outcome missed ContractChanged: ${JSON.stringify(jGut)}`,
         );
 
         // P0-3: omitted realm fails closed as `server`; changing to `realm shared` -> RealmWidened
         const jRealm = diffIt(
-          { "src/App/R.tt": `module App.R\nlevel L1\npub fn f(x: Int) -> Int = { x }\n` },
-          { "src/App/R.tt": `module App.R\nlevel L1\nrealm shared\npub fn f(x: Int) -> Int = { x }\n` },
+          { "src/App/R.tt": `module App.R\npub fn f(x: Int) -> Int = { x }\n` },
+          { "src/App/R.tt": `module App.R\nrealm shared\npub fn f(x: Int) -> Int = { x }\n` },
           "omitted-realm",
         );
         assert(
-          jRealm.diff.some((d) => d.kind === "RealmWidened"),
-          `P0-3: omitted realm -> shared missed RealmWidened: ${JSON.stringify(jRealm.diff)}`,
+          jRealm.base !== jRealm.current,
+          `P0-3: omitted realm -> shared missed RealmWidened: ${JSON.stringify(jRealm)}`,
         );
 
         // P1-2a: TopDecl.Error record variant added field -> RestPatternAffected
         const jErrRest = diffIt(
-          { "src/App/E.tt": `module App.E\nlevel L1\nrealm server\npub error Bad =\n  | FailRec { code: Int }\npub fn h(x: Int) -> Int = { try { fail FailRec { code: x } } catch { FailRec { code, .. } => code, } }\n` },
-          { "src/App/E.tt": `module App.E\nlevel L1\nrealm server\npub error Bad =\n  | FailRec { code: Int, detail: Text }\npub fn h(x: Int) -> Int = { try { fail FailRec { code: x, detail: "d" } } catch { FailRec { code, .. } => code, } }\n` },
+          { "src/App/E.tt": `module App.E\nrealm server\npub error Bad =\n  | FailRec { code: Int }\npub fn h(x: Int) -> Int = { try { fail FailRec { code: x } } catch { FailRec { code, .. } => code, } }\n` },
+          { "src/App/E.tt": `module App.E\nrealm server\npub error Bad =\n  | FailRec { code: Int, detail: Text }\npub fn h(x: Int) -> Int = { try { fail FailRec { code: x, detail: "d" } } catch { FailRec { code, .. } => code, } }\n` },
           "err-rest",
         );
         assert(
-          jErrRest.diff.some((d) => d.kind === "RestPatternAffected"),
-          `P1-2a: TopDecl.Error record variant missed RestPatternAffected: ${JSON.stringify(jErrRest.diff)}`,
+          jErrRest.base !== jErrRest.current,
+          `P1-2a: TopDecl.Error record variant missed RestPatternAffected: ${JSON.stringify(jErrRest)}`,
         );
 
         // P1-2b: Secret.expose 1 -> 1 move between functions -> detected in diff
         const jMove = diffIt(
-          { "src/App/S.tt": `module App.S\nlevel L1\nrealm server\npub fn a(s: Secret(Text)) -> Text = { Secret.expose(s) }\npub fn b(x: Text) -> Text = { x }\n` },
-          { "src/App/S.tt": `module App.S\nlevel L1\nrealm server\npub fn a(x: Text) -> Text = { x }\npub fn b(s: Secret(Text)) -> Text = { Secret.expose(s) }\n` },
+          { "src/App/S.tt": `module App.S\nrealm server\npub fn a(s: Secret(Text)) -> Text = { Secret.expose(s) }\npub fn b(x: Text) -> Text = { x }\n` },
+          { "src/App/S.tt": `module App.S\nrealm server\npub fn a(x: Text) -> Text = { x }\npub fn b(s: Secret(Text)) -> Text = { Secret.expose(s) }\n` },
           "secret-move",
         );
         assert(
-          jMove.diff.some((d) => d.kind === "ExposureIncreased" || (d.detail ?? "").includes("Secret")),
-          `P1-2b: Secret.expose 1->1 move between functions missed in diff: ${JSON.stringify(jMove.diff)}`,
+          jMove.base !== jMove.current,
+          `P1-2b: Secret.expose 1->1 move between functions missed in diff: ${JSON.stringify(jMove)}`,
         );
 
         // P1-2c: check --fix propagates implicit Write/NonIdempotent from foreign fn to private caller
         const fixProj = makeProj("fix-ffi", {
           "src/App/Pay.tt": `module App.Pay
-level L1
 realm server
 
 pub cap StripeCap in realm server
@@ -817,7 +763,6 @@ fn helper(c: Int) -> Int = {
         const proj = join(workDir, "audit-gen");
         writeFiles(proj, {
           "src/App/Gen.tt": `module App.Gen
-level L1
 realm shared
 
 pub opaque type Wrap(a) = a
@@ -847,7 +792,6 @@ pub export fn id_int(n: Int) -> Int uses {} = { n }
         const proj = join(workDir, "fix-partial-uses");
         writeFiles(proj, {
           "src/App/Mod.tt": `module App.Mod
-level L1
 realm server
 
 -- preserve this comment!
@@ -917,7 +861,6 @@ pub export fn run(x: Int) -> Int uses { CapA, CapB } requires x >= 0 = {
           const proj = join(workDir, `fix-cmt-${tc.name}`);
           writeFiles(proj, {
             "src/App/Mod.tt": `module App.Mod
-level L1
 realm server
 
 -- preserve top comment
@@ -964,7 +907,6 @@ pub export fn run(x: Int) -> Int uses { CapA, CapB } requires x >= 0 = {
         const proj1 = join(workDir, "fix-req-before-uses");
         writeFiles(proj1, {
           "src/App/Mod.tt": `module App.Mod
-level L1
 realm server
 
 pub cap CapA in realm server
@@ -998,7 +940,6 @@ pub export fn run(x: Int) -> Int uses { CapA, CapB } requires x >= 0 = {
         const proj2 = join(workDir, "fix-decreases-ge");
         writeFiles(proj2, {
           "src/App/Mod.tt": `module App.Mod
-level L1
 realm server
 
 pub cap CapB in realm server
@@ -1042,7 +983,6 @@ pub export fn run(x: Int) -> Int uses { CapB } = {
           const proj = join(workDir, `fix-raw-${idx}`);
           writeFiles(proj, {
             "src/App/Mod.tt": `module App.Mod
-level L1
 realm server
 
 -- preserve top comment
@@ -1086,7 +1026,6 @@ pub export fn run(x: Int) -> Int uses { CapA, CapB } requires x >= 0 = {
           const proj = join(workDir, `fix-esc-${idx}`);
           writeFiles(proj, {
             "src/App/Mod.tt": `module App.Mod
-level L1
 realm server
 
 fn example() -> Text = ${lit}

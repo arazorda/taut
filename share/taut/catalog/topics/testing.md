@@ -47,5 +47,5 @@ tautc test --sim --dpor --shrink --faults    # inject transient faults & aborts
 
 ## 4. Property Testing & Spec Mutation
 - **`tautc add taut-prop`:** Schema-driven property testing, type-directed shrinking, Z3 boundary/inhabitation witness seeding.
-- **`tautc mutate-spec <path>`:** Mutates bodies against `ensures` to catch vacuous specs.
+- **`tautc mutate-spec <path>`:** Mutates bodies and reports rules that still pass.
 - **`tautc add taut-sql-check`:** Verifies SQLite migrations and `Sql.when` variants against real `:memory:` SQLite.

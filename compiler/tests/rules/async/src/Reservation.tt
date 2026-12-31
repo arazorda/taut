@@ -1,0 +1,48 @@
+module Reservation
+realm server
+
+pub struct Stock {
+  available: Bool,
+  first: Bool,
+  second: Bool,
+  pending_a: Bool,
+  pending_b: Bool,
+}
+
+fn start() -> Stock = Stock { available: true, first: false, second: false, pending_a: true, pending_b: true }
+fn done(s: Stock) -> Bool = !s.pending_a && !s.pending_b
+
+fn claim(inventory: Ref(Stock), first: Bool) -> () uses { Async } = {
+  let seen = Scope.step_read("inventory", fn() => Ref.get(inventory).available).await
+  Scope.step_write("inventory", fn() => {
+    let now = Ref.get(inventory)
+    let take = seen && now.available
+    let next = if first {
+      Stock { ..now, first: take, available: now.available && !take, pending_a: false }
+    } else {
+      Stock { ..now, second: take, available: now.available && !take, pending_b: false }
+    }
+    Ref.set(inventory, next)
+  }).await
+}
+
+pub export fn reserve(initial: Stock) -> Stock uses { Async } = {
+  let inventory = Ref.new(initial)
+  with_scope(fn(scope) => {
+    let alice = Scope.spawn(scope, fn() => claim(inventory: inventory, first: true).await)
+    let bob = Scope.spawn(scope, fn() => claim(inventory: inventory, first: false).await)
+    alice.await
+    Task.join(bob).await
+  }).await
+  Ref.get(inventory)
+}
+
+spec fn single(s: Snapshot(reserve)) -> Bool = !(s.first && s.second)
+
+rule "one item cannot be sold twice" for run of reserve within race {
+  always single(s: snapshot)
+}
+
+rule "both contenders finish" for run of reserve within race {
+  snapshot.available leads_to done(s: snapshot)
+}

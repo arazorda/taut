@@ -222,7 +222,6 @@ async function main(): Promise<void> {
       writeFiles(appDir, {
         "taut.toml": `[package]\nname = "two_route_spa"\nversion = "0.1.0"\n`,
         "src/RoutesSpa/App.tt": `module RoutesSpa.App
-level L1
 realm client
 
 import Core.Array
@@ -507,7 +506,6 @@ window.__app1 = { mounted, router };
       writeFiles(appDir, {
         "taut.toml": `[package]\nname = "rest_spa"\nversion = "0.1.0"\n`,
         "src/RestSpa/Domain.tt": `module RestSpa.Domain
-level L3
 realm shared
 
 pub struct Task {
@@ -523,7 +521,6 @@ pub type TaskOp =
   | CreateTask(Text)
 `,
         "src/RestSpa/Api.tt": `module RestSpa.Api
-level L1
 realm client
 
 import Core.Option
@@ -580,7 +577,6 @@ pub fn create_task(
 )
 `,
         "src/RestSpa/App.tt": `module RestSpa.App
-level L1
 realm client
 
 import Core.Array
@@ -1005,7 +1001,6 @@ window.__app2 = { mounted };
       writeFiles(appDir, {
         "taut.toml": `[package]\nname = "rating_widget"\nversion = "0.1.0"\n`,
         "src/RatingWidget/Widget.tt": `module RatingWidget.Widget
-level L1
 realm client
 
 pub struct Flags {
@@ -1175,7 +1170,6 @@ pub export widget RatingWidget {
       writeFiles(appDir, {
         "taut.toml": `[package]\nname = "offline_editor"\nversion = "0.1.0"\n`,
         "src/DocEditor/Editor.tt": `module DocEditor.Editor
-level L1
 realm client
 
 import Core.Array
@@ -1515,7 +1509,6 @@ window.__app4 = { mounted, store, canvasLog, unbindDrag, loaded, initialOutbox: 
       writeFiles(litDir, {
         "taut.toml": `[package]\nname = "spa_lit"\nversion = "0.1.0"\n`,
         "src/LitSpa/App.tt": `module LitSpa.App
-level L1
 realm client
 
 pub struct State {

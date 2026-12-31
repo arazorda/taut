@@ -5,7 +5,7 @@
  *
  * Verifies on BOTH Bun (JSC) and Node (V8):
  *   §1. `tautc fmt --check`, `tautc check`, `R0-4` Host/Write/Shell.arg/realm soundness,
- *       and `tautc verify --ci --no-cache` on L3 `TautOs.Path` & `TautCli.Spec`
+ *       and `tautc verify --ci --no-cache` on `TautOs.Path` & `TautCli.Spec`
  *       (100% pure bare Z3 `Proved`, 0 `ProvedModulo`, 0 unproven).
  *   §2. Compiled `TautOs.Path` & `TautOs.PathText` lexical normalization, `join_safe`,
  *       `is_traversing`, `basename`, `extname` (rejecting `..`, leading `/`, NUL,
@@ -34,6 +34,7 @@
  *   node compiler/tests/diff_rfc2_os_cli.ts [--bin <path-to-tautc>]
  */
 
+import { lockedModule } from "./rulesV1.ts";
 import { countTestZ3 as countLiveZ3 } from "./helpers/process_leaks.ts";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -203,7 +204,6 @@ interface VerifyJson {
   allProved: boolean;
   modules: Array<{
     module: string;
-    level: string;
     allProved: boolean;
     functions: Array<{
       fnName: string;
@@ -244,7 +244,7 @@ async function main(): Promise<void> {
 
   try {
     // =========================================================================
-    // §1. Formatting, Typechecking, Z3 L3 Bare-Proved Verification & Static Guards
+    // §1. Formatting, Typechecking, Z3 Bare-Proved Verification & Static Guards
     // =========================================================================
     for (const pkg of [
       { name: "taut-os", dir: PKG_OS },
@@ -257,16 +257,16 @@ async function main(): Promise<void> {
       check(chkRes.status === 0, `§1 ${pkg.name} check failed:\n${chkRes.stdout}\n${chkRes.stderr}`);
     }
 
-    // L3 bare `Proved` verification of `TautOs.Path`
+    // bare `Proved` verification of `TautOs.Path`
     const verPath = runTautc(bin, stdDir, [
       "verify",
       "--ci",
       "--no-cache",
       "--json",
-      join(PKG_OS, "src/TautOs/Path.tt"),
+      lockedModule(bin, readFileSync(join(PKG_OS, "src/TautOs/Path.tt"), "utf8"), mkTmp("taut_verify_"), stdDir),
     ]);
     check(verPath.status === 0, `§1 TautOs.Path verify --ci failed:\n${verPath.stdout}\n${verPath.stderr}`);
-    const pathRep = JSON.parse(verPath.stdout.trim()) as VerifyJson;
+    const pathRep = JSON.parse(verPath.stdout.trim()).report as VerifyJson;
     const pathSum = summarizeVerify(pathRep);
     check(pathRep.allProved === true, "§1 TautOs.Path allProved must be true");
     check(
@@ -275,18 +275,20 @@ async function main(): Promise<void> {
     );
     check(pathSum.fns >= 15 && pathSum.vcs >= 100, `§1 TautOs.Path expected >=15 fns and >=100 VCs, got ${JSON.stringify(pathSum)}`);
 
-    // L3 bare `Proved` verification of `TautCli.Spec`
+    // bare `Proved` verification of `TautCli.Spec`
     const verSpec = runTautc(bin, stdDir, [
       "verify",
       "--ci",
       "--no-cache",
       "--json",
-      join(PKG_CLI, "src/TautCli/Spec.tt"),
+      lockedModule(bin, readFileSync(join(PKG_CLI, "src/TautCli/Spec.tt"), "utf8"), mkTmp("taut_verify_"), stdDir),
     ]);
     check(verSpec.status === 0, `§1 TautCli.Spec verify --ci failed:\n${verSpec.stdout}\n${verSpec.stderr}`);
-    const specRep = JSON.parse(verSpec.stdout.trim()) as VerifyJson;
-    const specSum = summarizeVerify(specRep);
-    check(specRep.allProved === true, "§1 TautCli.Spec allProved must be true");
+    const specRep = JSON.parse(verSpec.stdout.trim()).report as VerifyJson;
+    const spec = specRep.modules.find((m) => m.module === "TautCli.Spec");
+    if (!spec) throw new Error("Missing TautCli.Spec verification report");
+    const specSum = summarizeVerify({ allProved: spec.allProved, modules: [spec] });
+    check(spec.functions.length > 0 && spec.allProved === true, "§1 TautCli.Spec allProved must be true");
     check(
       specSum.nonBareProved.length === 0,
       `§1 TautCli.Spec must be 100% bare Proved, got ${JSON.stringify(specSum.nonBareProved)}`,
@@ -313,7 +315,7 @@ taut-cli = { path = "${relCli}", version = "0.1.0" }
 `,
         "src/Neg/Test.tt": moduleSrc,
       });
-      const r = runTautc(bin, stdDir, ["check", dir]);
+      const r = runTautc(bin, stdDir, ["check", "--json", dir]);
       if (expectOk) {
         check(r.status === 0, `§1b positive '${name}' expected OK, got:\n${r.stdout}\n${r.stderr}`);
       } else {
@@ -328,7 +330,6 @@ taut-cli = { path = "${relCli}", version = "0.1.0" }
     runNeg(
       "live_fs_requires_host",
       `module Neg.Test
-level L1
 realm server
 import TautOs.Fs
 pub fn bad() -> Outcome(Bool, TautOs.Fs.FsError) =
@@ -343,7 +344,6 @@ pub fn bad() -> Outcome(Bool, TautOs.Fs.FsError) =
     runNeg(
       "live_process_requires_host",
       `module Neg.Test
-level L1
 realm server
 import TautOs.Process
 pub fn bad() -> Outcome(TautOs.Process.ProcessOutput, TautOs.Process.ProcessError) uses { Async } =
@@ -355,7 +355,6 @@ pub fn bad() -> Outcome(TautOs.Process.ProcessOutput, TautOs.Process.ProcessErro
     runNeg(
       "fs_write_requires_write_cap",
       `module Neg.Test
-level L1
 realm server
 import TautOs.Fs
 pub fn bad(r: TautOs.Fs.RootDir) -> Outcome(Unit, TautOs.Fs.FsError) uses { TautOs.Fs.Fs } =
@@ -367,7 +366,6 @@ pub fn bad(r: TautOs.Fs.RootDir) -> Outcome(Unit, TautOs.Fs.FsError) uses { Taut
     runNeg(
       "shell_arg_rejects_injection",
       `module Neg.Test
-level L1
 realm server
 import TautOs.Process
 pub fn bad() -> TautOs.Process.ShellArg =
@@ -379,7 +377,6 @@ pub fn bad() -> TautOs.Process.ShellArg =
     runNeg(
       "taut_os_blocked_in_client_realm",
       `module Neg.Test
-level L1
 realm client
 import TautOs.Fs
 pub fn bad() -> Int = 1
@@ -390,7 +387,6 @@ pub fn bad() -> Int = 1
     runNeg(
       "taut_cli_allowed_in_client_realm",
       `module Neg.Test
-level L1
 realm client
 import TautCli.Spec
 import TautCli.Parse
@@ -421,7 +417,6 @@ taut-os = { path = "${relOs}", version = "0.1.0" }
 taut-cli = { path = "${relCli}", version = "0.1.0" }
 `,
       "src/Consumer/Harness.tt": `module Consumer.Harness
-level L1
 realm server
 
 import Core.Array
@@ -754,6 +749,25 @@ pub export fn kv_sim_and_file_layer(root_path: Text) -> Text uses { Host, Write 
       sim_out ++ "||" ++ file_out
     }))
 
+pub export fn kv_file_version_limit(root_path: Text, version: Int) -> Text uses { Host, Write } =
+  with_layer(LiveManualTime, fn() =>
+    with_layer(ManualClock, fn() =>
+      with_layer(TautOs.Fs.LiveFs, fn() => match TautOs.Fs.open_root(root_path: root_path) {
+        Fail(e) => fmt_fs_err(e),
+        Ok(root) => {
+          let result = if version < 0 {
+            match TautOs.Kv.file_set(root: root, key: "a", value: "last", ttl_ms: Core.Option.Option.None) {
+              Ok(v) => Int.to_text(v),
+              Fail(e) => fmt_kv_err(e),
+            }
+          } else {
+            fmt_cas(TautOs.Kv.file_cas(root: root, key: "a", expected_version: version, new_value: "changed", ttl_ms: Core.Option.Option.None))
+          }
+          TautOs.Fs.close_root(root: root)
+          result
+        },
+      })))
+
 pub export fn kv_file_live_roundtrip(root_path: Text) -> Text uses { Host, Write } =
   with_layer(LiveManualTime, fn() =>
     with_layer(ManualClock, fn() =>
@@ -775,6 +789,9 @@ pub export fn kv_file_live_roundtrip(root_path: Text) -> Text uses { Host, Write
 -- ===========================================================================
 -- §7. TautCli Exports
 -- ===========================================================================
+pub export fn cli_distance(a: Text, b: Text) -> Int
+= TautCli.Parse.edit_distance(a: a, b: b)
+
 fn demo_cli_spec() -> TautCli.Spec.CliSpec = {
   let f_verbose = TautCli.Spec.bool_flag(long_name: "verbose", short_name: Core.Option.Option.Some("v"), description: "Enable verbose logging")
   let f_jobs = TautCli.Spec.int_flag(long_name: "jobs", short_name: Core.Option.Option.Some("j"), required: false, default_value: Core.Option.Option.Some(4), value_name: "N", description: "Parallel worker count")
@@ -1260,6 +1277,17 @@ setTimeout(() => {}, 30000);
       );
 
       const kvRoot = mkTmp("taut_os_filekv_");
+      const record = join(kvRoot, "kv_000061.tautkv");
+      const max = Number.MAX_SAFE_INTEGER;
+      writeFileSync(record, [max - 1, "none", "penultimate"].join("\n"));
+      const writeVersion = (expected: number) =>
+        unwrapOk(harness.kv_file_version_limit(kvRoot, expected), "§6 FileKv version limit");
+      check(writeVersion(-1) === String(max), "FileKv must allow the last representable version");
+      check(writeVersion(max - 1) === `CONFLICT:${max}`, "A stale CAS must still report a conflict");
+      for (const expected of [-1, max]) {
+        check(writeVersion(expected) === "StorageError:version exhausted", "FileKv must reject version overflow");
+        check(readFileSync(record, "utf8") === [max, "none", "last"].join("\n"), "Rejected write changed the record");
+      }
       const fileRes = unwrapOk(harness.kv_file_live_roundtrip(kvRoot), "§6 FileKv") as string;
       check(
         fileRes === "SOME:jailed-safely@v1|CONFLICT:1|SWAPPED:2|SOME:updated@v2|NONE",
@@ -1334,6 +1362,34 @@ setTimeout(() => {}, 30000);
 
       const verFlag = unwrapOk(harness.cli_parse_summary(["--version"]), "§7 --version") as string;
       check(verFlag === "FAIL|exit=0|tag=Version|msg=taut-demo 1.2.3", `§7 --version mismatch: ${verFlag}`);
+
+      // Generate the edit graph independently. A breadth-first search
+      // measures the minimum number of edits, counting Unicode scalars.
+      const alphabet = ["a", "😀"];
+      const words = [""];
+      for (let i = 0; i < words.length; i++) {
+        if ([...words[i]].length < 3) for (const ch of alphabet) words.push(words[i] + ch);
+      }
+      for (const word of words) {
+        const distance = new Map([[word, 0]]);
+        for (const [s, d] of distance) {
+          const chars = [...s];
+          const add = (t: string) => { if (!distance.has(t)) distance.set(t, d + 1) };
+          for (let i = 0; i <= chars.length; i++) {
+            const left = chars.slice(0, i).join("");
+            const right = chars.slice(i + 1).join("");
+            if (i < chars.length) add(left + right);
+            for (const ch of alphabet) {
+              if (i < chars.length) add(left + ch + right);
+              if (chars.length < 3) add(left + ch + chars.slice(i).join(""));
+            }
+          }
+        }
+        for (const target of words) {
+          const d = unwrapOk(harness.cli_distance(word, target), "§7 distance");
+          check(d === distance.get(target), `§7 scalar edit distance ${word} → ${target} returned ${d}`);
+        }
+      }
 
       // Unknown-flag rejection + Levenshtein typo suggestions -> exit code `2`
       const typoFlag = unwrapOk(harness.cli_parse_summary(["--verbos", "test"]), "§7 flag typo") as string;

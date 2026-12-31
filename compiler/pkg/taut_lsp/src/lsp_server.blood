@@ -2,16 +2,21 @@ namespace taut_lsp
 
 // Phase 5A (Milestone 5A.2) — Native Language Server Protocol (LSP 3.17) engine for `tautc lsp`.
 //
-// Strictly non-blocking & read-only on `.taut-cache/*.tmi`: NEVER spawns Z3 during hover,
-// completion, definition, or codeLens. Exposes both:
+// Non-blocking: hover, completion, definition and codeLens never spawn Z3. They show the live
+// evidence that a background check reported for the current document revision. Exposes both:
 //   - `pub fn run_lsp_stdio() -> u8 needs { std.sys.Host } fails { std.sys.IoError }`
 //   - `pub fn handle_lsp_message(mut state: LspState, msg_json: view str) -> LspHandleResult`
 //     for direct in-process unit/ASan/UBSan testing without pipes.
 
 pub struct LspState {
+    pub revision: u64,
     pub root_path: str,
     pub open_docs: std.Map<str, str>,
+    pub versions: std.Map<str, u32>,
     pub open_uris: Vec<str>,
+    pub evidence: std.Map<str, str>,
+    pub evidence_revision: u64,
+    pub refreshes_lenses: bool,
     pub shutdown_requested: bool,
     pub catalog_loaded: bool,
     pub catalog: Option<taut_core.CatalogSnapshot>,
@@ -105,9 +110,14 @@ fn lsp_loc_resp(id_raw: view str, uri: view str, rng: view str) -> str {
 @inline(never)
 pub fn LspState.new() -> LspState {
     LspState {
+        revision: 0u64,
         root_path: "",
         open_docs: std.Map.new(),
+        versions: std.Map.new(),
         open_uris: Vec.new(),
+        evidence: std.Map.new(),
+        evidence_revision: 0u64,
+        refreshes_lenses: false,
         shutdown_requested: false,
         catalog_loaded: false,
         catalog: .None,
@@ -235,7 +245,7 @@ fn normalize_dir_rel(raw: view str) -> str {
 }
 
 @inline(never)
-fn make_rel_path_with_src(root: view str, full: view str, src_dir: view str) -> str {
+pub fn make_rel_path_with_src(root: view str, full: view str, src_dir: view str) -> str {
     let eff_src: str = normalize_dir_rel(src_dir)
     if eff_src.len() == 0u64 { eff_src = "src" }
     if root.len() > 0u64 {
@@ -476,6 +486,7 @@ fn dot_prefix_before_cursor(text: view str, line: u32, ch: u32) -> Option<str> {
 // -----------------------------------------------------------------------------
 
 struct LspSnapshot {
+    mode: taut_syntax.RuleMode,
     rel_paths: Vec<str>,
     full_paths: Vec<str>,
     uris: Vec<str>,
@@ -564,7 +575,7 @@ fn build_workspace_snapshot(state: view LspState, focus_uri: view str) -> LspSna
         }
     }
 
-    LspSnapshot { rel_paths, full_paths, uris, contents }
+    LspSnapshot { mode: taut_syntax.RuleMode.Rules, rel_paths, full_paths, uris, contents }
 }
 
 @inline(never)
@@ -593,28 +604,70 @@ fn get_doc_text(state: view LspState, uri: view str) -> Option<str> needs { std.
 }
 
 // -----------------------------------------------------------------------------
-// Read-only `.tmi` FP7 proof evidence badge lookup (NEVER spawns Z3!)
+// Evidence from the background check of the open buffers
 // -----------------------------------------------------------------------------
 
+fn json_field_str(doc: view JsonDoc, obj: u32, key: view str) -> str {
+    let field = json_get(doc, obj, key) ?? return ""
+    json_as_str(doc, field) ?? ""
+}
+
+/// Records one finished proof preview (`taut/verification`) for the exact
+/// buffers of `revision`.
 @inline(never)
-fn evidence_tag_label(tag: u8, bare_proved: bool) -> str {
-    if tag == taut_cache.EVIDENCE_PROVED {
-        if bare_proved { "Proved (bare)" } else { "Proved" }
-    } else if tag == taut_cache.EVIDENCE_PROVED_MODULO {
-        "ProvedModulo"
-    } else if tag == taut_cache.EVIDENCE_REFUTED {
-        "Refuted"
-    } else if tag == taut_cache.EVIDENCE_UNKNOWN {
-        "Unknown"
-    } else if tag == taut_cache.EVIDENCE_VACUOUS {
-        "Vacuous"
-    } else if tag == taut_cache.EVIDENCE_UNDERDETERMINED {
-        "Underdetermined"
-    } else if tag == taut_cache.EVIDENCE_RESOURCE_LIMIT {
-        "ResourceLimit"
-    } else {
-        "Unchecked"
+pub fn LspState.accept_evidence(mut state: LspState, revision: u64, message: view str) {
+    let doc = parse_json(message) ?? return
+    let params = json_get(doc, doc.root, "params") ?? return
+    let result = json_get(doc, params, "result") ?? return
+    let found: std.Map<str, str> = std.Map.new()
+    match json_get(doc, result, "safety") {
+        .Some(items) => {
+            let i = 0u32
+            while i < json_arr_len(doc, items) {
+                let item = json_arr_at(doc, items, i) ?? return
+                let status = json_field_str(doc, item, "status")
+                let detail = json_field_str(doc, item, "detail")
+                let label = if status == "ProvedSafe" { "Proved safe" }
+                    else if status == "RuntimeGuarded" { if detail.len() > 0u64 { "Runtime guard: ${detail}" } else { "Runtime guard" } }
+                    else { status }
+                found.insert("fn ${json_field_str(doc, item, "function")}", label)
+                i = i + 1u32
+            }
+        }
+        .None => {},
     }
+    match json_get(doc, result, "rules") {
+        .Some(items) => {
+            let i = 0u32
+            while i < json_arr_len(doc, items) {
+                let item = json_arr_at(doc, items, i) ?? return
+                let key = "rule ${json_field_str(doc, item, "module")} ${json_field_str(doc, item, "label")}"
+                found.insert(key, json_field_str(doc, item, "status"))
+                i = i + 1u32
+            }
+        }
+        .None => {},
+    }
+    state.evidence = move found
+    state.evidence_revision = revision
+}
+
+/// A label is evidence only for the revision it was computed from.
+fn evidence_label(state: view LspState, key: view str) -> str {
+    let label = state.evidence.get_view_str(key) ?? return "Unchecked"
+    if state.evidence_revision == state.revision { label.to_owned() } else { "Stale (re-checking)" }
+}
+
+fn module_rules_label(state: view LspState, ast: view taut_syntax.Ast, mname: view str) -> str {
+    let proved = 0u64
+    let i = 0u64
+    while i < ast.rules.len() {
+        let label = evidence_label(state, "rule ${mname} ${ast.rules[i].label}")
+        if label == "Unchecked" || label.starts_with("Stale") { return label }
+        if label == "Proved" { proved = proved + 1u64 }
+        i = i + 1u64
+    }
+    if i == 0u64 { "no rules" } else { "${proved} of ${i} rules proved" }
 }
 
 @inline(never)
@@ -676,7 +729,7 @@ fn parse_toml_basic_str(val: view str) -> Option<str> {
 }
 
 @inline(never)
-fn read_manifest_build_key(root_path: view str, key: view str) -> Option<str> needs { std.sys.Fs } {
+fn read_manifest_key(root_path: view str, section: view str, key: view str) -> Option<str> needs { std.sys.Fs } {
     if root_path.len() == 0u64 { return .None }
     let r: str = strip_trailing_slash(root_path)
     let toml_path: str = "${r}/taut.toml"
@@ -696,7 +749,7 @@ fn read_manifest_build_key(root_path: view str, key: view str) -> Option<str> ne
             continue
         }
         if t.starts_with("[") && t.ends_with("]") {
-            in_build = t == "[build]"
+            in_build = t == section || (section == "[package]" && t == "[project]")
             li = li + 1u64
             continue
         }
@@ -732,24 +785,10 @@ fn read_manifest_build_key(root_path: view str, key: view str) -> Option<str> ne
     .None
 }
 
-@inline(never)
-fn read_manifest_cache_dir(root_path: view str) -> str needs { std.sys.Fs } {
-    match read_manifest_build_key(root_path, "cache_dir") {
-        .Some(v) => {
-            // Preserve exact whitespace inside quoted `cache_dir` (e.g. `"proof "` != `"proof"`).
-            let s: str = v
-            while s.len() > 1u64 && s.ends_with("/") {
-                s = s[0u64..(s.len() - 1u64)].clone()
-            }
-            if s.len() > 0u64 { s } else { ".taut-cache" }
-        }
-        .None => ".taut-cache",
-    }
-}
 
 @inline(never)
 fn read_manifest_src_dir(root_path: view str) -> str needs { std.sys.Fs } {
-    match read_manifest_build_key(root_path, "src_dir") {
+    match read_manifest_key(root_path, "[build]", "src_dir") {
         .Some(v) => {
             let n: str = normalize_dir_rel(v)
             if n.len() > 0u64 { n } else { "src" }
@@ -757,146 +796,6 @@ fn read_manifest_src_dir(root_path: view str) -> str needs { std.sys.Fs } {
         .None => "src",
     }
 }
-
-@inline(never)
-fn find_ast_by_mod_name(asts: view Vec<Option<taut_syntax.Ast>>, mod_name: view str) -> Option<u64> {
-    let i: u64 = 0u64
-    while i < asts.len() {
-        match asts[i] {
-            .Some(a) => {
-                if taut_syntax.Ast.path_str(a, a.header.name) == mod_name {
-                    return .Some(i)
-                }
-            }
-            .None => {},
-        }
-        i = i + 1u64
-    }
-    .None
-}
-
-@inline(never)
-fn is_tmi_fresh_transitive(
-    root_path: view str,
-    mod_name: view str,
-    cur_ast: view taut_syntax.Ast,
-    asts: view Vec<Option<taut_syntax.Ast>>,
-    mut visited: std.Set<str>,
-) -> bool needs { std.sys.Fs } {
-    if visited.contains(mod_name.to_owned()) {
-        return true
-    }
-    let _ = visited.insert(mod_name.to_owned())
-    let tmi: taut_cache.TmiEntry = match try_read_module_tmi(root_path, mod_name) {
-        .Some(t) => t,
-        .None => return false,
-    }
-    if tmi.compiler_version != taut_cache.COMPILER_CACHE_VERSION {
-        return false
-    }
-    let cur_fp_ast: [u8; 32] = taut_cache.compute_fp_ast(cur_ast)
-    if !taut_cache.digest_eq(tmi.fps.fp_ast, cur_fp_ast) {
-        return false
-    }
-    let dep_names: Vec<str> = Vec.new()
-    let dep_tfps: Vec<[u8; 32]> = Vec.new()
-    let dep_tags: Vec<u8> = Vec.new()
-    let ii: u64 = 0u64
-    while ii < cur_ast.imports.len() {
-        let imp: str = taut_syntax.Ast.path_str(cur_ast, cur_ast.imports[ii].path)
-        if !imp.starts_with("Core.") && imp != mod_name {
-            let dep_idx: u64 = match find_ast_by_mod_name(asts, imp) {
-                .Some(idx) => idx,
-                .None => return false,
-            }
-            let dep_ast_fresh: bool = match asts[dep_idx] {
-                .Some(da) => is_tmi_fresh_transitive(root_path, imp, da, asts, mut visited),
-                .None => false,
-            }
-            if !dep_ast_fresh {
-                return false
-            }
-            match try_read_module_tmi(root_path, imp) {
-                .Some(dtmi) => {
-                    dep_names.push(imp)
-                    dep_tfps.push(dtmi.fps.fp_proof_transitive)
-                    dep_tags.push(dtmi.evidence_tag)
-                }
-                .None => return false,
-            }
-        }
-        ii = ii + 1u64
-    }
-    let expected_tfp: [u8; 32] = taut_cache.compute_fp_assurance_transitive(
-        tmi.fps.fp_proof_local,
-        dep_names.view_of(),
-        dep_tfps.view_of(),
-        dep_tags.view_of(),
-    )
-    taut_cache.digest_eq(tmi.fps.fp_proof_transitive, expected_tfp)
-}
-
-@inline(never)
-fn try_read_module_tmi(root_path: view str, mod_name: view str) -> Option<taut_cache.TmiEntry> needs { std.sys.Fs } {
-    if root_path.len() == 0u64 || mod_name.len() == 0u64 { return .None }
-    let r: str = strip_trailing_slash(root_path)
-    let cdir: str = read_manifest_cache_dir(root_path)
-    let fname: str = taut_cache.cache_file_name(mod_name)
-    let path: str = if cdir.starts_with("/") {
-        "${cdir}/${fname}"
-    } else {
-        "${r}/${cdir}/${fname}"
-    }
-    let raw: Vec<u8> = try {
-        std.sys.Fs.read(path)?
-    } catch {
-        std.sys.IoError { .. } => return .None,
-    }
-    taut_cache.decode_tmi(raw.view_of())
-}
-
-@inline(never)
-fn tmi_badge_for_ast(
-    root_path: view str,
-    mod_name: view str,
-    ast: view taut_syntax.Ast,
-    asts: view Vec<Option<taut_syntax.Ast>>,
-    fn_name_opt: Option<view str>,
-) -> str needs { std.sys.Fs } {
-    match try_read_module_tmi(root_path, mod_name) {
-        .Some(tmi) => {
-            if tmi.evidence_tag == taut_cache.EVIDENCE_UNCHECKED {
-                return "Unchecked"
-            }
-            let visited: std.Set<str> = std.Set.new()
-            if !is_tmi_fresh_transitive(root_path, mod_name, ast, asts, mut visited) {
-                return "Stale (re-verify)"
-            }
-            if tmi.evidence_tag == taut_cache.EVIDENCE_PROVED {
-                match fn_name_opt {
-                    .Some(fn_name) => {
-                        let qn: str = "${mod_name}.${fn_name}"
-                        let i: u64 = 0u64
-                        while i < tmi.bare_proved_fns.len() {
-                            if tmi.bare_proved_fns[i] == qn || tmi.bare_proved_fns[i] == fn_name {
-                                return "Proved (bare)"
-                            }
-                            i = i + 1u64
-                        }
-                        return "Proved (module)"
-                    }
-                    .None => return "Proved",
-                }
-            }
-            evidence_tag_label(tmi.evidence_tag, false)
-        }
-        .None => "Unchecked",
-    }
-}
-
-// -----------------------------------------------------------------------------
-// Diagnostics publishing
-// -----------------------------------------------------------------------------
 
 @inline(never)
 fn fmt_diag_json(line1: u32, col1: u32, severity: u32, code: view str, msg: view str) -> str {
@@ -939,7 +838,7 @@ fn collect_diagnostics_notifs(state: view LspState, focus_uri: view str) -> Vec<
     let i2: u64 = 0u64
     while i2 < snap.contents.len() {
         let parsed: Option<taut_syntax.Ast> = try {
-            .Some(taut_syntax.parse_module(snap.contents[i2], true)?)
+            .Some(taut_syntax.parse_package_module(snap.contents[i2], true, snap.mode, snap.contents.view_of())?)
         } catch {
             sd => {
                 has_parse_err[i2] = true
@@ -981,7 +880,13 @@ fn collect_diagnostics_notifs(state: view LspState, focus_uri: view str) -> Vec<
         i3 = i3 + 1u64
     }
     if tc_rels.len() > 0u64 {
-        let tc_res: taut_typecheck.TypecheckResult = taut_typecheck.check_files(tc_rels.clone(), tc_srcs)
+            let files: Vec<(str, str)> = Vec.new()
+            let k = 0u64
+            while k < tc_rels.len() {
+                files.push((tc_rels[k].clone(), tc_srcs[k].clone()))
+                k = k + 1u64
+            }
+            let (tc_res, _, _) = taut_typecheck.check_rule_files(files, snap.mode)
         let di: u64 = 0u64
         while di < tc_res.env.diagnostics.len() {
             let d: view taut_typecheck.DeclDiag = tc_res.env.diagnostics[di]
@@ -1009,6 +914,9 @@ fn collect_diagnostics_notifs(state: view LspState, focus_uri: view str) -> Vec<
             let b: std.bytes.Bytes = std.bytes.Bytes.new()
             lsp_ps(mut b, "{\"uri\":")
             push_json_str(mut b, u)
+            match state.versions.get_view_str(u) {
+                .Some(v) => lsp_ps(mut b, ",\"version\":${v}"), .None => {},
+            }
             lsp_ps(mut b, ",\"diagnostics\":[")
             let k: u64 = 0u64
             while k < diag_lists[ui].len() {
@@ -1230,14 +1138,8 @@ fn decl_is_pub(d: view taut_syntax.TopDecl) -> bool {
 }
 
 @inline(never)
-fn format_decl_hover_md(
-    root_path: view str,
-    ast: view taut_syntax.Ast,
-    asts: view Vec<Option<taut_syntax.Ast>>,
-    d: view taut_syntax.TopDecl,
-) -> str needs { std.sys.Fs } {
+fn format_decl_hover_md(state: view LspState, ast: view taut_syntax.Ast, d: view taut_syntax.TopDecl) -> str {
     let mname: str = taut_syntax.Ast.path_str(ast, ast.header.name)
-    let lvl: str = taut_syntax.AssuranceLevel.as_str(ast.header.level)
     let realm: str = if ast.header.has_realm { taut_syntax.Realm.as_str(ast.header.realm) } else { "shared" }
     let (nm, _, _) = decl_name_and_span(ast, d)
     let sig: str = match d {
@@ -1296,9 +1198,9 @@ fn format_decl_hover_md(
         }
         _ => nm.clone(),
     }
-    let badge: str = match d {
-        taut_syntax.TopDecl.Fn(f) => tmi_badge_for_ast(root_path, mname, ast, asts, .Some(ast.idents[f.name.to_u64()].name)),
-        _ => tmi_badge_for_ast(root_path, mname, ast, asts, .None),
+    let evidence: str = match d {
+        taut_syntax.TopDecl.Fn(_) => " · Evidence: **${evidence_label(state, "fn ${mname}.${nm}")}**",
+        _ => "",
     }
     let extra: str = match d {
         taut_syntax.TopDecl.Fn(f) => {
@@ -1318,7 +1220,7 @@ fn format_decl_hover_md(
         }
         _ => "",
     }
-    "```taut\n${sig}\n```\n\nModule: `${mname}` · `${lvl}` · `realm ${realm}` · Evidence: **${badge}**${extra}"
+    "```taut\n${sig}\n```\n\nModule: `${mname}` · `realm ${realm}`${evidence}${extra}"
 }
 
 // -----------------------------------------------------------------------------
@@ -1337,7 +1239,7 @@ fn parse_snapshot_asts(snap: view LspSnapshot) -> Vec<Option<taut_syntax.Ast>> {
     let i: u64 = 0u64
     while i < snap.contents.len() {
         let a: Option<taut_syntax.Ast> = try {
-            .Some(taut_syntax.parse_module(snap.contents[i], false)?)
+            .Some(taut_syntax.parse_package_module(snap.contents[i], false, snap.mode, snap.contents.view_of())?)
         } catch {
             taut_syntax.SyntaxDiag { .. } => .None,
         }
@@ -1452,6 +1354,14 @@ fn resolve_symbol(
 // Individual LSP Request Handlers
 // -----------------------------------------------------------------------------
 
+fn client_refreshes_lenses(doc: view JsonDoc) -> bool {
+    let at = json_get(doc, doc.root, "params") ?? return false
+    for key in ["capabilities", "workspace", "codeLens", "refreshSupport"] {
+        at = json_get(doc, at, key) ?? return false
+    }
+    json_as_bool(doc, at) ?? false
+}
+
 @inline(never)
 fn handle_initialize(mut state: LspState, doc: view JsonDoc, id_raw: view str) -> str {
     match json_get(doc, doc.root, "params") {
@@ -1509,6 +1419,7 @@ fn handle_initialize(mut state: LspState, doc: view JsonDoc, id_raw: view str) -
         }
         .None => {},
     }
+    state.refreshes_lenses = client_refreshes_lenses(doc)
     let result_json: str = "{\"capabilities\":{\"textDocumentSync\":{\"openClose\":true,\"change\":1,\"save\":{\"includeText\":true}},\"hoverProvider\":true,\"definitionProvider\":true,\"documentSymbolProvider\":true,\"workspaceSymbolProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\".\"]},\"documentFormattingProvider\":true,\"codeActionProvider\":true,\"codeLensProvider\":{\"resolveProvider\":false}},\"serverInfo\":{\"name\":\"tautc-lsp\",\"version\":\"1.0.0\"}}"
     make_jsonrpc_response(id_raw, result_json)
 }
@@ -2400,7 +2311,6 @@ fn format_stdlib_module_hover_md(
     }
     if count == 0u64 { return .None }
 
-    let lvl_info: str = ""
     match tt_text_opt {
         .Some(txt) => {
             let parsed: Option<taut_syntax.Ast> = try {
@@ -2410,7 +2320,6 @@ fn format_stdlib_module_hover_md(
             }
             match parsed {
                 .Some(ast) => {
-                    lvl_info = " · `${taut_syntax.AssuranceLevel.as_str(ast.header.level)}`"
                     if ast.header.has_realm {
                         realm = taut_syntax.Realm.as_str(ast.header.realm)
                     }
@@ -2427,7 +2336,6 @@ fn format_stdlib_module_hover_md(
     lsp_ps(mut b, "\n```\n\nRealm: `")
     lsp_ps(mut b, realm)
     lsp_ps(mut b, "`")
-    lsp_ps(mut b, lvl_info)
     lsp_ps(mut b, " · Exported catalog entries: ")
     lsp_pu(mut b, count)
     lsp_ps(mut b, "\n\nImport: `")
@@ -2455,10 +2363,10 @@ fn handle_hover(mut state: LspState, doc: view JsonDoc, id_raw: view str) -> str
     if sym.len() == 0u64 { return make_jsonrpc_response(id_raw, "null") }
     let asts: Vec<Option<taut_syntax.Ast>> = parse_snapshot_asts(snap)
 
-    // 1. Project-local / cross-module AST hover (with read-only `.tmi` FP7 proof badges).
+    // 1. Project-local / cross-module AST hover, with evidence from the background check.
     match resolve_symbol(snap, asts, cur_idx, qual, sym) {
         .Some(res) => match asts[res.ast_idx] {
-            .Some(ast) => return lsp_md_hover_resp(id_raw, format_decl_hover_md(state.root_path, ast, asts, ast.decls[res.decl_idx])),
+            .Some(ast) => return lsp_md_hover_resp(id_raw, format_decl_hover_md(state, ast, ast.decls[res.decl_idx])),
             .None => {},
         },
         .None => {},
@@ -2704,7 +2612,8 @@ fn handle_definition(mut state: LspState, doc: view JsonDoc, id_raw: view str) -
 fn handle_document_symbol(state: view LspState, doc: view JsonDoc, id_raw: view str) -> str needs { std.sys.Fs } {
     let uri: str = lsp_get_td_uri(doc) ?? return make_jsonrpc_response(id_raw, "[]")
     let text: str = get_doc_text(state, uri) ?? return make_jsonrpc_response(id_raw, "[]")
-    let ast: taut_syntax.Ast = lsp_parse_opt(text) ?? return make_jsonrpc_response(id_raw, "[]")
+    let ast = try { taut_syntax.parse_outline(text, taut_syntax.RuleMode.Rules)? }
+        catch { _ => return make_jsonrpc_response(id_raw, "[]") }
     let b: std.bytes.Bytes = std.bytes.Bytes.new()
     lsp_pc(mut b, 91u8)
     let i: u64 = 0u64
@@ -3542,18 +3451,12 @@ fn handle_code_lens(state: view LspState, doc: view JsonDoc, id_raw: view str) -
         .None => return make_jsonrpc_response(id_raw, "[]"),
     }
     let mname: str = taut_syntax.Ast.path_str(ast, ast.header.name)
-    let lvl: str = taut_syntax.AssuranceLevel.as_str(ast.header.level)
     let realm: str = if ast.header.has_realm { taut_syntax.Realm.as_str(ast.header.realm) } else { "shared" }
-    let mod_badge: str = if ast.header.level is taut_syntax.AssuranceLevel.L0 || ast.header.level is taut_syntax.AssuranceLevel.L1 {
-        "Runtime"
-    } else {
-        tmi_badge_for_ast(state.root_path, mname, ast, asts, .None)
-    }
 
     let b: std.bytes.Bytes = std.bytes.Bytes.new()
     lsp_pc(mut b, 91u8)
     let hdr_rng: str = fmt_span_range(ast.header.span)
-    let hdr_title: str = json_str("${lvl} · realm ${realm} · ${mod_badge}")
+    let hdr_title: str = json_str("realm ${realm} · ${module_rules_label(state, ast, mname)}")
     lsp_ps(mut b, "{\"range\":${hdr_rng},\"command\":{\"title\":${hdr_title},\"command\":\"\"}}")
 
     let i: u64 = 0u64
@@ -3562,28 +3465,31 @@ fn handle_code_lens(state: view LspState, doc: view JsonDoc, id_raw: view str) -
         match d {
             taut_syntax.TopDecl.Fn(f) => {
                 let fnm: view str = ast.idents[f.name.to_u64()].name
-                let f_badge: str = if ast.header.level is taut_syntax.AssuranceLevel.L0 || ast.header.level is taut_syntax.AssuranceLevel.L1 {
-                    "Runtime"
-                } else {
-                    tmi_badge_for_ast(state.root_path, mname, ast, asts, .Some(fnm))
-                }
+                if fnm.starts_with("rule: ") { i = i + 1u64; continue }
                 let rng: str = fmt_span_range(f.span)
-                let title: str = json_str("${lvl} · realm ${realm} · ${f_badge}")
+                let title: str = json_str(evidence_label(state, "fn ${mname}.${fnm}"))
                 lsp_ps(mut b, ",{\"range\":${rng},\"command\":{\"title\":${title},\"command\":\"\"}}")
             }
             taut_syntax.TopDecl.View(v) => {
                 let rng: str = fmt_span_range(v.span)
-                let title: str = json_str("${lvl} · realm ${realm} · View")
+                let title: str = json_str("realm ${realm} · View")
                 lsp_ps(mut b, ",{\"range\":${rng},\"command\":{\"title\":${title},\"command\":\"\"}}")
             }
             taut_syntax.TopDecl.Machine(m) => {
                 let rng: str = fmt_span_range(m.span)
-                let title: str = json_str("${lvl} · realm ${realm} · ${mod_badge}")
+                let title: str = json_str("realm ${realm} · Machine")
                 lsp_ps(mut b, ",{\"range\":${rng},\"command\":{\"title\":${title},\"command\":\"\"}}")
             }
             _ => {},
         }
         i = i + 1u64
+    }
+    let ri: u64 = 0u64
+    while ri < ast.rules.len() {
+        let rng: str = fmt_span_range(ast.rules[ri].span)
+        let title: str = json_str(evidence_label(state, "rule ${mname} ${ast.rules[ri].label}"))
+        lsp_ps(mut b, ",{\"range\":${rng},\"command\":{\"title\":${title},\"command\":\"\"}}")
+        ri = ri + 1u64
     }
     lsp_pc(mut b, 93u8)
     let arr_s: str = try { std.bytes.Bytes.into_str(move b)? } catch { std.Malformed { .. } => "[]" }
@@ -3595,7 +3501,19 @@ fn handle_code_lens(state: view LspState, doc: view JsonDoc, id_raw: view str) -
 // -----------------------------------------------------------------------------
 
 @inline(never)
+fn accept_doc_version(mut state: LspState, doc: view JsonDoc, td: u32, uri: view str) -> bool {
+    let field = json_get(doc, td, "version") ?? return true
+    let version = json_as_u32(doc, field) ?? return false
+    match state.versions.get_view_str(uri) {
+        .Some(last) => if version <= last { return false },
+        .None => {},
+    }
+    state.versions.insert(uri.to_owned(), version)
+    true
+}
+
 fn track_open_doc(mut state: LspState, uri: view str, text: view str) {
+    state.revision = state.revision + 1u64
     if !state.open_docs.contains(uri.to_owned()) {
         state.open_uris.push(uri.to_owned())
     }
@@ -3604,6 +3522,8 @@ fn track_open_doc(mut state: LspState, uri: view str, text: view str) {
 
 @inline(never)
 fn untrack_open_doc(mut state: LspState, uri: view str) {
+    state.revision = state.revision + 1u64
+    let _ = state.versions.remove(uri.to_owned())
     let _ = state.open_docs.remove(uri.to_owned())
     let kept: Vec<str> = Vec.new()
     let i: u64 = 0u64
@@ -3677,6 +3597,7 @@ pub fn handle_lsp_message(mut state: LspState, msg_json: view str) -> LspHandleR
                     match uri_opt {
                         .Some(uri) => match txt_opt {
                             .Some(text) => {
+                                if !accept_doc_version(mut state, doc, td, uri) { return res }
                                 track_open_doc(mut state, uri, text)
                                 let notifs: Vec<str> = collect_diagnostics_notifs(state, uri)
                                 let ni: u64 = 0u64
@@ -3713,6 +3634,7 @@ pub fn handle_lsp_message(mut state: LspState, msg_json: view str) -> LspHandleR
                                         .Some(last_c) => match json_get(doc, last_c, "text") {
                                             .Some(ti) => match json_as_str(doc, ti) {
                                                 .Some(text) => {
+                                                    if !accept_doc_version(mut state, doc, td, uri) { return res }
                                                     track_open_doc(mut state, uri, text)
                                                     let notifs: Vec<str> = collect_diagnostics_notifs(state, uri)
                                                     let ni: u64 = 0u64
@@ -3740,7 +3662,12 @@ pub fn handle_lsp_message(mut state: LspState, msg_json: view str) -> LspHandleR
         }
         return res
     }
+    if method == "workspace/didChangeWatchedFiles" {
+        state.revision = state.revision + 1u64
+        return res
+    }
     if method == "textDocument/didSave" {
+        state.revision = state.revision + 1u64
         match json_get(doc, doc.root, "params") {
             .Some(params) => match json_get(doc, params, "textDocument") {
                 .Some(td) => match json_get(doc, td, "uri") {

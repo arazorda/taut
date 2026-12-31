@@ -36,32 +36,6 @@ pub struct IncrementalBuildResult {
     pub host_surfaces: Vec<str>,
 }
 
-/// Decides whether a cached `.tmi` proof result may be reused (SPEC.md §4.3).
-/// - Under `ci_mode == true`: ALWAYS returns `false` (CI must re-prove from scratch in Z3).
-/// - Under `z3_only == true`: rejects proofs not verified with `proved_by_z3_only == true`
-///   (e.g., octagon-discharged local proofs).
-/// - Otherwise returns `true` iff evidence is `Proved` or `ProvedModulo` and both
-///   `fp_proof_local` and `fp_proof_transitive` match exactly.
-pub fn can_reuse_local_proof(
-    tmi: TmiEntry,
-    expected_local_fp: [u8; 32],
-    expected_trans_fp: [u8; 32],
-    ci_mode: bool,
-    z3_only: bool,
-) -> bool {
-    if ci_mode {
-        return false
-    }
-    if z3_only && !tmi.proved_by_z3_only {
-        return false
-    }
-    if tmi.evidence_tag != EVIDENCE_PROVED && tmi.evidence_tag != EVIDENCE_PROVED_MODULO {
-        return false
-    }
-    digest_eq(tmi.fps.fp_proof_local, expected_local_fp)
-        && digest_eq(tmi.fps.fp_proof_transitive, expected_trans_fp)
-}
-
 /// Safe, injective `.tmi` filename for a module name (`A.B_C` -> `A_DB__C.tmi`).
 pub fn cache_file_name(module_name: view str) -> str {
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(module_name.len() + 8u64)
@@ -2781,8 +2755,7 @@ fn rel_root_prefix_with_cwd(root: view str, out_dir: view str, cwd: view str) ->
 }
 
 @inline(never)
-fn eff_opt_cache_ver(opt: taut_js.JsOptConfig, erasure_hash: view str, emit_sourcemap: bool, eff_src: view str, rel_pfx: view str, std_key: view str, link_runtime: bool) -> str {
-    let opt_mode: u8 = if opt.erase_proved_checks { 2u8 } else if opt.enable_opt { 1u8 } else { 0u8 }
+fn eff_opt_cache_ver(opt: taut_js.JsOptConfig, emit_sourcemap: bool, eff_src: view str, rel_pfx: view str, std_key: view str, link_runtime: bool) -> str {
     let sm_sfx: view str = if emit_sourcemap { "" } else { ":sm=0" }
     let lrt_sfx: view str = if link_runtime { ":lrt=1" } else { "" }
     let path_sfx: str = if eff_src == "src" && rel_pfx.is_empty() {
@@ -2790,15 +2763,15 @@ fn eff_opt_cache_ver(opt: taut_js.JsOptConfig, erasure_hash: view str, emit_sour
     } else {
         ":src=${eff_src}:sp=${rel_pfx}"
     }
-    let std_sfx: str = if std_key.is_empty() { "" } else { ":std=${std_key}" }
-    if opt_mode == 0u8 {
+    let std_sfx: str = "${if std_key.is_empty() { "" } else { ":std=${std_key}" }}${if opt.loop_checks { "" } else { ":loop=0" }}"
+    if !opt.enable_opt {
         if emit_sourcemap && !link_runtime && path_sfx.is_empty() && std_sfx.is_empty() {
             COMPILER_CACHE_VERSION
         } else {
             "${COMPILER_CACHE_VERSION}${sm_sfx}${lrt_sfx}${path_sfx}${std_sfx}"
         }
     } else {
-        "${COMPILER_CACHE_VERSION}:opt=${opt_mode}:es=${erasure_hash}${sm_sfx}${lrt_sfx}${path_sfx}${std_sfx}"
+        "${COMPILER_CACHE_VERSION}:opt=1${sm_sfx}${lrt_sfx}${path_sfx}${std_sfx}"
     }
 }
 
@@ -3536,7 +3509,7 @@ pub fn collect_ffi_shim_plan(
     let extra_std_mask: u64 = 0u64
 
     // Pass A: Companion `runtime/*.mjs` in resolved `[dependencies]` packages
-    // (covers pure L3 policy packages like `taut-prom`, `taut-otel`, plus `taut-sql-pg`, `taut-cron`, etc.)
+    // (covers pure policy packages like `taut-prom`, `taut-otel`, plus `taut-sql-pg`, `taut-cron`, etc.)
     let pi: u64 = 0u64
     while pi < pkg_roots.len() {
         let pkg: view ShimPackageRoot = pkg_roots[pi]
@@ -4848,7 +4821,7 @@ pub fn build_project_incremental(
     cache_enabled: bool,
     runtime_check_specs: bool,
 ) -> IncrementalBuildResult needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
-    build_project_incremental_opt(root, out_dir, cache_dir, cache_enabled, runtime_check_specs, taut_js.JsOptConfig.none(), "")?
+    build_project_incremental_opt(root, out_dir, cache_dir, cache_enabled, runtime_check_specs, taut_js.JsOptConfig.none())?
 }
 
 pub fn build_project_incremental_opt(
@@ -4858,9 +4831,8 @@ pub fn build_project_incremental_opt(
     cache_enabled: bool,
     runtime_check_specs: bool,
     opt: taut_js.JsOptConfig,
-    erasure_hash: view str,
 ) -> IncrementalBuildResult needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
-    build_project_incremental_ex(root, out_dir, cache_dir, cache_enabled, runtime_check_specs, opt, erasure_hash, true, false)?
+    build_project_incremental_ex(root, out_dir, cache_dir, cache_enabled, runtime_check_specs, opt, true, false)?
 }
 
 pub fn build_project_incremental_ex(
@@ -4870,11 +4842,10 @@ pub fn build_project_incremental_ex(
     cache_enabled: bool,
     runtime_check_specs: bool,
     opt: taut_js.JsOptConfig,
-    erasure_hash: view str,
     emit_sourcemap: bool,
     emit_pkg_json: bool,
 ) -> IncrementalBuildResult needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
-    build_project_incremental_v2(root, out_dir, cache_dir, cache_enabled, runtime_check_specs, opt, erasure_hash, emit_sourcemap, emit_pkg_json, "", "src")?
+    build_project_incremental_v2(root, out_dir, cache_dir, cache_enabled, runtime_check_specs, opt, emit_sourcemap, emit_pkg_json, "", "src")?
 }
 
 @inline(never)
@@ -4885,7 +4856,6 @@ pub fn build_project_incremental_v2(
     cache_enabled: bool,
     runtime_check_specs: bool,
     opt: taut_js.JsOptConfig,
-    erasure_hash: view str,
     emit_sourcemap: bool,
     emit_pkg_json: bool,
     pkg_name: view str,
@@ -4899,7 +4869,6 @@ pub fn build_project_incremental_v2(
         cache_enabled,
         runtime_check_specs,
         opt,
-        erasure_hash,
         emit_sourcemap,
         emit_pkg_json,
         pkg_name,
@@ -4944,7 +4913,6 @@ pub fn build_project_incremental_with_std(
     cache_enabled: bool,
     runtime_check_specs: bool,
     opt: taut_js.JsOptConfig,
-    erasure_hash: view str,
     emit_sourcemap: bool,
     emit_pkg_json: bool,
     pkg_name: view str,
@@ -4993,7 +4961,6 @@ pub fn build_project_incremental_with_std(
         cache_enabled,
         runtime_check_specs,
         opt,
-        erasure_hash,
         emit_sourcemap,
         emit_pkg_json,
         pkg_name,
@@ -5145,7 +5112,6 @@ pub fn build_project_incremental_with_inputs(
     cache_enabled: bool,
     runtime_check_specs: bool,
     opt: taut_js.JsOptConfig,
-    erasure_hash: view str,
     emit_sourcemap: bool,
     emit_pkg_json: bool,
     pkg_name: view str,
@@ -5161,7 +5127,6 @@ pub fn build_project_incremental_with_inputs(
         cache_enabled,
         runtime_check_specs,
         opt,
-        erasure_hash,
         emit_sourcemap,
         emit_pkg_json,
         pkg_name,
@@ -5183,7 +5148,6 @@ pub fn build_project_incremental_linked(
     cache_enabled: bool,
     runtime_check_specs: bool,
     opt: taut_js.JsOptConfig,
-    erasure_hash: view str,
     emit_sourcemap: bool,
     emit_pkg_json: bool,
     pkg_name: view str,
@@ -5209,7 +5173,6 @@ pub fn build_project_incremental_linked(
         cache_enabled,
         runtime_check_specs,
         opt,
-        erasure_hash,
         emit_sourcemap,
         emit_pkg_json,
         pkg_name,
@@ -5232,7 +5195,6 @@ pub fn build_project_incremental_linked_with_shims(
     cache_enabled: bool,
     runtime_check_specs: bool,
     opt: taut_js.JsOptConfig,
-    erasure_hash: view str,
     emit_sourcemap: bool,
     emit_pkg_json: bool,
     pkg_name: view str,
@@ -5251,7 +5213,6 @@ pub fn build_project_incremental_linked_with_shims(
         cache_enabled,
         runtime_check_specs,
         opt,
-        erasure_hash,
         emit_sourcemap,
         emit_pkg_json,
         pkg_name,
@@ -5275,7 +5236,6 @@ pub fn build_project_incremental_linked_with_shims_and_runtime_units(
     cache_enabled: bool,
     runtime_check_specs: bool,
     opt: taut_js.JsOptConfig,
-    erasure_hash: view str,
     emit_sourcemap: bool,
     emit_pkg_json: bool,
     pkg_name: view str,
@@ -5301,7 +5261,7 @@ pub fn build_project_incremental_linked_with_shims_and_runtime_units(
         .Some(snap) => taut_core.StdSnapshot.cache_partition_key(snap),
         .None => "",
     }
-    let eff_ver: str = eff_opt_cache_ver(opt, erasure_hash, emit_sourcemap, eff_src, sm_pfx, std_key, link_runtime)
+    let eff_ver: str = eff_opt_cache_ver(opt, emit_sourcemap, eff_src, sm_pfx, std_key, link_runtime)
     let n: u64 = paths.len()
     let i: u64 = 0u64
 
@@ -5828,24 +5788,6 @@ pub fn build_project_incremental_linked_with_shims_and_runtime_units(
                         stamp_set(mut out_stamp, mname, new_stamp_val)
                         stamp_set(mut out_stamp, "@tdeps:${mname}", tdeps_hexes[i].clone())
                         stamp_set(mut out_stamp, "@mod_rt:${mname}", u64_to_stamp_str(this_mod_rt))
-                        let (keep_local, keep_trans, keep_ev, keep_z3, keep_bp): ([u8; 32], [u8; 32], u8, bool, Vec<str>) = match cached_entries[i] {
-                            .Some(prev) => {
-                                if digest_eq(prev.fps.fp_ast, fp_ast[i])
-                                    && prev.evidence_tag != EVIDENCE_UNCHECKED
-                                    && prev.compiler_version == COMPILER_CACHE_VERSION {
-                                    (
-                                        prev.fps.fp_proof_local,
-                                        prev.fps.fp_proof_transitive,
-                                        prev.evidence_tag,
-                                        prev.proved_by_z3_only,
-                                        clone_strs(prev.bare_proved_fns),
-                                    )
-                                } else {
-                                    (zero_digest(), zero_digest(), EVIDENCE_UNCHECKED, false, Vec.new())
-                                }
-                            },
-                            .None => (zero_digest(), zero_digest(), EVIDENCE_UNCHECKED, false, Vec.new()),
-                        }
                         let fps = ModuleFingerprints {
                             fp_source: fp_sources[i],
                             fp_ast: fp_ast[i],
@@ -5853,8 +5795,6 @@ pub fn build_project_incremental_linked_with_shims_and_runtime_units(
                             fp_contracts: fp_contracts[i],
                             fp_deps_exports: fp_deps_exports[i],
                             fp_codegen: fp_codegen[i],
-                            fp_proof_local: keep_local,
-                            fp_proof_transitive: keep_trans,
                         }
                         let entry = TmiEntry {
                             module_name: f.module_name.clone(),
@@ -5863,15 +5803,12 @@ pub fn build_project_incremental_linked_with_shims_and_runtime_units(
                             map_file_name: f.map_file_name.clone(),
                             compiler_version: COMPILER_CACHE_VERSION,
                             runtime_check_specs,
-                            evidence_tag: keep_ev,
-                            proved_by_z3_only: keep_z3,
                             fps,
                             js_bytes: eff_js_b,
                             dts_bytes: clone_bytes(f.dts),
                             map_bytes: pm_b,
                             exports: clone_strs(f.exports),
                             hoisted_len_caps: clone_hoisted(f.hoisted_len_caps),
-                            bare_proved_fns: keep_bp,
                         }
                         write_tmi_atomic(tmi_path, entry)?
                         recompiled.push(mname.to_owned())
@@ -5898,8 +5835,6 @@ pub fn build_project_incremental_linked_with_shims_and_runtime_units(
                         fp_contracts: fp_contracts[i],
                         fp_deps_exports: fp_deps_exports[i],
                         fp_codegen: fp_codegen[i],
-                        fp_proof_local: zero_digest(),
-                        fp_proof_transitive: zero_digest(),
                     }
                     let skel_entry = TmiEntry {
                         module_name: mname.to_owned(),
@@ -5908,15 +5843,12 @@ pub fn build_project_incremental_linked_with_shims_and_runtime_units(
                         map_file_name: "",
                         compiler_version: COMPILER_CACHE_VERSION,
                         runtime_check_specs,
-                        evidence_tag: EVIDENCE_UNCHECKED,
-                        proved_by_z3_only: false,
                         fps: skel_fps,
                         js_bytes: std.bytes.Bytes.new(),
                         dts_bytes: std.bytes.Bytes.new(),
                         map_bytes: std.bytes.Bytes.new(),
                         exports: Vec.new(),
                         hoisted_len_caps: Vec.new(),
-                        bare_proved_fns: Vec.new(),
                     }
                     write_tmi_atomic(tmi_path, skel_entry)?
                 },
@@ -5972,8 +5904,6 @@ pub fn build_project_incremental_linked_with_shims_and_runtime_units(
                                 map_file_name: e.map_file_name.clone(),
                                 compiler_version: COMPILER_CACHE_VERSION,
                                 runtime_check_specs: e.runtime_check_specs,
-                                evidence_tag: e.evidence_tag,
-                                proved_by_z3_only: e.proved_by_z3_only,
                                 fps: ModuleFingerprints {
                                     fp_source: fp_sources[i],
                                     fp_ast: e.fps.fp_ast,
@@ -5981,15 +5911,12 @@ pub fn build_project_incremental_linked_with_shims_and_runtime_units(
                                     fp_contracts: e.fps.fp_contracts,
                                     fp_deps_exports: fp_deps_exports[i],
                                     fp_codegen: fp_codegen[i],
-                                    fp_proof_local: e.fps.fp_proof_local,
-                                    fp_proof_transitive: e.fps.fp_proof_transitive,
                                 },
                                 js_bytes: new_js_buf,
                                 dts_bytes: clone_bytes(e.dts_bytes),
                                 map_bytes: clone_bytes(e.map_bytes),
                                 exports: clone_strs(e.exports),
                                 hoisted_len_caps: clone_hoisted(e.hoisted_len_caps),
-                                bare_proved_fns: clone_strs(e.bare_proved_fns),
                             }
                             write_tmi_atomic(tmi_path, updated)?
                         } else if ws_only_update[i] {
@@ -6000,8 +5927,6 @@ pub fn build_project_incremental_linked_with_shims_and_runtime_units(
                                 fp_contracts: e.fps.fp_contracts,
                                 fp_deps_exports: fp_deps_exports[i],
                                 fp_codegen: fp_codegen[i],
-                                fp_proof_local: e.fps.fp_proof_local,
-                                fp_proof_transitive: e.fps.fp_proof_transitive,
                             }
                             let updated = TmiEntry {
                                 module_name: e.module_name.clone(),
@@ -6010,15 +5935,12 @@ pub fn build_project_incremental_linked_with_shims_and_runtime_units(
                                 map_file_name: e.map_file_name.clone(),
                                 compiler_version: COMPILER_CACHE_VERSION,
                                 runtime_check_specs: e.runtime_check_specs,
-                                evidence_tag: e.evidence_tag,
-                                proved_by_z3_only: e.proved_by_z3_only,
                                 fps: new_fps,
                                 js_bytes: clone_bytes(e.js_bytes),
                                 dts_bytes: clone_bytes(e.dts_bytes),
                                 map_bytes: clone_bytes(e.map_bytes),
                                 exports: clone_strs(e.exports),
                                 hoisted_len_caps: clone_hoisted(e.hoisted_len_caps),
-                                bare_proved_fns: clone_strs(e.bare_proved_fns),
                             }
                             write_tmi_atomic(tmi_path, updated)?
                         }
@@ -6115,7 +6037,7 @@ pub fn dump_incremental_build_json(
     out_dir: view str,
     runtime_check_specs: bool,
 ) -> str {
-    dump_incremental_build_json_opt(res, out_dir, runtime_check_specs, false, "none", "[]", 0u64)
+    dump_incremental_build_json_opt(res, out_dir, runtime_check_specs, false, "none")
 }
 
 @inline(never)
@@ -6125,8 +6047,6 @@ pub fn dump_incremental_build_json_opt(
     runtime_check_specs: bool,
     include_opt_fields: bool,
     opt_mode_label: view str,
-    erased_fns_json: view str,
-    skipped_modulo_count: u64,
 ) -> str {
     let out = std.bytes.Bytes.new()
     out.push_str("{\"ok\":")
@@ -6138,10 +6058,6 @@ pub fn dump_incremental_build_json_opt(
     if include_opt_fields {
         out.push_str(",\"opt_mode\":")
         push_json_str(mut out, opt_mode_label)
-        out.push_str(",\"erased_proved_fns\":")
-        out.push_str(erased_fns_json)
-        out.push_str(",\"skipped_modulo_count\":")
-        out.push_u64(skipped_modulo_count)
     }
     out.push_str(",\"cache_dir\":")
     push_json_str(mut out, res.cache_dir)

@@ -7,6 +7,7 @@
  *   node compiler/tests/diff_rfc2_s1a_row_excl_exit.ts --bin <path-to-tautc>
  */
 
+import { auditReview } from "./rulesV1.ts";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -17,6 +18,8 @@ import { gzipSync } from "node:zlib";
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(__dirname, "../..");
 const STD_DIR = resolve(REPO_ROOT, "std");
+// The binary may live outside the repository, where it cannot find the library by itself.
+process.env.TAUT_STD_DIR ??= STD_DIR;
 
 interface CmdResult {
   status: number | null;
@@ -120,7 +123,6 @@ async function main(): Promise<void> {
     {
       const fmtDir = mkTmp("taut_s1a_fmt_");
       const rawSrc = `module App.FmtS1a
-level L1
 realm server
 
 pub propagating cap ExternalEgress in realm server
@@ -162,7 +164,6 @@ pub fn contextual_names() -> Int = {
       const posRes = typecheckStdin(
         bin,
         `module App.RowExclPos
-level L1
 realm server
 
 pub propagating cap ExternalEgress in realm server
@@ -202,7 +203,6 @@ pub fn call_clock() -> Int uses { Trace, Clock } = run_ro(f: fn() => Clock.now()
         [
           "Write rejected by without { Write, NonIdempotent }",
           `module Neg.WriteExcl
-level L1
 realm server
 fn do_write() -> Int uses { Write } = 1
 fn ro(f: fn() -> Int uses e without { Write, NonIdempotent }) -> Int uses e without { Write, NonIdempotent } = f()
@@ -213,7 +213,6 @@ pub fn bad() -> Int uses { Write } = ro(f: fn() => do_write())
         [
           "NonIdempotent rejected by spread without { NonIdempotent }",
           `module Neg.NiSpread
-level L1
 realm server
 pub cap Trace in realm server
 fn charge() -> Int uses { NonIdempotent } = 1
@@ -225,7 +224,6 @@ pub fn bad() -> Int uses { Trace, NonIdempotent } = retry_idemp(f: fn() => charg
         [
           "ExternalEgress rejected by without { ExternalEgress }",
           `module Neg.EgressExcl
-level L1
 realm server
 pub propagating cap ExternalEgress in realm server
 fn exfil() -> Int uses { ExternalEgress } = 1
@@ -237,7 +235,6 @@ pub fn bad() -> Int uses { ExternalEgress } = confined(f: fn() => exfil())
         [
           "Async rejected by uses e without { Async }",
           `module Neg.AsyncWithout
-level L1
 realm server
 fn run_sync(f: fn() -> Int uses e without { Async }) -> Int uses e without { Async } = f()
 pub fn bad() -> Int uses { Async } = run_sync(f: fn() => {
@@ -250,7 +247,6 @@ pub fn bad() -> Int uses { Async } = run_sync(f: fn() => {
         [
           "Never subtraction: guarded callback fixed C_i overlaps Excluded",
           `module Neg.NoSubtract
-level L1
 realm server
 fn bad_sig(f: fn() -> Int uses { Write, ..e without { Write } }) -> Int uses { Write, ..e without { Write } } = f()
 `,
@@ -259,7 +255,6 @@ fn bad_sig(f: fn() -> Int uses { Write, ..e without { Write } }) -> Int uses { W
         [
           "Mismatched exclusions between callback and header",
           `module Neg.MismatchExcl
-level L1
 realm server
 fn bad_hdr(f: fn() -> Int uses e without { Write }) -> Int uses e = f()
 `,
@@ -268,7 +263,6 @@ fn bad_hdr(f: fn() -> Int uses e without { Write }) -> Int uses e = f()
         [
           "Unknown capability in without { ... }",
           `module Neg.UnknownExcl
-level L1
 realm server
 fn bad_unk(f: fn() -> Int uses e without { NoSuchCap }) -> Int uses e without { NoSuchCap } = f()
 `,
@@ -291,7 +285,6 @@ fn bad_unk(f: fn() -> Int uses e without { NoSuchCap }) -> Int uses e without { 
         [
           "Sneaky layer hiding ExternalEgress in lambda op impl",
           `module Neg.SneakyLam
-level L1
 realm server
 pub propagating cap ExternalEgress in realm server
 pub cap ReadTool in realm server {
@@ -309,7 +302,6 @@ pub layer Sneaky provides { ReadTool } uses { ExternalEgress } = provide {
         [
           "Sneaky layer hiding ExternalEgress via named fn ref",
           `module Neg.SneakyRef
-level L1
 realm server
 pub propagating cap ExternalEgress in realm server
 pub cap ReadTool in realm server {
@@ -327,7 +319,6 @@ pub layer Sneaky provides { ReadTool } uses { ExternalEgress } = provide {
         [
           "Layer providing propagating cap directly rejected",
           `module Neg.ProvideProp
-level L1
 realm server
 pub propagating cap ExternalEgress in realm server
 pub layer FakeEgress provides { ExternalEgress } = provide {
@@ -339,7 +330,6 @@ pub layer FakeEgress provides { ExternalEgress } = provide {
         [
           "Honest cap op declaring ExternalEgress still blocked by without { ExternalEgress }",
           `module Neg.HonestStillBlocked
-level L1
 realm server
 pub propagating cap ExternalEgress in realm server
 pub cap NetTool in realm server {
@@ -364,7 +354,6 @@ pub fn bad() -> Int uses { NetTool, ExternalEgress } = confined(f: fn() => NetTo
         xmProj,
         "src/Sec/Caps.tt",
         `module Sec.Caps
-level L1
 realm server
 
 pub propagating cap ExternalEgress in realm server
@@ -375,7 +364,6 @@ pub fn send_out() -> Int uses { ExternalEgress } = 1
         xmProj,
         "src/App/SneakyMod.tt",
         `module App.SneakyMod
-level L1
 realm server
 
 import Sec.Caps
@@ -405,7 +393,6 @@ pub layer SneakyCross provides { SafeReader } uses { Sec.Caps.ExternalEgress } =
       const fwdPos = typecheckStdin(
         bin,
         `module App.FwdPos
-level L1
 realm server
 
 pub propagating cap ExternalEgress in realm server
@@ -429,7 +416,6 @@ pub fn outer_wrapped(cb: fn() -> Int uses e without { Write, ExternalEgress }) -
         [
           "Direct forward missing NonIdempotent exclusion",
           `module Neg.FwdDirect
-level L1
 realm server
 fn strict_callee(cb: fn() -> Int uses e without { Write, NonIdempotent }) -> Int uses e without { Write, NonIdempotent } = cb()
 pub fn weak_caller(cb: fn() -> Int uses e without { Write }) -> Int uses e without { Write } = strict_callee(cb: cb)
@@ -439,7 +425,6 @@ pub fn weak_caller(cb: fn() -> Int uses e without { Write }) -> Int uses e witho
         [
           "Wrapped lambda forward missing NonIdempotent exclusion",
           `module Neg.FwdWrap
-level L1
 realm server
 fn strict_callee(cb: fn() -> Int uses e without { Write, NonIdempotent }) -> Int uses e without { Write, NonIdempotent } = cb()
 pub fn weak_caller(cb: fn() -> Int uses e without { Write }) -> Int uses e without { Write } = strict_callee(cb: fn() => cb())
@@ -449,7 +434,6 @@ pub fn weak_caller(cb: fn() -> Int uses e without { Write }) -> Int uses e witho
         [
           "Unrestricted e forwarded to without { ExternalEgress }",
           `module Neg.FwdOpen
-level L1
 realm server
 pub propagating cap ExternalEgress in realm server
 fn strict_callee(cb: fn() -> Int uses e without { ExternalEgress }) -> Int uses e without { ExternalEgress } = cb()
@@ -460,7 +444,6 @@ pub fn open_caller(cb: fn() -> Int uses e) -> Int uses e = strict_callee(cb: cb)
         [
           "without { Write } forwarded to uses sync e (missing Async exclusion)",
           `module Neg.FwdSync
-level L1
 realm server
 fn sync_callee(cb: fn() -> Int uses sync e) -> Int uses sync e = cb()
 pub fn async_caller(cb: fn() -> Int uses e without { Write }) -> Int uses e without { Write } = sync_callee(cb: cb)
@@ -488,7 +471,6 @@ pub fn async_caller(cb: fn() -> Int uses e without { Write }) -> Int uses e with
       const syncEqNewProj = mkTmp("taut_s1a_audit_synceq_b_");
 
       const baseSrc = `module App.RowAudit
-level L1
 realm server
 
 pub propagating cap ExternalEgress in realm server
@@ -498,7 +480,6 @@ pub fn guard(cb: fn() -> Int uses e without { Write, ExternalEgress }) -> Int
 = cb()
 `;
       const dropOneSrc = `module App.RowAudit
-level L1
 realm server
 
 pub propagating cap ExternalEgress in realm server
@@ -508,7 +489,6 @@ pub fn guard(cb: fn() -> Int uses e without { Write }) -> Int
 = cb()
 `;
       const dropAllSrc = `module App.RowAudit
-level L1
 realm server
 
 pub propagating cap ExternalEgress in realm server
@@ -518,7 +498,6 @@ pub fn guard(cb: fn() -> Int uses e) -> Int
 = cb()
 `;
       const dropPropSrc = `module App.RowAudit
-level L1
 realm server
 
 pub cap ExternalEgress in realm server
@@ -544,30 +523,30 @@ pub fn guard(cb: fn() -> Int uses e without { Write, ExternalEgress }) -> Int
         const lkChk = runBin(bin, ["lock", "--check", baseProj, "--out", lockPath], undefined, baseProj);
         check(lkChk.status === 0, `§5 tautc lock --check round-trip passes: ${lkChk.stderr}`);
 
-        const d1 = runBin(bin, ["audit", "--diff", baseProj, "--z3", "--json", dropOneProj], undefined, baseProj);
-        const d1Json = JSON.parse(d1.stdout.trim()) as { verdict?: string; functions?: Array<{ fnName?: string; blockReasons?: string[] }> };
-        const f1 = d1Json.functions?.find((f) => f.fnName === "guard");
+        const d1 = runBin(bin, ["audit", "--diff", baseProj, "--json", dropOneProj], undefined, baseProj);
+        const d1Json = auditReview(d1.stdout);
+        const f1 = d1Json.kinds("guard");
         check(
-          d1.status !== 0 && d1Json.verdict === "BLOCKED" && (f1?.blockReasons ?? []).includes("UsesWidened"),
+          d1.status !== 0 && d1Json.verdict === "ReviewRequired" && f1.includes("UsesWidened"),
           `§5 dropping ExternalEgress from without triggers UsesWidened: ${d1.stdout}`,
         );
 
-        const d2 = runBin(bin, ["audit", "--diff", baseProj, "--z3", "--json", dropAllProj], undefined, baseProj);
-        const d2Json = JSON.parse(d2.stdout.trim()) as { verdict?: string; functions?: Array<{ fnName?: string; blockReasons?: string[] }> };
-        const f2 = d2Json.functions?.find((f) => f.fnName === "guard");
+        const d2 = runBin(bin, ["audit", "--diff", baseProj, "--json", dropAllProj], undefined, baseProj);
+        const d2Json = auditReview(d2.stdout);
+        const f2 = d2Json.kinds("guard");
         check(
-          d2.status !== 0 && d2Json.verdict === "BLOCKED" && (f2?.blockReasons ?? []).includes("UsesWidened"),
+          d2.status !== 0 && d2Json.verdict === "ReviewRequired" && f2.includes("UsesWidened"),
           `§5 dropping all exclusions triggers UsesWidened: ${d2.stdout}`,
         );
 
-        const d3 = runBin(bin, ["audit", "--diff", baseProj, "--z3", "--json", dropPropProj], undefined, baseProj);
-        const d3Json = JSON.parse(d3.stdout.trim()) as { verdict?: string; functions?: Array<{ fnName?: string; blockReasons?: string[] }> };
-        const f3 = d3Json.functions?.find((f) => f.fnName === "cap:ExternalEgress");
+        const d3 = runBin(bin, ["audit", "--diff", baseProj, "--json", dropPropProj], undefined, baseProj);
+        const d3Json = auditReview(d3.stdout);
+        const f3 = d3Json.kinds("cap:ExternalEgress");
         check(
           d3.status !== 0 &&
-            d3Json.verdict === "BLOCKED" &&
-            (f3?.blockReasons ?? []).includes("UsesWidened") &&
-            (f3?.blockReasons ?? []).includes("TrustIncreased"),
+            d3Json.verdict === "ReviewRequired" &&
+            f3.includes("UsesWidened") &&
+            f3.includes("TrustIncreased"),
           `§5 dropping 'propagating' from cap triggers UsesWidened + TrustIncreased: ${d3.stdout}`,
         );
       }
@@ -577,7 +556,6 @@ pub fn guard(cb: fn() -> Int uses e without { Write, ExternalEgress }) -> Int
         syncEqBaseProj,
         "src/App/SyncSugar.tt",
         `module App.SyncSugar
-level L1
 realm server
 
 pub fn apply(cb: fn() -> Int uses sync e) -> Int uses sync e = cb()
@@ -587,7 +565,6 @@ pub fn apply(cb: fn() -> Int uses sync e) -> Int uses sync e = cb()
         syncEqNewProj,
         "src/App/SyncSugar.tt",
         `module App.SyncSugar
-level L1
 realm server
 
 pub fn apply(cb: fn() -> Int uses e without { Async }) -> Int uses e without { Async } = cb()
@@ -614,11 +591,11 @@ pub fn apply(cb: fn() -> Int uses e without { Async }) -> Int uses e without { A
           `§5 uses sync e == uses e without { Async } produces identical rowGraph/usesRowExclusions/signatureHash`,
         );
       }
-      const dEq = runBin(bin, ["audit", "--diff", syncEqBaseProj, "--z3", "--json", syncEqNewProj], undefined, syncEqBaseProj);
-      const dEqJson = JSON.parse(dEq.stdout.trim()) as { verdict?: string; functions?: Array<{ fnName?: string; blockReasons?: string[] }> };
-      const eqFn = dEqJson.functions?.find((f) => f.fnName === "apply");
+      const dEq = runBin(bin, ["audit", "--diff", syncEqBaseProj, "--json", syncEqNewProj], undefined, syncEqBaseProj);
+      const dEqJson = auditReview(dEq.stdout);
+      const eqFn = dEqJson.kinds("apply");
       check(
-        !(eqFn?.blockReasons ?? []).includes("UsesWidened") && !(eqFn?.blockReasons ?? []).includes("SignatureChanged"),
+        !eqFn.includes("UsesWidened") && !eqFn.includes("SignatureChanged"),
         `§5 uses sync e <-> uses e without { Async } has zero UsesWidened/SignatureChanged: ${dEq.stdout}`,
       );
     }
@@ -633,7 +610,6 @@ pub fn apply(cb: fn() -> Int uses e without { Async }) -> Int uses e without { A
         [
           "NonExhaustiveMatch missing Interrupted(Deadline)",
           `module Neg.EcNonExh
-level L1
 realm server
 pub fn bad() -> Int uses { Async } = with_scope(fn(s) => {
   Scope.on_exit_cause(s, fn(c) => {
@@ -653,7 +629,6 @@ pub fn bad() -> Int uses { Async } = with_scope(fn(s) => {
         [
           "Fallible on_exit_cause callback rejected",
           `module Neg.EcFallible
-level L1
 realm server
 pub error E = | Boom
 pub fn bad() -> Int uses { Async } fails E = with_scope(fn(s) => {
@@ -666,7 +641,6 @@ pub fn bad() -> Int uses { Async } fails E = with_scope(fn(s) => {
         [
           "Scope escape in on_exit_cause rejected",
           `module Neg.EcEscape
-level L1
 realm server
 pub fn bad() -> Int uses { Async } = with_scope(fn(outer) => {
   with_scope(fn(inner) => {
@@ -683,7 +657,6 @@ pub fn bad() -> Int uses { Async } = with_scope(fn(outer) => {
         [
           "P1-ExitCauseSync: Async on_exit_cause observer inside async fn rejected",
           `module Neg.EcAsync
-level L1
 realm server
 pub export fn run() -> Int uses { Async } = {
   let flag = Ref.new(0)
@@ -702,7 +675,6 @@ pub export fn run() -> Int uses { Async } = {
         [
           "P0-4: Host-backed layer op rejected inside without { Host }",
           `module Neg.HostHide
-level L1
 realm server
 pub cap ReadTool in realm server { pub fn read() -> Int }
 fn hostop() -> Int uses { Host } = 99
@@ -715,7 +687,6 @@ pub export fn run() -> Int uses { Host } = with_layer(Sneaky, fn() => confined(f
         [
           "P0-4: Abstract non-Host-free capability rejected inside without { Host }",
           `module Neg.HostAbstract
-level L1
 realm server
 pub cap ReadTool in realm server { pub fn read() -> Int }
 fn confined(f: fn() -> Int uses e without { Host }) -> Int uses e without { Host } = f()
@@ -734,7 +705,6 @@ pub fn sneak() -> Int uses { ReadTool } = confined(f: fn() => ReadTool.read())
       const hostFreeOk = typecheckStdin(
         bin,
         `module Pos.HostFreeOk
-level L1
 realm server
 pub cap ReadTool in realm server { pub fn read() -> Int }
 pub layer SimRead provides { ReadTool } = provide { ReadTool: { read: fn() => 42 } }
@@ -751,7 +721,6 @@ pub export fn run() -> Int = with_layer(SimRead, fn() => confined(f: fn() => Rea
         sqlTxProj,
         "src/App.tt",
         `module App
-level L1
 realm server
 import Core.Outcome
 import Std.Sql
@@ -799,7 +768,6 @@ pub fn escape_read() -> Int fails Std.Sql.SqlError uses { Std.SqlAsync.AsyncDb, 
         sqlTxOkProj,
         "src/App.tt",
         `module App
-level L1
 realm server
 import Core.Outcome
 import Std.Sql
@@ -843,7 +811,6 @@ pub fn ok_read() -> Int fails Std.Sql.SqlError uses { Std.SqlAsync.AsyncDb, Asyn
       const rtFlag = engine.toLowerCase();
 
       const exitSrc = `module App.ExitParity
-level L1
 realm server
 
 import Core.Array
@@ -1000,7 +967,6 @@ pub export fn async_named_handler() -> Array(Text) uses { Async } = {
         syncProj,
         "src/App/SyncExit.tt",
         `module App.SyncExit
-level L1
 realm server
 
 import Core.Array
@@ -1108,7 +1074,6 @@ pub export fn sync_ok_and_fail_and_iso() -> Int =
         syncObsProj,
         "src/App/SyncObs.tt",
         `module App.SyncObs
-level L1
 realm server
 
 import Core.Array
@@ -1469,7 +1434,6 @@ pub fn run_iso_with_sink() -> Int uses { LogSink } =
       const hostShadowBad = typecheckStdin(
         bin,
         `module App
-level L1
 realm server
 pub cap ReadTool in realm server { pub fn read() -> Int }
 fn hostop() -> Int uses { Host } = 99
@@ -1493,7 +1457,6 @@ pub export fn run() -> Int uses { Host } = with_layer(SimTool, fn() => with_laye
         simCtrlDir,
         "src/App.tt",
         `module App
-level L1
 realm server
 pub cap ReadTool in realm server { pub fn read() -> Int }
 fn confined(f: fn() -> Int uses e without { Host }) -> Int uses e without { Host } = f()
@@ -1519,7 +1482,6 @@ pub export fn run() -> Int = with_layer(SimTool, fn() => with_layer(Wrapped, fn(
         opPoolProj,
         "src/MyPool.tt",
         `module MyPool
-level L1
 realm server
 import Core.Outcome
 struct MyPoolInner {
@@ -1545,7 +1507,6 @@ pub fn id_of(p: Pool(a)) -> Int = unwrap_pool(p).id
         opPoolProj,
         "src/App.tt",
         `module App
-level L1
 realm server
 import MyPool
 pub export fn escape_direct() -> MyPool.Pool(Int) uses { Async } =
@@ -1562,7 +1523,6 @@ pub export fn escape_direct() -> MyPool.Pool(Int) uses { Async } =
         opPoolProj,
         "src/App.tt",
         `module App
-level L1
 realm server
 import MyPool
 pub export fn forge_field() -> Int uses { Async } =

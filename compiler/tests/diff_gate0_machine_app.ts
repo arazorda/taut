@@ -9,9 +9,10 @@
  *   node compiler/tests/diff_gate0_machine_app.ts [--bin <path-to-tautc>]
  */
 
+import { lockContracts } from "./rulesV1.ts";
 import { countTestZ3 as countZombieZ3 } from "./helpers/process_leaks.ts";
 import { spawnSync } from "node:child_process";
-import {
+import { cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -131,7 +132,6 @@ async function main(): Promise<void> {
       const forged = checkProject(bin, {
         "src/Checkout/Machine.tt": readFileSync(join(CHECKOUT_UI_DIR, "src/Checkout/Machine.tt"), "utf8"),
         "src/Checkout/View.tt": `module Checkout.View
-level L1
 realm shared
 import Checkout.Machine
 
@@ -159,7 +159,6 @@ pub view forged_view(state: Checkout.Machine.CheckoutState) -> View(Checkout.Mac
     {
       const single = checkProject(bin, {
         "src/Bad/App.tt": `module Bad.App
-level L1
 realm client
 
 pub type S = | A
@@ -200,7 +199,6 @@ pub export app BadApp {
     // =========================================================================
     {
       const baseMach = `module Role.Mach
-level L3
 realm shared
 
 pub type S = | Ready
@@ -228,7 +226,6 @@ pub view v(s: S) -> View(U) content { Flow } = {
       const loadWrite = checkProject(bin, {
         "src/Role/Mach.tt": baseMach,
         "src/Role/App.tt": `module Role.App
-level L1
 realm client
 import Role.Mach
 
@@ -250,7 +247,6 @@ pub export app MyApp {
       const loadNonIdem = checkProject(bin, {
         "src/Role/Mach.tt": baseMach,
         "src/Role/App.tt": `module Role.App
-level L1
 realm client
 import Role.Mach
 
@@ -273,7 +269,6 @@ pub export app MyApp {
       const helperNamedLoad = checkProject(bin, {
         "src/Role/Mach.tt": baseMach,
         "src/Role/App.tt": `module Role.App
-level L1
 realm client
 import Role.Mach
 
@@ -297,7 +292,6 @@ pub export app MyApp {
       const wrongRealm = checkProject(bin, {
         "src/Role/Mach.tt": baseMach,
         "src/Role/BadRealm.tt": `module Role.BadRealm
-level L1
 realm shared
 import Role.Mach
 
@@ -320,7 +314,6 @@ pub export app BadRealmApp {
     {
       const noOpKey = checkProject(bin, {
         "src/Pay/App.tt": `module Pay.App
-level L1
 realm client
 
 pub type State = | Ready | Paid
@@ -367,7 +360,6 @@ pub export app PayApp {
 
       const withOpKey = checkProject(bin, {
         "src/Pay/App.tt": `module Pay.App
-level L1
 realm client
 
 pub struct OpKey {
@@ -432,11 +424,16 @@ pub export app PayApp {
     // §5. Fixed Flagship `checkout_ui`: L3 Z3 `verify --ci` Proved + Unforgeable
     // =========================================================================
     {
-      const vRes = runBin(bin, ["verify", "--ci", "--json", join(CHECKOUT_UI_DIR, "src/Checkout/Machine.tt")]);
+      const checkoutProj = mkTmp("taut_checkout_ui_");
+      cpSync(CHECKOUT_UI_DIR, checkoutProj, { recursive: true });
+      lockContracts(bin, checkoutProj);
+      const vRes = runBin(bin, ["verify", "--ci", "--json", checkoutProj]);
       check(vRes.status === 0, `checkout_ui verify --ci failed: ${vRes.stdout}\n${vRes.stderr}`);
-      const vj = JSON.parse(vRes.stdout.trim());
-      check(vj.allProved === true, `checkout_ui allProved must be true: ${vRes.stdout}`);
-      check(!vRes.stdout.includes('"Unknown"') && !vRes.stdout.includes('"Refuted"'), `checkout_ui must have 0 unproven/refuted VCs: ${vRes.stdout}`);
+      const vj = JSON.parse(vRes.stdout.trim()).report;
+      // Effectful wrappers are outside pure safety. The machine itself must be proved.
+      const machine = vj.modules.find((m: any) => m.module === "Checkout.Machine");
+      check(machine?.allProved === true && machine.functions.length === 5, `Checkout.Machine must be fully proved: ${JSON.stringify(machine)}`);
+      check(!/"(Unknown|Refuted)"/.test(JSON.stringify(machine)) && !vRes.stdout.includes('"Refuted"'), `checkout_ui must have 0 unproven/refuted VCs: ${vRes.stdout}`);
 
       // Verify runtime behavior of upgraded CheckoutFlow (Ready -> Sending -> Uncertain -> CheckStatus preserves exact OpKey!)
       const coOut = join(mkTmp("taut_g0_co_"), "out");
@@ -463,7 +460,6 @@ pub export app PayApp {
         "taut.toml": `[package]\nname = "co_app"\nversion = "0.1.0"\n`,
         "src/Checkout/Machine.tt": readFileSync(join(CHECKOUT_UI_DIR, "src/Checkout/Machine.tt"), "utf8"),
         "src/Checkout/App.tt": `module Checkout.App
-level L1
 realm client
 import Checkout.Machine
 
@@ -529,7 +525,6 @@ pub export app CheckoutApp {
       const baseFiles = {
         "taut.toml": `[package]\nname = "app_audit"\nversion = "0.1.0"\n`,
         "src/Shop/Mach.tt": `module Shop.Mach
-level L1
 realm shared
 
 pub struct Flags {
@@ -582,7 +577,6 @@ pub view shop_view(s: State) -> View(UiMsg) content { Flow, Phrasing, Interactiv
 }
 `,
         "src/Shop/App.tt": `module Shop.App
-level L1
 realm client
 import Shop.Mach
 
@@ -639,8 +633,8 @@ pub export app ShopApp {
       check(Array.isArray(diffFlagsJ.wire_compat) && diffFlagsJ.wire_compat.some((w: any) => w.kind === "WireIncompatible" && w.symbol === "Flags"), `audit --diff must report WireIncompatible on Flags change: ${diffFlags.stdout}`);
       const lockDriftFlags = runBin(bin, ["lock", "--check", flagsDir]);
       check(lockDriftFlags.status !== 0, `tautc lock --check must block on Flags schema drift: ${lockDriftFlags.stdout}`);
-      const semFlags = runBin(bin, ["audit", "--diff", baseDir, "--z3", "--json", flagsDir]);
-      check(semFlags.status !== 0 && semFlags.stdout.includes("WireIncompatible"), `audit --diff --z3 must BLOCK with WireIncompatible on Flags change: ${semFlags.stdout}`);
+      const semFlags = runBin(bin, ["audit", "--diff", baseDir, "--json", flagsDir]);
+      check(semFlags.status !== 0 && semFlags.stdout.includes("WireIncompatible"), `audit --diff must BLOCK with WireIncompatible on Flags change: ${semFlags.stdout}`);
 
       // 6d. `audit --diff` flags app target change (`ExposureChanged`) & `lock --check` + `--semantic` block
       const targetDir = mkTmp("taut_g0_app_target_");
@@ -654,9 +648,9 @@ pub export app ShopApp {
       });
       const diffTarget = runBin(bin, ["audit", "--diff", baseDir, "--json", targetDir]);
       const diffTargetJ = JSON.parse(diffTarget.stdout.trim());
-      check(Array.isArray(diffTargetJ.diff) && diffTargetJ.diff.some((d: any) => d.kind === "ExposureChanged" && d.symbol === "ShopApp"), `audit --diff must report ExposureChanged on app target change: ${diffTarget.stdout}`);
-      const semTarget = runBin(bin, ["audit", "--diff", baseDir, "--z3", "--json", targetDir]);
-      check(semTarget.status !== 0 && semTarget.stdout.includes("ExposureChanged"), `audit --diff --z3 must BLOCK with ExposureChanged on app target change: ${semTarget.stdout}`);
+      check(diffTargetJ.findings.some((d: any) => d.kind === "ExposureChanged" && d.symbol === "ShopApp"), `audit --diff must report ExposureChanged on app target change: ${diffTarget.stdout}`);
+      const semTarget = runBin(bin, ["audit", "--diff", baseDir, "--json", targetDir]);
+      check(semTarget.status !== 0 && semTarget.stdout.includes("ExposureChanged"), `audit --diff must BLOCK with ExposureChanged on app target change: ${semTarget.stdout}`);
 
       // 6e. `audit --diff` flags view witness change (`ViewBehaviorChanged`) & `--semantic` blocks
       const viewDir = mkTmp("taut_g0_app_view_");
@@ -668,7 +662,12 @@ pub export app ShopApp {
       });
       const diffView = runBin(bin, ["audit", "--diff", baseDir, "--json", viewDir]);
       const diffViewJ = JSON.parse(diffView.stdout.trim());
-      check(Array.isArray(diffViewJ.diff) && diffViewJ.diff.some((d: any) => d.kind === "ViewBehaviorChanged" && d.symbol === "shop_view"), `audit --diff must report ViewBehaviorChanged on view witness change: ${diffView.stdout}`);
+      check(diffViewJ.findings.some((d: any) => d.kind === "ViewBehaviorChanged" && d.symbol === "shop_view"), `audit --diff must report ViewBehaviorChanged on view witness change: ${diffView.stdout}`);
+      // Rewording a control needs a reader. Disconnecting it changes the policy.
+      check(runBin(bin, ["lock", "--check", viewDir]).status === 0, "a new label must not make the lock stale");
+      const viewMach = join(viewDir, "src/Shop/Mach.tt");
+      const rewired = readFileSync(viewMach, "utf8").replace(", on_click: UiMsg.Start", "");
+      writeFileSync(viewMach, rewired);
       const lockDriftView = runBin(bin, ["lock", "--check", viewDir]);
       check(lockDriftView.status !== 0, `tautc lock --check must block on view witness drift: ${lockDriftView.stdout}`);
     }
@@ -683,7 +682,6 @@ pub export app ShopApp {
       writeFiles(fifoDir, {
         "taut.toml": `[package]\nname = "fifo_app"\nversion = "0.1.0"\n`,
         "src/Fifo/Mach.tt": `module Fifo.Mach
-level L1
 realm shared
 
 pub struct Flags {
@@ -726,7 +724,6 @@ pub view fifo_view(s: State) -> View(UiMsg) content { Flow } = {
 }
 `,
         "src/Fifo/App.tt": `module Fifo.App
-level L1
 realm client
 import Fifo.Mach
 
@@ -755,7 +752,7 @@ pub export app FifoApp {
       try {
         machMod.createFifoMach({ seed: "not-an-int" });
       } catch (e: any) {
-        badFlagsThrew = e instanceof TypeError && Boolean(e.boundaryError);
+        badFlagsThrew = e instanceof TypeError && "boundaryError" in e && Boolean(e.boundaryError);
       }
       check(badFlagsThrew, "createFifoMach must fail closed on invalid flags");
 
@@ -783,7 +780,7 @@ pub export app FifoApp {
       try {
         appMod.createController({ seed: "bad" });
       } catch (e: any) {
-        badAppFlags = e instanceof TypeError && Boolean(e.boundaryError);
+        badAppFlags = e instanceof TypeError && "boundaryError" in e && Boolean(e.boundaryError);
       }
       check(badAppFlags, "app createController must reject invalid flags before init");
 
@@ -818,7 +815,6 @@ pub export app FifoApp {
     // =========================================================================
     {
       const sqlHeader = `module SqlEsc.Test
-level L1
 realm server
 import Std.Sql
 `;

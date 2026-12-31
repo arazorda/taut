@@ -1,0 +1,292 @@
+namespace taut_verify
+
+// Changing the generated stream changes both the policy and local evidence.
+pub const RULE_SAMPLE_VERSION: u32 = 6u32
+pub const RULE_SCHEDULE_VERSION: u32 = 4u32
+
+// Candidate policy for executable rules. Keep the platform lock
+// fields, but never derive policy from a solver result or an execution.
+pub fn rule_policy_json(
+    env: view taut_typecheck.TypeEnv, asts: view Vec<taut_syntax.Ast>, index: view std.Map<str, u64>,
+    package_name: view str, required: [str], seed: u64, admitted: u64, attempts: u64,
+    schedule_seed: u64, completed: u64, steps: u64, imports: view str, profiles: [taut_syntax.RunProfile],
+) -> str {
+    let modules: Vec<ModuleContractLock> = Vec.new()
+    let entries: Vec<str> = Vec.new()
+    let mi = 0u64
+    while mi < env.modules.len() {
+        // The std pin already protects the complete standard library.
+        if env.modules[mi].is_std { mi = mi + 1u64; continue }
+        let ai = match index.get_view_str(env.modules[mi].path) {
+            .Some(v) => v,
+            .None => return "",
+        }
+        let ast = asts[ai]
+        let module_name = env.modules[mi].name.clone()
+        modules.push(build_module_lock(env, mi, asts, index))
+        let ri = 0u64
+        while ri < ast.rules.len() {
+            let rule = ast.rules[ri]
+            if env.modules[mi].checked_dependency && !rule.is_pub { ri = ri + 1u64; continue }
+            if rule.run.root.len() > 0u64 {
+                let r = rule.run
+                let method = if rule.sampled { "Bounded" } else if r.profile.len() != 0u64 { "ModelChecked" } else { "Proved" }
+                let entry = std.bytes.Bytes.new()
+                entry.push_str("{\"module\":")
+                push_ljson_str(mut entry, module_name)
+                entry.push_str(",\"label\":")
+                push_ljson_str(mut entry, rule.label)
+                entry.push_str(",\"from\":")
+                push_ljson_str(mut entry, rule.origin)
+                let guard = canon_lock_expr(ast, r.guard)
+                let predicate = canon_lock_expr(ast, rule.predicate)
+                let scope = ""
+                if r.profile.len() > 0u64 {
+                    let pi = 0u64
+                    while pi < profiles.len() && profiles[pi].name != r.profile { pi = pi + 1u64 }
+                    if pi == profiles.len() { return "" }
+                    scope = run_profile_json(env, mi.to_u32(), r, profiles[pi])
+                    if scope.len() == 0u64 { return "" }
+                    let target = taut_typecheck.resolve_run_entry(env, mi.to_u32(), r.root)
+                    if !target.found { return "" }
+                    let ti = match index.get_view_str(env.modules[target.mod_idx.to_u64()].path) { .Some(v) => v, .None => return "" }
+                    let declarations = profile_declarations(asts[ti], profiles[pi])
+                    if declarations.len() != 64u64 { return "" }
+                    entry.push_str(",\"profile\":${scope},\"bindingHash\":\"${declarations}\"")
+                }
+                let goal = canon_lock_expr(ast, r.goal)
+                let dh = sha256_hex_safe("run:${r.root}:${r.channel}:${guard}:${scope}")
+                let ph = sha256_hex_safe("${r.kind}:${r.bound}:${r.target}:${r.tag}:${predicate}:${goal}")
+                entry.push_str(",\"subject\":\"${r.root}\",\"required\":\"${method}\",\"domainHash\":\"${dh}\",\"statementHash\":\"${ph}\"}")
+                entries.push(try { entry.into_str()? } catch { _ => return "" })
+                ri = ri + 1u64
+                continue
+            }
+            let name = if rule.subject.len() > 0u64 { rule.subject.clone() } else { "rule: ${rule.label}" }
+            let di = 0u64
+            while di < ast.decls.len() {
+                match ast.decls[di] {
+                    taut_syntax.TopDecl.Fn(fd) => {
+                        if ast.idents[fd.name.to_u64()].name == name {
+                            if rule.subject.len() > 0u64 && !fd.is_pub && !fd.is_export { break }
+                            let domain = std.bytes.Bytes.new()
+                            let pi = 0u32
+                            while pi < fd.params.len {
+                                let param = ast.fn_params[(fd.params.start + pi).to_u64()]
+                                let ty = canon_lock_type(ast, param.ty)
+                                let binder = ast.idents[param.name.to_u64()].name
+                                domain.push_str("${binder}:${ty.len()}:${ty}")
+                                pi = pi + 1u32
+                            }
+                            pi = 0u32
+                            while pi < fd.req_clauses.len {
+                                let req = canon_lock_expr(ast, ast.id_pool[(fd.req_clauses.start + pi).to_u64()])
+                                domain.push_str("?${req.len()}:${req}")
+                                pi = pi + 1u32
+                            }
+                            let raw_domain = try { domain.into_str()? } catch { _ => return "" }
+                            let dh = sha256_hex_safe(raw_domain)
+                            let ph = sha256_hex_safe(canon_lock_expr(ast, rule.predicate))
+                            let method = if rule.closed { "Evaluated" } else if rule.sampled { "Tested" } else { "Proved" }
+                            let entry = std.bytes.Bytes.new()
+                            entry.push_str("{\"module\":")
+                            push_ljson_str(mut entry, module_name)
+                            entry.push_str(",\"label\":")
+                            push_ljson_str(mut entry, rule.label)
+                            entry.push_str(",\"from\":")
+                            push_ljson_str(mut entry, rule.origin)
+                            entry.push_str(",\"subject\":")
+                            push_ljson_str(mut entry, rule.subject)
+                            entry.push_str(",\"public\":${rule.is_pub}")
+                            entry.push_str(",\"required\":\"${method}\",\"domainHash\":\"${dh}\",\"statementHash\":\"${ph}\"}")
+                            entries.push(try { entry.into_str()? } catch { _ => return "" })
+                            break
+                        }
+                    },
+                    _ => {},
+                }
+                di = di + 1u64
+            }
+            if di == ast.decls.len() { return "" }
+            ri = ri + 1u64
+        }
+        mi = mi + 1u64
+    }
+    sort_str_vec(mut entries)
+    let base = serialize_lockfile(build_lockfile_with_std(move modules, taut_core.PINNED_STD_SHA256)).trim()
+    if !base.ends_with("}") { return "" }
+    let out = std.bytes.Bytes.new()
+    out.push_str(base[0u64..(base.len() - 1u64)])
+    let mode = "rules-v1"
+    out.push_str(",\"verification\":{\"mode\":\"${mode}\",\"package\":")
+    push_ljson_str(mut out, package_name)
+    let predicates = predicate_definitions(env, asts, index)
+    if predicates.len() != 64u64 { return "" }
+    out.push_str(",\"predicateDefinitionsHash\":\"${predicates}\"")
+    if imports.len() > 0u64 {
+        out.push_str(",\"dependencyModes\":")
+        push_ljson_str(mut out, imports)
+    }
+    out.push_str(",\"schedules\":{\"version\":${RULE_SCHEDULE_VERSION},\"seed\":${schedule_seed},\"completed\":${completed},\"steps_per_schedule\":${steps}}")
+    out.push_str(",\"samples\":{\"version\":${RULE_SAMPLE_VERSION},\"seed\":${seed},\"admitted\":${admitted},\"attempts\":${attempts}},\"requireSafe\":[")
+    let names = dedup_sort_strs(required)
+    let i = 0u64
+    while i < names.len() {
+        if i > 0u64 { out.push_str(",") }
+        push_ljson_str(mut out, names[i])
+        i = i + 1u64
+    }
+    out.push_str("],\"rules\":[")
+    i = 0u64
+    while i < entries.len() {
+        if i > 0u64 { out.push_str(",") }
+        out.push_str(entries[i])
+        i = i + 1u64
+    }
+    out.push_str("]}}")
+    try { out.into_str()? } catch { _ => "" }
+}
+
+fn profile_array(mut out: std.bytes.Bytes, name: view str, items: [str]) {
+    out.push_str(",\"${name}\":[")
+    let i = 0u64
+    while i < items.len() {
+        if i != 0u64 { out.push_str(",") }
+        push_ljson_str(mut out, items[i])
+        i = i + 1u64
+    }
+    out.push_str("]")
+}
+
+pub fn run_profile_json(env: taut_typecheck.TypeEnv, mi: u32, run: taut_syntax.RunSpec, p: taut_syntax.RunProfile) -> str {
+    let target = taut_typecheck.resolve_run_entry(env, mi, run.root)
+    if !target.found { return "" }
+    let out = std.bytes.Bytes.new()
+    if target.kind == taut_typecheck.DECL_KIND_MACHINE {
+        let m = env.machines[target.idx.to_u64()]
+        out.push_str(",\"machine\":")
+        push_ljson_str(mut out, "${env.modules[m.mod_idx.to_u64()].name}.${m.name}")
+        if target.app != taut_typecheck.NO_DEF {
+            let a = env.apps[target.app.to_u64()]
+            out.push_str(",\"app\":")
+            push_ljson_str(mut out, "${env.modules[a.mod_idx.to_u64()].name}.${a.name}")
+            if a.perform_fn_idx.to_u64() < env.fns.len() {
+                let f = env.fns[a.perform_fn_idx.to_u64()]
+                out.push_str(",\"perform\":")
+                push_ljson_str(mut out, "${env.modules[f.mod_idx.to_u64()].name}.${f.name}")
+                out.push_str(",\"assumptions\":[\"Successful rendering. The controller starts before UI dispatch and stays mounted.\",\"No reentrant UI input. Synchronous command replies drain in queue order.\"]")
+            } else {
+                out.push_str(",\"assumptions\":[\"Successful rendering and arbitrary external UI messages\"]")
+            }
+        } else {
+            out.push_str(",\"assumptions\":[\"External message delivery. Commands are observed without execution.\"]")
+        }
+    } else {
+        let f = env.fns[target.idx.to_u64()]
+        out.push_str(",\"entry\":")
+        push_ljson_str(mut out, "${env.modules[target.mod_idx.to_u64()].name}.${f.name}")
+        if f.param_types.len() == 1u64 {
+            out.push_str(",\"assumptions\":[\"Synchronous step callbacks are atomic. No cancellation or external faults.\"")
+            let i = 0u64
+            while i < p.hosts.len() {
+                if p.hosts[i] == "SimClock" {
+                    out.push_str(",\"Virtual time advances only when idle. Equal deadlines wake in any order.\"")
+                }
+                i = i + 1u64
+            }
+            out.push_str("]")
+        } else {
+            out.push_str(",\"assumptions\":[\"Each dispatcher call is atomic. Host behavior is modeled by the declared state and actions.\"]")
+        }
+    }
+    let bindings = try { out.into_str()? } catch { _ => return "" }
+    profile_json(p, bindings)
+}
+
+fn profile_json(p: taut_syntax.RunProfile, extra: view str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"version\":1,\"name\":")
+    push_ljson_str(mut out, p.name)
+    out.push_str(extra)
+    out.push_str(",\"initial\":")
+    push_ljson_str(mut out, p.initial)
+    out.push_str(",\"terminal\":")
+    push_ljson_str(mut out, p.terminal)
+    profile_array(mut out, "instances", p.instances.view_of())
+    profile_array(mut out, "inputs", p.inputs.view_of())
+    profile_array(mut out, "hosts", p.hosts.view_of())
+    profile_array(mut out, "capacity", p.capacity.view_of())
+    profile_array(mut out, "faultsOnce", p.faults.view_of())
+    profile_array(mut out, "weakFair", p.weak.view_of())
+    profile_array(mut out, "strongFair", p.strong.view_of())
+    out.push_str("}")
+    try { out.into_str()? } catch { _ => "" }
+}
+
+// Profile predicates and initialization select the model domain. Include
+// their checked bodies so editing a private terminal or bound cannot leave
+// the policy unchanged just because its name stayed the same.
+fn profile_declarations(ast: taut_syntax.Ast, p: taut_syntax.RunProfile) -> str {
+    let names = p.capacity.clone()
+    names.push(p.initial.clone())
+    names.push(p.terminal.clone())
+    let b = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < names.len() {
+        let fd = match find_fn_decl_by_name(ast, names[i]) { .Some(v) => v, .None => return "" }
+        b.push_str(sha256_hex_safe(canon_lock_expr(ast, fd.body)))
+        i = i + 1u64
+    }
+    let txt = try { b.into_str()? } catch { _ => return "" }
+    sha256_hex_safe(txt)
+}
+
+// A referenced spec predicate is part of a protected statement. Pin its
+// definition even when its name is private. Do not pull in ordinary
+// implementation bodies or private lemmas used only to construct proofs.
+fn predicate_definitions(env: taut_typecheck.TypeEnv, asts: Vec<taut_syntax.Ast>, index: std.Map<str, u64>) -> str {
+    let observed = env.contract_proof_calls.clone()
+    let i = 0u64
+    while i < env.fns.len() {
+        let f = env.fns[i]
+        if f.is_proof_law && f.name.starts_with("rule: ") { observed.insert(f.def.raw) }
+        i = i + 1u64
+    }
+    taut_typecheck.follow_spec_calls(env.spec_edges.view_of(), mut observed)
+    let parts: Vec<str> = Vec.new()
+    i = 0u64
+    while i < env.fns.len() {
+        let f = env.fns[i]
+        i = i + 1u64
+        if !f.is_spec || f.is_proof || f.is_proof_law || !observed.contains(f.def.raw) { continue }
+        let m = env.modules[f.mod_idx.to_u64()]
+        if m.is_std { continue }
+        let ai = match index.get_view_str(m.path) { .Some(v) => v, .None => return "" }
+        let ast = asts[ai]
+        let fd = match find_fn_decl_by_name(ast, f.name) { .Some(v) => v, .None => return "" }
+        let b = std.bytes.Bytes.new()
+        b.push_str(sha256_hex_safe("${m.name}.${f.name}"))
+        let j = 0u32
+        while j < fd.params.len {
+            let param = ast.fn_params[(fd.params.start + j).to_u64()]
+            b.push_str(sha256_hex_safe(ast.idents[param.name.to_u64()].name))
+            b.push_str(sha256_hex_safe(canon_lock_type(ast, param.ty)))
+            j = j + 1u32
+        }
+        b.push_str(sha256_hex_safe(canon_lock_type(ast, fd.ret_type)))
+        j = 0u32
+        while j < fd.req_clauses.len {
+            let req = ast.id_pool[(fd.req_clauses.start + j).to_u64()]
+            b.push_str(sha256_hex_safe(canon_lock_expr(ast, req)))
+            j = j + 1u32
+        }
+        b.push_str(sha256_hex_safe(canon_lock_expr(ast, fd.body)))
+        let encoded = try { b.into_str()? } catch { _ => return "" }
+        parts.push(sha256_hex_safe(encoded))
+    }
+    sort_str_vec(mut parts)
+    let b = std.bytes.Bytes.new()
+    for hash in move parts { b.push_str(hash) }
+    let combined = try { b.into_str()? } catch { _ => return "" }
+    sha256_hex_safe(combined)
+}

@@ -184,12 +184,14 @@ async function main(): Promise<void> {
         pureProj,
         "src/App/PureOnly.tt",
         `module App.PureOnly
-level L3
 realm shared
 pub export fn mul2(x: Int) -> Int
   requires x >= -1000 && x <= 1000
-  ensures match outcome { Ok(r) => r == x * 2, Fail(_) => false }
 = x * 2
+
+summary rule "mul2" for mul2 {
+  result == x * 2
+}
 `,
       );
       const bp = runBin(bin, ["--std-dir", pinStd, "build", "--js", "--no-cache", pureProj, "--out", pureOut]);
@@ -229,7 +231,6 @@ pub export fn mul2(x: Int) -> Int
       runNeg(
         "chan_return_escape",
         `module App.Neg
-level L1
 realm server
 import P6dStd.Channel
 
@@ -251,7 +252,6 @@ pub fn escape_chan() -> P6dStd.Channel.Channel(Int) fails P6dStd.Channel.Channel
       runNeg(
         "stream_return_escape",
         `module App.Neg
-level L1
 realm server
 import P6dStd.Channel
 import P6dStd.Stream
@@ -274,7 +274,6 @@ pub fn escape_stream() -> P6dStd.Stream.Stream(Int) fails P6dStd.Channel.Channel
       runNeg(
         "pubsub_hub_escape",
         `module App.Neg
-level L1
 realm server
 import P6dStd.PubSub
 
@@ -291,7 +290,6 @@ pub fn escape_hub() -> P6dStd.PubSub.PubSub(Int) uses { Async } = {
       runNeg(
         "pubsub_sub_escape",
         `module App.Neg
-level L1
 realm server
 import P6dStd.Channel
 import P6dStd.Stream
@@ -315,7 +313,6 @@ pub fn escape_sub() -> P6dStd.Stream.Stream(Int) fails P6dStd.PubSub.PubSubError
       runNeg(
         "keyed_feed_escape",
         `module App.Neg
-level L1
 realm server
 import P6dStd.Channel
 import P6dStd.KeyedFeed
@@ -340,7 +337,6 @@ pub fn escape_feed() -> P6dStd.KeyedFeed.KeyedFeed(StaticText, Int) fails P6dStd
       runNeg(
         "chan_spawn_escape",
         `module App.Neg
-level L1
 realm server
 import P6dStd.Channel
 
@@ -365,7 +361,6 @@ pub fn spawn_escape() -> Int fails P6dStd.Channel.ChannelError uses { Async } = 
       runNeg(
         "stream_ref_escape",
         `module App.Neg
-level L1
 realm server
 import P6dStd.Stream
 
@@ -388,7 +383,6 @@ pub fn ref_escape() -> Int uses { Async } = {
       runNeg(
         "scoped_layer_region_escape",
         `module App.Neg
-level L1
 realm server
 import P6dStd.Channel
 
@@ -416,7 +410,6 @@ pub fn escape_cap() -> (fn(Int) -> Unit fails P6dStd.Channel.ChannelError uses {
       runNeg(
         "non_wire_schema",
         `module App.Neg
-level L1
 realm server
 import P6dStd.Channel
 
@@ -443,7 +436,6 @@ pub fn bad_schema() -> Schema(BadWire) = BadWire.schema
       proj,
       "src/App/StreamHarness.tt",
       `module App.StreamHarness
-level L1
 realm server
 
 import Core.Array

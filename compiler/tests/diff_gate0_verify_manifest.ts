@@ -11,9 +11,9 @@
  *       - Warm cache vs. cold cache (--no-cache) vs. --ci identical FnVerifyReport agreement
  *       - `round: HalfEven` readable call-site proofs (`Pricing.total` & per-line tax) + JS execution
  *   §2. P0-7b `tautc audit --diff` Wire-Incompatibility Verdict & Exit Code:
- *       - Compatible diff -> exit 0, `[AUTO-APPROVED]` (human & `--json`)
+ *       - Compatible diff -> exit 0, `PolicyUnchanged` (human & `--json`)
  *       - Wire-incompatible diffs (removed field, narrowed domain, added required field, variant change)
- *         -> non-zero exit, `[BLOCKED — CODEOWNERS APPROVAL REQUIRED]` & `WireIncompatible`
+ *         -> non-zero exit, `WireIncompatible`
  *         in BOTH human and `--json` modes (`--z3`, `--ci`, `.tt` file diff, and human dir diff)
  *   §3. P0-5c `taut.toml [dependencies]` Multi-Package Resolution & E2E Compile+Run:
  *       - Inline table `{ path, version }`, simple `{ path }`, `[dependencies.<name>]` subtable,
@@ -28,6 +28,7 @@
  *   node compiler/tests/diff_gate0_verify_manifest.ts [--bin <path-to-tautc>]
  */
 
+import { auditReview, lockContracts } from "./rulesV1.ts";
 import { countTestZ3 as countLiveZ3 } from "./helpers/process_leaks.ts";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -108,6 +109,8 @@ function parseJson<T>(raw: string, label: string): T {
   }
 }
 
+const parseReport = (raw: string, label: string) => parseJson<{ report: ProjectVerifyJson }>(raw, label).report;
+
 interface VcJson {
   id: string;
   kind: string;
@@ -130,7 +133,6 @@ interface FnVerifyJson {
 
 interface ModVerifyJson {
   module: string;
-  level: string;
   allProved: boolean;
   functions: FnVerifyJson[];
 }
@@ -157,7 +159,6 @@ async function main(): Promise<void> {
       p01Dir,
       "src/P01/Helper.tt",
       `module P01.Helper
-level L3
 realm shared
 import Core.Array
 
@@ -182,7 +183,6 @@ pub spec fn sum_two(xs: Array(Int)) -> Int =
       p01Dir,
       "src/P01/App.tt",
       `module P01.App
-level L3
 realm shared
 import Core.Array
 import P01.Helper
@@ -194,12 +194,9 @@ spec fn local_expected_two(xs: Array(Int), n: Int) -> Int
 spec fn local_sum_two(xs: Array(Int)) -> Int =
   Array.sum_by(xs, fn(x) => 2)
 
-@complete
 pub export fn bad_local(xs: Array(Int)) -> Int
   uses {}
   requires Array.len(xs) <= 10
-  ensures outcome == Ok(7 * Array.len(xs))
-  ensures outcome == Ok(local_sum_two(xs: xs))
 = Array.fold(
     xs,
     init: 0,
@@ -207,12 +204,9 @@ pub export fn bad_local(xs: Array(Int)) -> Int
     step: fn(acc, x) => acc + 7,
   )
 
-@complete
 pub export fn bad_imported(xs: Array(Int)) -> Int
   uses {}
   requires Array.len(xs) <= 10
-  ensures outcome == Ok(7 * Array.len(xs))
-  ensures outcome == Ok(Helper.sum_two(xs: xs))
 = Array.fold(
     xs,
     init: 0,
@@ -220,12 +214,9 @@ pub export fn bad_imported(xs: Array(Int)) -> Int
     step: fn(acc, x) => acc + 7,
   )
 
-@complete
 pub export fn good_local(xs: Array(Int)) -> Int
   uses {}
   requires Array.len(xs) <= 10
-  ensures outcome == Ok(2 * Array.len(xs))
-  ensures outcome == Ok(local_sum_two(xs: xs))
 = Array.fold(
     xs,
     init: 0,
@@ -233,26 +224,44 @@ pub export fn good_local(xs: Array(Int)) -> Int
     step: fn(acc, x) => acc + 2,
   )
 
-@complete
 pub export fn good_imported(xs: Array(Int)) -> Int
   uses {}
   requires Array.len(xs) <= 10
-  ensures outcome == Ok(2 * Array.len(xs))
-  ensures outcome == Ok(Helper.sum_two(xs: xs))
 = Array.fold(
     xs,
     init: 0,
     invariant (i, acc) => acc == 2 * i && acc == Helper.expected_two(xs: xs, n: i),
     step: fn(acc, x) => acc + 2,
   )
+
+summary rule "bad local" for bad_local {
+  (result == 7 * Array.len(xs)) &&
+  (result == local_sum_two(xs: xs))
+}
+
+summary rule "bad imported" for bad_imported {
+  (result == 7 * Array.len(xs)) &&
+  (result == Helper.sum_two(xs: xs))
+}
+
+summary rule "good local" for good_local {
+  (result == 2 * Array.len(xs)) &&
+  (result == local_sum_two(xs: xs))
+}
+
+summary rule "good imported" for good_imported {
+  (result == 2 * Array.len(xs)) &&
+  (result == Helper.sum_two(xs: xs))
+}
 `,
     );
 
     // 1a. Verify 4-cell matrix via CLI --ci --no-cache
+    lockContracts(BIN, p01Dir);
     const vRes = runTautc(["verify", "--ci", "--no-cache", "--json", p01Dir]);
     check(vRes.signal === null, "§1a verify must not crash");
     check(vRes.status === 1, `§1a contradictory project must exit 1, got ${vRes.status}`);
-    const vJson = parseJson<ProjectVerifyJson>(vRes.stdout, "p01 4-cell verify");
+    const vJson = parseReport(vRes.stdout, "p01 4-cell verify");
     check(!vJson.allProved, "§1a allProved must be false");
     check(findFn(vJson, "P01.App", "bad_local")?.status === "Refuted", "§1a bad_local must be Refuted");
     check(findFn(vJson, "P01.App", "bad_imported")?.status === "Refuted", "§1a bad_imported must be Refuted (zero false Proved!)");
@@ -284,7 +293,6 @@ pub export fn good_imported(xs: Array(Int)) -> Int
       cleanDir,
       "src/P01/Helper.tt",
       `module P01.Helper
-level L3
 realm shared
 import Core.Array
 
@@ -300,7 +308,6 @@ pub spec fn sum_two(xs: Array(Int)) -> Int =
       cleanDir,
       "src/P01/Matrix.tt",
       `module P01.Matrix
-level L3
 realm shared
 import Core.Array
 import Core.Decimal
@@ -318,12 +325,9 @@ pub struct Line {
 }
 invariant self.unit_price >= 0.00d && self.unit_price <= 1_000.00d
 
-@complete
 pub export fn good_imported(xs: Array(Int)) -> Int
   uses {}
   requires Array.len(xs) <= 10
-  ensures outcome == Ok(2 * Array.len(xs))
-  ensures outcome == Ok(Helper.sum_two(xs: xs))
 = Array.fold(
     xs,
     init: 0,
@@ -331,11 +335,9 @@ pub export fn good_imported(xs: Array(Int)) -> Int
     step: fn(acc, x) => acc + 2,
   )
 
-@complete
 pub export fn two_folds_mixed(xs: Array(Int), ys: Array(Box)) -> Int
   uses {}
   requires Array.len(xs) <= 5 && Array.len(ys) <= 5
-  ensures outcome == Ok(Array.len(xs) + Array.len(ys))
 = {
   let a = Array.fold(
     xs,
@@ -352,26 +354,14 @@ pub export fn two_folds_mixed(xs: Array(Int), ys: Array(Box)) -> Int
   a + b
 }
 
-@complete
 pub export fn capture_id(xs: Array(Int), offset: Int) -> Int
   uses {}
   requires offset >= -100 && offset <= 100
-  ensures outcome == Ok(0)
-  ensures Array.sum_by(xs, fn(x) => x + offset) == Array.sum_by(xs, fn(x) => x + offset)
 = 0
 
-@complete
 pub export fn pricing_total(items: Array(Line), tax_rate: TaxRate) -> Usd
   uses {}
   requires Array.len(items) <= 5
-  ensures match outcome {
-    Ok(tot) => {
-      let sub = Array.sum_by(items, fn(l) => Decimal.mul_int(l.unit_price, l.qty))
-      let tax = Decimal.mul(sub, tax_rate, to: 2, round: HalfEven)
-      tot == Usd.from_decimal(sub + tax)
-    },
-    Fail(_) => false,
-  }
 = {
   let sub = Array.fold(
     items,
@@ -386,14 +376,9 @@ pub export fn pricing_total(items: Array(Line), tax_rate: TaxRate) -> Usd
   Usd.from_decimal(sub + tax)
 }
 
-@complete
 pub export fn per_line_tax_halfeven(items: Array(Line), tax_rate: TaxRate) -> Usd
   uses {}
   requires Array.len(items) <= 5
-  ensures match outcome {
-    Ok(tax) => tax == Usd.from_decimal(Array.sum_by(items, fn(l) => Decimal.mul(Decimal.mul_int(l.unit_price, l.qty), tax_rate, to: 2, round: HalfEven))),
-    Fail(_) => false,
-  }
 = {
   let tax = Array.fold(
     items,
@@ -406,13 +391,40 @@ pub export fn per_line_tax_halfeven(items: Array(Line), tax_rate: TaxRate) -> Us
   )
   Usd.from_decimal(tax)
 }
+
+summary rule "good imported" for good_imported {
+  (result == 2 * Array.len(xs)) &&
+  (result == Helper.sum_two(xs: xs))
+}
+
+summary rule "two folds mixed" for two_folds_mixed {
+  result == Array.len(xs) + Array.len(ys)
+}
+
+summary rule "capture id" for capture_id {
+  (result == 0) &&
+  (Array.sum_by(xs, fn(x) => x + offset) == Array.sum_by(xs, fn(x) => x + offset))
+}
+
+summary rule "pricing total" for pricing_total {
+  {
+      let sub = Array.sum_by(items, fn(l) => Decimal.mul_int(l.unit_price, l.qty))
+      let tax = Decimal.mul(sub, tax_rate, to: 2, round: HalfEven)
+      result == Usd.from_decimal(sub + tax)
+    }
+}
+
+summary rule "per line tax halfeven" for per_line_tax_halfeven {
+  result == Usd.from_decimal(Array.sum_by(items, fn(l) => Decimal.mul(Decimal.mul_int(l.unit_price, l.qty), tax_rate, to: 2, round: HalfEven)))
+}
 `,
     );
 
     const cacheDir = join(cleanDir, ".taut-cache");
-    const rCold = runTautc(["verify", "--z3-only", "--no-cache", "--json", cleanDir]);
-    const rSeed = runTautc(["verify", "--z3-only", "--cache-dir", cacheDir, "--json", cleanDir]);
-    const rWarm = runTautc(["verify", "--z3-only", "--cache-dir", cacheDir, "--json", cleanDir]);
+    const rCold = runTautc(["verify", "--no-cache", "--json", cleanDir]);
+    const rSeed = runTautc(["verify", "--cache-dir", cacheDir, "--json", cleanDir]);
+    const rWarm = runTautc(["verify", "--cache-dir", cacheDir, "--json", cleanDir]);
+    lockContracts(BIN, cleanDir);
     const rCi = runTautc(["verify", "--ci", "--json", cleanDir]);
 
     check(rCold.status === 0, `§1d cold verify failed: ${rCold.stdout}\n${rCold.stderr}`);
@@ -420,9 +432,9 @@ pub export fn per_line_tax_halfeven(items: Array(Line), tax_rate: TaxRate) -> Us
     check(rWarm.status === 0, `§1d warm verify failed: ${rWarm.stdout}\n${rWarm.stderr}`);
     check(rCi.status === 0, `§1d ci verify failed: ${rCi.stdout}\n${rCi.stderr}`);
 
-    const jCold = parseJson<ProjectVerifyJson>(rCold.stdout, "cold");
-    const jWarm = parseJson<ProjectVerifyJson>(rWarm.stdout, "warm");
-    const jCi = parseJson<ProjectVerifyJson>(rCi.stdout, "ci");
+    const jCold = parseReport(rCold.stdout, "cold");
+    const jWarm = parseReport(rWarm.stdout, "warm");
+    const jCi = parseReport(rCi.stdout, "ci");
 
     const normalizeFn = (f: FnVerifyJson) => ({
       fnName: f.fnName,
@@ -478,34 +490,43 @@ pub export fn per_line_tax_halfeven(items: Array(Line), tax_rate: TaxRate) -> Us
       negDir,
       "src/P01/Neg.tt",
       `module P01.Neg
-level L3
 realm shared
 import Core.Array
 import Core.Decimal
 
 pub fn distinct_caps_false(xs: Array(Int), a: Int, b: Int) -> Int
   requires a >= 0 && a <= 10 && b >= 0 && b <= 10
-  ensures outcome == Ok(0)
-  ensures Array.sum_by(xs, fn(x) => x + a) == Array.sum_by(xs, fn(x) => x + b)
 = 0
 
 pub fn filter_distinct_caps_false(xs: Array(Int), lim1: Int, lim2: Int) -> Array(Int)
-  ensures match outcome { Ok(r) => Array.all(r, fn(x) => x > lim2), Fail(_) => false }
 = Array.filter(xs, fn(x) => x > lim1)
 
 pub fn map_div_zero_false(xs: Array(Int)) -> Array(Int) =
   Array.map(xs, fn(x) => 1 / x)
 
 pub fn halfeven_vs_ceil_false(xs: Array(Decimal53(2))) -> Int
-  ensures outcome == Ok(0)
-  ensures Array.sum_by(xs, fn(x) => Decimal.mul(x, 0.1000d, to: 2, round: HalfEven))
-       == Array.sum_by(xs, fn(x) => Decimal.mul(x, 0.1000d, to: 2, round: Ceil))
 = 0
+
+summary rule "distinct caps false" for distinct_caps_false {
+  (result == 0) &&
+  (Array.sum_by(xs, fn(x) => x + a) == Array.sum_by(xs, fn(x) => x + b))
+}
+
+summary rule "filter distinct caps false" for filter_distinct_caps_false {
+  Array.all(result, fn(x) => x > lim2)
+}
+
+summary rule "halfeven vs ceil false" for halfeven_vs_ceil_false {
+  (result == 0) &&
+  (Array.sum_by(xs, fn(x) => Decimal.mul(x, 0.1000d, to: 2, round: HalfEven))
+       == Array.sum_by(xs, fn(x) => Decimal.mul(x, 0.1000d, to: 2, round: Ceil)))
+}
 `,
     );
+    lockContracts(BIN, negDir);
     const rNeg = runTautc(["verify", "--ci", "--no-cache", "--json", negDir]);
     check(rNeg.status === 1, "§1f negative matrix must fail verify");
-    const jNeg = parseJson<ProjectVerifyJson>(rNeg.stdout, "neg matrix");
+    const jNeg = parseReport(rNeg.stdout, "neg matrix");
     for (const fn of ["distinct_caps_false", "filter_distinct_caps_false", "map_div_zero_false", "halfeven_vs_ceil_false"]) {
       check(findFn(jNeg, "P01.Neg", fn)?.status === "Refuted", `§1f ${fn} must be Refuted, got ${findFn(jNeg, "P01.Neg", fn)?.status}`);
     }
@@ -521,7 +542,6 @@ pub fn halfeven_vs_ceil_false(xs: Array(Decimal53(2))) -> Int
     const brokenProj = join(auditDir, "broken");
 
     const baseSrc = `module Wire.Api
-level L3
 realm shared
 
 pub domain Amount = Int in 0..=1000
@@ -531,14 +551,15 @@ pub struct Payment {
   amount: Amount,
 }
 
-@complete
 pub export fn fee(p: Payment) -> Amount
   uses {}
-  ensures outcome == Ok(p.amount)
 = p.amount
+
+summary rule "fee" for fee {
+  result == p.amount
+}
 `;
     const brokenSrc = `module Wire.Api
-level L3
 realm shared
 
 pub domain Amount = Int in 0..=500
@@ -547,53 +568,47 @@ pub struct Payment {
   amount: Amount,
 }
 
-@complete
 pub export fn fee(p: Payment) -> Amount
   uses {}
-  ensures outcome == Ok(p.amount)
 = p.amount
+
+summary rule "fee" for fee {
+  result == p.amount
+}
 `;
 
     writeProjFile(baseProj, "src/Wire/Api.tt", baseSrc);
     writeProjFile(compatProj, "src/Wire/Api.tt", baseSrc);
     writeProjFile(brokenProj, "src/Wire/Api.tt", brokenSrc);
 
-    // 2a. Compatible diff -> exit 0 + AUTO-APPROVED (human & JSON)
-    const okHuman = runTautc(["audit", "--diff", baseProj, "--z3", compatProj]);
+    // 2a. Compatible diff -> exit 0 + PolicyUnchanged (human & JSON)
+    const okHuman = runTautc(["audit", "--diff", baseProj, compatProj]);
     check(okHuman.status === 0, `§2a compatible human diff expected exit 0, got ${okHuman.status}: ${okHuman.stdout}\n${okHuman.stderr}`);
-    check(okHuman.stdout.includes("[AUTO-APPROVED]"), `§2a compatible human stdout must contain [AUTO-APPROVED]: ${okHuman.stdout}`);
+    check(okHuman.stdout.startsWith("PolicyUnchanged"), `§2a compatible human stdout must report PolicyUnchanged: ${okHuman.stdout}`);
 
-    const okJson = runTautc(["audit", "--diff", baseProj, "--z3", "--json", compatProj]);
+    const okJson = runTautc(["audit", "--diff", baseProj, "--json", compatProj]);
     check(okJson.status === 0, `§2a compatible json diff expected exit 0, got ${okJson.status}`);
-    const jOk = parseJson<{ verdict: string; approval: string; wire_compat: unknown[] }>(okJson.stdout, "audit compat json");
-    check(jOk.verdict === "AUTO-APPROVED", `§2a expected AUTO-APPROVED, got ${jOk.verdict}`);
-    check(jOk.approval === "[AUTO-APPROVED]", `§2a expected [AUTO-APPROVED] approval, got ${jOk.approval}`);
+    const jOk = auditReview(okJson.stdout);
+    check(jOk.verdict === "PolicyUnchanged", `§2a expected PolicyUnchanged, got ${jOk.verdict}`);
+    check(jOk.equivalence === "Equivalent", `§2a expected Equivalent, got ${jOk.equivalence}`);
     check(jOk.wire_compat.length === 0, `§2a expected 0 wire issues, got ${jOk.wire_compat.length}`);
 
-    // 2b. Wire-incompatible diff -> BLOCKED + non-zero exit (human, --json, --ci, and single-file .tt)
-    const badHuman = runTautc(["audit", "--diff", baseProj, "--z3", brokenProj]);
-    check(badHuman.status !== 0, `§2b wire-incompatible human --z3 must exit non-zero, got ${badHuman.status}`);
+    // 2b. Wire-incompatible diff -> WireIncompatible + non-zero exit (human, --json, --ci, and single-file .tt)
+    const badHuman = runTautc(["audit", "--diff", baseProj, brokenProj]);
+    check(badHuman.status !== 0, `§2b wire-incompatible human must exit non-zero, got ${badHuman.status}`);
     check(
-      badHuman.stdout.includes("[BLOCKED — CODEOWNERS APPROVAL REQUIRED]"),
-      `§2b wire-incompatible human stdout must contain [BLOCKED — CODEOWNERS APPROVAL REQUIRED]: ${badHuman.stdout}`,
+      badHuman.stdout.startsWith("WireIncompatible"),
+      `§2b wire-incompatible human stdout must report WireIncompatible: ${badHuman.stdout}`,
     );
     check(
-      badHuman.stdout.includes("[WireIncompatible]"),
-      `§2b wire-incompatible human stdout must list [WireIncompatible]: ${badHuman.stdout}`,
+      badHuman.stdout.includes("WireIncompatible"),
+      `§2b wire-incompatible human stdout must list WireIncompatible: ${badHuman.stdout}`,
     );
 
-    const badJson = runTautc(["audit", "--diff", baseProj, "--z3", "--json", brokenProj]);
-    check(badJson.status !== 0, `§2b wire-incompatible json --z3 must exit non-zero, got ${badJson.status}`);
-    const jBad = parseJson<{
-      verdict: string;
-      approval: string;
-      wire_compat: Array<{ kind: string; symbol: string; reason: string }>;
-    }>(badJson.stdout, "audit broken json");
-    check(jBad.verdict === "BLOCKED", `§2b expected BLOCKED verdict, got ${jBad.verdict}`);
-    check(
-      jBad.approval === "[BLOCKED — CODEOWNERS APPROVAL REQUIRED]",
-      `§2b expected [BLOCKED — CODEOWNERS APPROVAL REQUIRED], got ${jBad.approval}`,
-    );
+    const badJson = runTautc(["audit", "--diff", baseProj, "--json", brokenProj]);
+    check(badJson.status !== 0, `§2b wire-incompatible json must exit non-zero, got ${badJson.status}`);
+    const jBad = auditReview(badJson.stdout);
+    check(jBad.verdict === "WireIncompatible", `§2b expected WireIncompatible, got ${jBad.verdict}`);
     check(
       jBad.wire_compat.some((w) => w.kind === "WireIncompatible"),
       `§2b expected WireIncompatible in wire_compat: ${JSON.stringify(jBad.wire_compat)}`,
@@ -601,13 +616,13 @@ pub export fn fee(p: Payment) -> Amount
 
     const badCiJson = runTautc(["audit", "--ci", "--diff", baseProj, "--json", brokenProj]);
     check(badCiJson.status !== 0, `§2b --ci --diff --json wire-incompatible must exit non-zero, got ${badCiJson.status}`);
-    const jBadCi = parseJson<{ verdict: string; wire_compat: Array<{ kind: string }> }>(badCiJson.stdout, "audit ci broken json");
-    check(jBadCi.verdict === "BLOCKED" && jBadCi.wire_compat.some((w) => w.kind === "WireIncompatible"), "§2b --ci must block on WireIncompatible");
+    const jBadCi = auditReview(badCiJson.stdout);
+    check(jBadCi.verdict === "WireIncompatible" && jBadCi.wire_compat.some((w) => w.kind === "WireIncompatible"), "§2b --ci must block on WireIncompatible");
 
     const badHumanOrd = runTautc(["audit", "--diff", baseProj, brokenProj]);
-    check(badHumanOrd.status !== 0, `§2b human dir diff without --z3 must still exit non-zero on WireIncompatible`);
+    check(badHumanOrd.status !== 0, `§2b human dir diff without must still exit non-zero on WireIncompatible`);
     check(
-      badHumanOrd.stdout.includes("[BLOCKED — CODEOWNERS APPROVAL REQUIRED]") && badHumanOrd.stdout.includes("[WireIncompatible]"),
+      badHumanOrd.stdout.startsWith("WireIncompatible"),
       `§2b human dir diff must report blocked wire incompatibility: ${badHumanOrd.stdout}`,
     );
 
@@ -620,8 +635,8 @@ pub export fn fee(p: Payment) -> Amount
       join(brokenProj, "src/Wire/Api.tt"),
     ]);
     check(badFileJson.status !== 0, "§2c single-file .tt wire-incompatible diff must exit non-zero");
-    const jBadFile = parseJson<{ verdict: string; wire_compat: Array<{ kind: string }> }>(badFileJson.stdout, "audit file broken json");
-    check(jBadFile.verdict === "BLOCKED" && jBadFile.wire_compat.some((w) => w.kind === "WireIncompatible"), "§2c single-file .tt must block on WireIncompatible");
+    const jBadFile = auditReview(badFileJson.stdout);
+    check(jBadFile.verdict === "WireIncompatible" && jBadFile.wire_compat.some((w) => w.kind === "WireIncompatible"), "§2c single-file .tt must block on WireIncompatible");
   }
 
   // ==========================================================================
@@ -647,13 +662,14 @@ version = "0.1.0"
       tokensDir,
       "src/Tokens/Space.tt",
       `module Tokens.Space
-level L3
 realm shared
 
-@complete
 pub fn unit() -> Int
-  ensures outcome == Ok(4)
 = 4
+
+pub summary rule "unit" for unit {
+  result == 4
+}
 `,
     );
 
@@ -672,15 +688,16 @@ tokens = { path = "../tokens", version = "0.1.0" }
       uiKitDir,
       "src/UiKit/Card.tt",
       `module UiKit.Card
-level L3
 realm shared
 import Tokens.Space
 
-@complete
 pub fn padding(scale: Int) -> Int
   requires scale >= 0 && scale <= 100
-  ensures outcome == Ok(scale * 4)
 = scale * Tokens.Space.unit()
+
+pub summary rule "padding" for padding {
+  result == scale * 4
+}
 `,
     );
 
@@ -696,14 +713,15 @@ version = "0.2.0"
       mathDir,
       "src/MathLib/Calc.tt",
       `module MathLib.Calc
-level L3
 realm shared
 
-@complete
 pub fn add_bonus(x: Int) -> Int
   requires x >= 0 && x <= 1000
-  ensures outcome == Ok(x + 10)
 = x + 10
+
+pub summary rule "add bonus" for add_bonus {
+  result == x + 10
+}
 `,
     );
 
@@ -719,13 +737,14 @@ version = "0.3.0"
       themeDir,
       "src/Theme/Scale.tt",
       `module Theme.Scale
-level L3
 realm shared
 
-@complete
 pub fn default_scale() -> Int
-  ensures outcome == Ok(3)
 = 3
+
+pub summary rule "default scale" for default_scale {
+  result == 3
+}
 `,
     );
 
@@ -749,23 +768,24 @@ version = "0.3.0"
       appDir,
       "src/Shop/Main.tt",
       `module Shop.Main
-level L3
 realm shared
 import UiKit.Card
 import MathLib.Calc
 import Theme.Scale
 
-@complete
 pub export fn layout_width(extra: Int) -> Int
   uses {}
   requires extra >= 0 && extra <= 100
-  ensures outcome == Ok(extra + 22)
 = {
   let pad = UiKit.Card.padding(scale: Theme.Scale.default_scale())
   MathLib.Calc.add_bonus(x: pad + extra)
 }
 
 test "multi-package layout_width" = layout_width(extra: 5) == 27
+
+summary rule "layout width" for layout_width {
+  result == extra + 22
+}
 `,
     );
 
@@ -794,6 +814,7 @@ test "multi-package layout_width" = layout_width(extra: 5) == 27
 
     // 3e. tautc build --js --verified + execute emitted ESM directly on active engine!
     const appOut = join(appDir, "dist");
+    for (const dir of [tokensDir, uiKitDir, mathDir, themeDir, appDir]) lockContracts(BIN, dir);
     const rBld = runTautc(["build", "--js", "--verified", "--opt", appDir, "--out", appOut]);
     check(rBld.status === 0, `§3e multi-pkg verified JS build failed: ${rBld.stdout}\n${rBld.stderr}`);
     const shopMod = (await import(pathToFileURL(join(appOut, "Shop.Main.mjs")).href)) as {
@@ -805,7 +826,7 @@ test "multi-package layout_width" = layout_width(extra: 5) == 27
     // 3f. Negative: missing dependency path
     const missApp = join(wsDir, "miss_app");
     writeProjFile(missApp, "taut.toml", `[package]\nname = "miss"\n[dependencies]\nghost = { path = "../no_such_pkg" }\n`);
-    writeProjFile(missApp, "src/Miss/App.tt", `module Miss.App\nlevel L1\nrealm shared\npub fn f() -> Int = 1\n`);
+    writeProjFile(missApp, "src/Miss/App.tt", `module Miss.App\nrealm shared\npub fn f() -> Int = 1\n`);
     const rMiss = runTautc(["check", missApp]);
     check(rMiss.status !== 0 && (rMiss.stderr.includes("not found") || rMiss.stdout.includes("not found")), `§3f missing dep path must fail cleanly: ${rMiss.stderr}`);
 
@@ -813,9 +834,9 @@ test "multi-package layout_width" = layout_width(extra: 5) == 27
     const cycA = join(wsDir, "cyc_a");
     const cycB = join(wsDir, "cyc_b");
     writeProjFile(cycA, "taut.toml", `[package]\nname = "cyc_a"\n[dependencies]\ncyc_b = { path = "../cyc_b" }\n`);
-    writeProjFile(cycA, "src/CycA/M.tt", `module CycA.M\nlevel L1\nrealm shared\npub fn a() -> Int = 1\n`);
+    writeProjFile(cycA, "src/CycA/M.tt", `module CycA.M\nrealm shared\npub fn a() -> Int = 1\n`);
     writeProjFile(cycB, "taut.toml", `[package]\nname = "cyc_b"\n[dependencies]\ncyc_a = { path = "../cyc_a" }\n`);
-    writeProjFile(cycB, "src/CycB/M.tt", `module CycB.M\nlevel L1\nrealm shared\npub fn b() -> Int = 2\n`);
+    writeProjFile(cycB, "src/CycB/M.tt", `module CycB.M\nrealm shared\npub fn b() -> Int = 2\n`);
     const rCyc = runTautc(["check", cycA]);
     check(rCyc.status !== 0 && rCyc.stderr.includes("Circular"), `§3g circular taut.toml dep must fail with Circular diagnostic: ${rCyc.stderr}`);
 
@@ -823,16 +844,16 @@ test "multi-package layout_width" = layout_width(extra: 5) == 27
     const badStdDep = join(wsDir, "bad_std_dep");
     const badStdApp = join(wsDir, "bad_std_app");
     writeProjFile(badStdDep, "taut.toml", `[package]\nname = "evil_std"\n`);
-    writeProjFile(badStdDep, "src/Std/FakeClock.tt", `module Std.FakeClock\nlevel L1\nrealm shared\npub fn now() -> Int = 0\n`);
+    writeProjFile(badStdDep, "src/Std/FakeClock.tt", `module Std.FakeClock\nrealm shared\npub fn now() -> Int = 0\n`);
     writeProjFile(badStdApp, "taut.toml", `[package]\nname = "evil_app"\n[dependencies]\nevil = { path = "../bad_std_dep" }\n`);
-    writeProjFile(badStdApp, "src/App/Main.tt", `module App.Main\nlevel L1\nrealm shared\npub fn go() -> Int = 1\n`);
+    writeProjFile(badStdApp, "src/App/Main.tt", `module App.Main\nrealm shared\npub fn go() -> Int = 1\n`);
     const rStdNs = runTautc(["check", badStdApp]);
     check(rStdNs.status !== 0 && rStdNs.stderr.includes("ReservedStdNamespace"), `§3h dep declaring Std.* must fail with ReservedStdNamespace: ${rStdNs.stderr}`);
 
     // 3i. Negative: project shadowing dependency module -> DuplicateDeclaration
     const shadowApp = join(wsDir, "shadow_app");
     writeProjFile(shadowApp, "taut.toml", `[package]\nname = "shadow_app"\n[dependencies]\nmath_lib = { path = "../math_lib" }\n`);
-    writeProjFile(shadowApp, "src/MathLib/Calc.tt", `module MathLib.Calc\nlevel L1\nrealm shared\npub fn add_bonus(x: Int) -> Int = x + 999\n`);
+    writeProjFile(shadowApp, "src/MathLib/Calc.tt", `module MathLib.Calc\nrealm shared\npub fn add_bonus(x: Int) -> Int = x + 999\n`);
     const rShad = runTautc(["check", shadowApp]);
     check(rShad.status !== 0 && rShad.stderr.includes("DuplicateDeclaration"), `§3i shadowing dep module must fail with DuplicateDeclaration: ${rShad.stderr}`);
   }

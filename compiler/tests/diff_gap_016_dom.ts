@@ -120,7 +120,6 @@ function countChromiumByPid(pid: number): number {
 }
 
 const APP_SOURCE = `module Gap016App.Main
-level L1
 realm client
 
 import Core.Array

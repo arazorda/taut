@@ -1,0 +1,50 @@
+module Checkout.Reply
+realm client
+
+import Core.Text
+import Checkout.Domain
+import Checkout.Payment
+
+pub fn wire_to_server_msg(
+  fallback_intent: Checkout.Domain.Intent,
+  wire: Checkout.Domain.PaymentWireReply,
+) -> Checkout.Payment.ServerMsg
+= {
+  -- A second tab may receive the first tab's canonical operation key.
+  -- Only the requested order and version can settle this intent.
+  let reply = if wire.order_id != fallback_intent.order_id || wire.order_version != fallback_intent.order_version {
+    Checkout.Payment.Reply.StillUnknown
+  } else if wire.status == "Accepted" {
+    try {
+      let r = Checkout.Domain.make_receipt(raw: wire.receipt)?
+      Checkout.Payment.Reply.Accepted(r)
+    } catch {
+      Checkout.Domain.DomainError.InvalidOrderId => Checkout.Payment.Reply.StillUnknown,
+      Checkout.Domain.DomainError.InvalidOrderVersion => Checkout.Payment.Reply.StillUnknown,
+      Checkout.Domain.DomainError.EmptyReceipt => Checkout.Payment.Reply.StillUnknown,
+      Checkout.Domain.DomainError.EmptyDeclineReason => Checkout.Payment.Reply.StillUnknown,
+    }
+  } else if wire.status == "Refused" {
+    try {
+      let rsn = Checkout.Domain.make_decline_reason(raw: wire.reason)?
+      Checkout.Payment.Reply.Refused(rsn)
+    } catch {
+      Checkout.Domain.DomainError.InvalidOrderId => Checkout.Payment.Reply.StillUnknown,
+      Checkout.Domain.DomainError.InvalidOrderVersion => Checkout.Payment.Reply.StillUnknown,
+      Checkout.Domain.DomainError.EmptyReceipt => Checkout.Payment.Reply.StillUnknown,
+      Checkout.Domain.DomainError.EmptyDeclineReason => Checkout.Payment.Reply.StillUnknown,
+    }
+  } else {
+    Checkout.Payment.Reply.StillUnknown
+  }
+  Checkout.Payment.ServerMsg { intent: fallback_intent, reply: reply }
+}
+
+rule "only a valid acceptance for this order settles payment" for sending: Bool, asked: Checkout.Domain.Intent, wire: Checkout.Domain.PaymentWireReply {
+  let waiting = if sending { Checkout.Payment.State.Sending(asked) } else { Checkout.Payment.State.Uncertain(asked) }
+  let message = wire_to_server_msg(fallback_intent: asked, wire: wire)
+  let after = Checkout.Payment.on_server(state: waiting, msg: message).0
+  let own = wire.order_id == asked.order_id && wire.order_version == asked.order_version
+  Checkout.Payment.is_paid(state: after) == (own && wire.status == "Accepted" && !Text.is_empty(wire.receipt)) &&
+    (own || after == Checkout.Payment.State.Uncertain(asked))
+}

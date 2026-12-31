@@ -1,6 +1,6 @@
 /**
  * Taut Gate 0 Wave A Track 3 — Client-Realm Stdlib Split (RFC-0001 P0-5)
- * & Pure L3 `Std.Ui.{Resource,OpKey,Pending}` Core Data Modules
+ * & Pure `Std.Ui.{Resource,OpKey,Pending}` Core Data Modules
  * Dual-Runtime Verification Suite (`diff_gate0_std_client.ts`)
  *
  * Runs cleanly under BOTH Bun (JSC) and Node (V8):
@@ -8,21 +8,18 @@
  *   node compiler/tests/diff_gate0_std_client.ts --bin <path-to-tautc>
  */
 
+import { lockContracts } from "./rulesV1.ts";
 import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
 import {
-  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
-  readdirSync,
   readFileSync,
   rmSync,
-  statSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, relative, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -92,102 +89,10 @@ function writeProjFile(root: string, rel: string, content: string): void {
   writeFileSync(p, content, "utf8");
 }
 
-function walkFiles(dir: string, out: string[] = []): string[] {
-  for (const name of readdirSync(dir).sort()) {
-    const abs = join(dir, name);
-    const st = statSync(abs);
-    if (st.isDirectory()) {
-      walkFiles(abs, out);
-    } else if (st.isFile()) {
-      out.push(abs);
-    }
-  }
-  return out;
-}
-
-/**
- * Stages a temporary copy of `./std` with a freshly computed `manifest.json`
- * (without modifying the repo's `std/manifest.json`) so `--allow-unpinned-std
- * --std-dir <stagedStd>` exercises every modified/new stdlib `.tt` file cleanly.
- */
-function createStagedStd(baseTmp: string): string {
-  const staged = join(baseTmp, "staged_std");
-  cpSync(STD_DIR, staged, { recursive: true });
-  const files: Array<{ path: string; sha256: string; bytes: number }> = [];
-  for (const abs of walkFiles(staged)) {
-    const rel = relative(staged, abs).replaceAll("\\", "/");
-    if (rel === "manifest.json" || rel === "build_manifest.ts" || rel.endsWith("/.keep") || rel === ".keep") {
-      continue;
-    }
-    const buf = readFileSync(abs);
-    files.push({
-      path: rel,
-      sha256: createHash("sha256").update(buf).digest("hex"),
-      bytes: buf.length,
-    });
-  }
-  files.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
-  const manifest = JSON.parse(readFileSync(join(staged, "manifest.json"), "utf8")) as Record<string, unknown>;
-  manifest.files = files;
-  writeFileSync(join(staged, "manifest.json"), JSON.stringify(manifest, null, 2) + "\n", "utf8");
-  return staged;
-}
-
-/**
- * Builds a hash-pinned baseline stdlib matching the binary's `PINNED_STD_SHA256`
- * for `tautc verify --ci` (which forbids `--allow-unpinned-std`).
- * When a file in `./std` has been updated ahead of Wave B's `std/manifest.json`
- * regeneration, locates the matching historical blob by SHA-256 via `git rev-list`.
- */
-function createPinnedCiStd(baseTmp: string): string {
-  const pinStd = join(baseTmp, "pin_ci_std");
-  mkdirSync(pinStd, { recursive: true });
-  const manifestPath = join(STD_DIR, "manifest.json");
-  const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as {
-    files: Array<{ path: string; sha256: string }>;
-  };
-  cpSync(manifestPath, join(pinStd, "manifest.json"));
-  for (const entry of manifest.files) {
-    const dst = join(pinStd, entry.path);
-    mkdirSync(dirname(dst), { recursive: true });
-    const livePath = join(STD_DIR, entry.path);
-    const liveBuf = existsSync(livePath) ? readFileSync(livePath) : null;
-    const liveHash = liveBuf ? createHash("sha256").update(liveBuf).digest("hex") : "";
-    if (liveBuf && liveHash === entry.sha256) {
-      writeFileSync(dst, liveBuf);
-      continue;
-    }
-    const revList = spawnSync("git", ["rev-list", "-n", "20", "HEAD", "--", `std/${entry.path}`], {
-      cwd: REPO_ROOT,
-      encoding: "utf8",
-    });
-    const commits = revList.status === 0 ? revList.stdout.trim().split(/\s+/).filter(Boolean) : [];
-    let matchedBuf: Buffer | null = null;
-    for (const sha of commits) {
-      const blob = spawnSync("git", ["show", `${sha}:std/${entry.path}`], {
-        cwd: REPO_ROOT,
-        maxBuffer: 16 * 1024 * 1024,
-      });
-      if (blob.status === 0 && blob.stdout) {
-        const h = createHash("sha256").update(blob.stdout).digest("hex");
-        if (h === entry.sha256) {
-          matchedBuf = blob.stdout;
-          break;
-        }
-      }
-    }
-    if (!matchedBuf) {
-      throw new Error(`Unable to locate pinned baseline blob for std/${entry.path} (sha256=${entry.sha256})`);
-    }
-    writeFileSync(dst, matchedBuf);
-  }
-  return pinStd;
-}
-
 async function main(): Promise<void> {
   const bin = parseBin();
   const engine = typeof (globalThis as { Bun?: unknown }).Bun !== "undefined" ? "Bun" : "Node";
-  console.log(`=== Gate 0 Track 3: Client-Realm Stdlib & Pure L3 Std.Ui.* Suite (${engine}, bin=${bin}) ===`);
+  console.log(`=== Gate 0 Track 3: Client-Realm Stdlib & Pure Std.Ui.* Suite (${engine}, bin=${bin}) ===`);
 
   const tmpDirs: string[] = [];
   const mkTmp = (prefix: string): string => {
@@ -195,10 +100,6 @@ async function main(): Promise<void> {
     tmpDirs.push(d);
     return d;
   };
-
-  const baseTmp = mkTmp("taut_g0_std_base_");
-  const stagedStd = createStagedStd(baseTmp);
-  const pinCiStd = createPinnedCiStd(baseTmp);
 
   try {
     // -------------------------------------------------------------------------
@@ -227,7 +128,7 @@ async function main(): Promise<void> {
         check(existsSync(abs), `§1 missing ${rel}`);
         const fmt = runBin(bin, ["fmt", "--check", abs]);
         check(fmt.status === 0, `§1 tautc fmt --check failed for ${rel}: ${fmt.stdout}\n${fmt.stderr}`);
-        const parsed = runBin(bin, ["--allow-unpinned-std", "--std-dir", stagedStd, "__diff-parse", abs]);
+        const parsed = runBin(bin, ["--std-dir", STD_DIR, "__diff-parse", abs]);
         check(parsed.status === 0, `§1 parse failed for ${rel}: ${parsed.stdout}\n${parsed.stderr}`);
         const src = readFileSync(abs, "utf8");
         check(src.includes(`module ${expectedMod}`), `§1 ${rel} must declare module ${expectedMod}`);
@@ -252,7 +153,7 @@ async function main(): Promise<void> {
       const runNeg = (name: string, relPath: string, source: string, expectedCodes: string[]): void => {
         const proj = mkTmp(`taut_g0_neg_${name}_`);
         writeProjFile(proj, relPath, source);
-        const r = runBin(bin, ["--allow-unpinned-std", "--std-dir", stagedStd, "check", "--json", proj]);
+        const r = runBin(bin, ["--std-dir", STD_DIR, "check", "--json", proj]);
         check(r.status !== 0, `§2 negative '${name}' MUST fail tautc check`);
         let codes: string[] = [];
         try {
@@ -272,7 +173,6 @@ async function main(): Promise<void> {
         "client_imports_sql",
         "src/Ui/BadSql.tt",
         `module Ui.BadSql
-level L1
 realm client
 import Std.Sql
 pub fn bad() -> Int = 0
@@ -284,7 +184,6 @@ pub fn bad() -> Int = 0
         "client_imports_config",
         "src/Ui/BadConfig.tt",
         `module Ui.BadConfig
-level L1
 realm client
 import Std.Config
 pub fn bad() -> Int = 0
@@ -296,7 +195,6 @@ pub fn bad() -> Int = 0
         "client_imports_host_server",
         "src/Ui/BadHostServer.tt",
         `module Ui.BadHostServer
-level L1
 realm client
 import Core.Time
 import Std.Clock
@@ -311,7 +209,6 @@ pub fn bad() -> Core.Time.Instant uses { Host } =
         "server_imports_host_client",
         "src/Srv/BadHostClient.tt",
         `module Srv.BadHostClient
-level L1
 realm server
 import Core.Time
 import Std.Clock
@@ -326,7 +223,6 @@ pub fn bad() -> Core.Time.Instant uses { Host } =
         "shared_imports_host_client",
         "src/Sh/BadHostClient.tt",
         `module Sh.BadHostClient
-level L1
 realm shared
 import Std.Host.Client
 pub fn bad() -> Int = 0
@@ -338,7 +234,6 @@ pub fn bad() -> Int = 0
         "client_live_clock_cannot_discharge_host",
         "src/Ui/BadPureHost.tt",
         `module Ui.BadPureHost
-level L1
 realm client
 import Core.Time
 import Std.Clock
@@ -363,7 +258,6 @@ pub fn illegal_pure() -> Core.Time.Instant =
         proj,
         "src/Ui/ClientStdHarness.tt",
         `module Ui.ClientStdHarness
-level L1
 realm client
 
 import Core.Array
@@ -522,9 +416,9 @@ pub export fn client_crypto_live_sha256_and_b64(
 `,
       );
 
-      const chk = runBin(bin, ["--allow-unpinned-std", "--std-dir", stagedStd, "check", "--json", proj]);
+      const chk = runBin(bin, ["--std-dir", STD_DIR, "check", "--json", proj]);
       check(chk.status === 0, `§3 client harness check failed: ${chk.stdout}\n${chk.stderr}`);
-      const bld = runBin(bin, ["--allow-unpinned-std", "--std-dir", stagedStd, "build", "--js", "--no-cache", proj, "--out", outDir]);
+      const bld = runBin(bin, ["--std-dir", STD_DIR, "build", "--js", "--no-cache", proj, "--out", outDir]);
       check(bld.status === 0, `§3 client harness build failed: ${bld.stdout}\n${bld.stderr}`);
       assert(bld.status === 0, "Client harness must build cleanly");
 
@@ -575,8 +469,8 @@ pub export fn client_crypto_live_sha256_and_b64(
     }
 
     // -------------------------------------------------------------------------
-    // §4. L3 Z3 Verification (`tautc verify --ci`) on `Std.Ui.{OpKey,Resource}`
-    //     and Concrete L3 Consumer Proofs Covering `Pending` Laws
+    // §4. Z3 verification (`tautc verify --ci`) on `Std.Ui.{OpKey,Resource}`
+    //     and consumer proofs for the actual pending stack operations
     // -------------------------------------------------------------------------
     {
       const verifyCoreProj = mkTmp("taut_g0_ui_verify_core_");
@@ -586,7 +480,7 @@ pub export fn client_crypto_live_sha256_and_b64(
 
       // 4b. Verify `Std.Ui.Resource` directly (all non-HOF functions + helpers `verify --ci` exits 0, allProved=true!)
       const resRaw = readFileSync(join(STD_DIR, "Std/Ui/Resource.tt"), "utf8").replaceAll("Std.Ui.", "VerifyUi.");
-      // Strip `@transparent` and `map` (which is a `@transparent` std HOF verified via ANF inlining at callers in 4d!)
+      // An arbitrary callback in Resource.map has no body here. Exercise it at runtime in §5.
       const resNoMap = resRaw
         .replace(/@transparent\n/g, "")
         .replace(
@@ -595,9 +489,10 @@ pub export fn client_crypto_live_sha256_and_b64(
         );
       writeProjFile(verifyCoreProj, "src/VerifyUi/Resource.tt", resNoMap);
 
-      const vCore = runBin(bin, ["--std-dir", pinCiStd, "verify", "--ci", "--json", verifyCoreProj]);
+      lockContracts(bin, verifyCoreProj, ["--std-dir", STD_DIR]);
+      const vCore = runBin(bin, ["--std-dir", STD_DIR, "verify", "--ci", "--no-cache", "--json", verifyCoreProj]);
       check(vCore.status === 0, `§4a/b OpKey+Resource verify --ci must exit 0: ${vCore.stdout}\n${vCore.stderr}`);
-      const vCoreJson = JSON.parse(vCore.stdout.trim()) as {
+      const vCoreJson = JSON.parse(vCore.stdout.trim()).report as {
         allProved: boolean;
         z3Version: string;
         zombieZ3?: number;
@@ -623,188 +518,176 @@ pub export fn client_crypto_live_sha256_and_b64(
         }
       }
 
-      // 4c. Concrete L3 proof of `Pending` stack laws (empty, add, ack_through, settle, drop, has_uncertain, pending_count)
-      //     under `tautc verify --ci` (`Proved` / `ProvedModulo` with 0 failed VCs, zombieZ3=0).
+      check(totalFns === 18, `§4a/b expected 18 OpKey and Resource functions, got ${totalFns}`);
+
+      // Check the concrete Text instantiation, including the result-only
+      // type parameter in empty and the tuple returned by add.
       const verifyPendProj = mkTmp("taut_g0_ui_verify_pend_");
-      writeProjFile(verifyPendProj, "src/VerifyUi/OpKey.tt", opKeySrc);
-      writeProjFile(
-        verifyPendProj,
-        "src/VerifyUi/PendingLaws.tt",
-        `module VerifyUi.PendingLaws
-level L3
+      const pendingSource = `module Ui.PendingLaws
 realm shared
 
 import Core.Array
 import Core.Text
-import VerifyUi.OpKey
-
-pub type OpStatus =
-  | InFlight
-  | Uncertain
-
-pub struct RenameEntry {
-  key: VerifyUi.OpKey.OpKey,
-  title: Text,
-  status: OpStatus,
-}
-
-pub struct RenameStack {
-  next_key: VerifyUi.OpKey.OpKey,
-  entries: Array(RenameEntry),
-}
+import Std.Ui.OpKey
+import Std.Ui.Pending
 
 pub fn empty(
   _ install_id: Text,
-) -> RenameStack
+) -> Std.Ui.Pending.Stack(Text)
   requires !Text.is_empty(install_id)
-  ensures match outcome {
-    Ok(s) => s.next_key.install_id == install_id && s.next_key.seq == 0 && Array.len(s.entries) == 0,
-    Fail(_) => false,
-  }
-= RenameStack { next_key: VerifyUi.OpKey.initial(install_id), entries: [] }
+= Std.Ui.Pending.empty(install_id)
 
 pub fn add(
-  _ stack: RenameStack,
+  _ stack: Std.Ui.Pending.Stack(Text),
   _ title: Text,
-) -> (RenameStack, VerifyUi.OpKey.OpKey)
+) -> (Std.Ui.Pending.Stack(Text), Std.Ui.OpKey.OpKey)
   requires stack.next_key.seq < 9_007_199_254_740_991
   requires Array.len(stack.entries) < 1_000_000
-  ensures match outcome {
+= Std.Ui.Pending.add(stack, title)
+
+pub fn ack_through(
+  _ stack: Std.Ui.Pending.Stack(Text),
+  seq: Int,
+) -> Std.Ui.Pending.Stack(Text)
+= Std.Ui.Pending.ack_through(stack, seq: seq)
+
+pub fn settle(
+  _ stack: Std.Ui.Pending.Stack(Text),
+  key: Std.Ui.OpKey.OpKey,
+) -> Std.Ui.Pending.Stack(Text)
+= Std.Ui.Pending.settle(stack, key: key)
+
+pub fn drop(
+  _ stack: Std.Ui.Pending.Stack(Text),
+  key: Std.Ui.OpKey.OpKey,
+) -> Std.Ui.Pending.Stack(Text)
+= Std.Ui.Pending.drop(stack, key: key)
+
+pub fn has_uncertain(
+  _ stack: Std.Ui.Pending.Stack(Text),
+) -> Bool
+= Std.Ui.Pending.has_uncertain(stack)
+
+pub fn pending_count(
+  _ stack: Std.Ui.Pending.Stack(Text),
+) -> Int
+= Std.Ui.Pending.pending_count(stack)
+
+summary rule "empty" for empty {
+  result.next_key.install_id == install_id && result.next_key.seq == 0 && Array.len(result.entries) == 0
+}
+
+summary rule "add" for add {
+  match outcome {
     Ok((next_stack, assigned)) =>
       assigned.install_id == stack.next_key.install_id && assigned.seq == stack.next_key.seq && next_stack.next_key.install_id == stack.next_key.install_id && next_stack.next_key.seq == stack.next_key.seq + 1 && Array.len(next_stack.entries) == Array.len(stack.entries) + 1,
     Fail(_) => false,
   }
-= {
-  let key = stack.next_key
-  let entry = RenameEntry { key: key, title: title, status: OpStatus.InFlight }
-  let next_entries = Array.push(stack.entries, value: entry)
-  (RenameStack { next_key: VerifyUi.OpKey.next(key), entries: next_entries }, key)
 }
 
-pub fn ack_through(
-  _ stack: RenameStack,
-  seq: Int,
-) -> RenameStack
-  ensures match outcome {
-    Ok(next) => next.next_key.install_id == stack.next_key.install_id && next.next_key.seq == stack.next_key.seq && Array.len(next.entries) <= Array.len(stack.entries),
-    Fail(_) => false,
-  }
-= RenameStack { next_key: stack.next_key, entries: Array.filter(stack.entries, fn(entry) => entry.key.seq > seq) }
+summary rule "ack through" for ack_through {
+  result.next_key.install_id == stack.next_key.install_id && result.next_key.seq == stack.next_key.seq && Array.len(result.entries) <= Array.len(stack.entries)
+}
 
-pub fn settle(
-  _ stack: RenameStack,
-  key: VerifyUi.OpKey.OpKey,
-) -> RenameStack
-  ensures match outcome {
-    Ok(next) => next.next_key.install_id == stack.next_key.install_id && next.next_key.seq == stack.next_key.seq && Array.len(next.entries) <= Array.len(stack.entries),
-    Fail(_) => false,
-  }
-= RenameStack { next_key: stack.next_key, entries: Array.filter(stack.entries, fn(entry) => !VerifyUi.OpKey.same_attempt(entry.key, key)) }
+summary rule "settle" for settle {
+  result.next_key.install_id == stack.next_key.install_id && result.next_key.seq == stack.next_key.seq && Array.len(result.entries) <= Array.len(stack.entries)
+}
 
-pub fn drop(
-  _ stack: RenameStack,
-  key: VerifyUi.OpKey.OpKey,
-) -> RenameStack
-  ensures match outcome {
-    Ok(next) => next.next_key.install_id == stack.next_key.install_id && next.next_key.seq == stack.next_key.seq && Array.len(next.entries) <= Array.len(stack.entries),
-    Fail(_) => false,
-  }
-= settle(stack, key: key)
+summary rule "drop" for drop {
+  result.next_key.install_id == stack.next_key.install_id && result.next_key.seq == stack.next_key.seq && Array.len(result.entries) <= Array.len(stack.entries)
+}
 
-pub fn has_uncertain(
-  _ stack: RenameStack,
-) -> Bool
-= Array.any(
-  stack.entries,
-  fn(entry) => match entry.status {
-    OpStatus.Uncertain => true,
-    OpStatus.InFlight => false,
-  },
-)
-
-@complete
-pub fn pending_count(
-  _ stack: RenameStack,
-) -> Int
-  ensures match outcome {
-    Ok(n) => n == Array.len(stack.entries) && n >= 0,
-    Fail(_) => false,
-  }
-= Array.len(stack.entries)
-`,
-      );
-
-      const vPend = runBin(bin, ["--std-dir", pinCiStd, "verify", "--ci", "--json", verifyPendProj]);
-      const vPendJson = JSON.parse(vPend.stdout.trim()) as {
-        z3Version: string;
-        zombieZ3?: number;
-        modules: Array<{
-          module: string;
-          functions: Array<{ fnName: string; status: string; vcs: Array<{ passed: boolean }> }>;
-        }>;
+summary rule "pending count" for pending_count {
+  result == Array.len(stack.entries) && result >= 0
+}
+`;
+      const verifyPending = (source: string) => {
+        writeProjFile(verifyPendProj, "src/Ui/PendingLaws.tt", source);
+        lockContracts(bin, verifyPendProj, ["--std-dir", STD_DIR]);
+        const result = runBin(bin, ["--std-dir", STD_DIR, "verify", "--ci", "--no-cache", "--json", verifyPendProj]);
+        const data = JSON.parse(result.stdout) as {
+          ok: boolean;
+          rules: Array<{ label: string; required: string; status: string; cached: boolean; admitted: number; inputs: unknown[] }>;
+          report: {
+            z3Version: string;
+            zombieZ3?: number;
+            modules: Array<{
+              module: string;
+              functions: Array<{ fnName: string; status: string; vcs: Array<{ kind: string; passed: boolean }> }>;
+            }>;
+          };
+        };
+        assert(data.report !== undefined, `§4c missing verification report: ${result.stdout} ${result.stderr}`);
+        return { ...data, status: result.status };
       };
-      check(vPendJson.z3Version.includes("Z3"), `§4c expected real Z3, got ${vPendJson.z3Version}`);
-      check((vPendJson.zombieZ3 ?? 0) === 0, `§4c expected zombieZ3=0, got ${vPendJson.zombieZ3}`);
-      const pendMod = vPendJson.modules.find((m) => m.module === "VerifyUi.PendingLaws");
-      check(pendMod !== undefined && pendMod.functions.length === 7, "§4c expected 7 PendingLaws functions");
-      for (const fn of pendMod?.functions ?? []) {
+      const pending = verifyPending(pendingSource);
+      check(pending.status === 0 && pending.ok, "§4c Pending consumer verification must succeed");
+      check(pending.report.z3Version.includes("Z3"), "§4c expected real Z3");
+      check((pending.report.zombieZ3 ?? 0) === 0, "§4c expected zombieZ3=0");
+      const functions = pending.report.modules.find(m => m.module === "Ui.PendingLaws")?.functions ?? [];
+      const laws = ["empty", "add", "ack_through", "settle", "drop", "pending_count"];
+      check(functions.length === laws.length + 1 && pending.rules.length === laws.length, "§4c expected seven consumers and six rules");
+      for (const name of laws) {
+        const fn = functions.find(f => f.fnName === name);
+        const rule = pending.rules.find(r => r.label === name.replaceAll("_", " "));
+        check(fn?.status === "Proved" && fn.vcs.some(v => v.kind === "Ensures"), `§4c ${name} must prove its postcondition`);
+        check(rule?.required === "Proved" && rule.status === "Proved" && !rule.cached && rule.admitted > 0,
+          `§4c ${name} must have an uncached proof and a witness`);
+      }
+      const uncertain = functions.find(f => f.fnName === "has_uncertain");
+      check(uncertain?.status === "Proved" || uncertain?.status === "ProvedModulo", "§4c has_uncertain requires at least conditional evidence");
+      for (const fn of functions) {
         totalFns++;
         totalVcs += fn.vcs.length;
-        check(
-          fn.status === "Proved" || fn.status === "ProvedModulo",
-          `§4c PendingLaws.${fn.fnName} must be Proved/ProvedModulo, got ${fn.status}`,
-        );
-        const failedVcs = fn.vcs.filter((v) => !v.passed);
-        check(failedVcs.length === 0, `§4c PendingLaws.${fn.fnName} has failed VCs`);
+        check(fn.vcs.every(v => v.passed), `§4c PendingLaws.${fn.fnName} has failed checks`);
       }
-      check(totalFns === 25 && totalVcs >= 39, `§4 expected 25 proved fns and >=39 VCs, got ${totalFns}/${totalVcs}`);
+      const wrong = verifyPending(pendingSource.replace("stack.next_key.seq + 1", "stack.next_key.seq + 2"));
+      check(wrong.status === 1 && !wrong.ok && wrong.rules.some(r => r.label === "add" && r.status === "Refuted" && r.inputs.length === 2),
+        "§4c the actual add must refute a two-step sequence advance with executable inputs");
 
-      // 4d. Also verify `@transparent` `Std.Ui.Resource.value_or`, `Std.Ui.Resource.is_fresh`,
-      //     and `Std.Ui.OpKey` prove cleanly in a caller importing directly from stagedStd!
+      // Verify imported Resource.value_or and OpKey.next from the same pinned library.
       const inlineProj = mkTmp("taut_g0_ui_inline_");
       writeProjFile(
         inlineProj,
         "src/Ui/MapProof.tt",
         `module Ui.MapProof
-level L3
 realm shared
 
 import Std.Ui.OpKey
 import Std.Ui.Resource
 
-@complete
 pub fn value_or_check(
   _ r: Std.Ui.Resource.Resource(Int, Text),
   _ fb: Int,
 ) -> Int
-  ensures match outcome {
-    Ok(v) => match r {
-      Std.Ui.Resource.Resource.Available { value, .. } => v == value,
-      Std.Ui.Resource.Resource.Loading | Std.Ui.Resource.Resource.Unavailable(_) => v == fb,
-    },
-    Fail(_) => false,
-  }
 = Std.Ui.Resource.value_or(r, fb)
 
-@complete
 pub fn next_seq_after(
   _ k: Std.Ui.OpKey.OpKey,
 ) -> Int
   requires k.seq < 1000000
-  ensures match outcome {
-    Ok(s) => s == k.seq + 1 && s > 0,
-    Fail(_) => false,
-  }
 = Std.Ui.OpKey.seq_of(Std.Ui.OpKey.next(k))
+
+summary rule "value or check" for value_or_check {
+  match r {
+      Std.Ui.Resource.Resource.Available { value, .. } => result == value,
+      Std.Ui.Resource.Resource.Loading | Std.Ui.Resource.Resource.Unavailable(_) => result == fb,
+    }
+}
+
+summary rule "next seq after" for next_seq_after {
+  result == k.seq + 1 && result > 0
+}
 `,
       );
-      const vInline = runBin(bin, ["--allow-unpinned-std", "--std-dir", stagedStd, "verify", "--json", inlineProj]);
+      lockContracts(bin, inlineProj, ["--std-dir", STD_DIR]);
+      const vInline = runBin(bin, ["--std-dir", STD_DIR, "verify", "--ci", "--no-cache", "--json", inlineProj]);
       check(vInline.status === 0, `§4d @transparent Resource.value_or & OpKey caller verify failed: ${vInline.stdout}\n${vInline.stderr}`);
-      const vInlineJson = JSON.parse(vInline.stdout.trim()) as { allProved: boolean; zombieZ3?: number };
+      const vInlineJson = JSON.parse(vInline.stdout.trim()).report as { allProved: boolean; zombieZ3?: number };
       check(vInlineJson.allProved === true, `§4d expected caller allProved=true`);
       check((vInlineJson.zombieZ3 ?? 0) === 0, `§4d expected caller zombieZ3=0`);
 
-      console.log(`  [§4] Z3 verify --ci (${totalFns} fns, ${totalVcs} VCs, 0 unproven, zombieZ3=0) + caller Std.Ui.* proof (${engine}): OK`);
+      console.log(`  [§4] Z3 verify --ci (${totalFns} fns, ${totalVcs} VCs, 6 pending proofs, has_uncertain=${uncertain?.status}, zombieZ3=0) + caller Std.Ui.* proof (${engine}): OK`);
     }
 
     // -------------------------------------------------------------------------
@@ -817,7 +700,6 @@ pub fn next_seq_after(
         uiProj,
         "src/Ui/CoreUiBehavior.tt",
         `module Ui.CoreUiBehavior
-level L3
 realm client
 
 import Core.Array
@@ -934,9 +816,9 @@ pub export fn test_pending_rebase_and_uncertain() -> (Int, Int, Int, Int, Bool, 
 `,
       );
 
-      const chkUi = runBin(bin, ["--allow-unpinned-std", "--std-dir", stagedStd, "check", "--json", uiProj]);
+      const chkUi = runBin(bin, ["--std-dir", STD_DIR, "check", "--json", uiProj]);
       check(chkUi.status === 0, `§5 UI behavior check failed: ${chkUi.stdout}\n${chkUi.stderr}`);
-      const bldUi = runBin(bin, ["--allow-unpinned-std", "--std-dir", stagedStd, "build", "--js", "--no-cache", uiProj, "--out", uiOut]);
+      const bldUi = runBin(bin, ["--std-dir", STD_DIR, "build", "--js", "--no-cache", uiProj, "--out", uiOut]);
       check(bldUi.status === 0, `§5 UI behavior build failed: ${bldUi.stdout}\n${bldUi.stderr}`);
       assert(bldUi.status === 0, "UI behavior module must build cleanly");
 

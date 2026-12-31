@@ -13,7 +13,7 @@
  *   - `taut_audit_filmstrip`:    `tautc audit --filmstrip --json <project>`
  *   - `taut_query_cost`:         `tautc query <target> --cost --json <project>`
  *   - `taut_verify_summary`:     `tautc verify --ci --json <project>`
- *   - `taut_audit_diff`:         `tautc audit --diff <base> --separated --filmstrip --json <head>`
+ *   - `taut_audit_diff`:         `tautc audit --diff <base> --json <head>`
  *   - `taut_discover`:           `tautc docs [-s <query>] [--kind ..] [--realm ..] [--target ..] [--limit ..] --json`
  *   - `taut_docs`:               `tautc docs <id> [--example] --json`
  *   - `taut_query`:              `tautc query [--emitted] <pattern> --json <project>`
@@ -49,7 +49,7 @@ export const TOOLS = Object.freeze([
   {
     name: "taut_audit_interactions",
     description:
-      "Run `tautc audit --interactions --json <project>` and return the structured Action-to-Outcome decision table (control -> UiMsg -> Machine -> Cmd -> HTTP Route -> [L3 Proved]/[Assumed] + updated screen regions).",
+      "Run `tautc audit --interactions --json <project>` and return the structured Action-to-Outcome decision table (control -> UiMsg -> Machine -> Cmd -> HTTP Route -> [Unchecked]/[Assumed] + updated screen regions).",
     inputSchema: {
       type: "object",
       properties: {
@@ -109,14 +109,6 @@ export const TOOLS = Object.freeze([
           type: "string",
           description: "Path to the Taut project directory (or .tt file).",
         },
-        z3_only: {
-          type: "boolean",
-          description: "Optional: pass `--z3-only` to `tautc verify`.",
-        },
-        no_cache: {
-          type: "boolean",
-          description: "Optional: pass `--no-cache` to `tautc verify`.",
-        },
       },
       required: ["project"],
       additionalProperties: false,
@@ -125,7 +117,7 @@ export const TOOLS = Object.freeze([
   {
     name: "taut_audit_diff",
     description:
-      "Run `tautc audit --diff <base> --separated --filmstrip --json <head>` and return conservative verdict alongside separated Changed, Established Unchanged, Still Requires Review sections and before/after Inhabitation Filmstrip diff.",
+      "Compare protected rules and wire compatibility against a base source tree.",
     inputSchema: {
       type: "object",
       properties: {
@@ -136,10 +128,6 @@ export const TOOLS = Object.freeze([
         head: {
           type: "string",
           description: "Path to the head (after) Taut project directory or .tt file.",
-        },
-        z3: {
-          type: "boolean",
-          description: "Optional: enable Z3 semantic equivalence checking (`--z3`).",
         },
       },
       required: ["base", "head"],
@@ -333,7 +321,9 @@ function parseTautcJson(raw) {
   }
 }
 
-function summarizeVerifyReport(report, exitCode) {
+function summarizeVerifyReport(result, exitCode) {
+  const report = result.report;
+  if (!report) return { ok: false, exitCode, error: result.error };
   const modules = Array.isArray(report?.modules) ? report.modules : [];
   let totalFunctions = 0;
   let provedFunctions = 0;
@@ -359,7 +349,6 @@ function summarizeVerifyReport(report, exitCode) {
     }
     return {
       module: String(m?.module ?? ""),
-      level: String(m?.level ?? ""),
       allProved: Boolean(m?.allProved),
       functionCount: fns.length,
       provedFunctions: modProved,
@@ -370,9 +359,11 @@ function summarizeVerifyReport(report, exitCode) {
 
   const provedModules = moduleSummaries.filter((m) => m.allProved).length;
   return {
-    ok: true,
+    ok: result.ok,
     exitCode,
-    allProved: Boolean(report?.allProved),
+    rules: result.rules,
+    safety: result.safety,
+    allProved: report.allProved,
     z3Version: typeof report?.z3Version === "string" ? report.z3Version : "",
     totalDurationMs: typeof report?.totalDurationMs === "number" ? report.totalDurationMs : 0,
     summary: {
@@ -501,10 +492,7 @@ export function createMcpServer(options = {}) {
 
       case "taut_verify_summary": {
         const project = resolveProjectPath(assertNonEmptyString(args.project, "project"), cwd);
-        const cliArgs = ["verify", "--ci", "--json"];
-        if (args.z3_only === true) cliArgs.push("--z3-only");
-        if (args.no_cache === true) cliArgs.push("--no-cache");
-        cliArgs.push(project);
+        const cliArgs = ["verify", "--ci", "--json", project];
         const res = await runTautc(bin, cliArgs, { cwd, timeoutMs, activeChildren });
         const parsed = parseTautcJson(res.stdout);
         if (!parsed.ok) {
@@ -520,9 +508,7 @@ export function createMcpServer(options = {}) {
       case "taut_audit_diff": {
         const base = resolveProjectPath(assertNonEmptyString(args.base, "base"), cwd);
         const head = resolveProjectPath(assertNonEmptyString(args.head, "head"), cwd);
-        const cliArgs = ["audit", "--diff", base, "--separated", "--filmstrip", "--json"];
-        if (args.z3 === true) cliArgs.push("--z3");
-        cliArgs.push(head);
+        const cliArgs = ["audit", "--ci", "--diff", base, "--json", head];
         const res = await runTautc(bin, cliArgs, { cwd, timeoutMs, activeChildren });
         const parsed = parseTautcJson(res.stdout);
         if (!parsed.ok) {
@@ -531,23 +517,7 @@ export function createMcpServer(options = {}) {
             true,
           );
         }
-        const raw = parsed.value;
-        const separated = raw?.separated ?? {
-          changed: [],
-          established_unchanged: [],
-          still_requires_review: [],
-        };
-        return makeToolResult(
-          {
-            ...raw,
-            exitCode: res.exitCode,
-            separated,
-            changed: separated.changed ?? [],
-            established_unchanged: separated.established_unchanged ?? [],
-            still_requires_review: separated.still_requires_review ?? [],
-          },
-          res.exitCode === 2,
-        );
+        return makeToolResult({ ...parsed.value, exitCode: res.exitCode }, res.exitCode === 2);
       }
 
       case "taut_discover": {

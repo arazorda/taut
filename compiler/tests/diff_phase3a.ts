@@ -7,6 +7,8 @@
  *   node compiler/tests/diff_phase3a.ts [--bin <path-to-tautc>]
  */
 
+import { countTestZ3 } from "./helpers/process_leaks.ts";
+import { lockContracts } from "./rulesV1.ts";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -100,20 +102,6 @@ function writeProjFile(root: string, rel: string, content: string): void {
   writeFileSync(p, content, "utf8");
 }
 
-function countZombieZ3(): number {
-  const r = spawnSync("ps", ["-eo", "pid,ppid,comm"], { encoding: "utf8" });
-  if (r.status !== 0) return 0;
-  let count = 0;
-  for (const line of (r.stdout ?? "").split("\n")) {
-    const m = line.trim().match(/^(\d+)\s+(\d+)\s+(.+)$/);
-    if (!m) continue;
-    const ppid = Number(m[2]);
-    const comm = m[3].trim();
-    if (comm === "z3" && ppid === process.pid) count++;
-  }
-  return count;
-}
-
 async function runSuite(): Promise<void> {
   const bin = parseArgs();
   const tscBin = findTsc();
@@ -147,7 +135,7 @@ async function runSuite(): Promise<void> {
       writeProjFile(
         syncProj,
         "src/Sync/Only.tt",
-        `module Sync.Only\nlevel L1\nrealm shared\npub export fn add(a: Int, b: Int) -> Int = a + b\npub export fn rt_name() -> Text = "_taut_async.mjs"\npub export fn rt_imp() -> Text = "from './_taut_async.mjs'"\n`,
+        `module Sync.Only\nrealm shared\npub export fn add(a: Int, b: Int) -> Int = a + b\npub export fn rt_name() -> Text = "_taut_async.mjs"\npub export fn rt_imp() -> Text = "from './_taut_async.mjs'"\n`,
       );
       const bs1 = runBin(bin, ["build", "--js", syncProj, "--out", syncOut]);
       check(bs1.status === 0, `sync cold build failed: ${bs1.stderr}`);
@@ -186,10 +174,10 @@ async function runSuite(): Promise<void> {
       const mixProj = mkTmp("taut_p3a_mix_");
       const mixOut = join(mixProj, "out");
       const mixCache = join(mixProj, ".taut-cache");
-      writeProjFile(mixProj, "src/Mix/A.tt", `module Mix.A\nlevel L1\nrealm server\npub fn slow(x: Int) -> Int uses { Async } = Scope.step_read("m", fn() => x).await\n`);
-      writeProjFile(mixProj, "src/Mix/B.tt", `module Mix.B\nlevel L1\nrealm shared\npub export fn inc(x: Int) -> Int = x + 1\n`);
+      writeProjFile(mixProj, "src/Mix/A.tt", `module Mix.A\nrealm server\npub fn slow(x: Int) -> Int uses { Async } = Scope.step_read("m", fn() => x).await\n`);
+      writeProjFile(mixProj, "src/Mix/B.tt", `module Mix.B\nrealm shared\npub export fn inc(x: Int) -> Int = x + 1\n`);
       check(runBin(bin, ["build", "--js", "--cache-dir", mixCache, mixProj, "--out", mixOut]).status === 0, "mixed cold build failed");
-      writeProjFile(mixProj, "src/Mix/B.tt", `module Mix.B\nlevel L1\nrealm shared\npub export fn inc(x: Int) -> Int = x + 2\n`);
+      writeProjFile(mixProj, "src/Mix/B.tt", `module Mix.B\nrealm shared\npub export fn inc(x: Int) -> Int = x + 2\n`);
       check(runBin(bin, ["build", "--js", "--cache-dir", mixCache, mixProj, "--out", mixOut]).status === 0 && existsSync(join(mixOut, "_taut_async.mjs")), "mixed partial rebuild deleted _taut_async.mjs");
 
       const simRtBlood = readFileSync(resolve(__dirname, "../pkg/taut_js/src/sim_runtime.blood"), "utf8");
@@ -227,7 +215,7 @@ async function runSuite(): Promise<void> {
       writeProjFile(
         dtsProj,
         "src/Dts/Refs.tt",
-        `module Dts.Refs\nlevel L1\nrealm server\npub error AsyncErr = | Held(Task(Int)) | InScope(Scope)\npub struct Holder { s: Scope, t: Task(Int), }\npub export fn touch(t: Task(Int), s: Scope) -> Int = 1\n`,
+        `module Dts.Refs\nrealm server\npub error AsyncErr = | Held(Task(Int)) | InScope(Scope)\npub struct Holder { s: Scope, t: Task(Int), }\npub export fn touch(t: Task(Int), s: Scope) -> Int = 1\n`,
       );
       const bd = runBin(bin, ["build", "--js", "--no-cache", dtsProj, "--out", dtsOut]);
       check(bd.status === 0, `dts build failed: ${bd.stdout}\n${bd.stderr}`);
@@ -243,8 +231,12 @@ async function runSuite(): Promise<void> {
       check(tsc.status === 0, `Dts.Refs.d.ts tsc --strict failed:\n${tsc.stdout}\n${tsc.stderr}`);
 
       // Pure L3 core verification (`reserve_cas`, `order_total` Proved; effectful fns MUST be Unknown!)
-      const ver = runBin(bin, ["verify", "--ci", "--json", ORDER_SERVICE_PATH]);
-      const vj = JSON.parse(ver.stdout) as { modules: Array<{ functions: Array<{ fnName: string; status: string }> }> };
+      const verProj = mkTmp("taut_p3a_verify_");
+      mkdirSync(join(verProj, "src/Order"), { recursive: true });
+      writeFileSync(join(verProj, "src/Order/Service.tt"), readFileSync(ORDER_SERVICE_PATH, "utf8"), "utf8");
+      lockContracts(bin, verProj);
+      const ver = runBin(bin, ["verify", "--ci", "--json", verProj]);
+      const vj = JSON.parse(ver.stdout).report as { modules: Array<{ functions: Array<{ fnName: string; status: string }> }> };
       const fns = vj.modules?.[0]?.functions ?? [];
       const stOf = (name: string) => fns.find((f) => f.fnName === name)?.status;
       check(stOf("reserve_cas") === "Proved", `reserve_cas expected Proved, got ${stOf("reserve_cas")}`);
@@ -265,7 +257,6 @@ async function runSuite(): Promise<void> {
         ffiProj,
         "src/Ffi/Demo.tt",
         `module Ffi.Demo
-level L1
 realm server
 pub struct Req {
   id: Int,
@@ -428,11 +419,11 @@ export async function merge(r1, r2) { try { r1.id = 666; } catch {} try { r2.id 
       // Commit 122: cross-module qualified `encode Req.schema` must NOT encode `Other.Req`
       const qencProj = mkTmp("taut_p3a_qenc_");
       const qencOut = join(qencProj, "out");
-      writeProjFile(qencProj, "src/Other/Types.tt", `module Other.Types\nlevel L1\nrealm server\npub struct Req {\n  n: Int,\n}\n`);
+      writeProjFile(qencProj, "src/Other/Types.tt", `module Other.Types\nrealm server\npub struct Req {\n  n: Int,\n}\n`);
       writeProjFile(
         qencProj,
         "src/Main/App.tt",
-        `module Main.App\nlevel L1\nrealm server\nimport Other.Types\npub struct Req {\n  id: Int,\n}\nforeign npm "./mock_q.mjs" as Mock\nforeign fn Mock.read(a: Req, b: Types.Req) -> Int\n  via Promise\n  uses { Async }\n  access read\n  idempotent true\n  encode Req.schema\npub export fn call_read(a: Int, b: Int) -> Int uses { Async } = {\n  let x = Req { id: a }\n  let y = Types.Req { n: b }\n  Mock.read(a: x, b: y).await\n}\n`,
+        `module Main.App\nrealm server\nimport Other.Types\npub struct Req {\n  id: Int,\n}\nforeign npm "./mock_q.mjs" as Mock\nforeign fn Mock.read(a: Req, b: Types.Req) -> Int\n  via Promise\n  uses { Async }\n  access read\n  idempotent true\n  encode Req.schema\npub export fn call_read(a: Int, b: Int) -> Int uses { Async } = {\n  let x = Req { id: a }\n  let y = Types.Req { n: b }\n  Mock.read(a: x, b: y).await\n}\n`,
       );
       const bqe = runBin(bin, ["build", "--js", "--no-cache", qencProj, "--out", qencOut]);
       check(bqe.status === 0, `qualified encode build failed: ${bqe.stdout}\n${bqe.stderr}`);
@@ -498,97 +489,97 @@ export async function merge(r1, r2) { try { r1.id = 666; } catch {} try { r2.id 
     // -------------------------------------------------------------------------
     {
       const negCases: Array<[string, string, string]> = [
-        ["scope_escape", `module Neg.Sc\nlevel L1\nrealm server\npub fn bad() -> Scope uses { Async } = with_scope(fn(s) => s).await\n`, "ScopeEscapeForbidden"],
-        ["task_escape", `module Neg.Tk\nlevel L1\nrealm server\npub fn bad() -> Task(Int) uses { Async } = with_scope(fn(s) => Scope.spawn(s, fn() => 1)).await\n`, "ScopeEscapeForbidden"],
-        ["closure_scope_escape", `module Neg.Cl\nlevel L1\nrealm server\npub fn bad() -> fn() -> () uses { Async } = with_scope(fn(s) => fn() => Scope.on_abort(s, fn() => ())).await\n`, "ScopeEscapeForbidden"],
-        ["param_scope_spawn_escape", `module Neg.ParSc\nlevel L1\nrealm server\npub fn bad(outer: Scope) -> Int uses { Async } = with_scope(fn(inner) => {\n  let _ = Scope.spawn(outer, fn() => Scope.spawn(inner, fn() => 1))\n  0\n}).await\n`, "ScopeEscapeForbidden"],
-        ["param_scope_on_abort_escape", `module Neg.ParAb\nlevel L1\nrealm server\npub fn bad(outer: Scope) -> Int uses { Async } = with_scope(fn(inner) => {\n  Scope.on_abort(outer, fn() => Scope.on_abort(inner, fn() => ()))\n  0\n}).await\n`, "ScopeEscapeForbidden"],
-        ["ref_helper_escape", `module Neg.RefH\nlevel L1\nrealm server\nfn stash(r: Ref(fn() -> () uses { Async }), f: fn() -> () uses { Async }) -> () = Ref.set(r, f)\npub fn bad() -> Int uses { Async } = {\n  let cell: Ref(fn() -> () uses { Async }) = Ref.new(fn() => ())\n  with_scope(fn(s) => {\n    stash(r: cell, f: fn() => Scope.on_abort(s, fn() => ()))\n    0\n  }).await\n}\n`, "TypeMismatch"],
-        ["captured_ref_closure_escape", `module Neg.CapRef\nlevel L1\nrealm server\npub fn bad() -> Int uses { Async } = {\n  let cell: Ref(fn() -> ()) = Ref.new(fn() => ())\n  let put = fn(g: fn() -> ()) => Ref.set(cell, g)\n  with_scope(fn(s) => {\n    put(fn() => Scope.on_abort(s, fn() => ()))\n    0\n  }).await\n}\n`, "TypeMismatch"],
-        ["duration_in_expr", `module Neg.Dur\nlevel L1\nrealm shared\npub export fn f() -> Int = 10_seconds\n`, "InvalidNumberLiteral"],
-        ["retry_non_idempotent", `module Neg.Retry\nlevel L1\nrealm server\nforeign npm "pay" as Pay\nforeign fn Pay.charge() -> Int idempotent false\npub fn bad() -> Int uses { NonIdempotent } = Schedule.retry(3, fn() => Pay.charge())\n`, "RetryNonIdempotent"],
-        ["retry_bad_arity", `module Neg.RetryAr\nlevel L1\nrealm server\nfn takes_int(x: Int) -> Int = x\npub fn bad() -> Int = Schedule.retry(3, takes_int)\n`, "ArityMismatch"],
-        ["retry_non_fn", `module Neg.RetryNf\nlevel L1\nrealm server\npub fn bad() -> Int = Schedule.retry(3, 42)\n`, "TypeMismatch"],
-        ["retry_undeclared_fail", `module Neg.RetryFl\nlevel L1\nrealm server\npub error E = | Bad\nfn f() -> Int fails E = fail E.Bad\npub fn bad() -> Int = Schedule.retry(3, fn() => f())\n`, "Unhandled"],
-        ["unawaited_async_fn_val", `module Neg.FnVal\nlevel L1\nrealm server\nfn slow() -> Int uses { Async } = 1\npub fn bad() -> Int uses { Async } = {\n  let g = slow\n  g()\n}\n`, "UnhandledAsync"],
-        ["sync_map_async_cb", `module Neg.MapAsync\nlevel L1\nrealm server\nimport Core.Array\npub fn bad(xs: Array(Int)) -> Array(Int) uses { Async } = Array.map(xs, fn(x) => Scope.step_read("k", fn() => x).await)\n`, "TypeMismatch"],
-        ["cap_realm_violation", `module Neg.CapRealm\nlevel L1\nrealm shared\npub cap SrvOnly in realm server\npub fn bad() -> Int uses { SrvOnly } = 1\n`, "Realm"],
-        ["layer_provides_async", `module Neg.LayAsync\nlevel L1\nrealm server\npub layer L provides { Async } = { Async: 1, }\n`, "Layer"],
-        ["cyclic_layer", `module Neg.CycLayer\nlevel L1\nrealm server\npub cap A\npub cap B\npub layer LA provides { A } = LB\npub layer LB provides { B } = LA\n`, "CyclicLayer"],
-        ["layer_cap_leak", `module Neg.LayerLeak\nlevel L1\nrealm server\npub cap Db in realm server\nfn q() -> Int uses { Db } = 1\npub layer L provides { Db } = { Db: 1, }\npub fn bad() -> Int = {\n  let _ = with_layer(L, fn() => q())\n  q()\n}\n`, "MissingCapability"],
-        ["missing_async", `module Neg.NoAsync\nlevel L1\nrealm server\npub fn bad() -> Int = with_scope(fn(s) => 1).await\n`, "MissingCapability"],
-        ["unhandled_async", `module Neg.NoAwait\nlevel L1\nrealm server\npub fn bad() -> Int uses { Async } = with_scope(fn(s) => 1)\n`, "UnhandledAsync"],
-        ["predecl_bad_hof", `module Neg.PreHof\nlevel L1\nrealm server\nimport Core.Array\npub fn bad_cb(x: Text) -> Int = 1\npub fn f(xs: Array(Int)) -> Array(Int) uses { Async } = Array.map_par_async(xs, 2, bad_cb).await\n`, "TypeMismatch"],
-        ["ref_in_pure_l3", `module Neg.RefL3\nlevel L3\nrealm shared\npub fn bad() -> Int = {\n  let r = Ref.new(1)\n  Ref.get(r)\n}\n`, "MissingCapability"],
-        ["ref_in_pure_l3_with_layer", `module Neg.RefL3L\nlevel L3\nrealm server\npub cap Db in realm server\npub layer L provides { Db } = { Db: 1, }\npub fn bad() -> Int = {\n  let r = Ref.new(1)\n  with_layer(L, fn() => Ref.set(r, 2))\n}\n`, "MissingCapability"],
-        ["piped_retry_non_idempotent", `module Neg.PipeRetry\nlevel L1\nrealm server\nforeign npm "pay" as Pay\nforeign fn Pay.charge() -> Int idempotent false\npub fn bad() -> Int uses { NonIdempotent } = (fn() => Pay.charge()) |> Schedule.retry\n`, "RetryNonIdempotent"],
-        ["piped_sync_map_async_cb", `module Neg.PipeMap\nlevel L1\nrealm server\nimport Core.Array\nfn a(x: Int) -> Int uses { Async } = x\npub fn bad(xs: Array(Int)) -> Array(Int) uses { Async } = xs |> Array.map(a)\n`, "TypeMismatch"],
-        ["fold_async_step", `module Neg.FoldAsync\nlevel L1\nrealm server\nimport Core.Array\nfn async_step(acc: Int, x: Int) -> Int uses { Async } = acc + x\npub fn bad(xs: Array(Int)) -> Int uses { Async } = Array.fold(xs, init: 0, step: async_step)\n`, "TypeMismatch"],
-        ["domain_duration_bound", `module Neg.DomDur\nlevel L1\nrealm server\npub domain D = Int in 0..=10_seconds\n`, "InvalidNumberLiteral"],
-        ["ref_fn_return_escape", `module Neg.RefRetEsc\nlevel L1\nrealm server\npub fn bad() -> Ref(fn() -> ()) uses { Async } = with_scope(fn(s) => {\n  let cell = Ref.new(fn() => ())\n  Ref.set(cell, fn() => Scope.on_abort(s, fn() => ()))\n  cell\n}).await\n`, "ScopeEscapeForbidden"],
-        ["ref_record_put_escape", `module Neg.RefRecPut\nlevel L1\nrealm server\npub fn bad() -> () uses { Async } = {\n  let box = { c: Ref.new(fn() => ()) }\n  let put = fn(g: fn() -> ()) => Ref.set(box.c, g)\n  with_scope(fn(s) => {\n    put(fn() => Scope.on_abort(s, fn() => ()))\n  }).await\n}\n`, "TypeMismatch"],
-        ["ref_struct_put_escape", `module Neg.RefStructPut\nlevel L1\nrealm server\npub struct Holder {\n  c: Ref(fn() -> ()),\n}\npub fn bad() -> () uses { Async } = {\n  let box = Holder { c: Ref.new(fn() => ()) }\n  let put = fn(g: fn() -> ()) => Ref.set(box.c, g)\n  with_scope(fn(s) => {\n    put(fn() => Scope.on_abort(s, fn() => ()))\n  }).await\n}\n`, "TypeMismatch"],
-        ["ref_adt_put_escape", `module Neg.RefAdtPut\nlevel L1\nrealm server\npub type Holder = | Wrap(Ref(fn() -> ()))\npub fn bad() -> () uses { Async } = {\n  let box = Wrap(Ref.new(fn() => ()))\n  let put = fn(g: fn() -> ()) => match box {\n    Wrap(r) => Ref.set(r, g),\n  }\n  with_scope(fn(s) => {\n    put(fn() => Scope.on_abort(s, fn() => ()))\n  }).await\n}\n`, "TypeMismatch"],
-        ["ref_struct_param_stash", `module Neg.RefStParam\nlevel L1\nrealm server\npub struct Holder {\n  c: Ref(fn() -> ()),\n}\nfn stash(h: Holder, s: Scope) -> () = Ref.set(h.c, fn() => Scope.on_abort(s, fn() => ()))\npub fn bad() -> () uses { Async } = {\n  let box = Holder { c: Ref.new(fn() => ()) }\n  with_scope(fn(s) => stash(h: box, s: s)).await\n}\n`, "TypeMismatch"],
-        ["ref_adt_param_stash", `module Neg.RefAdtParam\nlevel L1\nrealm server\npub type Holder = | Wrap(Ref(fn() -> ()))\nfn stash(h: Holder, s: Scope) -> () = match h {\n  Wrap(r) => Ref.set(r, fn() => Scope.on_abort(s, fn() => ())),\n}\npub fn bad() -> () uses { Async } = {\n  let box = Wrap(Ref.new(fn() => ()))\n  with_scope(fn(s) => stash(h: box, s: s)).await\n}\n`, "TypeMismatch"],
-        ["ref_opaque_param_stash", `module Neg.RefOpParam\nlevel L1\nrealm server\nopaque type Holder = Ref(fn() -> ())\nfn stash(h: Holder, s: Scope) -> () = Ref.set(h, fn() => Scope.on_abort(s, fn() => ()))\npub fn bad(box: Holder) -> () uses { Async } = {\n  with_scope(fn(s) => stash(h: box, s: s)).await\n}\n`, "TypeMismatch"],
-        ["sync_map_with_layer_async", `module Neg.MapLayerAsync\nlevel L1\nrealm server\nimport Core.Array\npub cap C in realm server\npub layer L provides { C } = { C: 1, }\nfn an(x: Int) -> Int uses { C, Async } = Scope.step_read("k", fn() => x).await\npub fn bad() -> Array(Int) uses { Async } = Array.map([1, 2], fn(x) => with_layer(L, fn() => an(x: 5).await))\n`, "TypeMismatch"],
-        ["fold_escape_direct", `module Neg.FoldEscD\nlevel L1\nrealm server\nimport Core.Array\npub fn bad() -> () uses { Async } = {\n  let r = Ref.new(fn() => ())\n  with_scope(fn(s) => {\n    let _ = Array.fold([1], init: fn() => Scope.on_abort(s, fn() => ()), step: fn(f, x) => {\n      Ref.set(r, f)\n      f\n    })\n    ()\n  }).await\n}\n`, "ScopeEscapeForbidden"],
-        ["fold_escape_piped", `module Neg.FoldEscP\nlevel L1\nrealm server\nimport Core.Array\npub fn bad() -> () uses { Async } = {\n  let r = Ref.new(fn() => ())\n  with_scope(fn(s) => {\n    let _ = [1] |> Array.fold(init: fn() => Scope.on_abort(s, fn() => ()), step: fn(f, x) => {\n      Ref.set(r, f)\n      f\n    })\n    ()\n  }).await\n}\n`, "ScopeEscapeForbidden"],
-        ["piped_fn_val_orphan_escape", `module Neg.PipeFnEsc\nlevel L1\nrealm server\nfn stash2(f: fn() -> (), r: Ref(fn() -> ())) -> () = Ref.set(r, f)\npub fn bad() -> () uses { Async } = {\n  let r = Ref.new(fn() => ())\n  let f = stash2\n  with_scope(fn(s) => {\n    let g = fn() => Scope.on_abort(s, fn() => ())\n    g |> f(r)\n  }).await\n}\n`, "TypeMismatch"],
-        ["outer_ref_in_inner_holder", `module Neg.OutRefInH\nlevel L1\nrealm server\npub struct H {\n  c: Ref(fn() -> ()),\n}\nfn pair(h: H, s: Scope) -> Int = {\n  Ref.set(h.c, fn() => Scope.on_abort(s, fn() => ()))\n  7\n}\npub fn bad() -> Int uses { Async } = {\n  let r = Ref.new(fn() => ())\n  with_scope(fn(s) => pair(h: H { c: r }, s: s)).await\n}\n`, "TypeMismatch"],
-        ["outer_holder_with_inner_scope", `module Neg.OutHInS\nlevel L1\nrealm server\npub struct H {\n  c: Ref(fn() -> ()),\n}\nfn pair(h: H, s: Scope) -> Int = {\n  Ref.set(h.c, fn() => Scope.on_abort(s, fn() => ()))\n  7\n}\npub fn bad() -> Int uses { Async } = with_scope(fn(o) => {\n  let h = H { c: Ref.new(fn() => ()) }\n  with_scope(fn(i) => pair(h: h, s: i)).await\n}).await\n`, "TypeMismatch"],
-        ["retry_with_layer_no_await", `module Neg.RetryLayNoAw\nlevel L1\nrealm server\npub cap C in realm server\npub layer L provides { C } = { C: 1, }\nfn task() -> Int uses { C, Async } = Scope.step_read("k", fn() => 5).await\npub fn bad() -> Int uses { Async } = Schedule.retry(2, fn() => with_layer(L, task))\n`, "UnhandledAsync"],
-        ["sync_map_nested_with_layer_async", `module Neg.MapNestLay\nlevel L1\nrealm server\nimport Core.Array\npub cap C in realm server\npub layer L provides { C } = { C: 1, }\nfn slow() -> Int uses { C, Async } = Scope.step_read("k", fn() => 5).await\npub fn bad() -> Array(Int) uses { Async } = Array.map([1, 2], fn(x) => with_layer(L, fn() => with_layer(L, slow)))\n`, "TypeMismatch"],
-        ["sync_fold_nested_with_layer_async", `module Neg.FoldNestLay\nlevel L1\nrealm server\nimport Core.Array\npub cap C in realm server\npub layer L provides { C } = { C: 1, }\nfn slow() -> Int uses { C, Async } = Scope.step_read("k", fn() => 5).await\npub fn bad() -> Int uses { Async } = Array.fold([1], init: 0, step: fn(acc, x) => acc + with_layer(L, fn() => with_layer(L, slow)))\n`, "TypeMismatch"],
-        ["mixed_2field_fn_escape", `module Neg.Mix2Fn\nlevel L1\nrealm server\npub struct H {\n  c: Ref(fn() -> ()),\n  g: fn() -> (),\n}\nfn pair(h: H, s: Scope) -> () = {\n  let _ = h\n  let _ = s\n}\npub fn bad() -> () uses { Async } = {\n  let r = Ref.new(fn() => ())\n  with_scope(fn(s) => {\n    let h = H { c: r, g: fn() => Scope.on_abort(s, fn() => ()) }\n    pair(h: h, s: s)\n  }).await\n}\n`, "TypeMismatch"],
-        ["mixed_2field_ref_escape", `module Neg.Mix2Ref\nlevel L1\nrealm server\npub struct H {\n  c: Ref(fn() -> ()),\n  d: Ref(fn() -> ()),\n}\nfn pair(h: H, s: Scope) -> () = {\n  let _ = h\n  let _ = s\n}\npub fn bad() -> () uses { Async } = {\n  let r = Ref.new(fn() => ())\n  with_scope(fn(s) => {\n    let h = H { c: r, d: Ref.new(fn() => ()) }\n    pair(h: h, s: s)\n  }).await\n}\n`, "TypeMismatch"],
-        ["struct_spread_mixed_ref_escape", `module Neg.SpreadMix\nlevel L1\nrealm server\npub struct H {\n  c: Ref(fn() -> ()),\n  d: Ref(fn() -> ()),\n}\nfn pair(h: H, s: Scope) -> () = {\n  let _ = h\n  let _ = s\n}\npub fn bad(base: H) -> () uses { Async } = {\n  with_scope(fn(s) => {\n    let h = H { ..base, d: Ref.new(fn() => ()) }\n    pair(h: h, s: s)\n  }).await\n}\n`, "TypeMismatch"],
-        ["adt_2payload_mixed_ref_escape", `module Neg.Adt2Mix\nlevel L1\nrealm server\npub type W = | W2(Ref(fn() -> ()), Ref(fn() -> ()))\nfn pair(w: W, s: Scope) -> () = {\n  let _ = w\n  let _ = s\n}\npub fn bad() -> () uses { Async } = {\n  let r = Ref.new(fn() => ())\n  with_scope(fn(s) => {\n    let w = W2(r, Ref.new(fn() => ()))\n    pair(w: w, s: s)\n  }).await\n}\n`, "TypeMismatch"],
-        ["branch_join_struct_outer_local", `module Neg.BrStruct\nlevel L1\nrealm server\npub struct H {\n  c: Ref(fn() -> ()),\n}\nfn pair(h: H, s: Scope) -> () = {\n  let _ = h\n  let _ = s\n}\npub fn bad(flag: Bool, h: H) -> () uses { Async } = {\n  with_scope(fn(s) => {\n    let x = if flag { h } else { H { c: Ref.new(fn() => ()) } }\n    pair(h: x, s: s)\n  }).await\n}\n`, "TypeMismatch"],
-        ["branch_join_adt_outer_local", `module Neg.BrAdt\nlevel L1\nrealm server\npub type H = | Wrap(Ref(fn() -> ()))\nfn pair(h: H, s: Scope) -> () = {\n  let _ = h\n  let _ = s\n}\npub fn bad(flag: Bool, h: H) -> () uses { Async } = {\n  with_scope(fn(s) => {\n    let x = if flag { h } else { Wrap(Ref.new(fn() => ())) }\n    pair(h: x, s: s)\n  }).await\n}\n`, "TypeMismatch"],
-        ["branch_join_opaque_outer_local", `module Neg.BrOpaq\nlevel L1\nrealm server\nopaque type OH = Ref(fn() -> ())\nfn unwrap(h: OH) -> Ref(fn() -> ()) = h\nfn pair(h: OH, s: Scope) -> () = Ref.set(unwrap(h: h), fn() => Scope.on_abort(s, fn() => ()))\npub fn bad(flag: Bool, h: OH) -> () uses { Async } = {\n  with_scope(fn(s) => {\n    let x = if flag { h } else { Ref.new(fn() => ()) }\n    pair(h: x, s: s)\n  }).await\n}\n`, "TypeMismatch"],
-        ["paren_fold_escape_direct", `module Neg.ParenFoldD\nlevel L1\nrealm server\nimport Core.Array\npub fn bad() -> () uses { Async } = {\n  let c = Ref.new(fn() => ())\n  with_scope(fn(s) => {\n    let g = fn() => Scope.on_abort(s, fn() => ())\n    let _ = Array.fold([0], init: g, step: (fn(a, i) => {\n      Ref.set(c, a)\n      a\n    }))\n    ()\n  }).await\n}\n`, "ScopeEscapeForbidden"],
-        ["paren_fold_escape_piped", `module Neg.ParenFoldP\nlevel L1\nrealm server\nimport Core.Array\npub fn bad() -> () uses { Async } = {\n  let c = Ref.new(fn() => ())\n  with_scope(fn(s) => {\n    let g = fn() => Scope.on_abort(s, fn() => ())\n    let _ = [0] |> Array.fold(init: g, step: (fn(a, i) => {\n      Ref.set(c, a)\n      a\n    }))\n    ()\n  }).await\n}\n`, "ScopeEscapeForbidden"],
-        ["piped_2nd_arg_fn_sink_escape", `module Neg.Pipe2Arg\nlevel L1\nrealm server\npub fn bad() -> () uses { Async } = {\n  let c = Ref.new(fn() => ())\n  let f = fn(n: Int, cb: fn() -> ()) => Ref.set(c, cb)\n  with_scope(fn(s) => {\n    let g = fn() => Scope.on_abort(s, fn() => ())\n    0 |> f(g)\n  }).await\n}\n`, "TypeMismatch"],
-        ["stash_all_inline_array_escape", `module Neg.StashAllArr\nlevel L1\nrealm server\npub struct H {\n  c: Ref(fn() -> ()),\n}\nfn stash_all(xs: Array(H), s: Scope) -> () = {\n  let _ = xs\n  let _ = s\n}\npub fn bad(h: H) -> () uses { Async } = with_scope(fn(s) => {\n  stash_all(xs: [h, H { c: Ref.new(fn() => ()) }], s: s)\n}).await\n`, "TypeMismatch"],
-        ["array_push_outer_local_escape", `module Neg.ArrPushEsc\nlevel L1\nrealm server\nimport Core.Array\npub struct H {\n  c: Ref(fn() -> ()),\n}\nfn stash_all(xs: Array(H), s: Scope) -> () = {\n  let _ = xs\n  let _ = s\n}\npub fn bad(h: H) -> () uses { Async } = with_scope(fn(s) => {\n  let xs = Array.push([h], value: H { c: Ref.new(fn() => ()) })\n  stash_all(xs: xs, s: s)\n}).await\n`, "TypeMismatch"],
-        ["array_concat_outer_local_escape", `module Neg.ArrCatEsc\nlevel L1\nrealm server\nimport Core.Array\npub struct H {\n  c: Ref(fn() -> ()),\n}\nfn stash_all(xs: Array(H), s: Scope) -> () = {\n  let _ = xs\n  let _ = s\n}\npub fn bad(h: H) -> () uses { Async } = with_scope(fn(s) => {\n  let xs = Array.concat([h], ys: [H { c: Ref.new(fn() => ()) }])\n  stash_all(xs: xs, s: s)\n}).await\n`, "TypeMismatch"],
-        ["array_set_outer_local_escape", `module Neg.ArrSetEsc\nlevel L1\nrealm server\nimport Core.Array\npub struct H {\n  c: Ref(fn() -> ()),\n}\nfn stash_all(xs: Array(H), s: Scope) -> () = {\n  let _ = xs\n  let _ = s\n}\npub fn bad(h: H) -> () uses { Async } = with_scope(fn(s) => {\n  let xs = Array.set([h, h], 1, value: H { c: Ref.new(fn() => ()) })\n  stash_all(xs: xs, s: s)\n}).await\n`, "TypeMismatch"],
-        ["fn_join_outer_local_escape", `module Neg.FnJoinEsc\nlevel L1\nrealm server\npub struct H {\n  c: Ref(fn() -> ()),\n}\nfn stash(h: H, s: Scope) -> () = {\n  let _ = h\n  let _ = s\n}\npub fn bad(flag: Bool, get_h: fn() -> H) -> () uses { Async } = with_scope(fn(s) => {\n  let g = if flag { get_h } else { fn() => H { c: Ref.new(fn() => ()) } }\n  stash(h: g(), s: s)\n}).await\n`, "TypeMismatch"],
-        ["id_ref_escape", `module Neg.IdRefEsc\nlevel L1\nrealm server\npub fn id(r: Ref(fn() -> ())) -> Ref(fn() -> ()) = r\npub fn bad() -> Ref(fn() -> ()) uses { Async } = {\n  with_scope(fn(s) => {\n    let cell = Ref.new(fn() => ())\n    Ref.set(cell, fn() => Scope.on_abort(s, fn() => ()))\n    id(r: cell)\n  }).await\n}\n`, "ScopeEscapeForbidden"],
-        ["piped_id_ref_escape", `module Neg.PipeIdRefEsc\nlevel L1\nrealm server\npub fn id_ref(n: Int, r: Ref(fn() -> ())) -> Ref(fn() -> ()) = r\npub fn bad() -> Ref(fn() -> ()) uses { Async } = {\n  let f = id_ref\n  with_scope(fn(s) => {\n    let cell = Ref.new(fn() => ())\n    Ref.set(cell, fn() => Scope.on_abort(s, fn() => ()))\n    0 |> f(cell)\n  }).await\n}\n`, "ScopeEscapeForbidden"],
-        ["fold_return_ref_escape", `module Neg.FoldRetRef\nlevel L1\nrealm server\nimport Core.Array\npub fn bad() -> Ref(fn() -> ()) uses { Async } = {\n  with_scope(fn(s) => {\n    let cell = Ref.new(fn() => ())\n    Ref.set(cell, fn() => Scope.on_abort(s, fn() => ()))\n    Array.fold([1], init: cell, step: fn(acc, x) => acc)\n  }).await\n}\n`, "ScopeEscapeForbidden"],
-        ["c126_pair_ab", `module Neg.C126PairAB\nlevel L1\nrealm server\npub struct Cell(a) {\n  v: Ref(a),\n}\npub struct P {\n  a: Cell(Int),\n  b: Cell(fn() -> ()),\n}\npub fn pair(p: P, s: Scope) -> Int = 1\npub fn bad(p: P) -> Int uses { Async } = with_scope(fn(s) => pair(p: if true { p } else { P { a: Cell { v: Ref.new(0) }, b: Cell { v: Ref.new(fn() => ()) } } }, s: s)).await\n`, "TypeMismatch"],
-        ["c126_pair_ba", `module Neg.C126PairBA\nlevel L1\nrealm server\npub struct Cell(a) {\n  v: Ref(a),\n}\npub struct P {\n  b: Cell(fn() -> ()),\n  a: Cell(Int),\n}\npub fn pair(p: P, s: Scope) -> Int = 1\npub fn bad(p: P) -> Int uses { Async } = with_scope(fn(s) => pair(p: if true { p } else { P { b: Cell { v: Ref.new(fn() => ()) }, a: Cell { v: Ref.new(0) } } }, s: s)).await\n`, "TypeMismatch"],
-        ["c126_adt_ca", `module Neg.C126AdtCA\nlevel L1\nrealm server\npub type CA(a) = | Mk(Ref(a))\npub struct P {\n  a: CA(Int),\n  b: CA(fn() -> ()),\n}\npub fn pair(p: P, s: Scope) -> Int = 1\npub fn bad(p: P) -> Int uses { Async } = with_scope(fn(s) => pair(p: if true { p } else { P { a: CA.Mk(Ref.new(0)), b: CA.Mk(Ref.new(fn() => ())) } }, s: s)).await\n`, "TypeMismatch"],
-        ["c126_nested_bx", `module Neg.C126NestBx\nlevel L1\nrealm server\npub struct Cell(a) {\n  v: Ref(a),\n}\npub struct Bx(a) {\n  x: a,\n}\npub struct PW {\n  a: Bx(Cell(Int)),\n  b: Bx(Cell(fn() -> ())),\n}\npub fn pair(p: PW, s: Scope) -> Int = 1\npub fn bad(p: PW) -> Int uses { Async } = with_scope(fn(s) => pair(p: if true { p } else { PW { a: Bx { x: Cell { v: Ref.new(0) } }, b: Bx { x: Cell { v: Ref.new(fn() => ()) } } } }, s: s)).await\n`, "TypeMismatch"],
-        ["c126_stash_via_getter", `module Neg.C126StashVia\nlevel L1\nrealm server\npub struct H {\n  c: Ref(fn() -> ()),\n}\npub fn get_h() -> H = H { c: Ref.new(fn() => ()) }\npub fn stash_via(g: fn() -> H, s: Scope) -> Int = 1\npub fn bad() -> Int uses { Async } = with_scope(fn(s) => stash_via(g: get_h, s: s)).await\n`, "TypeMismatch"],
-        ["c126_run_ws_ref", `module Neg.C126RunWsRef\nlevel L1\nrealm server\npub fn run_ws(f: fn(Scope) -> (), s: Scope) -> () = ()\npub fn bad() -> () uses { Async } = {\n  let c: Ref(fn() -> ()) = Ref.new(fn() => ())\n  with_scope(fn(s) => run_ws(f: fn(sc) => Ref.set(c, fn() => Scope.on_abort(sc, fn() => ())), s: s)).await\n}\n`, "TypeMismatch"],
-        ["c126_run_ws_generic", `module Neg.C126RunWsGen\nlevel L1\nrealm server\npub struct H {\n  c: Ref(fn() -> ()),\n}\npub fn stash(h: H, s: Scope) -> () = ()\npub fn run_ws(x: a, f: fn(a, Scope) -> (), s: Scope) -> () = ()\npub fn bad(outer: H) -> () uses { Async } = with_scope(fn(s) => run_ws(x: outer, f: stash, s: s)).await\n`, "TypeMismatch"],
-        ["c126_fc_tuple", `module Neg.C126FcTup\nlevel L1\nrealm server\npub struct H {\n  c: Ref(fn() -> ()),\n}\npub fn bad(outer: H) -> Int uses { Async } = {\n  let f = fn(p: (H, Scope)) => 1\n  with_scope(fn(s) => f((outer, s))).await\n}\n`, "TypeMismatch"],
-        ["c126_pipe_tuple", `module Neg.C126PipeTup\nlevel L1\nrealm server\npub struct H {\n  c: Ref(fn() -> ()),\n}\npub fn bad(outer: H) -> Int uses { Async } = {\n  let f = fn(p: (H, Scope)) => 1\n  with_scope(fn(s) => (outer, s) |> f).await\n}\n`, "TypeMismatch"],
-        ["c126_pipe_tuple_arg2", `module Neg.C126PipeTup2\nlevel L1\nrealm server\npub struct H {\n  c: Ref(fn() -> ()),\n}\npub fn bad(outer: H) -> Int uses { Async } = {\n  let f = fn(n: Int, p: (H, Scope)) => 1\n  with_scope(fn(s) => 0 |> f((outer, s))).await\n}\n`, "TypeMismatch"],
-        ["c126_task_h", `module Neg.C126TaskH\nlevel L1\nrealm server\npub struct H {\n  c: Ref(fn() -> ()),\n}\npub fn pair(h: H, s: Scope) -> Int = 1\npub fn bad(t: Task(H)) -> Int uses { Async } = with_scope(fn(s) => {\n  let h = t.await\n  pair(h: h, s: s)\n}).await\n`, "TypeMismatch"],
-        ["c126_job_task_h", `module Neg.C126JobTaskH\nlevel L1\nrealm server\npub struct H {\n  c: Ref(fn() -> ()),\n}\npub struct Job {\n  t: Task(H),\n}\npub fn pair(h: H, s: Scope) -> Int = 1\npub fn bad(j: Job) -> Int uses { Async } = with_scope(fn(s) => {\n  let h = j.t.await\n  pair(h: h, s: s)\n}).await\n`, "TypeMismatch"],
-        ["c126_map_id_ref", `module Neg.C126MapIdRef\nlevel L1\nrealm server\nimport Core.Array\npub fn id(r: Ref(fn() -> ())) -> Ref(fn() -> ()) = r\npub fn bad() -> Array(Ref(fn() -> ())) uses { Async } = with_scope(fn(s) => {\n  let cell = Ref.new(fn() => ())\n  Ref.set(cell, fn() => Scope.on_abort(s, fn() => ()))\n  Array.map([cell], id)\n}).await\n`, "ScopeEscapeForbidden"],
-        ["c126_map_mk_h_direct", `module Neg.C126MapMkHD\nlevel L1\nrealm server\nimport Core.Array\npub struct H {\n  c: Ref(fn() -> ()),\n}\npub fn mk_h(n: Int) -> H = H { c: Ref.new(fn() => ()) }\npub fn stash_all(xs: Array(H), s: Scope) -> Int = 1\npub fn bad() -> Int uses { Async } = with_scope(fn(s) => stash_all(xs: Array.map([1], mk_h), s: s)).await\n`, "TypeMismatch"],
-        ["c126_map_mk_h_piped", `module Neg.C126MapMkHP\nlevel L1\nrealm server\nimport Core.Array\npub struct H {\n  c: Ref(fn() -> ()),\n}\npub fn mk_h(n: Int) -> H = H { c: Ref.new(fn() => ()) }\npub fn stash_all(xs: Array(H), s: Scope) -> Int = 1\npub fn bad() -> Int uses { Async } = with_scope(fn(s) => stash_all(xs: [1] |> Array.map(mk_h), s: s)).await\n`, "TypeMismatch"],
-        ["c126_paren_push", `module Neg.C126ParenPush\nlevel L1\nrealm server\nimport Core.Array\npub struct H {\n  c: Ref(fn() -> ()),\n}\npub fn stash_all(xs: Array(H), s: Scope) -> Int = 1\npub fn bad(h: H) -> Int uses { Async } = with_scope(fn(s) => {\n  let loc = H { c: Ref.new(fn() => ()) }\n  stash_all(xs: (Array.push)([h], loc), s: s)\n}).await\n`, "TypeMismatch"],
-        ["c127_pmap_paren_where", `module Neg.C127PMapParenWhere\nlevel L1\nrealm server\nimport Core.Array\npub struct H {\n  c: Ref(fn() -> ()),\n}\npub fn mk_h(x: a) -> H where a: Eq = H { c: Ref.new(fn() => ()) }\npub fn pair(xs: Array(H), s: Scope) -> Int = 1\npub fn bad() -> Int uses { Async } = with_scope(fn(s) => pair(xs: [1] |> Array.map((mk_h)), s: s)).await\n`, "TypeMismatch"],
-        ["c127_named_wrap_scope", `module Neg.C127NamedWrapScope\nlevel L1\nrealm server\npub struct WrapScope {\n  sc: Scope,\n}\nfn body(s: Scope) -> WrapScope = WrapScope { sc: s }\npub fn bad() -> WrapScope uses { Async } = with_scope(body).await\n`, "ScopeEscapeForbidden"],
-        ["c127_named_h_escape", `module Neg.C127NamedH\nlevel L1\nrealm server\npub struct H {\n  c: Ref(fn() -> ()),\n}\nfn body(s: Scope) -> H = H { c: Ref.new(fn() => Scope.on_abort(s, fn() => ())) }\npub fn bad() -> H uses { Async } = with_scope(body).await\n`, "ScopeEscapeForbidden"],
-        ["c128_fo_ws", `module Neg.C128FoWs\nlevel L1\nrealm server\nopaque foreign type Handle\npub fn bad(f: fn(Scope) -> Handle) -> Handle uses { Async } = with_scope(f).await\n`, "ScopeEscapeForbidden"],
-        ["c128_fo_wrap_cb", `module Neg.C128FoWrapCb\nlevel L1\nrealm server\nopaque foreign type Handle\npub fn bad(wrap: fn(fn() -> ()) -> Handle) -> Handle uses { Async } = with_scope(fn(s) => wrap(fn() => Scope.on_abort(s, fn() => ()))).await\n`, "ScopeEscapeForbidden"],
-        ["c128_fo_ab", `module Neg.C128FoAb\nlevel L1\nrealm server\nimport Core.Array\nopaque foreign type Handle\npub fn bad(r: Ref(Handle), wrap: fn(ArrayBuilder(Int)) -> Handle) -> Array(Int) = Array.build(fn(b) => Ref.set(r, wrap(b)))\n`, "TypeMismatch"],
-        ["c128_fo_wraph", `module Neg.C128FoWrapH\nlevel L1\nrealm server\nopaque foreign type Handle\npub struct WrapH {\n  h: Handle,\n}\npub fn bad(f: fn(Scope) -> WrapH) -> WrapH uses { Async } = with_scope(f).await\n`, "ScopeEscapeForbidden"],
-        ["c128_fo_maybe", `module Neg.C128FoMaybe\nlevel L1\nrealm server\nopaque foreign type Handle\npub type MaybeHandle = | None | Some(Handle)\npub fn bad(f: fn(Scope) -> MaybeHandle) -> MaybeHandle uses { Async } = with_scope(f).await\n`, "ScopeEscapeForbidden"],
-        ["c128_pmap_unify", `module Neg.C128PMapUnify\nlevel L1\nrealm server\nimport Core.Array\npub fn only_pair(p: (a, a)) -> a where a: Eq = p.0\npub fn bad() -> Array(Int) = [(1, "x")] |> Array.map((only_pair))\n`, "TypeMismatch"],
-        ["c128_dmap_unify", `module Neg.C128DMapUnify\nlevel L1\nrealm server\nimport Core.Array\npub fn only_pair(p: (a, a)) -> a where a: Eq = p.0\npub fn bad() -> Array(Int) = Array.map([(1, "x")], (only_pair))\n`, "TypeMismatch"],
-        ["c128_pmap_async", `module Neg.C128PMapAsync\nlevel L1\nrealm server\nimport Core.Array\npub fn later(x: a) -> a where a: Eq uses { Async } = x\npub fn bad() -> Array(Int) uses { Async } = [1] |> Array.map((later))\n`, "TypeMismatch"],
-        ["c128_dmap_async", `module Neg.C128DMapAsync\nlevel L1\nrealm server\nimport Core.Array\npub fn later(x: a) -> a where a: Eq uses { Async } = x\npub fn bad() -> Array(Int) uses { Async } = Array.map([1], (later))\n`, "TypeMismatch"],
-        ["c129_req_dmap_async", `module Neg.C129ReqDMapAsync\nlevel L1\nrealm server\nimport Core.Array\npub fn later(x: a) -> a where a: Eq uses { Async } = x\npub export fn demo() -> Int requires Array.map([1], (later)) == [1] = 2\n`, "TypeMismatch"],
-        ["c129_req_pmap_async", `module Neg.C129ReqPMapAsync\nlevel L1\nrealm server\nimport Core.Array\npub fn later(x: a) -> a where a: Eq uses { Async } = x\npub export fn demo() -> Int requires ([1] |> Array.map((later))) == [1] = 2\n`, "TypeMismatch"],
+        ["scope_escape", `module Neg.Sc\nrealm server\npub fn bad() -> Scope uses { Async } = with_scope(fn(s) => s).await\n`, "ScopeEscapeForbidden"],
+        ["task_escape", `module Neg.Tk\nrealm server\npub fn bad() -> Task(Int) uses { Async } = with_scope(fn(s) => Scope.spawn(s, fn() => 1)).await\n`, "ScopeEscapeForbidden"],
+        ["closure_scope_escape", `module Neg.Cl\nrealm server\npub fn bad() -> fn() -> () uses { Async } = with_scope(fn(s) => fn() => Scope.on_abort(s, fn() => ())).await\n`, "ScopeEscapeForbidden"],
+        ["param_scope_spawn_escape", `module Neg.ParSc\nrealm server\npub fn bad(outer: Scope) -> Int uses { Async } = with_scope(fn(inner) => {\n  let _ = Scope.spawn(outer, fn() => Scope.spawn(inner, fn() => 1))\n  0\n}).await\n`, "ScopeEscapeForbidden"],
+        ["param_scope_on_abort_escape", `module Neg.ParAb\nrealm server\npub fn bad(outer: Scope) -> Int uses { Async } = with_scope(fn(inner) => {\n  Scope.on_abort(outer, fn() => Scope.on_abort(inner, fn() => ()))\n  0\n}).await\n`, "ScopeEscapeForbidden"],
+        ["ref_helper_escape", `module Neg.RefH\nrealm server\nfn stash(r: Ref(fn() -> () uses { Async }), f: fn() -> () uses { Async }) -> () = Ref.set(r, f)\npub fn bad() -> Int uses { Async } = {\n  let cell: Ref(fn() -> () uses { Async }) = Ref.new(fn() => ())\n  with_scope(fn(s) => {\n    stash(r: cell, f: fn() => Scope.on_abort(s, fn() => ()))\n    0\n  }).await\n}\n`, "TypeMismatch"],
+        ["captured_ref_closure_escape", `module Neg.CapRef\nrealm server\npub fn bad() -> Int uses { Async } = {\n  let cell: Ref(fn() -> ()) = Ref.new(fn() => ())\n  let put = fn(g: fn() -> ()) => Ref.set(cell, g)\n  with_scope(fn(s) => {\n    put(fn() => Scope.on_abort(s, fn() => ()))\n    0\n  }).await\n}\n`, "TypeMismatch"],
+        ["duration_in_expr", `module Neg.Dur\nrealm shared\npub export fn f() -> Int = 10_seconds\n`, "InvalidNumberLiteral"],
+        ["retry_non_idempotent", `module Neg.Retry\nrealm server\nforeign npm "pay" as Pay\nforeign fn Pay.charge() -> Int idempotent false\npub fn bad() -> Int uses { NonIdempotent } = Schedule.retry(3, fn() => Pay.charge())\n`, "RetryNonIdempotent"],
+        ["retry_bad_arity", `module Neg.RetryAr\nrealm server\nfn takes_int(x: Int) -> Int = x\npub fn bad() -> Int = Schedule.retry(3, takes_int)\n`, "ArityMismatch"],
+        ["retry_non_fn", `module Neg.RetryNf\nrealm server\npub fn bad() -> Int = Schedule.retry(3, 42)\n`, "TypeMismatch"],
+        ["retry_undeclared_fail", `module Neg.RetryFl\nrealm server\npub error E = | Bad\nfn f() -> Int fails E = fail E.Bad\npub fn bad() -> Int = Schedule.retry(3, fn() => f())\n`, "Unhandled"],
+        ["unawaited_async_fn_val", `module Neg.FnVal\nrealm server\nfn slow() -> Int uses { Async } = 1\npub fn bad() -> Int uses { Async } = {\n  let g = slow\n  g()\n}\n`, "UnhandledAsync"],
+        ["sync_map_async_cb", `module Neg.MapAsync\nrealm server\nimport Core.Array\npub fn bad(xs: Array(Int)) -> Array(Int) uses { Async } = Array.map(xs, fn(x) => Scope.step_read("k", fn() => x).await)\n`, "TypeMismatch"],
+        ["cap_realm_violation", `module Neg.CapRealm\nrealm shared\npub cap SrvOnly in realm server\npub fn bad() -> Int uses { SrvOnly } = 1\n`, "Realm"],
+        ["layer_provides_async", `module Neg.LayAsync\nrealm server\npub layer L provides { Async } = { Async: 1, }\n`, "Layer"],
+        ["cyclic_layer", `module Neg.CycLayer\nrealm server\npub cap A\npub cap B\npub layer LA provides { A } = LB\npub layer LB provides { B } = LA\n`, "CyclicLayer"],
+        ["layer_cap_leak", `module Neg.LayerLeak\nrealm server\npub cap Db in realm server\nfn q() -> Int uses { Db } = 1\npub layer L provides { Db } = { Db: 1, }\npub fn bad() -> Int = {\n  let _ = with_layer(L, fn() => q())\n  q()\n}\n`, "MissingCapability"],
+        ["missing_async", `module Neg.NoAsync\nrealm server\npub fn bad() -> Int = with_scope(fn(s) => 1).await\n`, "MissingCapability"],
+        ["unhandled_async", `module Neg.NoAwait\nrealm server\npub fn bad() -> Int uses { Async } = with_scope(fn(s) => 1)\n`, "UnhandledAsync"],
+        ["predecl_bad_hof", `module Neg.PreHof\nrealm server\nimport Core.Array\npub fn bad_cb(x: Text) -> Int = 1\npub fn f(xs: Array(Int)) -> Array(Int) uses { Async } = Array.map_par_async(xs, 2, bad_cb).await\n`, "TypeMismatch"],
+        ["ref_in_pure_l3", `module Neg.RefL3\nrealm shared\npub fn bad() -> Int = {\n  let r = Ref.new(1)\n  Ref.get(r)\n}\nsummary rule "claim" for bad { true }\n`, "MissingCapability"],
+        ["ref_in_pure_l3_with_layer", `module Neg.RefL3L\nrealm server\npub cap Db in realm server\npub layer L provides { Db } = { Db: 1, }\npub fn bad() -> Int = {\n  let r = Ref.new(1)\n  with_layer(L, fn() => Ref.set(r, 2))\n}\nsummary rule "claim" for bad { true }\n`, "MissingCapability"],
+        ["piped_retry_non_idempotent", `module Neg.PipeRetry\nrealm server\nforeign npm "pay" as Pay\nforeign fn Pay.charge() -> Int idempotent false\npub fn bad() -> Int uses { NonIdempotent } = (fn() => Pay.charge()) |> Schedule.retry\n`, "RetryNonIdempotent"],
+        ["piped_sync_map_async_cb", `module Neg.PipeMap\nrealm server\nimport Core.Array\nfn a(x: Int) -> Int uses { Async } = x\npub fn bad(xs: Array(Int)) -> Array(Int) uses { Async } = xs |> Array.map(a)\n`, "TypeMismatch"],
+        ["fold_async_step", `module Neg.FoldAsync\nrealm server\nimport Core.Array\nfn async_step(acc: Int, x: Int) -> Int uses { Async } = acc + x\npub fn bad(xs: Array(Int)) -> Int uses { Async } = Array.fold(xs, init: 0, step: async_step)\n`, "TypeMismatch"],
+        ["domain_duration_bound", `module Neg.DomDur\nrealm server\npub domain D = Int in 0..=10_seconds\n`, "InvalidNumberLiteral"],
+        ["ref_fn_return_escape", `module Neg.RefRetEsc\nrealm server\npub fn bad() -> Ref(fn() -> ()) uses { Async } = with_scope(fn(s) => {\n  let cell = Ref.new(fn() => ())\n  Ref.set(cell, fn() => Scope.on_abort(s, fn() => ()))\n  cell\n}).await\n`, "ScopeEscapeForbidden"],
+        ["ref_record_put_escape", `module Neg.RefRecPut\nrealm server\npub fn bad() -> () uses { Async } = {\n  let box = { c: Ref.new(fn() => ()) }\n  let put = fn(g: fn() -> ()) => Ref.set(box.c, g)\n  with_scope(fn(s) => {\n    put(fn() => Scope.on_abort(s, fn() => ()))\n  }).await\n}\n`, "TypeMismatch"],
+        ["ref_struct_put_escape", `module Neg.RefStructPut\nrealm server\npub struct Holder {\n  c: Ref(fn() -> ()),\n}\npub fn bad() -> () uses { Async } = {\n  let box = Holder { c: Ref.new(fn() => ()) }\n  let put = fn(g: fn() -> ()) => Ref.set(box.c, g)\n  with_scope(fn(s) => {\n    put(fn() => Scope.on_abort(s, fn() => ()))\n  }).await\n}\n`, "TypeMismatch"],
+        ["ref_adt_put_escape", `module Neg.RefAdtPut\nrealm server\npub type Holder = | Wrap(Ref(fn() -> ()))\npub fn bad() -> () uses { Async } = {\n  let box = Wrap(Ref.new(fn() => ()))\n  let put = fn(g: fn() -> ()) => match box {\n    Wrap(r) => Ref.set(r, g),\n  }\n  with_scope(fn(s) => {\n    put(fn() => Scope.on_abort(s, fn() => ()))\n  }).await\n}\n`, "TypeMismatch"],
+        ["ref_struct_param_stash", `module Neg.RefStParam\nrealm server\npub struct Holder {\n  c: Ref(fn() -> ()),\n}\nfn stash(h: Holder, s: Scope) -> () = Ref.set(h.c, fn() => Scope.on_abort(s, fn() => ()))\npub fn bad() -> () uses { Async } = {\n  let box = Holder { c: Ref.new(fn() => ()) }\n  with_scope(fn(s) => stash(h: box, s: s)).await\n}\n`, "TypeMismatch"],
+        ["ref_adt_param_stash", `module Neg.RefAdtParam\nrealm server\npub type Holder = | Wrap(Ref(fn() -> ()))\nfn stash(h: Holder, s: Scope) -> () = match h {\n  Wrap(r) => Ref.set(r, fn() => Scope.on_abort(s, fn() => ())),\n}\npub fn bad() -> () uses { Async } = {\n  let box = Wrap(Ref.new(fn() => ()))\n  with_scope(fn(s) => stash(h: box, s: s)).await\n}\n`, "TypeMismatch"],
+        ["ref_opaque_param_stash", `module Neg.RefOpParam\nrealm server\nopaque type Holder = Ref(fn() -> ())\nfn stash(h: Holder, s: Scope) -> () = Ref.set(h, fn() => Scope.on_abort(s, fn() => ()))\npub fn bad(box: Holder) -> () uses { Async } = {\n  with_scope(fn(s) => stash(h: box, s: s)).await\n}\n`, "TypeMismatch"],
+        ["sync_map_with_layer_async", `module Neg.MapLayerAsync\nrealm server\nimport Core.Array\npub cap C in realm server\npub layer L provides { C } = { C: 1, }\nfn an(x: Int) -> Int uses { C, Async } = Scope.step_read("k", fn() => x).await\npub fn bad() -> Array(Int) uses { Async } = Array.map([1, 2], fn(x) => with_layer(L, fn() => an(x: 5).await))\n`, "TypeMismatch"],
+        ["fold_escape_direct", `module Neg.FoldEscD\nrealm server\nimport Core.Array\npub fn bad() -> () uses { Async } = {\n  let r = Ref.new(fn() => ())\n  with_scope(fn(s) => {\n    let _ = Array.fold([1], init: fn() => Scope.on_abort(s, fn() => ()), step: fn(f, x) => {\n      Ref.set(r, f)\n      f\n    })\n    ()\n  }).await\n}\n`, "ScopeEscapeForbidden"],
+        ["fold_escape_piped", `module Neg.FoldEscP\nrealm server\nimport Core.Array\npub fn bad() -> () uses { Async } = {\n  let r = Ref.new(fn() => ())\n  with_scope(fn(s) => {\n    let _ = [1] |> Array.fold(init: fn() => Scope.on_abort(s, fn() => ()), step: fn(f, x) => {\n      Ref.set(r, f)\n      f\n    })\n    ()\n  }).await\n}\n`, "ScopeEscapeForbidden"],
+        ["piped_fn_val_orphan_escape", `module Neg.PipeFnEsc\nrealm server\nfn stash2(f: fn() -> (), r: Ref(fn() -> ())) -> () = Ref.set(r, f)\npub fn bad() -> () uses { Async } = {\n  let r = Ref.new(fn() => ())\n  let f = stash2\n  with_scope(fn(s) => {\n    let g = fn() => Scope.on_abort(s, fn() => ())\n    g |> f(r)\n  }).await\n}\n`, "TypeMismatch"],
+        ["outer_ref_in_inner_holder", `module Neg.OutRefInH\nrealm server\npub struct H {\n  c: Ref(fn() -> ()),\n}\nfn pair(h: H, s: Scope) -> Int = {\n  Ref.set(h.c, fn() => Scope.on_abort(s, fn() => ()))\n  7\n}\npub fn bad() -> Int uses { Async } = {\n  let r = Ref.new(fn() => ())\n  with_scope(fn(s) => pair(h: H { c: r }, s: s)).await\n}\n`, "TypeMismatch"],
+        ["outer_holder_with_inner_scope", `module Neg.OutHInS\nrealm server\npub struct H {\n  c: Ref(fn() -> ()),\n}\nfn pair(h: H, s: Scope) -> Int = {\n  Ref.set(h.c, fn() => Scope.on_abort(s, fn() => ()))\n  7\n}\npub fn bad() -> Int uses { Async } = with_scope(fn(o) => {\n  let h = H { c: Ref.new(fn() => ()) }\n  with_scope(fn(i) => pair(h: h, s: i)).await\n}).await\n`, "TypeMismatch"],
+        ["retry_with_layer_no_await", `module Neg.RetryLayNoAw\nrealm server\npub cap C in realm server\npub layer L provides { C } = { C: 1, }\nfn task() -> Int uses { C, Async } = Scope.step_read("k", fn() => 5).await\npub fn bad() -> Int uses { Async } = Schedule.retry(2, fn() => with_layer(L, task))\n`, "UnhandledAsync"],
+        ["sync_map_nested_with_layer_async", `module Neg.MapNestLay\nrealm server\nimport Core.Array\npub cap C in realm server\npub layer L provides { C } = { C: 1, }\nfn slow() -> Int uses { C, Async } = Scope.step_read("k", fn() => 5).await\npub fn bad() -> Array(Int) uses { Async } = Array.map([1, 2], fn(x) => with_layer(L, fn() => with_layer(L, slow)))\n`, "TypeMismatch"],
+        ["sync_fold_nested_with_layer_async", `module Neg.FoldNestLay\nrealm server\nimport Core.Array\npub cap C in realm server\npub layer L provides { C } = { C: 1, }\nfn slow() -> Int uses { C, Async } = Scope.step_read("k", fn() => 5).await\npub fn bad() -> Int uses { Async } = Array.fold([1], init: 0, step: fn(acc, x) => acc + with_layer(L, fn() => with_layer(L, slow)))\n`, "TypeMismatch"],
+        ["mixed_2field_fn_escape", `module Neg.Mix2Fn\nrealm server\npub struct H {\n  c: Ref(fn() -> ()),\n  g: fn() -> (),\n}\nfn pair(h: H, s: Scope) -> () = {\n  let _ = h\n  let _ = s\n}\npub fn bad() -> () uses { Async } = {\n  let r = Ref.new(fn() => ())\n  with_scope(fn(s) => {\n    let h = H { c: r, g: fn() => Scope.on_abort(s, fn() => ()) }\n    pair(h: h, s: s)\n  }).await\n}\n`, "TypeMismatch"],
+        ["mixed_2field_ref_escape", `module Neg.Mix2Ref\nrealm server\npub struct H {\n  c: Ref(fn() -> ()),\n  d: Ref(fn() -> ()),\n}\nfn pair(h: H, s: Scope) -> () = {\n  let _ = h\n  let _ = s\n}\npub fn bad() -> () uses { Async } = {\n  let r = Ref.new(fn() => ())\n  with_scope(fn(s) => {\n    let h = H { c: r, d: Ref.new(fn() => ()) }\n    pair(h: h, s: s)\n  }).await\n}\n`, "TypeMismatch"],
+        ["struct_spread_mixed_ref_escape", `module Neg.SpreadMix\nrealm server\npub struct H {\n  c: Ref(fn() -> ()),\n  d: Ref(fn() -> ()),\n}\nfn pair(h: H, s: Scope) -> () = {\n  let _ = h\n  let _ = s\n}\npub fn bad(base: H) -> () uses { Async } = {\n  with_scope(fn(s) => {\n    let h = H { ..base, d: Ref.new(fn() => ()) }\n    pair(h: h, s: s)\n  }).await\n}\n`, "TypeMismatch"],
+        ["adt_2payload_mixed_ref_escape", `module Neg.Adt2Mix\nrealm server\npub type W = | W2(Ref(fn() -> ()), Ref(fn() -> ()))\nfn pair(w: W, s: Scope) -> () = {\n  let _ = w\n  let _ = s\n}\npub fn bad() -> () uses { Async } = {\n  let r = Ref.new(fn() => ())\n  with_scope(fn(s) => {\n    let w = W2(r, Ref.new(fn() => ()))\n    pair(w: w, s: s)\n  }).await\n}\n`, "TypeMismatch"],
+        ["branch_join_struct_outer_local", `module Neg.BrStruct\nrealm server\npub struct H {\n  c: Ref(fn() -> ()),\n}\nfn pair(h: H, s: Scope) -> () = {\n  let _ = h\n  let _ = s\n}\npub fn bad(flag: Bool, h: H) -> () uses { Async } = {\n  with_scope(fn(s) => {\n    let x = if flag { h } else { H { c: Ref.new(fn() => ()) } }\n    pair(h: x, s: s)\n  }).await\n}\n`, "TypeMismatch"],
+        ["branch_join_adt_outer_local", `module Neg.BrAdt\nrealm server\npub type H = | Wrap(Ref(fn() -> ()))\nfn pair(h: H, s: Scope) -> () = {\n  let _ = h\n  let _ = s\n}\npub fn bad(flag: Bool, h: H) -> () uses { Async } = {\n  with_scope(fn(s) => {\n    let x = if flag { h } else { Wrap(Ref.new(fn() => ())) }\n    pair(h: x, s: s)\n  }).await\n}\n`, "TypeMismatch"],
+        ["branch_join_opaque_outer_local", `module Neg.BrOpaq\nrealm server\nopaque type OH = Ref(fn() -> ())\nfn unwrap(h: OH) -> Ref(fn() -> ()) = h\nfn pair(h: OH, s: Scope) -> () = Ref.set(unwrap(h: h), fn() => Scope.on_abort(s, fn() => ()))\npub fn bad(flag: Bool, h: OH) -> () uses { Async } = {\n  with_scope(fn(s) => {\n    let x = if flag { h } else { Ref.new(fn() => ()) }\n    pair(h: x, s: s)\n  }).await\n}\n`, "TypeMismatch"],
+        ["paren_fold_escape_direct", `module Neg.ParenFoldD\nrealm server\nimport Core.Array\npub fn bad() -> () uses { Async } = {\n  let c = Ref.new(fn() => ())\n  with_scope(fn(s) => {\n    let g = fn() => Scope.on_abort(s, fn() => ())\n    let _ = Array.fold([0], init: g, step: (fn(a, i) => {\n      Ref.set(c, a)\n      a\n    }))\n    ()\n  }).await\n}\n`, "ScopeEscapeForbidden"],
+        ["paren_fold_escape_piped", `module Neg.ParenFoldP\nrealm server\nimport Core.Array\npub fn bad() -> () uses { Async } = {\n  let c = Ref.new(fn() => ())\n  with_scope(fn(s) => {\n    let g = fn() => Scope.on_abort(s, fn() => ())\n    let _ = [0] |> Array.fold(init: g, step: (fn(a, i) => {\n      Ref.set(c, a)\n      a\n    }))\n    ()\n  }).await\n}\n`, "ScopeEscapeForbidden"],
+        ["piped_2nd_arg_fn_sink_escape", `module Neg.Pipe2Arg\nrealm server\npub fn bad() -> () uses { Async } = {\n  let c = Ref.new(fn() => ())\n  let f = fn(n: Int, cb: fn() -> ()) => Ref.set(c, cb)\n  with_scope(fn(s) => {\n    let g = fn() => Scope.on_abort(s, fn() => ())\n    0 |> f(g)\n  }).await\n}\n`, "TypeMismatch"],
+        ["stash_all_inline_array_escape", `module Neg.StashAllArr\nrealm server\npub struct H {\n  c: Ref(fn() -> ()),\n}\nfn stash_all(xs: Array(H), s: Scope) -> () = {\n  let _ = xs\n  let _ = s\n}\npub fn bad(h: H) -> () uses { Async } = with_scope(fn(s) => {\n  stash_all(xs: [h, H { c: Ref.new(fn() => ()) }], s: s)\n}).await\n`, "TypeMismatch"],
+        ["array_push_outer_local_escape", `module Neg.ArrPushEsc\nrealm server\nimport Core.Array\npub struct H {\n  c: Ref(fn() -> ()),\n}\nfn stash_all(xs: Array(H), s: Scope) -> () = {\n  let _ = xs\n  let _ = s\n}\npub fn bad(h: H) -> () uses { Async } = with_scope(fn(s) => {\n  let xs = Array.push([h], value: H { c: Ref.new(fn() => ()) })\n  stash_all(xs: xs, s: s)\n}).await\n`, "TypeMismatch"],
+        ["array_concat_outer_local_escape", `module Neg.ArrCatEsc\nrealm server\nimport Core.Array\npub struct H {\n  c: Ref(fn() -> ()),\n}\nfn stash_all(xs: Array(H), s: Scope) -> () = {\n  let _ = xs\n  let _ = s\n}\npub fn bad(h: H) -> () uses { Async } = with_scope(fn(s) => {\n  let xs = Array.concat([h], ys: [H { c: Ref.new(fn() => ()) }])\n  stash_all(xs: xs, s: s)\n}).await\n`, "TypeMismatch"],
+        ["array_set_outer_local_escape", `module Neg.ArrSetEsc\nrealm server\nimport Core.Array\npub struct H {\n  c: Ref(fn() -> ()),\n}\nfn stash_all(xs: Array(H), s: Scope) -> () = {\n  let _ = xs\n  let _ = s\n}\npub fn bad(h: H) -> () uses { Async } = with_scope(fn(s) => {\n  let xs = Array.set([h, h], 1, value: H { c: Ref.new(fn() => ()) })\n  stash_all(xs: xs, s: s)\n}).await\n`, "TypeMismatch"],
+        ["fn_join_outer_local_escape", `module Neg.FnJoinEsc\nrealm server\npub struct H {\n  c: Ref(fn() -> ()),\n}\nfn stash(h: H, s: Scope) -> () = {\n  let _ = h\n  let _ = s\n}\npub fn bad(flag: Bool, get_h: fn() -> H) -> () uses { Async } = with_scope(fn(s) => {\n  let g = if flag { get_h } else { fn() => H { c: Ref.new(fn() => ()) } }\n  stash(h: g(), s: s)\n}).await\n`, "TypeMismatch"],
+        ["id_ref_escape", `module Neg.IdRefEsc\nrealm server\npub fn id(r: Ref(fn() -> ())) -> Ref(fn() -> ()) = r\npub fn bad() -> Ref(fn() -> ()) uses { Async } = {\n  with_scope(fn(s) => {\n    let cell = Ref.new(fn() => ())\n    Ref.set(cell, fn() => Scope.on_abort(s, fn() => ()))\n    id(r: cell)\n  }).await\n}\n`, "ScopeEscapeForbidden"],
+        ["piped_id_ref_escape", `module Neg.PipeIdRefEsc\nrealm server\npub fn id_ref(n: Int, r: Ref(fn() -> ())) -> Ref(fn() -> ()) = r\npub fn bad() -> Ref(fn() -> ()) uses { Async } = {\n  let f = id_ref\n  with_scope(fn(s) => {\n    let cell = Ref.new(fn() => ())\n    Ref.set(cell, fn() => Scope.on_abort(s, fn() => ()))\n    0 |> f(cell)\n  }).await\n}\n`, "ScopeEscapeForbidden"],
+        ["fold_return_ref_escape", `module Neg.FoldRetRef\nrealm server\nimport Core.Array\npub fn bad() -> Ref(fn() -> ()) uses { Async } = {\n  with_scope(fn(s) => {\n    let cell = Ref.new(fn() => ())\n    Ref.set(cell, fn() => Scope.on_abort(s, fn() => ()))\n    Array.fold([1], init: cell, step: fn(acc, x) => acc)\n  }).await\n}\n`, "ScopeEscapeForbidden"],
+        ["c126_pair_ab", `module Neg.C126PairAB\nrealm server\npub struct Cell(a) {\n  v: Ref(a),\n}\npub struct P {\n  a: Cell(Int),\n  b: Cell(fn() -> ()),\n}\npub fn pair(p: P, s: Scope) -> Int = 1\npub fn bad(p: P) -> Int uses { Async } = with_scope(fn(s) => pair(p: if true { p } else { P { a: Cell { v: Ref.new(0) }, b: Cell { v: Ref.new(fn() => ()) } } }, s: s)).await\n`, "TypeMismatch"],
+        ["c126_pair_ba", `module Neg.C126PairBA\nrealm server\npub struct Cell(a) {\n  v: Ref(a),\n}\npub struct P {\n  b: Cell(fn() -> ()),\n  a: Cell(Int),\n}\npub fn pair(p: P, s: Scope) -> Int = 1\npub fn bad(p: P) -> Int uses { Async } = with_scope(fn(s) => pair(p: if true { p } else { P { b: Cell { v: Ref.new(fn() => ()) }, a: Cell { v: Ref.new(0) } } }, s: s)).await\n`, "TypeMismatch"],
+        ["c126_adt_ca", `module Neg.C126AdtCA\nrealm server\npub type CA(a) = | Mk(Ref(a))\npub struct P {\n  a: CA(Int),\n  b: CA(fn() -> ()),\n}\npub fn pair(p: P, s: Scope) -> Int = 1\npub fn bad(p: P) -> Int uses { Async } = with_scope(fn(s) => pair(p: if true { p } else { P { a: CA.Mk(Ref.new(0)), b: CA.Mk(Ref.new(fn() => ())) } }, s: s)).await\n`, "TypeMismatch"],
+        ["c126_nested_bx", `module Neg.C126NestBx\nrealm server\npub struct Cell(a) {\n  v: Ref(a),\n}\npub struct Bx(a) {\n  x: a,\n}\npub struct PW {\n  a: Bx(Cell(Int)),\n  b: Bx(Cell(fn() -> ())),\n}\npub fn pair(p: PW, s: Scope) -> Int = 1\npub fn bad(p: PW) -> Int uses { Async } = with_scope(fn(s) => pair(p: if true { p } else { PW { a: Bx { x: Cell { v: Ref.new(0) } }, b: Bx { x: Cell { v: Ref.new(fn() => ()) } } } }, s: s)).await\n`, "TypeMismatch"],
+        ["c126_stash_via_getter", `module Neg.C126StashVia\nrealm server\npub struct H {\n  c: Ref(fn() -> ()),\n}\npub fn get_h() -> H = H { c: Ref.new(fn() => ()) }\npub fn stash_via(g: fn() -> H, s: Scope) -> Int = 1\npub fn bad() -> Int uses { Async } = with_scope(fn(s) => stash_via(g: get_h, s: s)).await\n`, "TypeMismatch"],
+        ["c126_run_ws_ref", `module Neg.C126RunWsRef\nrealm server\npub fn run_ws(f: fn(Scope) -> (), s: Scope) -> () = ()\npub fn bad() -> () uses { Async } = {\n  let c: Ref(fn() -> ()) = Ref.new(fn() => ())\n  with_scope(fn(s) => run_ws(f: fn(sc) => Ref.set(c, fn() => Scope.on_abort(sc, fn() => ())), s: s)).await\n}\n`, "TypeMismatch"],
+        ["c126_run_ws_generic", `module Neg.C126RunWsGen\nrealm server\npub struct H {\n  c: Ref(fn() -> ()),\n}\npub fn stash(h: H, s: Scope) -> () = ()\npub fn run_ws(x: a, f: fn(a, Scope) -> (), s: Scope) -> () = ()\npub fn bad(outer: H) -> () uses { Async } = with_scope(fn(s) => run_ws(x: outer, f: stash, s: s)).await\n`, "TypeMismatch"],
+        ["c126_fc_tuple", `module Neg.C126FcTup\nrealm server\npub struct H {\n  c: Ref(fn() -> ()),\n}\npub fn bad(outer: H) -> Int uses { Async } = {\n  let f = fn(p: (H, Scope)) => 1\n  with_scope(fn(s) => f((outer, s))).await\n}\n`, "TypeMismatch"],
+        ["c126_pipe_tuple", `module Neg.C126PipeTup\nrealm server\npub struct H {\n  c: Ref(fn() -> ()),\n}\npub fn bad(outer: H) -> Int uses { Async } = {\n  let f = fn(p: (H, Scope)) => 1\n  with_scope(fn(s) => (outer, s) |> f).await\n}\n`, "TypeMismatch"],
+        ["c126_pipe_tuple_arg2", `module Neg.C126PipeTup2\nrealm server\npub struct H {\n  c: Ref(fn() -> ()),\n}\npub fn bad(outer: H) -> Int uses { Async } = {\n  let f = fn(n: Int, p: (H, Scope)) => 1\n  with_scope(fn(s) => 0 |> f((outer, s))).await\n}\n`, "TypeMismatch"],
+        ["c126_task_h", `module Neg.C126TaskH\nrealm server\npub struct H {\n  c: Ref(fn() -> ()),\n}\npub fn pair(h: H, s: Scope) -> Int = 1\npub fn bad(t: Task(H)) -> Int uses { Async } = with_scope(fn(s) => {\n  let h = t.await\n  pair(h: h, s: s)\n}).await\n`, "TypeMismatch"],
+        ["c126_job_task_h", `module Neg.C126JobTaskH\nrealm server\npub struct H {\n  c: Ref(fn() -> ()),\n}\npub struct Job {\n  t: Task(H),\n}\npub fn pair(h: H, s: Scope) -> Int = 1\npub fn bad(j: Job) -> Int uses { Async } = with_scope(fn(s) => {\n  let h = j.t.await\n  pair(h: h, s: s)\n}).await\n`, "TypeMismatch"],
+        ["c126_map_id_ref", `module Neg.C126MapIdRef\nrealm server\nimport Core.Array\npub fn id(r: Ref(fn() -> ())) -> Ref(fn() -> ()) = r\npub fn bad() -> Array(Ref(fn() -> ())) uses { Async } = with_scope(fn(s) => {\n  let cell = Ref.new(fn() => ())\n  Ref.set(cell, fn() => Scope.on_abort(s, fn() => ()))\n  Array.map([cell], id)\n}).await\n`, "ScopeEscapeForbidden"],
+        ["c126_map_mk_h_direct", `module Neg.C126MapMkHD\nrealm server\nimport Core.Array\npub struct H {\n  c: Ref(fn() -> ()),\n}\npub fn mk_h(n: Int) -> H = H { c: Ref.new(fn() => ()) }\npub fn stash_all(xs: Array(H), s: Scope) -> Int = 1\npub fn bad() -> Int uses { Async } = with_scope(fn(s) => stash_all(xs: Array.map([1], mk_h), s: s)).await\n`, "TypeMismatch"],
+        ["c126_map_mk_h_piped", `module Neg.C126MapMkHP\nrealm server\nimport Core.Array\npub struct H {\n  c: Ref(fn() -> ()),\n}\npub fn mk_h(n: Int) -> H = H { c: Ref.new(fn() => ()) }\npub fn stash_all(xs: Array(H), s: Scope) -> Int = 1\npub fn bad() -> Int uses { Async } = with_scope(fn(s) => stash_all(xs: [1] |> Array.map(mk_h), s: s)).await\n`, "TypeMismatch"],
+        ["c126_paren_push", `module Neg.C126ParenPush\nrealm server\nimport Core.Array\npub struct H {\n  c: Ref(fn() -> ()),\n}\npub fn stash_all(xs: Array(H), s: Scope) -> Int = 1\npub fn bad(h: H) -> Int uses { Async } = with_scope(fn(s) => {\n  let loc = H { c: Ref.new(fn() => ()) }\n  stash_all(xs: (Array.push)([h], loc), s: s)\n}).await\n`, "TypeMismatch"],
+        ["c127_pmap_paren_where", `module Neg.C127PMapParenWhere\nrealm server\nimport Core.Array\npub struct H {\n  c: Ref(fn() -> ()),\n}\npub fn mk_h(x: a) -> H where a: Eq = H { c: Ref.new(fn() => ()) }\npub fn pair(xs: Array(H), s: Scope) -> Int = 1\npub fn bad() -> Int uses { Async } = with_scope(fn(s) => pair(xs: [1] |> Array.map((mk_h)), s: s)).await\n`, "TypeMismatch"],
+        ["c127_named_wrap_scope", `module Neg.C127NamedWrapScope\nrealm server\npub struct WrapScope {\n  sc: Scope,\n}\nfn body(s: Scope) -> WrapScope = WrapScope { sc: s }\npub fn bad() -> WrapScope uses { Async } = with_scope(body).await\n`, "ScopeEscapeForbidden"],
+        ["c127_named_h_escape", `module Neg.C127NamedH\nrealm server\npub struct H {\n  c: Ref(fn() -> ()),\n}\nfn body(s: Scope) -> H = H { c: Ref.new(fn() => Scope.on_abort(s, fn() => ())) }\npub fn bad() -> H uses { Async } = with_scope(body).await\n`, "ScopeEscapeForbidden"],
+        ["c128_fo_ws", `module Neg.C128FoWs\nrealm server\nopaque foreign type Handle\npub fn bad(f: fn(Scope) -> Handle) -> Handle uses { Async } = with_scope(f).await\n`, "ScopeEscapeForbidden"],
+        ["c128_fo_wrap_cb", `module Neg.C128FoWrapCb\nrealm server\nopaque foreign type Handle\npub fn bad(wrap: fn(fn() -> ()) -> Handle) -> Handle uses { Async } = with_scope(fn(s) => wrap(fn() => Scope.on_abort(s, fn() => ()))).await\n`, "ScopeEscapeForbidden"],
+        ["c128_fo_ab", `module Neg.C128FoAb\nrealm server\nimport Core.Array\nopaque foreign type Handle\npub fn bad(r: Ref(Handle), wrap: fn(ArrayBuilder(Int)) -> Handle) -> Array(Int) = Array.build(fn(b) => Ref.set(r, wrap(b)))\n`, "TypeMismatch"],
+        ["c128_fo_wraph", `module Neg.C128FoWrapH\nrealm server\nopaque foreign type Handle\npub struct WrapH {\n  h: Handle,\n}\npub fn bad(f: fn(Scope) -> WrapH) -> WrapH uses { Async } = with_scope(f).await\n`, "ScopeEscapeForbidden"],
+        ["c128_fo_maybe", `module Neg.C128FoMaybe\nrealm server\nopaque foreign type Handle\npub type MaybeHandle = | None | Some(Handle)\npub fn bad(f: fn(Scope) -> MaybeHandle) -> MaybeHandle uses { Async } = with_scope(f).await\n`, "ScopeEscapeForbidden"],
+        ["c128_pmap_unify", `module Neg.C128PMapUnify\nrealm server\nimport Core.Array\npub fn only_pair(p: (a, a)) -> a where a: Eq = p.0\npub fn bad() -> Array(Int) = [(1, "x")] |> Array.map((only_pair))\n`, "TypeMismatch"],
+        ["c128_dmap_unify", `module Neg.C128DMapUnify\nrealm server\nimport Core.Array\npub fn only_pair(p: (a, a)) -> a where a: Eq = p.0\npub fn bad() -> Array(Int) = Array.map([(1, "x")], (only_pair))\n`, "TypeMismatch"],
+        ["c128_pmap_async", `module Neg.C128PMapAsync\nrealm server\nimport Core.Array\npub fn later(x: a) -> a where a: Eq uses { Async } = x\npub fn bad() -> Array(Int) uses { Async } = [1] |> Array.map((later))\n`, "TypeMismatch"],
+        ["c128_dmap_async", `module Neg.C128DMapAsync\nrealm server\nimport Core.Array\npub fn later(x: a) -> a where a: Eq uses { Async } = x\npub fn bad() -> Array(Int) uses { Async } = Array.map([1], (later))\n`, "TypeMismatch"],
+        ["c129_req_dmap_async", `module Neg.C129ReqDMapAsync\nrealm server\nimport Core.Array\npub fn later(x: a) -> a where a: Eq uses { Async } = x\npub export fn demo() -> Int requires Array.map([1], (later)) == [1] = 2\n`, "TypeMismatch"],
+        ["c129_req_pmap_async", `module Neg.C129ReqPMapAsync\nrealm server\nimport Core.Array\npub fn later(x: a) -> a where a: Eq uses { Async } = x\npub export fn demo() -> Int requires ([1] |> Array.map((later))) == [1] = 2\n`, "TypeMismatch"],
       ];
       for (const [name, src, expectedSub] of negCases) {
         check(expectedSub.length > 0, `neg case ${name} must specify non-empty expectedSub`);
@@ -605,7 +596,7 @@ export async function merge(r1, r2) { try { r1.id = 666; } catch {} try { r2.id 
       const posErg = runBin(
         bin,
         ["__diff-typecheck", "--stdin"],
-        `module Pos.Erg\nlevel L1\nrealm server\nimport Core.Array\npub struct S0 { n: Int, }\npub struct S1 { x: S0, }\npub struct S2 { x: S1, }\npub struct S3 { x: S2, }\npub struct S4 { x: S3, }\npub struct S5 { x: S4, }\npub struct S6 { x: S5, }\npub struct S7 { x: S6, }\npub struct S8 { x: S7, }\npub struct S9 { x: S8, }\npub struct S10 { x: S9, }\npub struct S11 { x: S10, }\npub struct S12 { x: S11, }\npub struct S13 { x: S12, }\npub struct S14 { x: S13, }\npub struct S15 { x: S14, }\npub struct S16 { x: S15, }\npub fn ok_deep17(v: S16) -> Array(S16) = Array.build(fn(b) => ArrayBuilder.push(b, v))\npub type List(a) = | Nil | Cons(a, List(a))\npub fn ok_list_ab(xs: List(Int)) -> Array(List(Int)) = Array.build(fn(b) => ArrayBuilder.push(b, xs))\npub fn pair_list(xs: List(Int), s: Scope) -> Int = 1\npub fn ok_list_ws(xs: List(Int)) -> Int uses { Async } = with_scope(fn(s) => pair_list(xs: xs, s: s)).await\npub type MaybeH = | Nothing | Just(H)\npub fn pair_mh(xs: Array(MaybeH), s: Scope) -> Int = 1\npub fn ok_pmap_nothing() -> Int uses { Async } = with_scope(fn(s) => pair_mh(xs: [1] |> Array.map(fn(n) => MaybeH.Nothing), s: s)).await\npub fn ok_seq_nothing() -> Int uses { Async } = with_scope(fn(s) => pair_mh(xs: Array.map_seq_async([1], fn(n) => MaybeH.Nothing).await, s: s)).await\npub fn ok_par_nothing() -> Int uses { Async } = with_scope(fn(s) => pair_mh(xs: Array.map_par_async([1], 2, fn(n) => MaybeH.Nothing).await, s: s)).await\npub fn pair_ah(xs: Array(Array(H)), s: Scope) -> Int = 1\npub fn ok_pmap_empty() -> Int uses { Async } = with_scope(fn(s) => pair_ah(xs: [1] |> Array.map(fn(n) -> Array(H) => []), s: s)).await\npub struct IntBox { n: Int, }\nfn body_ib(s: Scope) -> IntBox = IntBox { n: 1 }\npub fn ok_named_intbox() -> IntBox uses { Async } = with_scope(body_ib).await\npub struct Bx(a) {\n  x: a,\n}\npub type Op(a) = | None | Some(a)\npub struct N(a) {\n  v: a,\n  n: Op(N(Bx(a))),\n}\npub fn ok_poly_rec(x: N(Int)) -> N(Int) = x\npub struct Foo {\n  n: Int,\n}\npub struct H {\n  c: Ref(fn() -> ()),\n}\npub fn id_int_ref(r: Ref(Int)) -> Ref(Int) = r\npub fn mk(r: Ref(fn() -> ())) -> H = H { c: r }\nfn pair_h(h: H, s: Scope) -> Int = {\n  let _ = h\n  let _ = s\n  7\n}\nfn body(s: Scope) -> Int = 1\npub fn pair(s: Scope, r: Ref(Int)) -> Int = Ref.get(r)\npub fn ok1() -> Int uses { Async } = with_scope(body).await\npub fn ok2() -> Int uses { Async } = with_scope(fn(s) => {\n  let t: Task(Int) = Scope.spawn(s, fn() => 42)\n  t.await\n}).await\npub fn ok3() -> Int uses { Async } = {\n  let v = Ref.new(42)\n  with_scope(fn(s) => pair(s: s, r: v)).await\n}\npub fn ok4() -> Int uses { Async } = {\n  let r = with_scope(fn(s) => Ref.new(7)).await\n  Ref.get(r)\n}\npub fn ok5() -> Int uses { Async } = {\n  let r = with_scope(fn(s) => Ref.new(Foo { n: 1 })).await\n  Ref.get(r).n\n}\npub fn ok6(flag: Bool) -> Int uses { Async } = with_scope(fn(s) => {\n  let local1 = H { c: Ref.new(fn() => ()) }\n  let local2 = H { c: Ref.new(fn() => ()) }\n  let x = if flag { local1 } else { local2 }\n  pair_h(h: x, s: s)\n}).await\npub fn ok7() -> Int uses { Async } = {\n  let r = with_scope(fn(s) => id_int_ref(r: Ref.new(42))).await\n  Ref.get(r)\n}\n`,
+        `module Pos.Erg\nrealm server\nimport Core.Array\npub struct S0 { n: Int, }\npub struct S1 { x: S0, }\npub struct S2 { x: S1, }\npub struct S3 { x: S2, }\npub struct S4 { x: S3, }\npub struct S5 { x: S4, }\npub struct S6 { x: S5, }\npub struct S7 { x: S6, }\npub struct S8 { x: S7, }\npub struct S9 { x: S8, }\npub struct S10 { x: S9, }\npub struct S11 { x: S10, }\npub struct S12 { x: S11, }\npub struct S13 { x: S12, }\npub struct S14 { x: S13, }\npub struct S15 { x: S14, }\npub struct S16 { x: S15, }\npub fn ok_deep17(v: S16) -> Array(S16) = Array.build(fn(b) => ArrayBuilder.push(b, v))\npub type List(a) = | Nil | Cons(a, List(a))\npub fn ok_list_ab(xs: List(Int)) -> Array(List(Int)) = Array.build(fn(b) => ArrayBuilder.push(b, xs))\npub fn pair_list(xs: List(Int), s: Scope) -> Int = 1\npub fn ok_list_ws(xs: List(Int)) -> Int uses { Async } = with_scope(fn(s) => pair_list(xs: xs, s: s)).await\npub type MaybeH = | Nothing | Just(H)\npub fn pair_mh(xs: Array(MaybeH), s: Scope) -> Int = 1\npub fn ok_pmap_nothing() -> Int uses { Async } = with_scope(fn(s) => pair_mh(xs: [1] |> Array.map(fn(n) => MaybeH.Nothing), s: s)).await\npub fn ok_seq_nothing() -> Int uses { Async } = with_scope(fn(s) => pair_mh(xs: Array.map_seq_async([1], fn(n) => MaybeH.Nothing).await, s: s)).await\npub fn ok_par_nothing() -> Int uses { Async } = with_scope(fn(s) => pair_mh(xs: Array.map_par_async([1], 2, fn(n) => MaybeH.Nothing).await, s: s)).await\npub fn pair_ah(xs: Array(Array(H)), s: Scope) -> Int = 1\npub fn ok_pmap_empty() -> Int uses { Async } = with_scope(fn(s) => pair_ah(xs: [1] |> Array.map(fn(n) -> Array(H) => []), s: s)).await\npub struct IntBox { n: Int, }\nfn body_ib(s: Scope) -> IntBox = IntBox { n: 1 }\npub fn ok_named_intbox() -> IntBox uses { Async } = with_scope(body_ib).await\npub struct Bx(a) {\n  x: a,\n}\npub type Op(a) = | None | Some(a)\npub struct N(a) {\n  v: a,\n  n: Op(N(Bx(a))),\n}\npub fn ok_poly_rec(x: N(Int)) -> N(Int) = x\npub struct Foo {\n  n: Int,\n}\npub struct H {\n  c: Ref(fn() -> ()),\n}\npub fn id_int_ref(r: Ref(Int)) -> Ref(Int) = r\npub fn mk(r: Ref(fn() -> ())) -> H = H { c: r }\nfn pair_h(h: H, s: Scope) -> Int = {\n  let _ = h\n  let _ = s\n  7\n}\nfn body(s: Scope) -> Int = 1\npub fn pair(s: Scope, r: Ref(Int)) -> Int = Ref.get(r)\npub fn ok1() -> Int uses { Async } = with_scope(body).await\npub fn ok2() -> Int uses { Async } = with_scope(fn(s) => {\n  let t: Task(Int) = Scope.spawn(s, fn() => 42)\n  t.await\n}).await\npub fn ok3() -> Int uses { Async } = {\n  let v = Ref.new(42)\n  with_scope(fn(s) => pair(s: s, r: v)).await\n}\npub fn ok4() -> Int uses { Async } = {\n  let r = with_scope(fn(s) => Ref.new(7)).await\n  Ref.get(r)\n}\npub fn ok5() -> Int uses { Async } = {\n  let r = with_scope(fn(s) => Ref.new(Foo { n: 1 })).await\n  Ref.get(r).n\n}\npub fn ok6(flag: Bool) -> Int uses { Async } = with_scope(fn(s) => {\n  let local1 = H { c: Ref.new(fn() => ()) }\n  let local2 = H { c: Ref.new(fn() => ()) }\n  let x = if flag { local1 } else { local2 }\n  pair_h(h: x, s: s)\n}).await\npub fn ok7() -> Int uses { Async } = {\n  let r = with_scope(fn(s) => id_int_ref(r: Ref.new(42))).await\n  Ref.get(r)\n}\n`,
       );
       const posJ = JSON.parse(posErg.stdout) as { ok: boolean; diagnostics: Array<{ code: string; message: string }> };
       check(posJ.ok, `positive Scope/Task ergonomics failed: ${JSON.stringify(posJ.diagnostics)}`);
@@ -615,7 +606,7 @@ export async function merge(r1, r2) { try { r1.id = 666; } catch {} try { r2.id 
       const dagRes = runBin(
         bin,
         ["__diff-typecheck", "--stdin"],
-        `module Pos.C128Dag17\nlevel L1\nrealm server\npub struct P(a) {\n  x: a,\n  y: a,\n}\npub fn ok() -> Int = {\n  let a0 = P { x: 1, y: 2 }\n  let a1 = P { x: a0, y: a0 }\n  let a2 = P { x: a1, y: a1 }\n  let a3 = P { x: a2, y: a2 }\n  let a4 = P { x: a3, y: a3 }\n  let a5 = P { x: a4, y: a4 }\n  let a6 = P { x: a5, y: a5 }\n  let a7 = P { x: a6, y: a6 }\n  let a8 = P { x: a7, y: a7 }\n  let a9 = P { x: a8, y: a8 }\n  let a10 = P { x: a9, y: a9 }\n  let a11 = P { x: a10, y: a10 }\n  let a12 = P { x: a11, y: a11 }\n  let a13 = P { x: a12, y: a12 }\n  let a14 = P { x: a13, y: a13 }\n  let a15 = P { x: a14, y: a14 }\n  let a16 = P { x: a15, y: a15 }\n  let _ = P { x: a16, y: a16 }\n  1\n}\n`,
+        `module Pos.C128Dag17\nrealm server\npub struct P(a) {\n  x: a,\n  y: a,\n}\npub fn ok() -> Int = {\n  let a0 = P { x: 1, y: 2 }\n  let a1 = P { x: a0, y: a0 }\n  let a2 = P { x: a1, y: a1 }\n  let a3 = P { x: a2, y: a2 }\n  let a4 = P { x: a3, y: a3 }\n  let a5 = P { x: a4, y: a4 }\n  let a6 = P { x: a5, y: a5 }\n  let a7 = P { x: a6, y: a6 }\n  let a8 = P { x: a7, y: a7 }\n  let a9 = P { x: a8, y: a8 }\n  let a10 = P { x: a9, y: a9 }\n  let a11 = P { x: a10, y: a10 }\n  let a12 = P { x: a11, y: a11 }\n  let a13 = P { x: a12, y: a12 }\n  let a14 = P { x: a13, y: a13 }\n  let a15 = P { x: a14, y: a14 }\n  let a16 = P { x: a15, y: a15 }\n  let _ = P { x: a16, y: a16 }\n  1\n}\n`,
       );
       const dagMs = performance.now() - dagT0;
       const dagJ = JSON.parse(dagRes.stdout) as { ok: boolean; diagnostics: Array<{ code: string; message: string }> };
@@ -626,7 +617,7 @@ export async function merge(r1, r2) { try { r1.id = 666; } catch {} try { r2.id 
       const l125Res = runBin(
         bin,
         ["__diff-typecheck", "--stdin"],
-        `module Pos.C129L125\nlevel L1\nrealm server\npub type L(a) = | Nil | Cons(a, L(a))\npub fn d(x: a) -> (a, a, a, a, a) = (x, x, x, x, x)\npub fn pair(xs: L(a), s: Scope) -> Int = 1\npub fn ok() -> Int uses { Async } = {\n  let big = d(x: d(x: d(x: 1)))\n  let xs = L.Cons(big, L.Nil)\n  with_scope(fn(s) => pair(xs: xs, s: s)).await\n}\n`,
+        `module Pos.C129L125\nrealm server\npub type L(a) = | Nil | Cons(a, L(a))\npub fn d(x: a) -> (a, a, a, a, a) = (x, x, x, x, x)\npub fn pair(xs: L(a), s: Scope) -> Int = 1\npub fn ok() -> Int uses { Async } = {\n  let big = d(x: d(x: d(x: 1)))\n  let xs = L.Cons(big, L.Nil)\n  with_scope(fn(s) => pair(xs: xs, s: s)).await\n}\n`,
       );
       const l125J = JSON.parse(l125Res.stdout) as { ok: boolean; diagnostics: Array<{ code: string; message: string }> };
       check(l125J.ok, `c129_l125 failed: ${JSON.stringify(l125J.diagnostics)}`);
@@ -635,7 +626,7 @@ export async function merge(r1, r2) { try { r1.id = 666; } catch {} try { r2.id 
       const labRes = runBin(
         bin,
         ["__diff-typecheck", "--stdin"],
-        `module Pos.C130Lab\nlevel L1\nrealm server\npub type L(a, b) = | Nil | Cons(a, b, L(a, Array(a)))\npub fn take(s: Scope, xs: L(Int, Text)) -> Int = 1\npub fn ok(xs: L(Int, Text)) -> Int uses { Async } = with_scope(fn(s) => take(s: s, xs: xs)).await\n`,
+        `module Pos.C130Lab\nrealm server\npub type L(a, b) = | Nil | Cons(a, b, L(a, Array(a)))\npub fn take(s: Scope, xs: L(Int, Text)) -> Int = 1\npub fn ok(xs: L(Int, Text)) -> Int uses { Async } = with_scope(fn(s) => take(s: s, xs: xs)).await\n`,
       );
       const labJ = JSON.parse(labRes.stdout) as { ok: boolean; diagnostics: Array<{ code: string; message: string }> };
       check(labJ.ok, `c130_lab failed: ${JSON.stringify(labJ.diagnostics)}`);
@@ -644,7 +635,7 @@ export async function merge(r1, r2) { try { r1.id = 666; } catch {} try { r2.id 
       const fanRes = runBin(
         bin,
         ["__diff-typecheck", "--stdin"],
-        `module Pos.C130Fan15\nlevel L1\nrealm server\npub struct S0(a) {\n  x: a,\n}\npub struct S1(a) {\n  x: S0(Array(a)),\n  y: S0(Array(a)),\n  z: S0(Array(a)),\n}\npub struct S2(a) {\n  x: S1(Array(a)),\n  y: S1(Array(a)),\n  z: S1(Array(a)),\n}\npub struct S3(a) {\n  x: S2(Array(a)),\n  y: S2(Array(a)),\n  z: S2(Array(a)),\n}\npub struct S4(a) {\n  x: S3(Array(a)),\n  y: S3(Array(a)),\n  z: S3(Array(a)),\n}\npub struct S5(a) {\n  x: S4(Array(a)),\n  y: S4(Array(a)),\n  z: S4(Array(a)),\n}\npub struct S6(a) {\n  x: S5(Array(a)),\n  y: S5(Array(a)),\n  z: S5(Array(a)),\n}\npub struct S7(a) {\n  x: S6(Array(a)),\n  y: S6(Array(a)),\n  z: S6(Array(a)),\n}\npub struct S8(a) {\n  x: S7(Array(a)),\n  y: S7(Array(a)),\n  z: S7(Array(a)),\n}\npub struct S9(a) {\n  x: S8(Array(a)),\n  y: S8(Array(a)),\n  z: S8(Array(a)),\n}\npub struct S10(a) {\n  x: S9(Array(a)),\n  y: S9(Array(a)),\n  z: S9(Array(a)),\n}\npub struct S11(a) {\n  x: S10(Array(a)),\n  y: S10(Array(a)),\n  z: S10(Array(a)),\n}\npub struct S12(a) {\n  x: S11(Array(a)),\n  y: S11(Array(a)),\n  z: S11(Array(a)),\n}\npub struct S13(a) {\n  x: S12(Array(a)),\n  y: S12(Array(a)),\n  z: S12(Array(a)),\n}\npub struct S14(a) {\n  x: S13(Array(a)),\n  y: S13(Array(a)),\n  z: S13(Array(a)),\n}\npub struct S15(a) {\n  x: S14(Array(a)),\n  y: S14(Array(a)),\n  z: S14(Array(a)),\n}\npub fn pair(x: S15(Int), s: Scope) -> Int = 1\npub fn ok(x: S15(Int)) -> Int uses { Async } = with_scope(fn(s) => pair(x: x, s: s)).await\n`,
+        `module Pos.C130Fan15\nrealm server\npub struct S0(a) {\n  x: a,\n}\npub struct S1(a) {\n  x: S0(Array(a)),\n  y: S0(Array(a)),\n  z: S0(Array(a)),\n}\npub struct S2(a) {\n  x: S1(Array(a)),\n  y: S1(Array(a)),\n  z: S1(Array(a)),\n}\npub struct S3(a) {\n  x: S2(Array(a)),\n  y: S2(Array(a)),\n  z: S2(Array(a)),\n}\npub struct S4(a) {\n  x: S3(Array(a)),\n  y: S3(Array(a)),\n  z: S3(Array(a)),\n}\npub struct S5(a) {\n  x: S4(Array(a)),\n  y: S4(Array(a)),\n  z: S4(Array(a)),\n}\npub struct S6(a) {\n  x: S5(Array(a)),\n  y: S5(Array(a)),\n  z: S5(Array(a)),\n}\npub struct S7(a) {\n  x: S6(Array(a)),\n  y: S6(Array(a)),\n  z: S6(Array(a)),\n}\npub struct S8(a) {\n  x: S7(Array(a)),\n  y: S7(Array(a)),\n  z: S7(Array(a)),\n}\npub struct S9(a) {\n  x: S8(Array(a)),\n  y: S8(Array(a)),\n  z: S8(Array(a)),\n}\npub struct S10(a) {\n  x: S9(Array(a)),\n  y: S9(Array(a)),\n  z: S9(Array(a)),\n}\npub struct S11(a) {\n  x: S10(Array(a)),\n  y: S10(Array(a)),\n  z: S10(Array(a)),\n}\npub struct S12(a) {\n  x: S11(Array(a)),\n  y: S11(Array(a)),\n  z: S11(Array(a)),\n}\npub struct S13(a) {\n  x: S12(Array(a)),\n  y: S12(Array(a)),\n  z: S12(Array(a)),\n}\npub struct S14(a) {\n  x: S13(Array(a)),\n  y: S13(Array(a)),\n  z: S13(Array(a)),\n}\npub struct S15(a) {\n  x: S14(Array(a)),\n  y: S14(Array(a)),\n  z: S14(Array(a)),\n}\npub fn pair(x: S15(Int), s: Scope) -> Int = 1\npub fn ok(x: S15(Int)) -> Int uses { Async } = with_scope(fn(s) => pair(x: x, s: s)).await\n`,
       );
       const fanMs = performance.now() - fanT0;
       const fanJ = JSON.parse(fanRes.stdout) as { ok: boolean; diagnostics: Array<{ code: string; message: string }> };
@@ -654,7 +645,7 @@ export async function merge(r1, r2) { try { r1.id = 666; } catch {} try { r2.id 
       const expl125Res = runBin(
         bin,
         ["__diff-typecheck", "--stdin"],
-        `module Pos.C130Expl125\nlevel L1\nrealm server\npub type L(a) = | Nil | Cons(a, L(a))\npub fn pair(p: L((((Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int)), ((Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int)), ((Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int)), ((Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int)), ((Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int)))), s: Scope) -> Int = 1\npub fn ok(p: L((((Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int)), ((Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int)), ((Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int)), ((Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int)), ((Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int))))) -> Int uses { Async } = with_scope(fn(s) => pair(p: p, s: s)).await\n`,
+        `module Pos.C130Expl125\nrealm server\npub type L(a) = | Nil | Cons(a, L(a))\npub fn pair(p: L((((Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int)), ((Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int)), ((Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int)), ((Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int)), ((Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int)))), s: Scope) -> Int = 1\npub fn ok(p: L((((Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int)), ((Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int)), ((Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int)), ((Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int)), ((Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int), (Int, Int, Int, Int, Int))))) -> Int uses { Async } = with_scope(fn(s) => pair(p: p, s: s)).await\n`,
       );
       const expl125J = JSON.parse(expl125Res.stdout) as { ok: boolean; diagnostics: Array<{ code: string; message: string }> };
       check(expl125J.ok, `c130_expl125 failed: ${JSON.stringify(expl125J.diagnostics)}`);
@@ -665,12 +656,12 @@ export async function merge(r1, r2) { try { r1.id = 666; } catch {} try { r2.id 
       writeProjFile(
         xmProj,
         "src/Pkg/Leaf.tt",
-        `module Pkg.Leaf\nlevel L1\nrealm server\npub cap MyCap in realm server\npub fn use_c() -> Int uses { MyCap } = 99\npub layer MyLayer provides { MyCap } = { MyCap: 1, }\n`,
+        `module Pkg.Leaf\nrealm server\npub cap MyCap in realm server\npub fn use_c() -> Int uses { MyCap } = 99\npub layer MyLayer provides { MyCap } = { MyCap: 1, }\n`,
       );
       writeProjFile(
         xmProj,
         "src/Pkg/App.tt",
-        `module Pkg.App\nlevel L1\nrealm server\nimport Pkg.Leaf\npub export fn run() -> Int = with_layer(Leaf.MyLayer, fn() => Leaf.use_c())\n`,
+        `module Pkg.App\nrealm server\nimport Pkg.Leaf\npub export fn run() -> Int = with_layer(Leaf.MyLayer, fn() => Leaf.use_c())\n`,
       );
       const bxm = runBin(bin, ["build", "--js", "--no-cache", xmProj, "--out", xmOut]);
       check(bxm.status === 0, `cross-module with_layer build failed: ${bxm.stdout}\n${bxm.stderr}`);
@@ -690,7 +681,6 @@ export async function merge(r1, r2) { try { r1.id = 666; } catch {} try { r2.id 
         e2eProj,
         "src/E2e/Async.tt",
         `module E2e.Async
-level L1
 realm server
 import Core.Array
 pub error Boom = | Bad
@@ -1108,13 +1098,13 @@ pub fn c125_return_nothing_ok() -> C125Maybe uses { Async } = with_scope(fn(s) =
       const a6Out = await rt.runAsync((c: unknown) => em.a6_tail_try_thenable(c, rt._tautBox(evilA6)));
       check(a6c === 0 && rt._tautUnbox(a6Out) === evilA6, `a6_tail_try_thenable invoked .then (${a6c}) or mangled`);
 
-      // `--runtime-check-specs` non-export pub fn wrapper `ensures` check w/ thenable (`id_ens`)
+      // `--runtime-check-specs` non-export async pub fn wrapper `requires` check (`id_ens`)
       const rcsProj = mkTmp("taut_p3a_rcs_");
       const rcsOut = join(rcsProj, "out");
       writeProjFile(
         rcsProj,
         "src/Rcs/Ens.tt",
-        `module Rcs.Ens\nlevel L2\nrealm server\npub fn id_ens(x: Int) -> Int uses { Async }\n  ensures match outcome { Ok(r) => r == x, Fail(_) => false }\n= Scope.step_read("ie", fn() => x).await\n`,
+        `module Rcs.Ens\nrealm server\npub fn id_ens(x: Int) -> Int uses { Async }\n  requires x < 100\n= Scope.step_read("ie", fn() => x).await\n`,
       );
       const brcs = runBin(bin, ["build", "--js", "--runtime-check-specs", "--no-cache", rcsProj, "--out", rcsOut]);
       check(brcs.status === 0, `rcs build failed: ${brcs.stdout}\n${brcs.stderr}`);
@@ -1122,6 +1112,8 @@ pub fn c125_return_nothing_ok() -> C125Maybe uses { Async } = with_scope(fn(s) =
       const rcsRt = await import(pathToFileURL(join(rcsOut, "_taut_async.mjs")).href);
       const rcsVal = await rcsRt.runAsync((c: unknown) => rcsMod.id_ens(c, 55));
       check(rcsRt._tautUnbox(rcsVal) === 55, `id_ens --runtime-check-specs expected 55, got ${rcsVal}`);
+      const rcsTrap = await (async () => rcsRt.runAsync((c: unknown) => rcsMod.id_ens(c, 500)))().then(() => "", (e: any) => e.kind);
+      check(rcsTrap === "PreconditionViolation", `id_ens(500) must fail its precondition, got '${rcsTrap}'`);
 
       // Commit 122 e2e checks
       const lnac = await rt.runAsync((c: unknown) => em.layer_named_async_in_ctrl(c, true));
@@ -1165,7 +1157,7 @@ pub fn c125_return_nothing_ok() -> C125Maybe uses { Async } = with_scope(fn(s) =
         "--runtime", runtimeFlag, "--cache-dir", cacheDir, "--json", simProj,
       ]);
       const wallMs = performance.now() - t0;
-      const j1 = JSON.parse(s1.stdout) as TestSuiteJson;
+      const j1 = JSON.parse(s1.stdout).scenarios as TestSuiteJson;
       const byFn = (j: TestSuiteJson, name: string) => j.results.find((r) => r.fn === name);
 
       const bug = byFn(j1, "double_reservation_bug");
@@ -1194,7 +1186,7 @@ pub fn c125_return_nothing_ok() -> C125Maybe uses { Async } = with_scope(fn(s) =
         "test", "--sim", "--dpor", "--shrink", "--seed", "42", "--max-schedules", "64",
         "--runtime", runtimeFlag, "--cache-dir", cacheDir, "--json", simProj,
       ]);
-      const j2 = JSON.parse(s2.stdout) as TestSuiteJson;
+      const j2 = JSON.parse(s2.stdout).scenarios as TestSuiteJson;
       check(j2.cache_hits === j1.total && j2.cache_misses === 0, `expected all warm cache hits, got ${j2.cache_hits}/${j2.cache_misses}`);
       const bug2 = byFn(j2, "double_reservation_bug");
       check(
@@ -1208,7 +1200,6 @@ pub fn c125_return_nothing_ok() -> C125Maybe uses { Async } = with_scope(fn(s) =
         extraProj,
         "src/Sim/Extra.tt",
         `module Sim.Extra
-level L1
 realm server
 pub error E = | Bad
 simulate "ret_false" = false
@@ -1250,7 +1241,7 @@ simulate "nested_spawn_race" uses { Async } = {
       );
       for (const seed of ["0", "2"]) {
         const sx = runBin(bin, ["test", "--sim", "--dpor", "--shrink", "--seed", seed, "--max-schedules", "64", "--runtime", runtimeFlag, "--no-cache", "--json", extraProj]);
-        const jx = JSON.parse(sx.stdout) as TestSuiteJson;
+        const jx = JSON.parse(sx.stdout).scenarios as TestSuiteJson;
         check(jx.diagnostics.length === 0, `Sim.Extra diags (seed=${seed}): ${JSON.stringify(jx.diagnostics)}`);
         check(byFn(jx, "ret_false")?.ok === false, `ret_false must fail (seed=${seed}): ${JSON.stringify(byFn(jx, "ret_false"))}`);
         const rfCase = byFn(jx, "ret_fail");
@@ -1262,7 +1253,7 @@ simulate "nested_spawn_race" uses { Async } = {
       }
       // `--faults --seed 42` shrinker preserves failure signature & <= switches
       const sf = runBin(bin, ["test", "--sim", "--faults", "--shrink", "--seed", "42", "--max-schedules", "64", "--runtime", runtimeFlag, "--no-cache", "--json", simProj]);
-      const jf = JSON.parse(sf.stdout) as TestSuiteJson;
+      const jf = JSON.parse(sf.stdout).scenarios as TestSuiteJson;
       const fBug = byFn(jf, "double_reservation_bug");
       check(fBug !== undefined && !fBug.ok && (fBug.shrunkSwitches ?? 99) <= (fBug.originalSwitches ?? 99), `fault shrink violated: ${JSON.stringify(fBug)}`);
 
@@ -1383,7 +1374,7 @@ simulate "nested_spawn_race" uses { Async } = {
       console.log(`  [§6] sim (${runtimeFlag}): bug shrunk ${bug!.originalSwitches}->${bug!.shrunkSwitches}, leak=locked, fixed=ok, nest8=ok, nested_race(0,2)=caught, faults_shrink=${fBug!.originalSwitches}->${fBug!.shrunkSwitches}, q200+rec70+parity+sigShrink=OK, warmHits=${j2.cache_hits}`);
     }
 
-    const z3Left = countZombieZ3();
+    const z3Left = countTestZ3();
     check(z3Left === 0, `lingering zombie z3 processes: ${z3Left}`);
     console.log(`PASS diff_phase3a (${runtimeFlag}): ${checks}/${checks} checks, zombieZ3=${z3Left}`);
   } finally {

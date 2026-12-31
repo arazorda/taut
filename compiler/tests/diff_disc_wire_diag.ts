@@ -282,7 +282,6 @@ function main(): void {
       // Verify `tautc check --locked` passes on the project using vendored packages!
       writeFiles(addProj, {
         "src/App/UseVendored.tt": `module App.UseVendored
-level L1
 realm server
 
 import UiKit.Dialog
@@ -400,7 +399,6 @@ pub fn check_dialog() -> Bool = {
       writeFiles(emProj, {
         "taut.toml": `[package]\nname = "emitted-demo"\nversion = "0.1.0"\n`,
         "src/App/Page.tt": `module App.Page
-level L1
 realm client
 
 pub type Msg =
@@ -473,7 +471,6 @@ pub view landing(title: Text) -> View(Msg) content { Flow, Heading, Phrasing } =
       writeFiles(diagProj, {
         "taut.toml": `[package]\nname = "diag-demo"\nversion = "0.1.0"\n`,
         "src/App/Bad.tt": `module App.Bad
-level L1
 realm shared
 
 import Core.Array
@@ -509,7 +506,6 @@ pub fn bad_text_len(s: Text) -> Int = {
       writeFiles(uiDiagProj, {
         "taut.toml": `[package]\nname = "uidiag-demo"\nversion = "0.1.0"\n`,
         "src/App/BadUi.tt": `module App.BadUi
-level L1
 realm shared
 
 pub fn bad_dialog(d: Dialog) -> Int = {
@@ -640,7 +636,6 @@ pub fn bad_toast(t: Toast) -> Int = {
       const cascProj = mkTmp("taut_w2_cascade_");
       writeFiles(cascProj, {
         "src/App/Casc.tt": `module App.Casc
-level L1
 realm shared
 
 import Core.Array

@@ -1,3 +1,4 @@
+import type { SseEmitter } from "../../std/runtime/_taut_http_server.mjs";
 /**
  * Taut Gate 2 Track 1 — Fetch HTTP/SSE Server, SSE Client & Interrupted-Execution /
  * Deploy-Skew Simulation Harness Suite (`diff_gate2_http_sim_rt.ts`).
@@ -32,6 +33,7 @@
  *   node compiler/tests/diff_gate2_http_sim_rt.ts [--bin <path-to-tautc>]
  */
 
+import { lockContracts } from "./rulesV1.ts";
 import { countTestZ3 as countZombieZ3 } from "./helpers/process_leaks.ts";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -307,18 +309,12 @@ async function runSuite(): Promise<void> {
       writeFileSync(
         join(proj, "src", "SimUse.tt"),
         `module SimUse
-level L3
 realm shared
 
 import Core.Option
 import Std.Ui.Sim
 
-@complete
 pub fn two_tab_safe() -> Std.Ui.Sim.ChargeCounters
-  ensures match outcome {
-    Ok(c) => Std.Ui.Sim.no_double_charge(c) && c.attempts_reserved == 1 && c.provider_charges == 1 && c.receipts_issued == 1,
-    Fail(_) => false,
-  }
 = {
   let c0 = Std.Ui.Sim.initial_counters()
   let c1 = Std.Ui.Sim.reserve_or_resume_charge(c0)
@@ -326,15 +322,10 @@ pub fn two_tab_safe() -> Std.Ui.Sim.ChargeCounters
   Std.Ui.Sim.record_receipt(c2)
 }
 
-@complete
 pub fn ime_refresh_safe(
   draft: Text,
   remote: Text,
 ) -> Bool
-  ensures match outcome {
-    Ok(preserved) => preserved,
-    Fail(_) => false,
-  }
 = {
   let g0 = Std.Ui.Sim.BrowserDraftGuard { composing: false, local_draft: "", remote_pending: false }
   let g1 = Std.Ui.Sim.apply_boundary_event(g0, Std.Ui.Sim.BrowserBoundaryEvent.CompositionStarted, incoming_text: "")
@@ -342,13 +333,20 @@ pub fn ime_refresh_safe(
   let g3 = Std.Ui.Sim.apply_boundary_event(g2, Std.Ui.Sim.BrowserBoundaryEvent.RemoteRefreshCompleted, incoming_text: remote)
   g3.local_draft == draft && g3.composing && g3.remote_pending
 }
+
+summary rule "two tab safe" for two_tab_safe {
+  Std.Ui.Sim.no_double_charge(result) && result.attempts_reserved == 1 && result.provider_charges == 1 && result.receipts_issued == 1
+}
+
+summary rule "ime refresh safe" for ime_refresh_safe {
+  result
+}
 `,
         "utf8",
       );
       writeFileSync(
         join(proj, "src", "SrvUse.tt"),
         `module SrvUse
-level L1
 realm server
 
 import Core.Option
@@ -417,6 +415,7 @@ pub fn sample_csrf_null_blocked() -> Int
       const simSrc = readFileSync(simTt, "utf8").replace("module Std.Ui.Sim", "module VerifyUi.Sim");
       writeFileSync(join(ciProj, "src", "VerifyUi", "Sim.tt"), simSrc, "utf8");
 
+      lockContracts(tautc, ciProj, ["--std-dir", pinCiStd]);
       const verCi = spawnSync(
         tautc,
         ["--std-dir", pinCiStd, "verify", "--ci", "--json", ciProj],
@@ -427,7 +426,7 @@ pub fn sample_csrf_null_blocked() -> Int
         `tautc verify --ci passes on Std.Ui.Sim (stdout=${verCi.stdout} stderr=${verCi.stderr})`,
       );
       if (verCi.status === 0 && verCi.stdout.trim().startsWith("{")) {
-        const vj = JSON.parse(verCi.stdout.trim()) as {
+        const vj = JSON.parse(verCi.stdout.trim()).report as {
           allProved: boolean;
           z3Version?: string;
           zombieZ3?: number;
@@ -474,7 +473,7 @@ pub fn sample_csrf_null_blocked() -> Int
       const defectLog: Array<{ traceId: string; error: unknown }> = [];
       const ALLOWED_ORIGIN = "https://app.taut.dev";
 
-      const orderSchema = {
+      const orderSchema: import("../../std/runtime/_taut_http_server.mjs").WireSchemaLike<{ sku: string; qty: bigint }> = {
         _decode(raw: unknown) {
           if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
             return { ok: false, errors: [{ path: [], kind: "TypeMismatch", message: "Expected object" }] };
@@ -1081,7 +1080,7 @@ pub fn sample_csrf_null_blocked() -> Int
             sse: true,
             status: { RoomNotFound: 404, Unauthorized: 401 },
             decodeQuery: (q) => {
-              if (q.mode === "bad") {
+              if (q && typeof q === "object" && "mode" in q && q.mode === "bad") {
                 return { ok: false, errors: [{ path: ["mode"], kind: "InvalidMode", message: "bad mode" }] };
               }
               return { ok: true, value: q };
@@ -1101,7 +1100,7 @@ pub fn sample_csrf_null_blocked() -> Int
                   // Instance A: sends rev 10 (id=1), duplicate rev 10 (id=2 -> dropped), rev 20 (id=3), then drops connection!
                   return {
                     instanceId: "inst-A",
-                    start(emit) {
+                    start(emit: SseEmitter) {
                       emit.send({ rev: 10, msg: "first" }, "1");
                       emit.send({ rev: 10, msg: "dup-should-drop" }, "2");
                       emit.send({ rev: 20, msg: "second" }, "3");
@@ -1119,7 +1118,7 @@ pub fn sample_csrf_null_blocked() -> Int
                 // Instance B (server restart!): lower revisions 5 and 6 MUST be delivered because instanceId changed!
                 return {
                   instanceId: "inst-B",
-                  start(emit) {
+                  start(emit: SseEmitter) {
                     emit.send({ rev: 5, msg: "after-restart-1" }, "4");
                     emit.send({ rev: 6, msg: "after-restart-2" }, "5");
                     // Stay open for keep-alive verification until client unsubscribes
@@ -1130,7 +1129,7 @@ pub fn sample_csrf_null_blocked() -> Int
               if (params.code === "MID_ERROR") {
                 return {
                   instanceId: "inst-err",
-                  start(emit) {
+                  start(emit: SseEmitter) {
                     emit.send({ rev: 1, msg: "before-err" }, "1");
                     setTimeout(() => {
                       emit.error({ tag: "RoomClosed", reason: "host_ended" });
@@ -1163,7 +1162,7 @@ pub fn sample_csrf_null_blocked() -> Int
                 });
                 return {
                   instanceId: "inst-abort",
-                  start(emit) {
+                  start(emit: SseEmitter) {
                     emit.send({ rev: 1, msg: "alive" }, "1");
                     // Keep open until client aborts
                   },
@@ -1172,7 +1171,7 @@ pub fn sample_csrf_null_blocked() -> Int
 
               return {
                 instanceId: "inst-default",
-                start(emit) {
+                start(emit: SseEmitter) {
                   emit.send({ rev: 1, msg: "ok" }, "1");
                 },
               };
@@ -1396,7 +1395,7 @@ pub fn sample_csrf_null_blocked() -> Int
         let activeAtAbortTime: boolean | null = null;
 
         let subRef: ReturnType<typeof subscribeSse> | null = null;
-        const hostileFetch: typeof globalThis.fetch = async (_u, init) => {
+        const hostileFetch = Object.assign(async (_u: RequestInfo | URL, init?: RequestInit) => {
           const sig = init?.signal;
           const body = new ReadableStream<Uint8Array>({
             start(controller) {
@@ -1416,7 +1415,7 @@ pub fn sample_csrf_null_blocked() -> Int
             status: 200,
             headers: { "content-type": "text/event-stream; charset=utf-8" },
           });
-        };
+        }, { preconnect: () => { throw new Error("Unexpected preconnect"); } });
 
         let opened = false;
         subRef = subscribeSse({

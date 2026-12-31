@@ -7,6 +7,8 @@
  *   node compiler/tests/diff_gap_wrap32_time.ts --bin <path-to-tautc>
  */
 
+import { countTestZ3 } from "./helpers/process_leaks.ts";
+import { lockContracts } from "./rulesV1.ts";
 import { spawnSync } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -56,12 +58,6 @@ function fnv1a32Js(s: string): number {
   return h | 0;
 }
 
-function countChildZ3Procs(): number {
-  const r = spawnSync("pgrep", ["-P", String(process.pid), "-x", "z3"], { encoding: "utf8" });
-  if (r.status !== 0) return 0;
-  return r.stdout.trim().split("\n").filter(Boolean).length;
-}
-
 async function main(): Promise<void> {
   const bin = parseBin();
   const isBun = typeof (globalThis as { Bun?: unknown }).Bun !== "undefined";
@@ -79,7 +75,7 @@ async function main(): Promise<void> {
     passed++;
   };
 
-  const z3Before = countChildZ3Procs();
+  const z3Before = countTestZ3();
 
   try {
     // Prepare a temp std dir with freshly regenerated manifest so this suite works both
@@ -145,7 +141,6 @@ async function main(): Promise<void> {
         proj,
         "src/App/WrapHash.tt",
         `module App.WrapHash
-level L1
 realm shared
 import Core.WrapInt32
 import Core.Text
@@ -211,11 +206,11 @@ pub export fn fnv1a_32_unsigned(input: Text) -> Int = {
 }
 
 pub export fn fnv1a_32_contract_check(x: Int) -> Int
-  ensures match outcome {
-    Ok(r) => r == WrapInt32.to_int(WrapInt32.xor(WrapInt32.from_int(x), WrapInt32.from_int(255))),
-    Fail(_) => false,
-  }
 = WrapInt32.to_int(WrapInt32.xor(WrapInt32.from_int(x), WrapInt32.from_int(255)))
+
+summary rule "fnv1a 32 contract check" for fnv1a_32_contract_check {
+  result == WrapInt32.to_int(WrapInt32.xor(WrapInt32.from_int(x), WrapInt32.from_int(255)))
+}
 `,
       );
 
@@ -396,22 +391,22 @@ pub export fn fnv1a_32_contract_check(x: Int) -> Int
       const negCases: Array<[string, string, string]> = [
         [
           "Core.WrapInt32 without import",
-          `module App.Neg\nlevel L3\nrealm shared\npub fn f(n: Int) -> WrapInt32 = Core.WrapInt32.from_int(n)\n`,
+          `module App.Neg\nrealm shared\npub fn f(n: Int) -> WrapInt32 = Core.WrapInt32.from_int(n)\n`,
           "UnknownConstructor",
         ],
         [
           "Unknown WrapInt32 member",
-          `module App.Neg\nlevel L3\nrealm shared\nimport Core.WrapInt32\npub fn f(x: WrapInt32) -> WrapInt32 = WrapInt32.bogus(x)\n`,
+          `module App.Neg\nrealm shared\nimport Core.WrapInt32\npub fn f(x: WrapInt32) -> WrapInt32 = WrapInt32.bogus(x)\n`,
           "UnknownField",
         ],
         [
           "WrapInt32.shl non-numeric shift",
-          `module App.Neg\nlevel L3\nrealm shared\nimport Core.WrapInt32\npub fn f(x: WrapInt32) -> WrapInt32 = WrapInt32.shl(x, "3")\n`,
+          `module App.Neg\nrealm shared\nimport Core.WrapInt32\npub fn f(x: WrapInt32) -> WrapInt32 = WrapInt32.shl(x, "3")\n`,
           "TypeMismatch",
         ],
         [
           "WrapInt32.from_int rejects WrapInt32",
-          `module App.Neg\nlevel L3\nrealm shared\nimport Core.WrapInt32\npub fn f(x: WrapInt32) -> WrapInt32 = WrapInt32.from_int(x)\n`,
+          `module App.Neg\nrealm shared\nimport Core.WrapInt32\npub fn f(x: WrapInt32) -> WrapInt32 = WrapInt32.from_int(x)\n`,
           "TypeMismatch",
         ],
       ];
@@ -438,11 +433,11 @@ pub export fn fnv1a_32_contract_check(x: Int) -> Int
       check(timeRenamed.includes(pureMarker), `§4a expected formatting marker in Core/Time.tt`);
       const pureSlice = timeRenamed.slice(0, timeRenamed.indexOf(pureMarker));
       const pureDir = mkTmp("taut_gap_time_pure_");
-      const pureFile = join(pureDir, "VerifyTimePure.tt");
-      writeFileSync(pureFile, pureSlice, "utf8");
-      const vPure = runBin(["verify", ...verifyCiFlags, "--no-cache", "--json", pureFile]);
+      writeProjFile(pureDir, "src/Verify/CoreTime.tt", pureSlice);
+      lockContracts(bin, pureDir, stdFlags);
+      const vPure = runBin(["verify", ...verifyCiFlags, "--no-cache", "--json", pureDir]);
       check(vPure.status === 0, `§4a pure Core.Time verify failed: ${vPure.stdout}\n${vPure.stderr}`);
-      const vPureJson = JSON.parse(vPure.stdout.trim()) as {
+      const vPureJson = JSON.parse(vPure.stdout.trim()).report as {
         allProved: boolean;
         z3Version: string;
         zombieZ3?: number;
@@ -486,7 +481,6 @@ pub export fn fnv1a_32_contract_check(x: Int) -> Int
         xmodProj,
         "src/App/DateOrder.tt",
         `module App.DateOrder
-level L3
 realm shared
 import Cal.Time
 
@@ -501,10 +495,6 @@ pub export fn prove_strict_lt(
   requires y1 >= 0 && y1 <= 9999 && m1 >= 1 && m1 <= 12 && d1 >= 1 && d1 <= Cal.Time.days_in_month(year: y1, month: m1)
   requires y2 >= 0 && y2 <= 9999 && m2 >= 1 && m2 <= 12 && d2 >= 1 && d2 <= Cal.Time.days_in_month(year: y2, month: m2)
   requires Cal.Time.civil_date_lt(y1: y1, m1: m1, d1: d1, y2: y2, m2: m2, d2: d2)
-  ensures match outcome {
-    Ok(r) => r == true,
-    Fail(_) => false,
-  }
 = {
   use_lemma(Cal.Time.lemma_days_from_civil_monotone, y1: y1, m1: m1, d1: d1, y2: y2, m2: m2, d2: d2)
   Cal.Time.days_from_civil(year: y1, month: m1, day: d1) < Cal.Time.days_from_civil(year: y2, month: m2, day: d2)
@@ -521,10 +511,6 @@ pub export fn prove_le(
   requires y1 >= 0 && y1 <= 9999 && m1 >= 1 && m1 <= 12 && d1 >= 1 && d1 <= Cal.Time.days_in_month(year: y1, month: m1)
   requires y2 >= 0 && y2 <= 9999 && m2 >= 1 && m2 <= 12 && d2 >= 1 && d2 <= Cal.Time.days_in_month(year: y2, month: m2)
   requires Cal.Time.civil_date_le(y1: y1, m1: m1, d1: d1, y2: y2, m2: m2, d2: d2)
-  ensures match outcome {
-    Ok(r) => r == true,
-    Fail(_) => false,
-  }
 = {
   use_lemma(Cal.Time.lemma_days_from_civil_monotone(y1: y1, m1: m1, d1: d1, y2: y2, m2: m2, d2: d2))
   Cal.Time.days_from_civil(year: y1, month: m1, day: d1) <= Cal.Time.days_from_civil(year: y2, month: m2, day: d2)
@@ -536,10 +522,6 @@ pub export fn prove_next_day_gt(
   d: Int,
 ) -> Bool
   requires y >= 0 && y <= 9999 && m >= 1 && m <= 12 && d >= 1 && d < Cal.Time.days_in_month(year: y, month: m)
-  ensures match outcome {
-    Ok(r) => r == true,
-    Fail(_) => false,
-  }
 = {
   use_lemma(Cal.Time.lemma_days_from_civil_monotone(y1: y, m1: m, d1: d, y2: y, m2: m, d2: d + 1))
   Cal.Time.days_from_civil(year: y, month: m, day: d) < Cal.Time.days_from_civil(year: y, month: m, day: d + 1)
@@ -547,10 +529,6 @@ pub export fn prove_next_day_gt(
 
 pub export fn prove_year_rollover(y: Int) -> Bool
   requires y >= 0 && y < 9999
-  ensures match outcome {
-    Ok(r) => r == true,
-    Fail(_) => false,
-  }
 = {
   use_lemma(Cal.Time.lemma_days_from_civil_monotone(y1: y, m1: 12, d1: 31, y2: y + 1, m2: 1, d2: 1))
   Cal.Time.days_from_civil(year: y, month: 12, day: 31) < Cal.Time.days_from_civil(year: y + 1, month: 1, day: 1)
@@ -559,20 +537,37 @@ pub export fn prove_year_rollover(y: Int) -> Bool
 pub export fn prove_feb_leap_rollover(y: Int) -> Bool
   requires y >= 0 && y <= 9999
   requires Cal.Time.is_leap_year(year: y)
-  ensures match outcome {
-    Ok(r) => r == true,
-    Fail(_) => false,
-  }
 = {
   use_lemma(Cal.Time.lemma_days_from_civil_monotone(y1: y, m1: 2, d1: 28, y2: y, m2: 2, d2: 29))
   use_lemma(Cal.Time.lemma_days_from_civil_monotone(y1: y, m1: 2, d1: 29, y2: y, m2: 3, d2: 1))
   Cal.Time.days_from_civil(year: y, month: 2, day: 28) < Cal.Time.days_from_civil(year: y, month: 2, day: 29) && Cal.Time.days_from_civil(year: y, month: 2, day: 29) < Cal.Time.days_from_civil(year: y, month: 3, day: 1)
 }
+
+summary rule "prove strict lt" for prove_strict_lt {
+  result == true
+}
+
+summary rule "prove le" for prove_le {
+  result == true
+}
+
+summary rule "prove next day gt" for prove_next_day_gt {
+  result == true
+}
+
+summary rule "prove year rollover" for prove_year_rollover {
+  result == true
+}
+
+summary rule "prove feb leap rollover" for prove_feb_leap_rollover {
+  result == true
+}
 `,
       );
+      lockContracts(bin, xmodProj, stdFlags);
       const vXmod = runBin(["verify", ...verifyCiFlags, "--no-cache", "--json", xmodProj]);
       check(vXmod.status === 0, `§4b cross-module DateOrder verify failed: ${vXmod.stdout}\n${vXmod.stderr}`);
-      const vXmodJson = JSON.parse(vXmod.stdout.trim()) as {
+      const vXmodJson = JSON.parse(vXmod.stdout.trim()).report as {
         allProved: boolean;
         zombieZ3?: number;
         modules: Array<{ module: string; functions: Array<{ fnName: string; status: string }> }>;
@@ -593,7 +588,6 @@ pub export fn prove_feb_leap_rollover(y: Int) -> Bool
         rtProj,
         "src/App/TimeRt.tt",
         `module App.TimeRt
-level L1
 realm shared
 import Core.Time
 
@@ -640,40 +634,23 @@ pub export fn check_pair(y1: Int, m1: Int, d1: Int, y2: Int, m2: Int, d2: Int) -
         w32L3Proj,
         "src/App/WrapL3.tt",
         `module App.WrapL3
-level L3
 realm shared
 import Core.WrapInt32
 
 pub export fn fnv1a_step(acc: WrapInt32, cp: Int) -> WrapInt32
   uses {}
-  ensures match outcome {
-    Ok(r) => r == WrapInt32.xor(acc, WrapInt32.from_int(cp)) * WrapInt32.from_int(16777619),
-    Fail(_) => false,
-  }
 = WrapInt32.xor(acc, WrapInt32.from_int(cp)) * WrapInt32.from_int(16777619)
 
 pub export fn fnv1a_step_a() -> Int
   uses {}
-  ensures match outcome {
-    Ok(r) => r == -468965076,
-    Fail(_) => false,
-  }
 = WrapInt32.to_int(fnv1a_step(acc: WrapInt32.from_int(2166136261), cp: 97))
 
 pub export fn to_int_in_min_max(x: WrapInt32) -> Int
   uses {}
-  ensures match outcome {
-    Ok(r) => r >= WrapInt32.to_int(WrapInt32.MIN) && r <= WrapInt32.to_int(WrapInt32.MAX),
-    Fail(_) => false,
-  }
 = WrapInt32.to_int(x)
 
 pub export fn bitwise_identities(a: WrapInt32, b: WrapInt32) -> Bool
   uses {}
-  ensures match outcome {
-    Ok(ok) => ok == true,
-    Fail(_) => false,
-  }
 = {
   let neg1: WrapInt32 = -1
   let xor_zero = WrapInt32.xor(a, a) == WrapInt32.from_int(0)
@@ -684,11 +661,28 @@ pub export fn bitwise_identities(a: WrapInt32, b: WrapInt32) -> Bool
   let bounds = WrapInt32.to_int(WrapInt32.MIN) == -2147483648 && WrapInt32.to_int(WrapInt32.MAX) == 2147483647 && WrapInt32.to_int(neg1) == -1
   xor_zero && de_morgan && shl_mask && ushr_min && shr_min && bounds
 }
+
+summary rule "fnv1a step" for fnv1a_step {
+  result == WrapInt32.xor(acc, WrapInt32.from_int(cp)) * WrapInt32.from_int(16777619)
+}
+
+summary rule "fnv1a step a" for fnv1a_step_a {
+  result == -468965076
+}
+
+summary rule "to int in min max" for to_int_in_min_max {
+  result >= WrapInt32.to_int(WrapInt32.MIN) && result <= WrapInt32.to_int(WrapInt32.MAX)
+}
+
+summary rule "bitwise identities" for bitwise_identities {
+  result == true
+}
 `,
       );
+      lockContracts(bin, w32L3Proj, ["--std-dir", STD_DIR]);
       const vW32 = runCmd(bin, ["--std-dir", STD_DIR, "verify", "--ci", "--no-cache", "--json", w32L3Proj]);
       check(vW32.status === 0, `§5a WrapL3 verify --ci failed: ${vW32.stdout}\n${vW32.stderr}`);
-      const vW32Json = JSON.parse(vW32.stdout.trim()) as {
+      const vW32Json = JSON.parse(vW32.stdout.trim()).report as {
         allProved: boolean;
         zombieZ3?: number;
         modules: Array<{
@@ -718,49 +712,49 @@ pub export fn bitwise_identities(a: WrapInt32, b: WrapInt32) -> Bool
         w32BadProj,
         "src/App/WrapBad.tt",
         `module App.WrapBad
-level L3
 realm shared
 import Core.WrapInt32
 
 pub export fn bad_ushr_eq_shr(x: WrapInt32) -> Bool
   uses {}
-  ensures match outcome {
-    Ok(ok) => ok == true,
-    Fail(_) => false,
-  }
 = WrapInt32.ushr(x, 1) == WrapInt32.shr(x, 1)
 
 pub export fn bad_fnv_const() -> Int
   uses {}
-  ensures match outcome {
-    Ok(r) => r == 0,
-    Fail(_) => false,
-  }
 = WrapInt32.to_int(WrapInt32.xor(WrapInt32.from_int(2166136261), WrapInt32.from_int(97)) * WrapInt32.from_int(16777619))
 
 pub export fn bad_min_is_zero() -> Bool
   uses {}
-  ensures match outcome {
-    Ok(ok) => ok == true,
-    Fail(_) => false,
-  }
 = WrapInt32.to_int(WrapInt32.MIN) == 0
 
 pub export fn bad_neg_lit_is_zero() -> Bool
   uses {}
-  ensures match outcome {
-    Ok(ok) => ok == true,
-    Fail(_) => false,
-  }
 = {
   let x: WrapInt32 = -1
   WrapInt32.to_int(x) == 0
 }
+
+summary rule "bad ushr eq shr" for bad_ushr_eq_shr {
+  result == true
+}
+
+summary rule "bad fnv const" for bad_fnv_const {
+  result == 0
+}
+
+summary rule "bad min is zero" for bad_min_is_zero {
+  result == true
+}
+
+summary rule "bad neg lit is zero" for bad_neg_lit_is_zero {
+  result == true
+}
 `,
       );
+      lockContracts(bin, w32BadProj, ["--std-dir", STD_DIR]);
       const vW32Bad = runCmd(bin, ["--std-dir", STD_DIR, "verify", "--ci", "--no-cache", "--json", w32BadProj]);
       check(vW32Bad.status !== 0, `§5a-neg false WrapInt32 postcondition must fail verify --ci`);
-      const vW32BadJson = JSON.parse(vW32Bad.stdout.trim()) as {
+      const vW32BadJson = JSON.parse(vW32Bad.stdout.trim()).report as {
         allProved: boolean;
         modules: Array<{ module: string; functions: Array<{ fnName: string; status: string }> }>;
       };
@@ -779,7 +773,6 @@ pub export fn bad_neg_lit_is_zero() -> Bool
         pinnedTimeProj,
         "src/App/PinnedTimeOrder.tt",
         `module App.PinnedTimeOrder
-level L3
 realm shared
 import Core.Time
 
@@ -795,10 +788,6 @@ pub export fn pinned_strict_lt(
   requires y1 >= 0 && y1 <= 9999 && m1 >= 1 && m1 <= 12 && d1 >= 1 && d1 <= Core.Time.days_in_month(year: y1, month: m1)
   requires y2 >= 0 && y2 <= 9999 && m2 >= 1 && m2 <= 12 && d2 >= 1 && d2 <= Core.Time.days_in_month(year: y2, month: m2)
   requires Core.Time.civil_date_lt(y1: y1, m1: m1, d1: d1, y2: y2, m2: m2, d2: d2)
-  ensures match outcome {
-    Ok(r) => r == true,
-    Fail(_) => false,
-  }
 = {
   use_lemma(Core.Time.lemma_days_from_civil_monotone, y1: y1, m1: m1, d1: d1, y2: y2, m2: m2, d2: d2)
   Core.Time.days_from_civil(year: y1, month: m1, day: d1) < Core.Time.days_from_civil(year: y2, month: m2, day: d2)
@@ -816,10 +805,6 @@ pub export fn pinned_le(
   requires y1 >= 0 && y1 <= 9999 && m1 >= 1 && m1 <= 12 && d1 >= 1 && d1 <= Core.Time.days_in_month(year: y1, month: m1)
   requires y2 >= 0 && y2 <= 9999 && m2 >= 1 && m2 <= 12 && d2 >= 1 && d2 <= Core.Time.days_in_month(year: y2, month: m2)
   requires Core.Time.civil_date_le(y1: y1, m1: m1, d1: d1, y2: y2, m2: m2, d2: d2)
-  ensures match outcome {
-    Ok(r) => r == true,
-    Fail(_) => false,
-  }
 = {
   use_lemma(Core.Time.lemma_days_from_civil_monotone(y1: y1, m1: m1, d1: d1, y2: y2, m2: m2, d2: d2))
   Core.Time.days_from_civil(year: y1, month: m1, day: d1) <= Core.Time.days_from_civil(year: y2, month: m2, day: d2)
@@ -828,19 +813,28 @@ pub export fn pinned_le(
 pub export fn pinned_next_day(y: Int, m: Int, d: Int) -> Bool
   uses {}
   requires y >= 0 && y <= 9999 && m >= 1 && m <= 12 && d >= 1 && d < Core.Time.days_in_month(year: y, month: m)
-  ensures match outcome {
-    Ok(r) => r == true,
-    Fail(_) => false,
-  }
 = {
   use_lemma(Core.Time.lemma_days_from_civil_monotone(y1: y, m1: m, d1: d, y2: y, m2: m, d2: d + 1))
   Core.Time.days_from_civil(year: y, month: m, day: d) < Core.Time.days_from_civil(year: y, month: m, day: d + 1)
 }
+
+summary rule "pinned strict lt" for pinned_strict_lt {
+  result == true
+}
+
+summary rule "pinned le" for pinned_le {
+  result == true
+}
+
+summary rule "pinned next day" for pinned_next_day {
+  result == true
+}
 `,
       );
+      lockContracts(bin, pinnedTimeProj, ["--std-dir", STD_DIR]);
       const vPinned = runCmd(bin, ["--std-dir", STD_DIR, "verify", "--ci", "--no-cache", "--json", pinnedTimeProj]);
       check(vPinned.status === 0, `§5b PinnedTimeOrder verify --ci failed: ${vPinned.stdout}\n${vPinned.stderr}`);
-      const vPinnedJson = JSON.parse(vPinned.stdout.trim()) as {
+      const vPinnedJson = JSON.parse(vPinned.stdout.trim()).report as {
         allProved: boolean;
         zombieZ3?: number;
         modules: Array<{
@@ -868,7 +862,7 @@ pub export fn pinned_next_day(y: Int, m: Int, d: Int) -> Bool
       console.log(`  [§5] Post-merge integrated L3 Core.WrapInt32 (Proved + Refuted) & pinned Core.Time use_lemma (Proved, 0 unverifiedDeps, ${engine}): OK`);
     }
 
-    const z3After = countChildZ3Procs();
+    const z3After = countTestZ3();
     const zombieZ3 = Math.max(0, z3After - z3Before);
     check(zombieZ3 === 0, `Expected zombieZ3=0, found ${zombieZ3}`);
     console.log(`PASS diff_gap_wrap32_time (${passed} checks, zombieZ3=${zombieZ3}, ${engine})`);

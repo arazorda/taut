@@ -22,7 +22,7 @@
  *          `diff_phase6f_sql.ts`, `diff_phase6e_syntax.ts`
  *   7. FULL Phase 6A / 6.0 / 5B / 4 / 3B / 3A / 2 / 1 regression suites on BOTH Bun & Node:
  *        - `diff_phase6a.ts`, `diff_phase6a_sidecar.ts`, `diff_phase6a_caps.ts`,
- *          `diff_phase6a_rows.ts`, `diff_phase6a_fp7.ts`, `diff_phase6_0.ts`,
+ *          `diff_phase6a_rows.ts`, `diff_rule_cache.ts`, `diff_phase6_0.ts`,
  *          `diff_phase5b.ts`, `diff_phase4.ts`, `diff_phase3b.ts`, `diff_phase3a.ts`,
  *          `diff_verify.ts`, `diff_typecheck.ts`, `diff_l1_trust.ts`,
  *          `diff_cache.ts`, `diff_audit_cli.ts`, `diff_js_boundary.ts`, `diff_syntax.ts`
@@ -364,7 +364,7 @@ function main(): void {
       ["P6A", "diff_phase6a_sidecar.ts"],
       ["P6A", "diff_phase6a_caps.ts"],
       ["P6A", "diff_phase6a_rows.ts"],
-      ["P6A", "diff_phase6a_fp7.ts"],
+      ["P6A", "diff_rule_cache.ts"],
       ["P6.0", "diff_phase6_0.ts"],
     ];
     for (const [phase, file] of phase6aSuites) {

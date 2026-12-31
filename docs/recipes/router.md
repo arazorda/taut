@@ -6,12 +6,11 @@ Materialize `router` in `taut.toml`:
 runtime_units = ["router"]
 ```
 
-## 1. Pure L3 Route ADT & Held Navigation (`src/App/Routes.tt` — Taut)
+## 1. Pure Route ADT & Held Navigation (`src/App/Routes.tt` — Taut)
 `Std.Ui.Router` proves via Z3 that superseded async route-data replies (`reply_gen != state.gen`) NEVER overwrite the currently displayed screen.
 
 ```taut
 module App.Routes
-level L3
 realm shared
 
 import Core.Array

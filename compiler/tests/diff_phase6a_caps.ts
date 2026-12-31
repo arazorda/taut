@@ -7,6 +7,7 @@
  *   node compiler/tests/diff_phase6a_caps.ts --bin <path-to-tautc>
  */
 
+import { auditReview } from "./rulesV1.ts";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -112,7 +113,6 @@ async function main(): Promise<void> {
         proj,
         "src/App/OnExit.tt",
         `module App.OnExit
-level L1
 realm server
 import Core.Array
 
@@ -375,7 +375,6 @@ simulate "sim_on_exit_ok_and_fail_parity" uses { Async } = {
       const okServer = typecheckStdin(
         bin,
         `module Use.DualServer
-level L1
 realm server
 pub cap DualCap in realm client | server {
   pub fn value() -> Int
@@ -391,7 +390,6 @@ pub fn read_srv() -> Int uses { DualCap, SharedCap } = DualCap.value() + SharedC
       const okClient = typecheckStdin(
         bin,
         `module Use.DualClient
-level L1
 realm client
 pub cap DualCap in realm client | server {
   pub fn value() -> Int
@@ -408,7 +406,6 @@ pub fn read_cli() -> Int uses { DualCap, SharedCap } = DualCap.value() + SharedC
       const badShared = typecheckStdin(
         bin,
         `module Use.DualSharedBad
-level L1
 realm shared
 pub cap DualCap in realm client | server {
   pub fn value() -> Int
@@ -427,7 +424,6 @@ pub fn bad() -> Int uses { DualCap } = DualCap.value()
         sharedProj,
         "src/Cap/Sh.tt",
         `module Cap.Sh
-level L1
 realm shared
 pub cap SharedCap in realm shared {
   pub fn tag() -> Int
@@ -438,7 +434,6 @@ pub cap SharedCap in realm shared {
         sharedProj,
         "src/Use/Cli.tt",
         `module Use.Cli
-level L1
 realm client
 import Cap.Sh
 pub fn f() -> Int uses { Sh.SharedCap } = Sh.SharedCap.tag()
@@ -448,7 +443,6 @@ pub fn f() -> Int uses { Sh.SharedCap } = Sh.SharedCap.tag()
         sharedProj,
         "src/Use/Srv.tt",
         `module Use.Srv
-level L1
 realm server
 import Cap.Sh
 pub fn f() -> Int uses { Sh.SharedCap } = Sh.SharedCap.tag()
@@ -461,7 +455,6 @@ pub fn f() -> Int uses { Sh.SharedCap } = Sh.SharedCap.tag()
       const badClient = typecheckStdin(
         bin,
         `module Use.SrvInClientBad
-level L1
 realm client
 pub cap ServerOnly in realm server {
   pub fn secret() -> Int
@@ -487,7 +480,6 @@ pub fn bad() -> Int uses { ServerOnly } = ServerOnly.secret()
         proj,
         "src/ModA/Store.tt",
         `module ModA.Store
-level L1
 realm server
 pub cap Store in realm server {
   pub fn get(k: Text) -> Int
@@ -503,7 +495,6 @@ pub layer StoreA provides { Store } = provide {
         proj,
         "src/ModB/Store.tt",
         `module ModB.Store
-level L1
 realm server
 pub cap Store in realm server {
   pub fn get(k: Text) -> Int
@@ -519,7 +510,6 @@ pub layer StoreB provides { Store } = provide {
         proj,
         "src/App/CapOps.tt",
         `module App.CapOps
-level L1
 realm server
 import ModA.Store
 import ModB.Store
@@ -651,7 +641,6 @@ pub export fn composed_test() -> Int = {
         proj,
         "src/App/Scoped.tt",
         `module App.Scoped
-level L1
 realm server
 import Core.Array
 
@@ -832,7 +821,6 @@ simulate "sim_scoped_and_fallible_layer_parity" uses { Async, Write, Host } = {
         syncDefProj,
         "src/App/SyncOnExit.tt",
         `module App.SyncOnExit
-level L1
 realm server
 
 pub cap Res in realm server {
@@ -881,7 +869,7 @@ pub export fn preserve_primary_defect() -> Int uses {} = {
         okEscErr = e;
       }
       check(
-        okEscErr instanceof Error &&
+        okEscErr instanceof Error && "suppressed" in okEscErr &&
           okEscErr.message.includes("sync_on_exit_first") &&
           Array.isArray(okEscErr.suppressed) &&
           okEscErr.suppressed.length === 1 &&
@@ -895,7 +883,7 @@ pub export fn preserve_primary_defect() -> Int uses {} = {
         primDefErr = e;
       }
       check(
-        primDefErr instanceof Error &&
+        primDefErr instanceof Error && "suppressed" in primDefErr &&
           primDefErr.message.includes("primary_body_defect") &&
           Array.isArray(primDefErr.suppressed) &&
           primDefErr.suppressed.length === 2 &&
@@ -915,7 +903,6 @@ pub export fn preserve_primary_defect() -> Int uses {} = {
         [
           "RegionEscape via Scope.spawn(outer_s, fn() => Db.query().await)",
           `module Neg.SpawnEsc
-level L1
 realm server
 pub cap Db in realm server {
   pub fn query() -> Int uses { Async }
@@ -941,7 +928,6 @@ pub fn bad() -> Int uses { Async, Host } = {
         [
           "RegionEscape via Scope.on_exit(outer_s, fn() => Db.query())",
           `module Neg.OnExitEsc
-level L1
 realm server
 pub cap Db in realm server {
   pub fn query() -> Int
@@ -968,7 +954,6 @@ pub fn bad() -> Int uses { Async } = {
         [
           "RegionEscape via returning fn() => Db.query() from with_scoped_layer",
           `module Neg.RetEsc
-level L1
 realm server
 pub cap Db in realm server {
   pub fn query() -> Int
@@ -987,7 +972,6 @@ pub fn bad() -> fn() -> Int uses { Db } = {
         [
           "RegionEscape via returning fn() => Db.query() from with_scope + with_layer",
           `module Neg.RetScopeEsc
-level L1
 realm server
 pub cap Db in realm server {
   pub fn query() -> Int
@@ -1006,7 +990,6 @@ pub fn bad() -> (fn() -> Int uses { Db }) uses { Async } = {
         [
           "RegionEscape via storing fn() => Db.query() in outer Ref",
           `module Neg.RefEsc
-level L1
 realm server
 pub cap Db in realm server {
   pub fn query() -> Int
@@ -1030,7 +1013,6 @@ pub fn bad() -> Int = {
         [
           "RegionEscape via make_reader() returning fn() -> Int uses { Db }",
           `module Neg.MakeReaderEsc
-level L1
 realm server
 pub cap Db in realm server {
   pub fn query() -> Int
@@ -1050,7 +1032,6 @@ pub fn bad() -> fn() -> Int uses { Db } = {
         [
           "Host purity bypass: with_layer(LiveClock, ...) claiming uses {}",
           `module Neg.HostPurity
-level L1
 realm server
 pub cap Clock in realm client | server {
   pub fn now() -> Int
@@ -1067,7 +1048,6 @@ pub fn bad() -> Int uses {} = with_layer(LiveClock, fn() => Clock.now())
         [
           "CannotProvideHostEffect: layer provides { Host }",
           `module Neg.ProvideHost
-level L1
 realm server
 pub layer FakeHost provides { Host } = provide {
   Host: 1,
@@ -1078,7 +1058,6 @@ pub layer FakeHost provides { Host } = provide {
         [
           "Host forbidden in realm shared",
           `module Neg.HostShared
-level L1
 realm shared
 pub fn bad() -> Int uses { Host } = 1
 `,
@@ -1087,7 +1066,6 @@ pub fn bad() -> Int uses { Host } = 1
         [
           "CapOpEffectMismatch: hiding Write inside read-only CapOpDecl",
           `module Neg.HideWrite
-level L1
 realm server
 pub cap Store in realm server {
   pub fn read() -> Int
@@ -1104,7 +1082,6 @@ pub layer BadStore provides { Store } uses { Write } = provide {
         [
           "CapOpEffectMismatch: passing named Write fn to read-only CapOpDecl",
           `module Neg.HideWriteRef
-level L1
 realm server
 pub cap Store in realm server {
   pub fn read() -> Int
@@ -1121,7 +1098,6 @@ pub layer BadStore provides { Store } uses { Write } = provide {
         [
           "CapOpEffectMismatch: introducing undeclared failure in CapOpDecl",
           `module Neg.HideFail
-level L1
 realm server
 pub error E = | Boom
 pub cap Store in realm server {
@@ -1138,7 +1114,6 @@ pub layer BadStore provides { Store } fails E = provide {
         [
           "DuplicateLayerProvider in Layer.merge",
           `module Neg.DupMerge
-level L1
 realm server
 pub cap Clock in realm server {
   pub fn now() -> Int
@@ -1152,7 +1127,6 @@ pub layer Bad provides { Clock } = Layer.merge(C1, C2)
         [
           "CyclicLayer via Layer.merge",
           `module Neg.CycMerge
-level L1
 realm server
 pub cap A in realm server
 pub cap B in realm server
@@ -1164,7 +1138,6 @@ pub layer LB provides { B } = LA
         [
           "GenericCapOpForbidden on cap op",
           `module Neg.GenCapOp
-level L1
 realm server
 pub cap Box in realm server {
   pub fn id(x: a) -> a
@@ -1175,7 +1148,6 @@ pub cap Box in realm server {
         [
           "MissingScopeForLayer on 2-arg with_layer with scoped layer",
           `module Neg.NoScope
-level L1
 realm server
 pub cap Db in realm server {
   pub fn query() -> Int
@@ -1192,7 +1164,6 @@ pub fn bad() -> Int = with_layer(LiveDb, fn() => Db.query())
         [
           "ProvideOutsideLayer in regular function",
           `module Neg.ProvOut
-level L1
 realm server
 pub cap Db in realm server
 pub fn bad() -> Int = {
@@ -1205,7 +1176,6 @@ pub fn bad() -> Int = {
         [
           "C2: RegionEscape via nominal struct Box { f: fn() -> Text uses { Db } } returned from with_scoped_layer",
           `module Neg.C2BoxRet
-level L1
 realm server
 pub cap Db in realm server {
   pub fn query() -> Text
@@ -1228,7 +1198,6 @@ pub fn bad() -> Box = {
         [
           "C2: RegionEscape via ADT payload Hold { f: fn() -> Text uses { Db } } returned from with_scoped_layer",
           `module Neg.C2AdtRet
-level L1
 realm server
 pub cap Db in realm server {
   pub fn query() -> Text
@@ -1251,7 +1220,6 @@ pub fn bad() -> Holder = {
         [
           "C2: RegionEscape via opaque wrapping Box returned from with_scoped_layer",
           `module Neg.C2OpaqueRet
-level L1
 realm server
 pub cap Db in realm server {
   pub fn query() -> Text
@@ -1275,7 +1243,6 @@ pub fn bad() -> OBox = {
         [
           "C2: RegionEscape via Ref.set(outer, mk()) with nominal Box",
           `module Neg.C2RefSet
-level L1
 realm server
 pub cap Db in realm server {
   pub fn query() -> Text
@@ -1303,7 +1270,6 @@ pub fn bad() -> Int = {
         [
           "C2: RegionEscape via Scope.spawn capturing local Box = mk()",
           `module Neg.C2SpawnBox
-level L1
 realm server
 pub cap Db in realm server {
   pub fn query() -> Text
@@ -1335,7 +1301,6 @@ pub fn bad() -> Int uses { Async } = {
         [
           "C3: RegionEscape when cap op returns scope from scoped layer (Mk.sc() -> Scope)",
           `module Neg.C3CapOpScope
-level L1
 realm server
 pub cap Mk in realm server {
   pub fn sc() -> Scope
@@ -1354,7 +1319,6 @@ pub fn bad() -> Scope = {
         [
           "C3: RegionEscape when cap op returns closure capturing scope from scoped layer",
           `module Neg.C3CapOpClosure
-level L1
 realm server
 pub cap Mk in realm server {
   pub fn mk_cb() -> fn() -> Int
@@ -1387,7 +1351,6 @@ pub fn bad() -> fn() -> Int = {
       const c3Pos = typecheckStdin(
         bin,
         `module Pos.C3ScopedInternal
-level L1
 realm server
 pub cap Worker in realm server {
   pub fn run() -> Int uses { Async }
@@ -1411,7 +1374,6 @@ pub fn ok() -> Int uses { Async } = with_scoped_layer(LiveWorker, fn() => Worker
           projDir,
           "src/M/A.tt",
           `module M.A
-level L1
 realm server
 pub cap Store in realm server {
   pub fn get() -> Int
@@ -1427,7 +1389,6 @@ pub layer LA provides { Store } = provide {
           projDir,
           "src/M/B.tt",
           `module M.B
-level L1
 realm server
 pub cap Store in realm server {
   pub fn get() -> Int
@@ -1443,7 +1404,6 @@ pub layer LB provides { Store } = provide {
           projDir,
           "src/M/C.tt",
           `module M.C
-level L1
 realm server
 pub cap Store in realm server {
   pub fn get() -> Int
@@ -1477,7 +1437,6 @@ pub layer LC provides { Other } uses { Store } = {
           p,
           "src/M/Main.tt",
           `module M.Main
-level L1
 realm server
 import M.A
 import M.C
@@ -1499,7 +1458,6 @@ pub fn bad() -> Int uses {} = with_layer(M.A.LA, fn() => M.C.need())
           p,
           "src/M/Main.tt",
           `module M.Main
-level L1
 realm server
 import M.A
 import M.C
@@ -1521,7 +1479,6 @@ pub layer BadComposed provides { M.A.Store, M.C.Other } = Layer.compose(base: M.
           p,
           "src/M/Main.tt",
           `module M.Main
-level L1
 realm server
 import M.A
 import M.B
@@ -1548,7 +1505,6 @@ pub fn bad() -> Int uses {} = {
           p,
           "src/M/Main.tt",
           `module M.Main
-level L1
 realm server
 import M.A
 import M.C
@@ -1567,7 +1523,6 @@ pub fn bad() -> Int uses {} = with_layer(M.A.LA, M.C.need)
           p,
           "src/M/Forge.tt",
           `module M.Forge
-level L1
 realm server
 import M.A
 pub cap Store in realm server {
@@ -1590,7 +1545,6 @@ pub layer FakeStore provides { Store } = M.A.LA
           p,
           "src/M/DbMod.tt",
           `module M.DbMod
-level L1
 realm server
 pub cap Db in realm server {
   pub fn query() -> Text
@@ -1611,7 +1565,6 @@ pub fn mk_fn() -> fn() -> Text uses { Db } = fn() => Db.query()
           p,
           "src/M/UseBox.tt",
           `module M.UseBox
-level L1
 realm server
 import M.DbMod
 pub fn bad_box() -> M.DbMod.Box = with_scoped_layer(M.DbMod.LiveDb, fn() => M.DbMod.mk_box())
@@ -1633,7 +1586,6 @@ pub fn bad_box() -> M.DbMod.Box = with_scoped_layer(M.DbMod.LiveDb, fn() => M.Db
           p2,
           "src/M/UseFn.tt",
           `module M.UseFn
-level L1
 realm server
 import M.DbMod
 pub fn bad_fn() -> fn() -> Text uses { M.DbMod.Db } = with_scoped_layer(M.DbMod.LiveDb, fn() => M.DbMod.mk_fn())
@@ -1654,7 +1606,6 @@ pub fn bad_fn() -> fn() -> Text uses { M.DbMod.Db } = with_scoped_layer(M.DbMod.
           p,
           "src/M/Main.tt",
           `module M.Main
-level L1
 realm server
 import M.A
 import M.C
@@ -1678,7 +1629,6 @@ pub fn ok() -> Int uses {} = with_layer(GoodComposed, fn() => M.C.need() + M.C.O
         baseProj,
         "src/App/Svc.tt",
         `module App.Svc
-level L3
 realm server
 
 pub cap Clock in realm server {
@@ -1696,8 +1646,11 @@ pub layer TestClock provides { Clock } = provide {
 pub fn pure_add(x: Int) -> Int
   requires x >= 0
   requires x < 1000
-  ensures match outcome { Ok(r) => r == x + 1, Fail(_) => false }
 = x + 1
+
+summary rule "pure add" for pure_add {
+  result == x + 1
+}
 `,
       );
       const lockPath = join(baseProj, "taut.contracts.lock");
@@ -1733,14 +1686,14 @@ pub fn pure_add(x: Int) -> Int
       const lkTamper = runBin(bin, ["lock", "--check", baseProj, "--out", tamperedLockPath]);
       check(lkTamper.status !== 0, `§6 M1 tampered std_sha256 lockfile MUST fail lock --check: ${lkTamper.stdout}`);
 
-      // Diff 1: Identical project -> AUTO-APPROVED
+      // Diff 1: Identical project -> PolicyUnchanged
       const sameProj = mkTmp("taut_p6a_lock_same_");
       writeProjFile(sameProj, "src/App/Svc.tt", readFileSync(join(baseProj, "src/App/Svc.tt"), "utf8"));
-      const dSame = runBin(bin, ["audit", "--diff", baseProj, "--z3", "--json", sameProj]);
-      check(dSame.status === 0 && JSON.parse(dSame.stdout.trim()).verdict === "AUTO-APPROVED",
-        `§6 identical diff expected AUTO-APPROVED, got status=${dSame.status} out=${dSame.stdout} err=${dSame.stderr}`);
+      const dSame = runBin(bin, ["audit", "--diff", baseProj, "--json", sameProj]);
+      check(dSame.status === 0 && JSON.parse(dSame.stdout.trim()).verdict === "PolicyUnchanged",
+        `§6 identical diff expected PolicyUnchanged, got status=${dSame.status} out=${dSame.stdout} err=${dSame.stderr}`);
 
-      // Diff 2: Widening pub layer `uses` (`uses {}` -> `uses { Host }`) -> BLOCKED (UsesWidened + LayerChanged)
+      // Diff 2: Widening pub layer `uses` (`uses {}` -> `uses { Host }`) -> ReviewRequired (UsesWidened + LayerChanged)
       const usesProj = mkTmp("taut_p6a_lock_uses_");
       writeProjFile(
         usesProj,
@@ -1750,16 +1703,16 @@ pub fn pure_add(x: Int) -> Int
           "pub layer TestClock provides { Clock } uses { Host } =",
         ),
       );
-      const dUses = runBin(bin, ["audit", "--diff", baseProj, "--z3", "--json", usesProj]);
-      const dUsesJ = JSON.parse(dUses.stdout.trim()) as { verdict: string; functions: Array<{ fnName: string; blockReasons: string[] }> };
+      const dUses = runBin(bin, ["audit", "--diff", baseProj, "--json", usesProj]);
+      const dUsesJ = auditReview(dUses.stdout);
       check(
         dUses.status !== 0 &&
-          dUsesJ.verdict === "BLOCKED" &&
-          dUsesJ.functions.some((f) => f.fnName === "layer:TestClock" && f.blockReasons.includes("UsesWidened") && f.blockReasons.includes("LayerChanged")),
-        `§6 layer uses widening must be BLOCKED (UsesWidened+LayerChanged), got ${dUses.stdout}`,
+          dUsesJ.verdict === "ReviewRequired" &&
+          ["UsesWidened", "LayerChanged"].every((k) => dUsesJ.kinds("layer:TestClock").includes(k)),
+        `§6 layer uses widening must need review (UsesWidened+LayerChanged), got ${dUses.stdout}`,
       );
 
-      // Diff 3: Swapping private helper body called by `pub layer` -> BLOCKED (LayerChanged + TrustIncreased)
+      // Diff 3: Swapping private helper body called by `pub layer` -> ReviewRequired (LayerChanged + TrustIncreased)
       const bodyProj = mkTmp("taut_p6a_lock_body_");
       writeProjFile(
         bodyProj,
@@ -1769,16 +1722,16 @@ pub fn pure_add(x: Int) -> Int
           "fn helper_time() -> Int = 999",
         ),
       );
-      const dBody = runBin(bin, ["audit", "--diff", baseProj, "--z3", "--json", bodyProj]);
-      const dBodyJ = JSON.parse(dBody.stdout.trim()) as { verdict: string; functions: Array<{ fnName: string; blockReasons: string[] }> };
+      const dBody = runBin(bin, ["audit", "--diff", baseProj, "--json", bodyProj]);
+      const dBodyJ = auditReview(dBody.stdout);
       check(
         dBody.status !== 0 &&
-          dBodyJ.verdict === "BLOCKED" &&
-          dBodyJ.functions.some((f) => f.fnName === "layer:TestClock" && f.blockReasons.includes("LayerChanged") && f.blockReasons.includes("TrustIncreased")),
-        `§6 layer transitive body swap must be BLOCKED (LayerChanged+TrustIncreased), got ${dBody.stdout}`,
+          dBodyJ.verdict === "ReviewRequired" &&
+          ["LayerChanged", "TrustIncreased"].every((k) => dBodyJ.kinds("layer:TestClock").includes(k)),
+        `§6 layer transitive body swap must need review (LayerChanged+TrustIncreased), got ${dBody.stdout}`,
       );
 
-      // Diff 4: Widening `pub cap` realm (`server` -> `client | server`) -> BLOCKED (RealmWidened)
+      // Diff 4: Widening `pub cap` realm (`server` -> `client | server`) -> ReviewRequired (RealmWidened)
       const capRealmProj = mkTmp("taut_p6a_lock_caprealm_");
       writeProjFile(
         capRealmProj,
@@ -1788,13 +1741,13 @@ pub fn pure_add(x: Int) -> Int
           "pub cap Clock in realm client | server {",
         ),
       );
-      const dCap = runBin(bin, ["audit", "--diff", baseProj, "--z3", "--json", capRealmProj]);
-      const dCapJ = JSON.parse(dCap.stdout.trim()) as { verdict: string; functions: Array<{ fnName: string; blockReasons: string[] }> };
+      const dCap = runBin(bin, ["audit", "--diff", baseProj, "--json", capRealmProj]);
+      const dCapJ = auditReview(dCap.stdout);
       check(
         dCap.status !== 0 &&
-          dCapJ.verdict === "BLOCKED" &&
-          dCapJ.functions.some((f) => f.fnName === "cap:Clock" && f.blockReasons.includes("RealmWidened")),
-        `§6 cap realm widening must be BLOCKED (RealmWidened), got ${dCap.stdout}`,
+          dCapJ.verdict === "ReviewRequired" &&
+          dCapJ.kinds("cap:Clock").includes("RealmWidened"),
+        `§6 cap realm widening must need review (RealmWidened), got ${dCap.stdout}`,
       );
 
       console.log(`  [§6] Lockfile & audit --diff coverage for pub cap & pub layer (${engine}): OK`);

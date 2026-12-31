@@ -9,7 +9,7 @@ Zero-dependency, strictly **`realm server`** Tier-2 optional ecosystem package f
 taut-errors = { path = "../packages/taut-errors", version = "0.1.0" }
 ```
 
-## Taut Modules (`level L3`, `realm server`, 100% Z3 `Proved`)
+## Taut Modules (`realm server`)
 
 - **`TautErrors.Policy`** (`realm server`) — Statically blocked from `realm client` so sourcemaps and server defect metadata never leak to browsers. Proves `ExitCauseKind` reporting dispositions, bounded drop-on-full queue discipline, sensitive HTTP header detection, VLQ zig-zag sign decoding, and that reporter failures never fail business requests.
 

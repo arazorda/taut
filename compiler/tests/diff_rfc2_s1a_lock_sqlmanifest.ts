@@ -251,7 +251,6 @@ taut-otel = { path = "${relOtel}", version = "0.1.0" }
 taut-ai = { path = "${relAi}", version = "0.1.0" }
 `,
     "src/App/Main.tt": `module App.Main
-level L3
 realm shared
 
 import Money.Kernel
@@ -260,15 +259,15 @@ import TautAi.Permit
 
 pub export fn demo_money() -> Int
   uses {}
-  ensures match outcome {
-    Ok(v) => v == 64,
-    Fail(_) => false,
-  }
 = {
   let cfg = Otel.Policy.default_relay_config()
   let _ = TautAi.Permit.propose(value: "read", source_model: "m", arg_hash: "h", has_untrusted_input: false)
   let _ = Money.Kernel.split_even_base(total: Money.Kernel.WasmMinor.from_int(100), parts: Money.Kernel.WasmParts.from_int(4))
   cfg.max_batch_items
+}
+
+summary rule "demo money" for demo_money {
+  result == 64
 }
 `,
   });
@@ -378,7 +377,6 @@ taut-money = { path = "${relative(l3RealRoot, PKG_MONEY).split("\\").join("/")}"
 taut-otel = { path = "${relative(l3RealRoot, PKG_OTEL).split("\\").join("/")}", version = "0.1.0" }
 `,
     "src/App/Verified.tt": `module App.Verified
-level L3
 realm shared
 
 import Money.Kernel
@@ -386,13 +384,13 @@ import Otel.Policy
 
 pub export fn verified_check() -> Int
   uses {}
-  ensures match outcome {
-    Ok(v) => v == 64,
-    Fail(_) => false,
-  }
 = {
   let _ = Money.Kernel.split_even_base(total: Money.Kernel.WasmMinor.from_int(100), parts: Money.Kernel.WasmParts.from_int(4))
   Otel.Policy.default_relay_config().max_batch_items
+}
+
+summary rule "verified check" for verified_check {
+  result == 64
 }
 `,
   });
@@ -417,7 +415,7 @@ pub export fn verified_check() -> Int
 
   writeFiles(pkgB, {
     "taut.toml": `[package]\nname = "pkg_b"\nversion = "0.2.0"\n`,
-    "src/PkgB/Core.tt": `module PkgB.Core\nlevel L3\nrealm shared\npub fn base_val() -> Int\n  uses {}\n  ensures match outcome { Ok(v) => v == 40, Fail(_) => false }\n= 40\n`,
+    "src/PkgB/Core.tt": `module PkgB.Core\nrealm shared\npub fn base_val() -> Int\n  uses {}\n= 40\n\npub summary rule "base val" for base_val {\n  result == 40\n}\n`,
     "runtime/rt_b.mjs": `export const rtB = 40;\n`,
     "runtime/rt_b.d.ts": `export declare const rtB: number;\n`,
     ".blood/cache/ignore.tt": `garbage`,
@@ -426,15 +424,15 @@ pub export fn verified_check() -> Int
   });
   writeFiles(pkgA, {
     "taut.toml": `[package]\nname = "pkg_a"\nversion = "0.3.0"\n\n[dependencies]\npkg_b = { path = "../pkg_b" }\n`,
-    "src/PkgA/Lib.tt": `module PkgA.Lib\nlevel L3\nrealm shared\nimport PkgB.Core\npub fn add_two() -> Int\n  uses {}\n  ensures match outcome { Ok(v) => v == 42, Fail(_) => false }\n= PkgB.Core.base_val() + 2\n`,
+    "src/PkgA/Lib.tt": `module PkgA.Lib\nrealm shared\nimport PkgB.Core\npub fn add_two() -> Int\n  uses {}\n= PkgB.Core.base_val() + 2\n\npub summary rule "add two" for add_two {\n  result == 42\n}\n`,
   });
   writeFiles(pkgC, {
     "taut.toml": `[package]\nname = "pkg_c"\nversion = "0.1.0"\n`,
-    "src/PkgC/Extra.tt": `module PkgC.Extra\nlevel L3\nrealm shared\npub fn extra() -> Int = 1\n`,
+    "src/PkgC/Extra.tt": `module PkgC.Extra\nrealm shared\npub fn extra() -> Int = 1\n`,
   });
   writeFiles(appDir, {
     "taut.toml": `[package]\nname = "tamper_app"\nversion = "0.1.0"\n\n[dependencies]\npkg_a = { path = "../pkg_a" }\n`,
-    "src/App/Use.tt": `module App.Use\nlevel L3\nrealm shared\nimport PkgA.Lib\npub export fn answer() -> Int\n  uses {}\n  ensures match outcome { Ok(v) => v == 42, Fail(_) => false }\n= PkgA.Lib.add_two()\n`,
+    "src/App/Use.tt": `module App.Use\nrealm shared\nimport PkgA.Lib\npub export fn answer() -> Int\n  uses {}\n= PkgA.Lib.add_two()\n\nsummary rule "answer" for answer {\n  result == 42\n}\n`,
   });
 
   // Lock transitive deps (`pkg_a` + transitive `pkg_b`)
@@ -486,7 +484,7 @@ pub export fn verified_check() -> Int
   // Tampering a dep `.tt` file MUST fail closed with LockfileMismatch
   writeFileSync(
     join(pkgA, "src/PkgA/Lib.tt"),
-    `module PkgA.Lib\nlevel L3\nrealm shared\nimport PkgB.Core\n-- tampered comment\npub fn add_two() -> Int\n  uses {}\n  ensures match outcome { Ok(v) => v == 42, Fail(_) => false }\n= PkgB.Core.base_val() + 2\n`,
+    `module PkgA.Lib\nrealm shared\nimport PkgB.Core\n-- tampered comment\npub fn add_two() -> Int\n  uses {}\n= PkgB.Core.base_val() + 2\n\npub summary rule "add two" for add_two {\n  result == 42\n}\n`,
     "utf8",
   );
   const tamperTt = runTautc(bin, ["check", "--json", appDir]);
@@ -521,7 +519,7 @@ pub export fn verified_check() -> Int
   const legacyDir = mkTmp("taut_rfc2_legacy_lock_");
   writeFiles(legacyDir, {
     "taut.toml": `[package]\nname = "legacy_no_deps"\nversion = "0.1.0"\n`,
-    "src/Pure/Math.tt": `module Pure.Math\nlevel L3\nrealm shared\npub fn double(x: Int) -> Int\n  requires -1000 <= x && x <= 1000\n  ensures match outcome { Ok(r) => r == x + x, Fail(_) => false }\n= x + x\n`,
+    "src/Pure/Math.tt": `module Pure.Math\nrealm shared\npub fn double(x: Int) -> Int\n  requires -1000 <= x && x <= 1000\n= x + x\n\nsummary rule "double" for double {\n  result == x + x\n}\n`,
   });
   const legLock = runTautc(bin, ["lock", legacyDir]);
   check(
@@ -540,7 +538,6 @@ pub export fn verified_check() -> Int
     "taut.toml": `[package]\nname = "sql_manifest_demo"\nversion = "0.1.0"\nedition = "2026"\n`,
     // Local typed stub for `SqlAsync` so real typechecking passes cleanly alongside real `Std.Sql`!
     "src/Demo/SqlAsync.tt": `module Demo.SqlAsync
-level L1
 realm server
 
 import Std.Sql
@@ -550,7 +547,6 @@ pub fn exec(q: Std.Sql.Sql(Std.Sql.SqlWrite)) -> Int = 0
 pub fn stream(q: Std.Sql.Sql(Std.Sql.SqlRead), row: Schema(a, rd, re)) -> Array(a) = []
 `,
     "src/Demo/Repo.tt": `module Demo.Repo
-level L1
 realm server
 
 import Std.Sql
@@ -741,7 +737,7 @@ pub fn capped_variants(a: Bool, b: Bool, c: Bool, d: Bool, e: Bool, f: Bool, g: 
   const badSqlProj = mkTmp("taut_rfc2_sql_bad_");
   writeFiles(badSqlProj, {
     "taut.toml": `[package]\nname = "bad_sql"\nversion = "0.1.0"\n`,
-    "src/Bad/Mod.tt": `module Bad.Mod\nlevel L1\npub fn broken() -> Int = "not_an_int"\n`,
+    "src/Bad/Mod.tt": `module Bad.Mod\npub fn broken() -> Int = "not_an_int"\n`,
   });
   const badManifestOut = join(badSqlProj, "should_not_exist.json");
   const smBad = runTautc(bin, ["check", "--emit-sql-manifest", badManifestOut, badSqlProj]);
@@ -766,7 +762,6 @@ pub fn capped_variants(a: Bool, b: Bool, c: Bool, d: Bool, e: Bool, f: Bool, g: 
     writeFiles(missingColProj, {
       "taut.toml": `[package]\nname = "e2e_missing_col"\nversion = "0.1.0"\nedition = "2026"\n`,
       "src/Demo/BadQuery.tt": `module Demo.BadQuery
-level L1
 realm server
 
 import Std.Sql
@@ -826,7 +821,6 @@ pub fn missing_email(filter: Bool) -> Array(User)
     writeFiles(validParamProj, {
       "taut.toml": `[package]\nname = "e2e_valid_param"\nversion = "0.1.0"\nedition = "2026"\n`,
       "src/Demo/GoodQuery.tt": `module Demo.GoodQuery
-level L1
 realm server
 
 import Core.Option
@@ -914,7 +908,6 @@ pub fn valid_one_param(uid: Int, extra: Bool) -> Array(User)
     writeFiles(realAsyncTxProj, {
       "taut.toml": `[package]\nname = "real_sqlasync_tx"\nversion = "0.1.0"\nedition = "2026"\n`,
       "src/App/TxRepo.tt": `module App.TxRepo
-level L1
 realm server
 
 import Core.Array
@@ -1134,7 +1127,6 @@ pub fn stream_items(scope: Scope(r)) -> Std.Stream.Stream(Outcome(Item, Std.Sql.
       "taut.toml": `[package]\nname = "alpha_dep"\nversion = "0.1.0"\nedition = "2026"\n`,
       // Intentionally sorts alphabetically BEFORE `Zeta` to prove scoping does NOT rely on path sorting!
       "src/AlphaDep/Outbox.tt": `module AlphaDep.Outbox
-level L1
 realm server
 
 import Std.Sql
@@ -1174,7 +1166,6 @@ pub fn purge_dep_outbox(max_id: Int) -> Int
     writeFiles(appPkg, {
       "taut.toml": `[package]\nname = "my_custom_pkg_name"\nversion = "0.1.0"\nedition = "2026"\n\n[dependencies]\nalpha_dep = { path = "../alpha_dep", version = "0.1.0" }\n`,
       "src/Zeta/Migrations.tt": `module Zeta.Migrations
-level L1
 realm server
 
 import Std.Sql
@@ -1216,7 +1207,6 @@ test "dummy migration in test block must not pollute manifest" = {
 }
 `,
       "src/Zeta/Repo.tt": `module Zeta.Repo
-level L1
 realm server
 
 import AlphaDep.Outbox

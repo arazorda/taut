@@ -1,0 +1,80 @@
+module Shop.Hold
+
+import Core.Array
+
+pub domain SeatId = Int in 1..=100_000
+pub struct Flags { seat: SeatId, charge_unanswered: Bool }
+pub type State = | Holding(SeatId) | Charging(SeatId) | Unknown(SeatId) | Confirmed(SeatId) | Failed(SeatId) | Released(SeatId)
+pub type UiMsg = | Buy | Check | Cancel
+pub type Answer = | Charged | Rejected | Timeout | Expired
+pub struct ServerMsg { seat: SeatId, answer: Answer }
+pub type Cmd = | Charge(SeatId) | Query(SeatId) | Release(SeatId)
+
+pub export fn init(flags: Flags) -> (State, Array(Cmd)) = {
+  if flags.charge_unanswered { (State.Unknown(flags.seat), []) } else { (State.Holding(flags.seat), []) }
+}
+
+pub export fn on_ui(state: State, msg: UiMsg) -> (State, Array(Cmd)) = {
+  match msg {
+    UiMsg.Buy => match state {
+      State.Holding(s) => (State.Charging(s), [Cmd.Charge(s)]),
+      State.Charging(_) | State.Unknown(_) | State.Confirmed(_) | State.Failed(_) | State.Released(_) => (state, []),
+    },
+    UiMsg.Cancel => match state {
+      State.Holding(s) => (State.Released(s), [Cmd.Release(s)]),
+      State.Charging(_) | State.Unknown(_) | State.Confirmed(_) | State.Failed(_) | State.Released(_) => (state, []),
+    },
+    UiMsg.Check => match state {
+      State.Unknown(s) => (State.Charging(s), [Cmd.Query(s)]),
+      State.Holding(_) | State.Charging(_) | State.Confirmed(_) | State.Failed(_) | State.Released(_) => (state, []),
+    },
+  }
+}
+
+pub export fn on_server(state: State, msg: ServerMsg) -> (State, Array(Cmd)) = {
+  match state {
+    State.Holding(s) => match msg.answer {
+      Answer.Expired => if s == msg.seat { (State.Released(s), []) } else { (state, []) },
+      Answer.Charged | Answer.Rejected | Answer.Timeout => (state, []),
+    },
+    State.Charging(s) => match msg.answer {
+      Answer.Charged => if s == msg.seat { (State.Confirmed(s), []) } else { (state, []) },
+      Answer.Rejected => if s == msg.seat { (State.Failed(s), []) } else { (state, []) },
+      Answer.Timeout => if s == msg.seat { (State.Unknown(s), []) } else { (state, []) },
+      Answer.Expired => (state, []),
+    },
+    State.Unknown(s) => match msg.answer {
+      Answer.Charged => if s == msg.seat { (State.Confirmed(s), []) } else { (state, []) },
+      Answer.Rejected => if s == msg.seat { (State.Failed(s), []) } else { (state, []) },
+      Answer.Timeout | Answer.Expired => (state, []),
+    },
+    State.Confirmed(_) | State.Failed(_) | State.Released(_) => (state, []),
+  }
+}
+
+pub machine Hold {
+  flags: Flags,
+  state: State,
+  ui_msg: UiMsg,
+  server_msg: ServerMsg,
+  cmd: Cmd,
+  init: init,
+  on_ui: on_ui,
+  on_server: on_server,
+}
+
+rule "the card is charged at most once" for run of Hold { at_most 1 Cmd.Charge }
+rule "a user alone can never confirm a seat" for run of Hold using ui_msg { never State.Confirmed }
+rule "Confirmed is final" for run of Hold { final State.Confirmed }
+rule "Failed is final" for run of Hold { final State.Failed }
+rule "Released is final" for run of Hold { final State.Released }
+
+example "reopened with an unanswered charge starts unknown" from "requirements, item 1" {
+  init(flags: Flags { seat: 1, charge_unanswered: true }) == (State.Unknown(1), [])
+}
+example "expiry is ignored while charging" from "requirements, item 7" {
+  on_server(state: State.Charging(1), msg: ServerMsg { seat: 1, answer: Answer.Expired }) == (State.Charging(1), [])
+}
+example "an answer about another seat is ignored" from "requirements, item 8" {
+  on_server(state: State.Charging(1), msg: ServerMsg { seat: 2, answer: Answer.Charged }) == (State.Charging(1), [])
+}

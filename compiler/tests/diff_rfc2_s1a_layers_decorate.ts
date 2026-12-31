@@ -24,7 +24,7 @@
  *   4. Transitive cross-module `compute_layer_body_hash`:
  *      - Editing a transitive helper in `ModuleC` called via `ModuleB` by `layer LiveCalc` in
  *        `ModuleA` deterministically changes `LiveCalc`'s lockfile `bodyHash` and is flagged
- *        `BLOCKED` (`LayerChanged`, `TrustIncreased`) by `tautc audit --diff`.
+ *        `ReviewRequired` (`LayerChanged`, `TrustIncreased`) by `tautc audit --diff`.
  *      - Mutual-recursion cycle safety across modules (terminates deterministically).
  *
  * Runs cleanly under BOTH Bun (JSC) and Node (V8):
@@ -32,6 +32,7 @@
  *   node compiler/tests/diff_rfc2_s1a_layers_decorate.ts --bin <path-to-tautc>
  */
 
+import { auditReview } from "./rulesV1.ts";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -183,7 +184,6 @@ async function main(): Promise<void> {
     {
       const fmtDir = mkTmp("taut_s1a_p2_fmt_");
       const rawSrc = `module App.FmtLayers
-level L1
 realm server
 
 pub type LogLevel = | Debug | Info | Warn
@@ -261,7 +261,6 @@ pub fn run() -> Text uses { Host, Trace } =
         proj,
         "src/App/ParamLayers.tt",
         `module App.ParamLayers
-level L1
 realm server
 
 pub type LogLevel = | Debug | Info | Warn
@@ -411,7 +410,6 @@ pub export fn test_async_param_layers() -> (Int, Int) uses { Async } = {
       const escAuto = typecheckStdin(
         bin,
         `module App.EscAuto
-level L1
 realm server
 pub cap Store in realm server { pub fn get(k: Text) -> Text }
 pub layer ScopedStore(scope: Scope(r), prefix: Text) provides { Store } = {
@@ -429,7 +427,6 @@ pub fn bad() -> (fn() -> Text uses { Store }) = with_scoped_layer(ScopedStore("p
       const escExp = typecheckStdin(
         bin,
         `module App.EscExp
-level L1
 realm server
 pub cap Store in realm server { pub fn get(k: Text) -> Text }
 pub layer ScopedStore(scope: Scope(r), prefix: Text) provides { Store } = {
@@ -448,7 +445,6 @@ pub fn bad() -> (fn() -> Text uses { Store }) uses { Async } =
       const missSc = typecheckStdin(
         bin,
         `module App.MissSc
-level L1
 realm server
 pub cap Store in realm server { pub fn get(k: Text) -> Text }
 pub layer ScopedStore(scope: Scope(r), prefix: Text) provides { Store } = {
@@ -466,7 +462,6 @@ pub fn bad() -> Text = with_layer(ScopedStore("p:"), fn() => Store.get("a"))
       const badHost = typecheckStdin(
         bin,
         `module App.ParamHostBad
-level L1
 realm server
 pub cap Log in realm server { pub fn write(s: Text) -> Unit }
 pub cap Raw in realm server
@@ -498,7 +493,6 @@ pub layer BadLog(prefix: Text) provides { Log } uses { Raw } = provide {
         proj,
         "src/App/DecorateDemo.tt",
         `module App.DecorateDemo
-level L1
 realm server
 
 import Std.Trace
@@ -752,7 +746,6 @@ pub export fn run_multi_passthrough() -> (Text, Int) =
       const dupCompose = typecheckStdin(
         bin,
         `module App.DupCompose
-level L1
 realm server
 pub cap Kv in realm server { pub fn get(k: Text) -> Text }
 pub layer BaseKv provides { Kv } = provide { Kv: { get: fn(k: Text) => k } }
@@ -768,7 +761,6 @@ pub fn bad() -> Text = with_layer(Layer.compose(BaseKv, OverKv), fn() => Kv.get(
       const nonSubDec = typecheckStdin(
         bin,
         `module App.NonSubDec
-level L1
 realm server
 pub cap Kv in realm server { pub fn get(k: Text) -> Text }
 pub cap Log in realm server { pub fn info(s: Text) -> Unit }
@@ -785,7 +777,6 @@ pub fn bad() -> Text = with_layer(Layer.decorate(BaseKv, LogOnly), fn() => Kv.ge
       const propDec = typecheckStdin(
         bin,
         `module App.PropDec
-level L1
 realm server
 pub propagating cap ExternalEgress in realm server
 pub cap Kv in realm server { pub fn get(k: Text) -> Text }
@@ -806,7 +797,6 @@ pub fn bad() -> Text uses { ExternalEgress } = with_layer(Layer.decorate(BaseKv,
       const replDec = typecheckStdin(
         bin,
         `module App.ReplaceDec
-level L1
 realm server
 pub cap Value in realm server { pub fn get() -> Int }
 pub layer Base provides { Value } = provide { Value: { get: fn() => 42 } }
@@ -823,7 +813,6 @@ pub export fn read() -> Int = with_layer(Layer.decorate(base: Base, over: Over),
       const scopeEscExplicit = typecheckStdin(
         bin,
         `module App.ParamScopeEscExplicit
-level L1
 realm server
 pub cap Hook in realm server { pub fn noop() -> Unit }
 pub layer Hold(scope: Scope(r), cb: fn() -> Unit) provides { Hook } = {
@@ -854,7 +843,6 @@ pub export fn run() -> Int uses { Async } = {
       const scopeEscImplicit = typecheckStdin(
         bin,
         `module App.ParamScopeEscImplicit
-level L1
 realm server
 pub cap Hook in realm server { pub fn noop() -> Unit }
 pub layer Hold(scope: Scope(r), cb: fn() -> Unit) provides { Hook } = {
@@ -883,7 +871,6 @@ pub export fn run() -> Unit uses { Async } = {
         tdzProj,
         "src/App/SyncTdz.tt",
         `module App.SyncTdz
-level L1
 realm server
 pub cap NumberSource in realm server { pub fn get() -> Int }
 pub cap ResultSource in realm server { pub fn get() -> Int }
@@ -921,7 +908,6 @@ pub export fn run_scoped() -> Int =
 
       const toml = `[package]\nname = "xhash_demo"\nversion = "0.1.0"\n`;
       const modA = `module App.ModA
-level L1
 realm server
 
 import App.ModB
@@ -937,7 +923,6 @@ pub layer LiveCalc(bias: Int) provides { Calc } = provide {
 }
 `;
       const modB = `module App.ModB
-level L1
 realm server
 
 import App.ModC
@@ -947,13 +932,11 @@ fn priv_double(_ x: Int) -> Int = ModC.deep_helper(x) * 2
 pub fn compute(_ x: Int) -> Int = priv_double(x)
 `;
       const modCv1 = `module App.ModC
-level L1
 realm server
 
 pub fn deep_helper(_ x: Int) -> Int = x + 1
 `;
       const modCv2 = `module App.ModC
-level L1
 realm server
 
 pub fn deep_helper(_ x: Int) -> Int = x + 999
@@ -1004,27 +987,15 @@ pub fn deep_helper(_ x: Int) -> Int = x + 999
         }
       }
 
-      const diffR = runBin(bin, ["audit", "--diff", baseProj, "--z3", "--json", curProj], undefined, baseProj);
-      check(diffR.status !== 0, `§4c audit --diff returns non-zero BLOCKED when cross-module helper changes`);
-      let diffParsed: {
-        verdict?: string;
-        functions?: Array<{ module: string; fnName: string; verdict: string; blockReasons: string[] }>;
-      } | null = null;
-      try {
-        diffParsed = JSON.parse(diffR.stdout.trim());
-      } catch {
-        diffParsed = null;
-      }
-      check(diffParsed !== null && diffParsed.verdict === "BLOCKED", `§4c audit --diff verdict is BLOCKED: ${diffR.stdout}`);
-      if (diffParsed && Array.isArray(diffParsed.functions)) {
-        const layEntry = diffParsed.functions.find((f) => f.module === "App.ModA" && f.fnName === "layer:LiveCalc");
-        check(
-          layEntry !== undefined && layEntry.verdict === "BLOCKED"
-            && layEntry.blockReasons.includes("LayerChanged")
-            && layEntry.blockReasons.includes("TrustIncreased"),
-          `§4c audit --diff flags App.ModA layer:LiveCalc with LayerChanged + TrustIncreased: ${JSON.stringify(layEntry)}`,
-        );
-      }
+      const diffR = runBin(bin, ["audit", "--diff", baseProj, "--json", curProj], undefined, baseProj);
+      check(diffR.status !== 0, `§4c audit --diff returns non-zero when cross-module helper changes`);
+      const review = auditReview(diffR.stdout);
+      check(review.verdict === "ReviewRequired", `§4c audit --diff requires review: ${diffR.stdout}`);
+      const layEntry = review.findings.filter((f) => f.module === "App.ModA" && f.symbol === "layer:LiveCalc").map((f) => f.kind);
+      check(
+        layEntry.includes("LayerChanged") && layEntry.includes("TrustIncreased"),
+        `§4c audit --diff flags App.ModA layer:LiveCalc with LayerChanged + TrustIncreased: ${JSON.stringify(layEntry)}`,
+      );
 
       // Cycle safety test: mutually recursive helpers across calls in a layer
       const cycProj = mkTmp("taut_s1a_p2_xhash_cyc_");
@@ -1033,7 +1004,6 @@ pub fn deep_helper(_ x: Int) -> Int = x + 999
         cycProj,
         "src/App/CycB.tt",
         `module App.CycB
-level L1
 realm server
 
 pub fn ping(_ n: Int) -> Int = if n <= 0 { 0 } else { pong(n - 1) }
@@ -1044,7 +1014,6 @@ fn pong(_ n: Int) -> Int = if n <= 0 { 1 } else { ping(n - 1) }
         cycProj,
         "src/App/CycA.tt",
         `module App.CycA
-level L1
 realm server
 
 import App.CycB
@@ -1066,7 +1035,6 @@ pub layer LiveLoop provides { Loop } = provide {
       const fh1Proj = mkTmp("taut_s1a_p2_fhash_v1_");
       const fh2Proj = mkTmp("taut_s1a_p2_fhash_v2_");
       const fhApp = `module App
-level L1
 realm server
 import Dep
 pub cap Calc in realm server { pub fn run() -> Int }
@@ -1074,7 +1042,6 @@ pub layer LiveCalc provides { Calc } = provide { Calc: { run: fn() => Dep.comput
 pub export fn result() -> Int = with_layer(LiveCalc, fn() => Calc.run())
 `;
       const fhDep1 = `module Dep
-level L1
 realm server
 foreign npm "../one.mjs" as Adapter
 @pure_foreign
@@ -1084,7 +1051,6 @@ foreign fn Adapter.value() -> Int
 pub fn compute() -> Int = Adapter.value()
 `;
       const fhDep2 = `module Dep
-level L1
 realm server
 foreign npm "../two.mjs" as Adapter
 @pure_foreign

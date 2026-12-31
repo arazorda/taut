@@ -1,6 +1,6 @@
 /**
  * Workshop Milestone 1 — Dual-Runtime (Bun & Node) Verified JS Facade,
- * `<Type>.schema` Wire Codec, Hostile-JS, L3 `verify --ci`, & Native C99 ASan/UBSan Suite
+ * `<Type>.schema` Wire Codec, Hostile-JS, `verify --ci`, & Native C99 ASan/UBSan Suite
  *
  * Usage:
  *   bun run examples/workshop/test/Polling.test.ts [--bin /tmp/tautc-workshop] [distDir]
@@ -306,7 +306,7 @@ test("create_poll & create_poll_trimmed enforce question and kind/option_count i
   );
 });
 
-test("activate_poll, close_poll, edit_poll, accept_response, clear_responses preserve all L3 invariants", () => {
+test("activate_poll, close_poll, edit_poll, accept_response, clear_responses preserve all invariants", () => {
   const p1 = makeMcPoll(1, 3);
   const p2 = makeWcPoll(2);
 
@@ -770,18 +770,17 @@ test("hostile-JS: domain/struct/opaque invariants, NaN, Proxy TOCTOU, __proto__,
 });
 
 // =============================================================================
-// 7. L3 Z3 Verification Gate (`tautc verify --ci`)
+// 7. Z3 Verification Gate (`tautc verify --ci`)
 // =============================================================================
 
-test("L3 verification gate: Workshop.Polling & Workshop.Room achieve 100% Proved/ProvedModulo (0 Unknown/Underdetermined/Refuted/Vacuous)", () => {
-  assert(TAUTC_BIN && existsSync(TAUTC_BIN), "tautc binary required for L3 verify --ci check");
+test("verification gate: Workshop.Polling & Workshop.Room are proved without assumptions", () => {
+  assert(TAUTC_BIN && existsSync(TAUTC_BIN), "tautc binary required for verify --ci check");
   const ver = runCmd(TAUTC_BIN, ["verify", "--ci", "--json", WORKSHOP_DIR], REPO_ROOT);
   const raw = ver.stdout.trim();
   assert(raw.length > 0, `tautc verify returned empty stdout (stderr=${ver.stderr})`);
-  const report = JSON.parse(raw) as {
+  const report = JSON.parse(raw).report as {
     modules: Array<{
       module: string;
-      level: string;
       functions: Array<{
         fnName: string;
         status: string;
@@ -797,37 +796,14 @@ test("L3 verification gate: Workshop.Polling & Workshop.Room achieve 100% Proved
   for (const modName of ["Workshop.Polling", "Workshop.Room"]) {
     const mod = report.modules.find((m) => m.module === modName);
     assert(mod !== undefined, `missing ${modName} in verify report`);
-    assertEq(mod.level, "L3", `${modName} level`);
     assert(mod.functions.length > 0, `${modName} has verified functions`);
 
-    let provedCount = 0;
-    let moduloCount = 0;
     for (const f of mod.functions) {
-      assert(
-        f.status === "Proved" || f.status === "ProvedModulo",
-        `${modName}.${f.fnName} expected Proved|ProvedModulo, got ${f.status}`,
-      );
+      assertEq(f.status, "Proved", `${modName}.${f.fnName}`);
       assert(f.vacuity.passed, `${modName}.${f.fnName} vacuity failed`);
       assert(f.okReachable.passed, `${modName}.${f.fnName} okReachable failed`);
-      assert(
-        f.determinacy.status !== "Underdetermined",
-        `${modName}.${f.fnName} determinacy Underdetermined`,
-      );
-      assertEq(f.unverifiedDeps.length, 0, `${modName}.${f.fnName} unverifiedDeps empty`);
-      if (f.status === "Proved") {
-        provedCount++;
-      } else {
-        moduloCount++;
-        assert(f.assumedDeps.length > 0, `${modName}.${f.fnName} ProvedModulo must declare CollectionLemma deps`);
-        for (const dep of f.assumedDeps) {
-          assert(
-            dep.startsWith("tcb:"),
-            `${modName}.${f.fnName} unexpected assumption ${dep}`,
-          );
-        }
-      }
+      assertEq(f.unverifiedDeps.length + f.assumedDeps.length, 0, `${modName}.${f.fnName} depends on unproved facts`);
     }
-    assert(provedCount > 0 && moduloCount > 0, `${modName} should exercise both bare Proved (${provedCount}) and CollectionLemma ProvedModulo (${moduloCount})`);
   }
 });
 

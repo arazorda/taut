@@ -426,7 +426,7 @@ function main(): void {
       ["P6A", "diff_phase6a_sidecar.ts"],
       ["P6A", "diff_phase6a_caps.ts"],
       ["P6A", "diff_phase6a_rows.ts"],
-      ["P6A", "diff_phase6a_fp7.ts"],
+      ["P6A", "diff_rule_cache.ts"],
       ["P6.0", "diff_phase6_0.ts"],
     ];
     for (const [phase, file] of phase6aSuites) {

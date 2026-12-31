@@ -14,14 +14,12 @@ src_dir = "src"
 out_dir = "dist"
 sourcemap = true
 opt = true
-verified = true
 runtime_units = ["ssr", "dom", "hydrate", "router", "http_server"]
 ```
 
 ## 2. Shared Domain & Machine (`src/App/Domain.tt`, `src/App/Machine.tt`)
 ```taut
 module App.Domain
-level L3
 realm shared
 
 pub domain Count = Int in 0..=1_000_000
@@ -30,7 +28,6 @@ pub error ItemErr = | NotFound | EmptyTitle
 ```
 ```taut
 module App.Machine
-level L3
 realm shared
 
 import Core.Array
@@ -65,7 +62,6 @@ pub export machine AppMachine {
 ## 3. Shared HTTP Contract (`src/App/Api.tt`) & Server (`src/App/Server.tt`)
 ```taut
 module App.Api
-level L1
 realm shared
 
 import App.Domain
@@ -79,7 +75,6 @@ pub remote fn list_items() -> Array(App.Domain.Item)
 ```
 ```taut
 module App.Server
-level L1
 realm server
 
 import App.Api
@@ -98,7 +93,6 @@ pub remote fn list_items() -> Array(App.Domain.Item)
 `App.View` emits `page`, `pageSsr`, `pageBlock`, and `__tautSsrMeta`. `App.Client` wires the machine, view, and remote API into a compiled zero-React app entrypoint (`hydrateFullstackApp`, `mountFullstackApp`, `createFullstackAppController`).
 ```taut
 module App.View
-level L2
 realm shared
 
 import App.Machine
@@ -114,7 +108,6 @@ pub view page(state: App.Machine.State) -> View(App.Machine.UiMsg)
 ```
 ```taut
 module App.Client
-level L1
 realm client
 
 import App.Domain
@@ -205,7 +198,7 @@ if (typeof document !== "undefined") {
 ```
 
 ```sh
-tautc check && tautc verify --ci && tautc test
+tautc check && tautc test && tautc lock && tautc verify --ci
 tautc build --js --verified --opt --out dist
 node server.mjs   # or: bun server.mjs
 ```

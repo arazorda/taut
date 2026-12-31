@@ -42,7 +42,7 @@ try {
   const wire =
     (body: string | Uint8Array, status = 200) =>
     () =>
-      new Response(body, { status });
+      new Response(typeof body === "string" ? body : Uint8Array.from(body), { status });
   const defect =
     (tag = "InvalidResponse") =>
     (e: any) =>

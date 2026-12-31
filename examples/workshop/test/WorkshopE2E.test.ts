@@ -3,7 +3,7 @@
  * (`examples/workshop/test/WorkshopE2E.test.ts`)
  *
  * Dual-runtime (Bun 1.4.5 & Node v26.15.1) + Real Headless Chromium CDP (`browser_cdp.ts`):
- *   1. `tautc fmt --check`, `tautc check`, `tautc verify --ci` across ALL 3 L3 modules
+ *   1. `tautc fmt --check`, `tautc check`, `tautc verify --ci` across ALL 3 modules
  *      (`Workshop.Polling`, `Workshop.Room`, `Workshop.UiMachine` — 0 unproven VCs, zombieZ3=0)
  *   2. `tautc build --spa --opt --no-sourcemap` (0 B React! Direct Block-DOM `_taut_dom.mjs`)
  *      + `tautc query WorkshopApp --cost --json` + exact gzip-9 bundle size measurement
@@ -32,6 +32,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { gzipSync } from "node:zlib";
+import { countTestZ3 } from "../../../compiler/tests/helpers/process_leaks.ts";
 import { CdpBrowser, startTestServer } from "../../../compiler/tests/helpers/browser_cdp.ts";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -144,12 +145,6 @@ function readReqBody(req: IncomingMessage): Promise<string> {
   });
 }
 
-function countZombieZ3(): number {
-  const r = spawnSync("pgrep", ["-x", "z3"], { encoding: "utf8" });
-  if (r.status !== 0) return 0;
-  return r.stdout.trim().split("\n").filter(Boolean).length;
-}
-
 function countChromiumByPid(pid: number): number {
   if (!pid) return 0;
   const r = spawnSync("ps", ["-p", String(pid), "-o", "pid="], { encoding: "utf8" });
@@ -188,10 +183,9 @@ async function main(): Promise<void> {
 
   const verRes = runBin(bin, ["verify", "--ci", "--json", WORKSHOP_DIR]);
   check(verRes.stdout.trim().length > 0, `tautc verify --ci returned empty stdout`);
-  const verReport = JSON.parse(verRes.stdout.trim()) as {
+  const verReport = JSON.parse(verRes.stdout.trim()).report as {
     modules: Array<{
       module: string;
-      level: string;
       functions: Array<{
         fnName: string;
         status: string;
@@ -199,16 +193,15 @@ async function main(): Promise<void> {
       }>;
     }>;
   };
-  let totalL3Fns = 0;
-  let totalL3Vcs = 0;
+  let totalFns = 0;
+  let totalVcs = 0;
   for (const modName of ["Workshop.Polling", "Workshop.Room", "Workshop.UiMachine"]) {
     const mod = verReport.modules.find((m) => m.module === modName);
     check(mod !== undefined, `verify report missing ${modName}`);
     if (mod) {
-      check(mod.level === "L3", `${modName} must be level L3`);
       for (const fn of mod.functions) {
-        totalL3Fns++;
-        totalL3Vcs += fn.vcs.length;
+        totalFns++;
+        totalVcs += fn.vcs.length;
         check(
           fn.status === "Proved" || fn.status === "ProvedModulo",
           `${modName}.${fn.fnName} expected Proved/ProvedModulo, got ${fn.status}`,
@@ -219,7 +212,7 @@ async function main(): Promise<void> {
       }
     }
   }
-  console.log(`  [§1] L3 Z3 Verify: 3 modules, ${totalL3Fns} functions, ${totalL3Vcs} VCs (0 unproven)`);
+  console.log(`  [§1] Z3 Verify: 3 modules, ${totalFns} functions, ${totalVcs} VCs (0 unproven)`);
 
   const jsBuild = runBin(bin, ["build", "--js", "--opt", WORKSHOP_DIR, "--out", jsOutDir]);
   check(jsBuild.status === 0, `tautc build --js --opt failed:\n${jsBuild.stdout}\n${jsBuild.stderr}`);
@@ -239,12 +232,17 @@ async function main(): Promise<void> {
     ok: boolean;
     react_bytes: number;
     entry_app: string;
+    entry: string;
+    runtime_files: string[];
   };
   check(spaManifest.ok === true && spaManifest.react_bytes === 0, `Workshop SPA must report 0 B React: ${spaBuild.stdout}`);
   check(spaManifest.entry_app === "WorkshopApp", `Workshop SPA entry_app expected WorkshopApp, got ${spaManifest.entry_app}`);
-  check(existsSync(join(spaOutDir, "_taut_dom.mjs")), `Workshop SPA must emit _taut_dom.mjs`);
-  check(existsSync(join(spaOutDir, "_taut_http.mjs")), `Workshop SPA must emit _taut_http.mjs`);
-  check(!existsSync(join(spaOutDir, "_taut_sql.mjs")), `Workshop SPA must NOT leak _taut_sql.mjs`);
+  // Optimized builds inline runtime modules in the browser entry.
+  check(existsSync(join(spaOutDir, spaManifest.entry)), "Missing browser entry");
+  for (const runtime of ["_taut_dom.mjs", "_taut_http.mjs"]) {
+    check(spaManifest.runtime_files.includes(runtime), `Missing browser runtime ${runtime}`);
+  }
+  check(!spaManifest.runtime_files.includes("_taut_sql.mjs"), `Workshop SPA must NOT leak _taut_sql.mjs`);
   check(!existsSync(join(spaOutDir, "Workshop.RoomStore.mjs")), `Workshop SPA must NOT leak Workshop.RoomStore`);
   for (const mjs of walkMjsFiles(spaOutDir)) {
     const txt = readFileSync(mjs, "utf8");
@@ -621,9 +619,9 @@ async function main(): Promise<void> {
     } catch {}
   }
 
-  const zombies = countZombieZ3();
+  const zombies = countTestZ3();
   const orphanChrome = countChromiumByPid(browserPid);
-  check(zombies === 0, `Expected 0 zombie Z3 processes, found ${zombies}`);
+  check(zombies === 0, `Expected 0 remaining Z3 processes in the test process tree, found ${zombies}`);
   check(orphanChrome === 0, `Expected 0 orphan Chromium processes, found ${orphanChrome}`);
 
   console.log(
@@ -634,8 +632,8 @@ async function main(): Promise<void> {
         status: failed === 0 ? "PASS" : "FAIL",
         checks: passed,
         failed,
-        l3Functions: totalL3Fns,
-        l3Vcs: totalL3Vcs,
+        verifiedFunctions: totalFns,
+        verifiedVcs: totalVcs,
         reactBytes: 0,
         spaJsRawBytes: spaBudget.totalRaw,
         spaJsSumGz9Bytes: spaBudget.sumGz9,

@@ -537,7 +537,6 @@ async function main(): Promise<void> {
     {
       const { distDir } = buildJsProject(bin, {
         "src/BugRepro.tt": `module BugRepro
-level L1
 realm client
 
 pub type Phase =
@@ -750,7 +749,6 @@ pub export app BugApp {
     {
       const { distDir } = buildJsProject(bin, {
         "src/FlagsAsyncApp.tt": `module FlagsAsyncApp
-level L1
 realm client
 
 import Std.Clock
@@ -882,7 +880,6 @@ pub export app AsyncApp {
         bin,
         {
           "src/BitmaskCutoff.tt": `module BitmaskCutoff
-level L1
 realm client
 
 pub struct Item {
@@ -1047,7 +1044,6 @@ pub export app CutoffApp {
         bin,
         {
           "src/KeySelector10k.tt": `module KeySelector10k
-level L1
 realm client
 
 import Core.Array

@@ -189,7 +189,6 @@ async function main(): Promise<void> {
         proj,
         "src/App/BytesEq.tt",
         `module App.BytesEq
-level L3
 realm shared
 
 import Core.Bytes
@@ -327,7 +326,6 @@ pub export fn cross_rep_checks() -> (Bool, Bool, Bool, Bool, Bool) = {
         bProj,
         "src/App/BatchBytes.tt",
         `module App.BatchBytes
-level L1
 realm server
 
 import Core.Array
@@ -395,7 +393,7 @@ pub export fn batch_bytes_cross_rep() -> (Int, Int, Int) uses { Async } = {
       writeProjFile(
         depDir,
         "src/DepPkg/Lib.tt",
-        `module DepPkg.Lib\nlevel L3\nrealm shared\npub fn val() -> Int = 42\n`,
+        `module DepPkg.Lib\nrealm shared\npub fn val() -> Int = 42\n`,
       );
       writeProjFile(depDir, "runtime/rt.mjs", `export const rt = 1;\n`);
       writeProjFile(depDir, "runtime/x.js", `export const x = 1;\n`);
@@ -418,7 +416,7 @@ pub export fn batch_bytes_cross_rep() -> (Int, Int, Int) uses { Async } = {
       writeProjFile(
         appDir,
         "src/App/Main.tt",
-        `module App.Main\nlevel L3\nrealm shared\nimport DepPkg.Lib\npub export fn run() -> Int = DepPkg.Lib.val()\n`,
+        `module App.Main\nrealm shared\nimport DepPkg.Lib\npub export fn run() -> Int = DepPkg.Lib.val()\n`,
       );
 
       const lockRes = runBin(bin, ["--std-dir", liveStd, "--allow-unpinned-std", "lock", "--json", appDir]);

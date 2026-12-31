@@ -1,50 +1,17 @@
-# Verification (L0-L3 & Z3)
+# Verification
 
-Taut scales verification per module (`level L0|L1|L2|L3`) with deterministic Z3 (`random_seed=0`, deterministic `rlimit`, fresh `(reset)` per VC) and offline `.tmi` FP7 proof caching.
+Use `tautc check` while editing. Types, domains, effects and boundary checks apply throughout a project.
 
-## Levels
-| Level | Checked By | Guarantees |
-|---|---|---|
-| `L0` | Type + realm/effect checker | Type safety, hostile-JS boundary validation, no Z3 |
-| `L1` | + capability/sink/async checks | Typed sinks (`Sql`/`Url`/`ClassList`), `Scope(r)`, `Secret`, HTTP/SSE |
-| `L2` | + Z3 contract verification | `requires`, `ensures`, `invariant`, overflow/div-by-zero/bounds |
-| `L3` | + totality & full-outcome | Every `Ok`/`Fail` constrained, `decreases`, bare-`Proved` check erasure |
+Write a rule for a property that examples could miss. A summary gives callers a reusable fact about a function. Use a local rule when only the implementation needs the claim. See `tautc docs rules` for syntax and commands.
 
-## Contracts, Invariants & Termination
-```taut
-pub domain Share = Int in 1..=100
+Run `tautc verify --json` to inspect each claim and the safety of its dependencies. Only a proved claim with checked dependencies supplies unconditional proof. A passing sample describes the inputs exercised. An unknown result, missing witness or assumption is a reason to inspect the report.
 
-pub struct Split { a: Int, b: Int }
-  invariant self.a >= 0 && self.b >= 0
+Run `tautc lock` and review the changes to the protected claims before using `tautc verify --ci`. Keep tests for observable behavior outside the property, such as host integration or rendering.
 
-pub fn split_amount(total: Int, pct: Share) -> Split
-  requires total >= 0 && total <= 1_000_000_000
-  ensures match outcome {
-    Ok(s) => s.a + s.b == total && s.a >= 0 && s.b >= 0,
-    Fail(_) => false,
-  }
-= {
-  let a = Int.div_euclid(total * pct, 100)
-  Split { a: a, b: total - a }
-}
-```
-- **Recursion:** add `decreases n` (`Int >= 0` or structural ADT).
-- **Folds:** pass `invariant` to `Array.fold(xs, init: ..., invariant ..., step: ...)`.
-- **Lemmas:** instantiate verified facts with `use_lemma(...)` (zero runtime cost).
-- **Annotations:** `@complete` enforces full-outcome postconditions; `@transparent` inlines body into caller VCs.
+Use `[verification]` with `require_safe = ["Money.Allocate.allocate_weighted"]` to require a static safety proof for a specific function. An effectful body can have an unreplayed solver candidate. Inspect its failed conditions and exercise the host boundary before treating the candidate as a defect. A solver diagnostic fails the run with `SolverError`, including when the query belongs to an optional check. A solver resource limit leaves the obligation undecided.
 
-## Trust Tiers & Check Erasure
-- **`Proved` (bare):** Uses only `KernelAxiom` SMT models; eligible for `--verified --opt` check erasure in pure sync `L2`/`L3` (`1.0x–1.38x` vs hand-JS; `3.4–43.7x` faster in `--native`).
-- **`ProvedModulo`:** Depends on `assume`, `foreign fn`, or `CollectionLemma` (`tcb:*`); never promoted to bare `Proved`.
-- **`Tested` / `Unproved`:** Runtime safety checks remain intact.
+## Ordered array properties
 
-## CLI Workflow
-```sh
-tautc verify                          # Z3 verify + FP7 proof cache
-tautc verify --ci                     # fail closed on Unknown/Timeout/unpinned std
-tautc verify --rlimit 2000000 --json  # deterministic rlimit + JSON report
-tautc mutate-spec src/App/Ledger.tt   # mutation-test specs against vacuous ensures
-tautc lock --contracts --check        # verify pinned contract lockfile
-tautc audit --ci --diff main          # fail if contracts weakened or wire ABI broke
-```
-Never weaken a contract or add `assume` to make Z3 pass. Inspect counterexamples, fix logic/preconditions, and run `mutate-spec`.
+For a transformation that processes entries independently, check its result on the empty input and the effect of appending one entry to an arbitrary prefix. Use `Array.len(xs) < 4_294_967_295` when the rule appends. Comparing the whole result also checks ordering and unchanged fields. The verifier can reduce a single push through `Array.filter` or `Array.map` by running the lambda on the appended element. It leaves the prefix contents symbolic and checks callback safety separately. The predicate bridge from filtering to `Array.all` still reports its assumption.
+
+The release report separates pure bodies from effects and proof helpers. An open condition is a generated obligation the solver did not discharge. A body can also remain unknown because an operation has no solver model, even when all its generated conditions passed.

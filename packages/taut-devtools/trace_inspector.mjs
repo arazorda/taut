@@ -10,7 +10,7 @@
  *   1. Interactive Machine State Timeline: step-back / step-forward / jump across recorded
  *      `{ rev, msg, dirtyMask, state, cmds }` snapshots using direct slot patching.
  *   2. `(state, msg)` Interaction Table traces:
- *      `control -> UiMsg -> Machine -> Cmd -> HTTP Route -> [L3 Proved]/[Assumed]`
+ *      `control -> UiMsg -> Machine -> Cmd -> HTTP Route -> [Unchecked]/[Assumed]`
  *      + Reachable Filmstrip states & permitted controls/commands.
  *   3. Per-Module Gzipped Byte Breakdown from `tautc query <Target> --cost --json`.
  */
@@ -128,8 +128,8 @@ function formatInteractionChain(it) {
   const controlLabel = it.label ? `"${it.label}"` : `<${it.element || "el"}>`;
   const controlPart = `${controlLabel} [${it.element || "node"}${it.event ? " " + it.event : ""}]`;
   const msgPart = it.ui_msg || "(none)";
-  const handlerPart = it.handler_l3_target
-    ? `${it.handler} -> ${it.handler_l3_target}`
+  const handlerPart = it.handler_target
+    ? `${it.handler} -> ${it.handler_target}`
     : it.handler || "(machine)";
   const cmdList = Array.isArray(it.cmds) ? it.cmds : [];
   const cmdParts = [];
@@ -145,7 +145,7 @@ function formatInteractionChain(it) {
       );
       const callees = Array.isArray(rm.callees) ? rm.callees : [];
       for (const cal of callees) {
-        const tier = cal.trust_tier === "L3 Proved" ? "[L3 Proved]" : `[${cal.trust_tier || "Assumed"}]`;
+        const tier = `[${cal.trust_tier}]`;
         tierParts.push(`${cal.qualified} ${tier}`);
       }
     }
@@ -158,8 +158,8 @@ function formatInteractionChain(it) {
   if (tierParts.length === 0) {
     if (it.may_touch_anything) {
       tierParts.push("[Assumed: opaque helper]");
-    } else if (it.handler_l3_target) {
-      tierParts.push(`${it.handler_l3_target} [L3 Proved]`);
+    } else if (it.handler_target) {
+      tierParts.push(`${it.handler_target} [Unchecked]`);
     }
   }
 
@@ -170,7 +170,7 @@ function formatInteractionChain(it) {
     nextState: it.next_state || "unchanged",
     cmdPart: cmdParts.length > 0 ? cmdParts.join(", ") : "[]",
     routePart: routeParts.length > 0 ? routeParts.join("; ") : "(local)",
-    tierPart: tierParts.length > 0 ? tierParts.join(", ") : "[L1 Checked]",
+    tierPart: tierParts.length > 0 ? tierParts.join(", ") : "[Unchecked]",
     regionsPart: it.may_touch_anything
       ? `may touch anything (${(it.opaque_helpers || []).join(", ") || "opaque"})`
       : Array.isArray(it.screen_regions_updated) && it.screen_regions_updated.length > 0
@@ -432,9 +432,7 @@ export function createTraceInspector({
       const tierTd = el(doc, "td");
       const tierCls = row.tierPart.includes("[Assumed")
         ? "taut-dt-badge taut-dt-badge-warn"
-        : row.tierPart.includes("[L3 Proved]")
-          ? "taut-dt-badge taut-dt-badge-ok"
-          : "taut-dt-badge";
+        : "taut-dt-badge";
       tierTd.appendChild(el(doc, "span", { class: tierCls }, row.tierPart));
       tr.appendChild(tierTd);
       tr.appendChild(el(doc, "td", null, row.regionsPart));
@@ -510,7 +508,7 @@ export function createTraceInspector({
       const table = el(doc, "table", { class: "taut-dt-table", "data-taut-cost-table": "modules" });
       const thead = el(doc, "thead");
       const htr = el(doc, "tr");
-      for (const h of ["Module", "Realm", "Level", "Gzipped", "Raw", "Share", "Why Included"]) {
+      for (const h of ["Module", "Realm", "Gzipped", "Raw", "Share", "Why Included"]) {
         htr.appendChild(el(doc, "th", null, h));
       }
       thead.appendChild(htr);
@@ -521,7 +519,6 @@ export function createTraceInspector({
         const tr = el(doc, "tr", { "data-taut-cost-module": m.module || "" });
         tr.appendChild(el(doc, "td", null, m.module || ""));
         tr.appendChild(el(doc, "td", null, m.realm || ""));
-        tr.appendChild(el(doc, "td", null, m.level || ""));
         tr.appendChild(el(doc, "td", null, formatBytes(m.gzip_bytes)));
         tr.appendChild(el(doc, "td", null, formatBytes(m.raw_bytes)));
         const barTd = el(doc, "td");
@@ -695,7 +692,7 @@ export function renderInspectorHtml({
   const costRowsHtml = mods
     .map(
       (m) =>
-        `<tr data-taut-cost-module="${escapeHtmlAttr(m.module || "")}"><td>${escapeHtmlText(m.module || "")}</td><td>${escapeHtmlText(m.realm || "")}</td><td>${escapeHtmlText(m.level || "")}</td><td>${escapeHtmlText(formatBytes(m.gzip_bytes))}</td><td>${escapeHtmlText(formatBytes(m.raw_bytes))}</td><td>${escapeHtmlText(m.why_included || "")}</td></tr>`,
+        `<tr data-taut-cost-module="${escapeHtmlAttr(m.module || "")}"><td>${escapeHtmlText(m.module || "")}</td><td>${escapeHtmlText(m.realm || "")}</td><td>${escapeHtmlText(formatBytes(m.gzip_bytes))}</td><td>${escapeHtmlText(formatBytes(m.raw_bytes))}</td><td>${escapeHtmlText(m.why_included || "")}</td></tr>`,
     )
     .join("");
 
@@ -747,7 +744,7 @@ window.__tautInspector = createTraceInspector({
     </section>
     <section class="taut-dt-panel" data-taut-panel="cost">
       <h2>4. Per-Module Gzipped Byte Breakdown</h2>
-      <table class="taut-dt-table"><thead><tr><th>Module</th><th>Realm</th><th>Level</th><th>Gzipped</th><th>Raw</th><th>Why Included</th></tr></thead><tbody>${costRowsHtml}</tbody></table>
+      <table class="taut-dt-table"><thead><tr><th>Module</th><th>Realm</th><th>Gzipped</th><th>Raw</th><th>Why Included</th></tr></thead><tbody>${costRowsHtml}</tbody></table>
     </section>
   </div>
 </div>

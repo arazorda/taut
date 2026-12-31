@@ -10,7 +10,6 @@
 -- effects (`LiveHttpClient` requires `Host`), and safe same-origin/allowlisted
 -- W3C `traceparent` propagation.
 module Std.HttpClient
-level L1
 realm server
 
 import Core.Array
@@ -671,6 +670,7 @@ fn find_header_loop(
   name: Text,
   idx: Int,
 ) -> Core.Option.Option(Text)
+  requires 0 <= idx
 = if idx >= Array.len(headers) {
   Core.Option.Option.None
 } else {
@@ -699,7 +699,7 @@ fn effective_attempt_timeout(
   let att = cfg.attempt_timeout_ms
   let tot = cfg.total_deadline_ms
   if tot > 0 {
-    let rem = tot - elapsed_ms
+    let rem = tot - Int.max(0, elapsed_ms)
     if rem <= 0 {
       0
     } else if att > 0 {
@@ -1006,6 +1006,32 @@ fn clamp_elapsed(
   elapsed
 }
 
+-- A host clock can move backwards. Bound the difference before subtraction.
+fn elapsed_since(
+  start_ms: Int,
+  end_ms: Int,
+) -> Int
+= if end_ms <= start_ms {
+  0
+} else if start_ms < 0 && end_ms > 9_007_199_254_740_991 + start_ms {
+  315_576_000_000_000
+} else {
+  clamp_elapsed(elapsed: end_ms - start_ms)
+}
+
+-- At the last representable instant every possible HTTP date is in the past.
+fn advance_clock(
+  now_ms: Int,
+  delta_ms: Int,
+) -> Int
+= if delta_ms <= 0 {
+  now_ms
+} else if now_ms > 9_007_199_254_740_991 - delta_ms {
+  9_007_199_254_740_991
+} else {
+  now_ms + delta_ms
+}
+
 fn clamp_jitter(
   jitter_permille: Int,
 ) -> Int
@@ -1029,8 +1055,10 @@ fn compute_wait_ms(
   retry_after_opt: Core.Option.Option(Int),
   total_deadline_ms: Int,
 ) -> (Std.Schedule.ScheduleState, Core.Option.Option(Int))
+  requires state.attempt < 1_000_000_000
 = {
-  let (next_state, dec) = Std.Schedule.retry_decision_state(sched, state: state, elapsed_ms: clamp_elapsed(elapsed: elapsed_ms), jitter_permille: clamp_jitter(jitter_permille: jitter_permille), retryable: true)
+  let elapsed = clamp_elapsed(elapsed: elapsed_ms)
+  let (next_state, dec) = Std.Schedule.retry_decision_state(sched, state: state, elapsed_ms: elapsed, jitter_permille: clamp_jitter(jitter_permille: jitter_permille), retryable: true)
   match dec {
     Std.Schedule.ScheduleDecision.Stop => (next_state, Core.Option.Option.None),
     Std.Schedule.ScheduleDecision.Wait(sched_ms) => {
@@ -1039,7 +1067,7 @@ fn compute_wait_ms(
         Core.Option.Option.None => sched_ms,
       }
       if total_deadline_ms > 0 {
-        let rem = total_deadline_ms - elapsed_ms
+        let rem = total_deadline_ms - elapsed
         if rem <= 0 || base_wait >= rem {
           (next_state, Core.Option.Option.None)
         } else {
@@ -1079,8 +1107,8 @@ fn get_retry_loop(
     let raw_req = build_raw_req(method: "GET", url: url, headers: [], body_opt: Core.Option.Option.None, traceparent: Core.Option.Option.None, idempotency_key: Core.Option.Option.None, cfg: cfg, attempt_timeout_ms: att_to)
     let t0 = OutboundHttp.now_ms()
     let raw = OutboundHttp.send_read(req: raw_req).await
-    let req_dt = clamp_elapsed(elapsed: OutboundHttp.now_ms() - t0)
-    let elapsed_after = clamp_elapsed(elapsed: elapsed_ms + req_dt)
+    let req_dt = elapsed_since(start_ms: t0, end_ms: OutboundHttp.now_ms())
+    let elapsed_after = clamp_elapsed(elapsed: advance_clock(now_ms: elapsed_ms, delta_ms: req_dt))
     let res = map_raw_resp(raw: raw, max_bytes: cfg.max_response_bytes)
     if sched_state.attempt >= 1_000_000_000 {
       res
@@ -1088,7 +1116,7 @@ fn get_retry_loop(
       match res {
         Ok(resp) => if is_retryable_status(resp.status) {
           let ra_opt = match find_header(headers: resp.headers, name: "retry-after") {
-            Core.Option.Option.Some(hv) => parse_retry_after(header_value: hv, now_ms: now_ms + elapsed_after, max_wait_ms: -1),
+            Core.Option.Option.Some(hv) => parse_retry_after(header_value: hv, now_ms: advance_clock(now_ms: now_ms, delta_ms: elapsed_after), max_wait_ms: -1),
             Core.Option.Option.None => Core.Option.Option.None,
           }
           let (next_state, wait_opt) = compute_wait_ms(sched: schedule, state: sched_state, elapsed_ms: elapsed_after, jitter_permille: jitter_permille, retry_after_opt: ra_opt, total_deadline_ms: total_to)
@@ -1100,8 +1128,8 @@ fn get_retry_loop(
               } else {
                 ()
               }
-              let sleep_dt = Int.max(wait_ms, clamp_elapsed(elapsed: OutboundHttp.now_ms() - s0))
-              get_retry_loop(url: url, cfg: cfg, schedule: schedule, sched_state: next_state, now_ms: now_ms, elapsed_ms: clamp_elapsed(elapsed: elapsed_after + sleep_dt), jitter_permille: jitter_permille).await
+              let sleep_dt = Int.max(wait_ms, elapsed_since(start_ms: s0, end_ms: OutboundHttp.now_ms()))
+              get_retry_loop(url: url, cfg: cfg, schedule: schedule, sched_state: next_state, now_ms: now_ms, elapsed_ms: clamp_elapsed(elapsed: advance_clock(now_ms: elapsed_after, delta_ms: sleep_dt)), jitter_permille: jitter_permille).await
             },
             Core.Option.Option.None => Ok(resp),
           }
@@ -1119,8 +1147,8 @@ fn get_retry_loop(
                 } else {
                   ()
                 }
-                let sleep_dt = Int.max(wait_ms, clamp_elapsed(elapsed: OutboundHttp.now_ms() - s0))
-                get_retry_loop(url: url, cfg: cfg, schedule: schedule, sched_state: next_state, now_ms: now_ms, elapsed_ms: clamp_elapsed(elapsed: elapsed_after + sleep_dt), jitter_permille: jitter_permille).await
+                let sleep_dt = Int.max(wait_ms, elapsed_since(start_ms: s0, end_ms: OutboundHttp.now_ms()))
+                get_retry_loop(url: url, cfg: cfg, schedule: schedule, sched_state: next_state, now_ms: now_ms, elapsed_ms: clamp_elapsed(elapsed: advance_clock(now_ms: elapsed_after, delta_ms: sleep_dt)), jitter_permille: jitter_permille).await
               },
               Core.Option.Option.None => Fail(err),
             }
@@ -1157,8 +1185,8 @@ fn retry_loop(
         Core.Option.Option.None => OutboundHttp.send_write(req: raw_req).await,
       }
     }
-    let req_dt = clamp_elapsed(elapsed: OutboundHttp.now_ms() - t0)
-    let elapsed_after = clamp_elapsed(elapsed: elapsed_ms + req_dt)
+    let req_dt = elapsed_since(start_ms: t0, end_ms: OutboundHttp.now_ms())
+    let elapsed_after = clamp_elapsed(elapsed: advance_clock(now_ms: elapsed_ms, delta_ms: req_dt))
     let res = map_raw_resp(raw: raw, max_bytes: req.config.max_response_bytes)
     let can_retry_method = is_retryable_method(req.method) || has_idempotency_key(key_opt: req.idempotency_key)
     if !can_retry_method || sched_state.attempt >= 1_000_000_000 {
@@ -1167,7 +1195,7 @@ fn retry_loop(
       match res {
         Ok(resp) => if is_retryable_status(resp.status) {
           let ra_opt = match find_header(headers: resp.headers, name: "retry-after") {
-            Core.Option.Option.Some(hv) => parse_retry_after(header_value: hv, now_ms: now_ms + elapsed_after, max_wait_ms: -1),
+            Core.Option.Option.Some(hv) => parse_retry_after(header_value: hv, now_ms: advance_clock(now_ms: now_ms, delta_ms: elapsed_after), max_wait_ms: -1),
             Core.Option.Option.None => Core.Option.Option.None,
           }
           let (next_state, wait_opt) = compute_wait_ms(sched: schedule, state: sched_state, elapsed_ms: elapsed_after, jitter_permille: jitter_permille, retry_after_opt: ra_opt, total_deadline_ms: total_to)
@@ -1179,8 +1207,8 @@ fn retry_loop(
               } else {
                 ()
               }
-              let sleep_dt = Int.max(wait_ms, clamp_elapsed(elapsed: OutboundHttp.now_ms() - s0))
-              retry_loop(req: req, schedule: schedule, sched_state: next_state, now_ms: now_ms, elapsed_ms: clamp_elapsed(elapsed: elapsed_after + sleep_dt), jitter_permille: jitter_permille).await
+              let sleep_dt = Int.max(wait_ms, elapsed_since(start_ms: s0, end_ms: OutboundHttp.now_ms()))
+              retry_loop(req: req, schedule: schedule, sched_state: next_state, now_ms: now_ms, elapsed_ms: clamp_elapsed(elapsed: advance_clock(now_ms: elapsed_after, delta_ms: sleep_dt)), jitter_permille: jitter_permille).await
             },
             Core.Option.Option.None => Ok(resp),
           }
@@ -1198,8 +1226,8 @@ fn retry_loop(
                 } else {
                   ()
                 }
-                let sleep_dt = Int.max(wait_ms, clamp_elapsed(elapsed: OutboundHttp.now_ms() - s0))
-                retry_loop(req: req, schedule: schedule, sched_state: next_state, now_ms: now_ms, elapsed_ms: clamp_elapsed(elapsed: elapsed_after + sleep_dt), jitter_permille: jitter_permille).await
+                let sleep_dt = Int.max(wait_ms, elapsed_since(start_ms: s0, end_ms: OutboundHttp.now_ms()))
+                retry_loop(req: req, schedule: schedule, sched_state: next_state, now_ms: now_ms, elapsed_ms: clamp_elapsed(elapsed: advance_clock(now_ms: elapsed_after, delta_ms: sleep_dt)), jitter_permille: jitter_permille).await
               },
               Core.Option.Option.None => Fail(err),
             }
@@ -1242,81 +1270,169 @@ pub fn request_with_retry(
   Core.Option.Option.None => retry_loop(req: req, schedule: schedule, sched_state: Std.Schedule.init_state(schedule), now_ms: now_ms, elapsed_ms: 0, jitter_permille: jitter_permille).await,
 }
 
--- Read-only `GET` guarded by an epoch-fenced `Std.CircuitBreaker` and
--- `Std.Schedule` retry policy (`uses { OutboundHttp, Async }`).
+-- Share one handle per upstream. Configuration and state change together.
+-- Both admission and completion run synchronously, with no lock held over I/O.
+struct BreakerData {
+  cfg: Std.CircuitBreaker.Config,
+  state: Std.CircuitBreaker.State,
+  active: Int,
+}
+
+pub opaque type Breaker = Ref(BreakerData)
+
+pub fn new_breaker(
+  cfg: Std.CircuitBreaker.Config,
+) -> Breaker
+= Ref.new(BreakerData { cfg: cfg, state: Std.CircuitBreaker.init(cfg: cfg), active: 0 })
+
+fn cell(
+  _ breaker: Breaker,
+) -> Ref(BreakerData)
+= breaker
+
+pub fn breaker_snapshot(
+  _ breaker: Breaker,
+) -> Std.CircuitBreaker.State
+= Ref.get(cell(breaker)).state
+
+pub fn reconfigure_breaker(
+  _ breaker: Breaker,
+  cfg: Std.CircuitBreaker.Config,
+) -> Bool
+= {
+  let c = cell(breaker)
+  let data = Ref.get(c)
+  if data.active != 0 || !Std.CircuitBreaker.valid_state(data.state, cfg: cfg) {
+    false
+  } else {
+    Ref.set(c, BreakerData { ..data, cfg: cfg })
+    true
+  }
+}
+
+type Completion =
+  | Success
+  | Failure
+  | Cancel
+
+fn classify(
+  result: Outcome(ClientResponse, ClientError),
+) -> Completion
+= match result {
+  Ok(resp) => if resp.status >= 500 || resp.status == 429 {
+    Completion.Failure
+  } else {
+    Completion.Success
+  },
+  Fail(err) => match err {
+    ClientError.Transport(_) | ClientError.Timeout => Completion.Failure,
+    ClientError.SsrfBlocked(_) | ClientError.Aborted(_) | ClientError.ResponseTooLarge { .. } | ClientError.CircuitOpen { .. } | ClientError.RedirectBlocked(_) | ClientError.InvalidConfig(_) => Completion.Cancel,
+  },
+}
+
+-- An admitted request owns a slot even if a later epoch supersedes it.
+fn settle(
+  data: BreakerData,
+  token: Std.CircuitBreaker.ProbeToken,
+  event: Completion,
+  now_ms: Int,
+) -> BreakerData
+  requires data.active > 0
+  requires Std.CircuitBreaker.valid_state(data.state, cfg: data.cfg)
+  requires token.epoch < 9_007_199_254_740_000
+= {
+  let state = data.state
+  let next = if Std.CircuitBreaker.current_epoch(state) != token.epoch {
+    state
+  } else {
+    match event {
+      Completion.Failure => Std.CircuitBreaker.on_failure(state, cfg: data.cfg, token: token, now_ms: clamp_elapsed(elapsed: now_ms)),
+      Completion.Success => Std.CircuitBreaker.on_success(state, cfg: data.cfg, token: token),
+      Completion.Cancel => Std.CircuitBreaker.on_cancel(state, token: token),
+    }
+  }
+  BreakerData { ..data, state: next, active: data.active - 1 }
+}
+
+summary rule "settlement releases one slot and fences stale completions" for settle {
+  result.active == data.active - 1 && result.active >= 0 &&
+    result.cfg == data.cfg && Std.CircuitBreaker.valid_state(result.state, cfg: data.cfg) &&
+    (Std.CircuitBreaker.current_epoch(data.state) == token.epoch || result.state == data.state)
+}
+
+fn finish(
+  c: Ref(BreakerData),
+  token: Std.CircuitBreaker.ProbeToken,
+  result: Outcome(ClientResponse, ClientError),
+  now_ms: Int,
+) -> Std.CircuitBreaker.State
+= {
+  let next = settle(data: Ref.get(c), token: token, event: classify(result: result), now_ms: now_ms)
+  Ref.set(c, next)
+  next.state
+}
+
+fn with_breaker(
+  breaker: Breaker,
+  now_ms: Int,
+  send: fn() -> Outcome(ClientResponse, ClientError) uses { OutboundHttp, Async, ..u },
+) -> (Std.CircuitBreaker.State, Outcome(ClientResponse, ClientError))
+  uses { OutboundHttp, Async, ..u }
+= with_scope(
+  fn(scope) => {
+    let c = cell(breaker)
+    let data = Ref.get(c)
+    let safe_now = clamp_elapsed(elapsed: now_ms)
+    if Std.CircuitBreaker.current_epoch(data.state) >= 9_007_199_254_739_999 || data.active >= 9_007_199_254_740_991 {
+      (data.state, Fail(ClientError.InvalidConfig("Circuit breaker exhausted")))
+    } else {
+      let (next, dec) = Std.CircuitBreaker.allow(data.state, cfg: data.cfg, now_ms: safe_now)
+      match dec {
+        Std.CircuitBreaker.AllowDecision.Reject => {
+          let rem = Std.CircuitBreaker.remaining_cooldown_ms(next, cfg: data.cfg, now_ms: safe_now)
+          (next, Fail(ClientError.CircuitOpen { retry_after_ms: rem }))
+        },
+        Std.CircuitBreaker.AllowDecision.Admit(token) => {
+          let settled = Ref.new(false)
+          Scope.on_exit(
+            scope,
+            fn() => {
+              if !Ref.get(settled) {
+                let _ = finish(c: c, token: token, result: Fail(ClientError.Aborted("cancelled")), now_ms: safe_now)
+                ()
+              }
+            },
+          )
+          Ref.set(c, BreakerData { ..data, state: next, active: data.active + 1 })
+          let start = OutboundHttp.now_ms()
+          let res = send().await
+          let end = clamp_elapsed(elapsed: advance_clock(now_ms: safe_now, delta_ms: elapsed_since(start_ms: start, end_ms: OutboundHttp.now_ms())))
+          let state = finish(c: c, token: token, result: res, now_ms: end)
+          Ref.set(settled, true)
+          (state, res)
+        },
+      }
+    }
+  },
+).await
+
 pub fn get_with_breaker(
   url: Text,
   config: ClientConfig,
   schedule: Std.Schedule.Schedule,
-  breaker_cfg: Std.CircuitBreaker.Config,
-  breaker_state: Std.CircuitBreaker.State,
+  breaker: Breaker,
   now_ms: Int,
   jitter_permille: Int,
 ) -> (Std.CircuitBreaker.State, Outcome(ClientResponse, ClientError))
   uses { OutboundHttp, Async }
-= {
-  let safe_now = clamp_elapsed(elapsed: now_ms)
-  let (st1, dec) = Std.CircuitBreaker.allow(breaker_state, cfg: breaker_cfg, now_ms: safe_now)
-  match dec {
-    Std.CircuitBreaker.AllowDecision.Reject => {
-      let rem = Std.CircuitBreaker.remaining_cooldown_ms(st1, cfg: breaker_cfg, now_ms: safe_now)
-      (st1, Fail(ClientError.CircuitOpen { retry_after_ms: rem }))
-    },
-    Std.CircuitBreaker.AllowDecision.Admit(token) => {
-      let start_mono = OutboundHttp.now_ms()
-      let res = get_with_retry(url: url, config: config, schedule: schedule, now_ms: safe_now, jitter_permille: jitter_permille).await
-      let end_now = clamp_elapsed(elapsed: safe_now + clamp_elapsed(elapsed: OutboundHttp.now_ms() - start_mono))
-      let st2 = match res {
-        Ok(resp) => if resp.status >= 500 || resp.status == 429 {
-          Std.CircuitBreaker.on_failure(st1, cfg: breaker_cfg, token: token, now_ms: end_now)
-        } else {
-          Std.CircuitBreaker.on_success(st1, cfg: breaker_cfg, token: token)
-        },
-        Fail(err) => match err {
-          ClientError.Transport(_) | ClientError.Timeout => Std.CircuitBreaker.on_failure(st1, cfg: breaker_cfg, token: token, now_ms: end_now),
-          ClientError.SsrfBlocked(_) | ClientError.Aborted(_) | ClientError.ResponseTooLarge { .. } | ClientError.CircuitOpen { .. } | ClientError.RedirectBlocked(_) | ClientError.InvalidConfig(_) => Std.CircuitBreaker.on_cancel(st1, token: token),
-        },
-      }
-      (st2, res)
-    },
-  }
-}
+= with_breaker(breaker: breaker, now_ms: now_ms, send: fn() => get_with_retry(url: url, config: config, schedule: schedule, now_ms: clamp_elapsed(elapsed: now_ms), jitter_permille: jitter_permille).await).await
 
--- Executes `req` guarded by an epoch-fenced `Std.CircuitBreaker` and
--- `Std.Schedule` retry policy, returning `(next_breaker_state, outcome)`.
 pub fn request_with_breaker(
   req: ClientRequest,
   schedule: Std.Schedule.Schedule,
-  breaker_cfg: Std.CircuitBreaker.Config,
-  breaker_state: Std.CircuitBreaker.State,
+  breaker: Breaker,
   now_ms: Int,
   jitter_permille: Int,
 ) -> (Std.CircuitBreaker.State, Outcome(ClientResponse, ClientError))
   uses { OutboundHttp, Async, Write, NonIdempotent }
-= {
-  let safe_now = clamp_elapsed(elapsed: now_ms)
-  let (st1, dec) = Std.CircuitBreaker.allow(breaker_state, cfg: breaker_cfg, now_ms: safe_now)
-  match dec {
-    Std.CircuitBreaker.AllowDecision.Reject => {
-      let rem = Std.CircuitBreaker.remaining_cooldown_ms(st1, cfg: breaker_cfg, now_ms: safe_now)
-      (st1, Fail(ClientError.CircuitOpen { retry_after_ms: rem }))
-    },
-    Std.CircuitBreaker.AllowDecision.Admit(token) => {
-      let start_mono = OutboundHttp.now_ms()
-      let res = request_with_retry(req: req, schedule: schedule, now_ms: safe_now, jitter_permille: jitter_permille).await
-      let end_now = clamp_elapsed(elapsed: safe_now + clamp_elapsed(elapsed: OutboundHttp.now_ms() - start_mono))
-      let st2 = match res {
-        Ok(resp) => if resp.status >= 500 || resp.status == 429 {
-          Std.CircuitBreaker.on_failure(st1, cfg: breaker_cfg, token: token, now_ms: end_now)
-        } else {
-          Std.CircuitBreaker.on_success(st1, cfg: breaker_cfg, token: token)
-        },
-        Fail(err) => match err {
-          ClientError.Transport(_) | ClientError.Timeout => Std.CircuitBreaker.on_failure(st1, cfg: breaker_cfg, token: token, now_ms: end_now),
-          ClientError.SsrfBlocked(_) | ClientError.Aborted(_) | ClientError.ResponseTooLarge { .. } | ClientError.CircuitOpen { .. } | ClientError.RedirectBlocked(_) | ClientError.InvalidConfig(_) => Std.CircuitBreaker.on_cancel(st1, token: token),
-        },
-      }
-      (st2, res)
-    },
-  }
-}
+= with_breaker(breaker: breaker, now_ms: now_ms, send: fn() => request_with_retry(req: req, schedule: schedule, now_ms: clamp_elapsed(elapsed: now_ms), jitter_permille: jitter_permille).await).await

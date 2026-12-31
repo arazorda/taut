@@ -9,7 +9,7 @@ Zero-dependency Tier-2 optional ecosystem package for **schema-driven determinis
 taut-prop = { path = "../packages/taut-prop", version = "0.1.0" }
 ```
 
-## Taut Modules (`level L3`, 100% Z3 `Proved`)
+## Taut Modules
 
 - **`TautProp.Policy`** (`realm shared`) — Proves Z3-witness-first trial scheduling (`Z3Witness` -> `BoundarySeed` -> `RandomTrial`), canonical integer shrink targets, strict single-step shrinking progress toward target (termination guarantee), and domain clamping.
 

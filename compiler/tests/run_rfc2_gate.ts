@@ -20,11 +20,12 @@
  *        - Zero `package.json` / `node_modules` across all 21 packages
  *        - `tautc check` across all 19 `packages/*` with `taut.toml` + `examples/workshop-otel` (`0` diagnostics)
  *        - Pure-JS zero-dep verification for the 2 JS-only tool packages (`taut-devtools`, `taut-import-openapi`)
- *        - `tautc verify --ci --no-cache --json` across all L3 packages, `examples/workshop-otel`,
- *          and RFC-0002 L3 `std/Std/` modules (100% bare Z3 `Proved`, `0` unproven, `0` `ProvedModulo`)
+ *        - `tautc verify --ci --no-cache --json` across all packages, `examples/workshop-otel`,
+ *          the other examples and the complete pinned standard library
  *   6. ALL `compiler/tests/diff_rfc2_*.ts` suites (dynamically discovered, sorted) on BOTH Bun & Node
  *   7. FULL Gate 5 regression matrix (Gates 5, 4 `--strict-gate4`, 3 `--strict-gate3`, 2 + Checkout + Workshop,
  *      Gate 1, Gate 0, Phases 6B–6F, 6A/6.0, 5B, 4, 3B, 3A, 2, 1) on BOTH Bun & Node
+ *      Additional diff_*.ts files run automatically with --bin on both engines.
  *   8. Final `zombieZ3 == 0` AND `orphanChromium == 0` process hygiene checks
  *   9. Clean Markdown summary table + structured JSON output (`--json-out <path>`)
  *
@@ -32,10 +33,13 @@
  *   bun run compiler/tests/run_rfc2_gate.ts [--json-out <path>] [--markdown-out <path>]
  */
 
+import { coverage, coverageMarkdown, evidence, type BodyEvidence, type Measurements, type RuleEvidence } from "./helpers/verification_coverage.ts";
+import { PHASE1_DIFF_SUITES } from "./helpers/phase1_suites.ts";
+import { checkLibcOnly, MAX_OPT3_BYTES, MAX_OPTZ_BYTES } from "./helpers/release.ts";
 import { countTestZ3 as countZombieZ3, countOrphanTestChromium } from "./helpers/process_leaks.ts";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { existsSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
@@ -48,8 +52,6 @@ const STD_DIR = resolve(REPO_ROOT, "std");
 const PACKAGES_DIR = resolve(REPO_ROOT, "packages");
 const WORKSHOP_OTEL_DIR = resolve(REPO_ROOT, "examples/workshop-otel");
 
-const MAX_OPT3_BYTES = 12 * 1024 * 1024; // 12.00 MiB libc-only cap at --opt 3
-const MAX_OPTZ_BYTES = 8 * 1024 * 1024;  // 8.00 MiB compact libc-only cap at --opt z
 const MAX_DOM_RT_GZ9 = 4096;             // 4.00 KiB gzip-9 cap for std/runtime/_taut_dom.mjs
 const EXPECTED_MANIFEST_FILES = 108;
 const EXPECTED_RUNTIME_UNITS = 25;
@@ -111,24 +113,32 @@ interface VerifyJson {
   allProved: boolean;
   modules: Array<{
     module: string;
-    level: string;
     allProved: boolean;
     functions: Array<{
       fnName: string;
       status: string;
-      vcs: Array<{ id: string; passed: boolean }>;
+      vcs: Array<{ id: string; kind: string; passed: boolean }>;
     }>;
   }>;
 }
 
-interface L3VerifyRecord {
+interface VerifyResult {
+  ok: boolean;
+  error?: string;
+  report: VerifyJson;
+  rules: RuleEvidence[];
+  safety: BodyEvidence[];
+}
+
+interface VerificationRecord {
   target: string;
   category: "package" | "example" | "std";
   modules: string[];
   fns: number;
   vcs: number;
-  provedModulo: number;
-  unproven: number;
+  unresolvedVcs: number;
+  rules: Record<string, number>;
+  safety: Record<string, number>;
   allProved: boolean;
   elapsedMs: number;
 }
@@ -138,7 +148,6 @@ interface PackageCheckRecord {
   hasTautToml: boolean;
   ttFiles: number;
   mjsFiles: number;
-  l3Files: number;
   zeroDeps: boolean;
   checkOk: boolean;
   elapsedMs: number;
@@ -299,29 +308,6 @@ function runStep(
   return { res, stdout: r.stdout ?? "", stderr: r.stderr ?? "" };
 }
 
-function checkLibcOnly(binPath: string): { libcOnly: boolean; libs: string[] } {
-  if (!existsSync(binPath)) return { libcOnly: false, libs: [] };
-  if (process.platform === "darwin") {
-    const ot = spawnSync("otool", ["-L", binPath], { encoding: "utf8" });
-    const libs = ot.stdout
-      .split("\n")
-      .slice(1)
-      .map((l) => l.trim().split(" ")[0])
-      .filter(Boolean);
-    const libcOnly = libs.length === 1 && libs[0].includes("libSystem.B.dylib");
-    return { libcOnly, libs };
-  }
-  if (process.platform === "linux") {
-    const ld = spawnSync("ldd", [binPath], { encoding: "utf8" });
-    const libs = ld.stdout.split("\n").map((l) => l.trim()).filter(Boolean);
-    const libcOnly = libs.every((l) =>
-      /libc\.so|libm\.so|libdl\.so|libpthread\.so|ld-linux|linux-vdso/.test(l),
-    );
-    return { libcOnly, libs };
-  }
-  return { libcOnly: true, libs: [] };
-}
-
 function walkFilesByExt(baseDir: string, relPrefix: string, ext: string, out: string[]): void {
   const dir = relPrefix ? join(baseDir, relPrefix) : baseDir;
   if (!existsSync(dir)) return;
@@ -425,29 +411,14 @@ function runFmtGroup(
   return step;
 }
 
-function summarizeVerifyReport(
-  rep: VerifyJson,
-  onlyModules?: Set<string>,
-): { modules: string[]; fns: number; vcs: number; provedModulo: number; unproven: number } {
-  const modules: string[] = [];
-  let fns = 0;
-  let vcs = 0;
-  let provedModulo = 0;
-  let unproven = 0;
-  for (const m of rep.modules) {
-    if (onlyModules && !onlyModules.has(m.module)) continue;
-    modules.push(m.module);
-    for (const f of m.functions) {
-      fns++;
-      vcs += f.vcs.length;
-      if (f.status === "ProvedModulo") provedModulo++;
-      if (f.status !== "Proved") unproven++;
-      for (const v of f.vcs) {
-        if (!v.passed) unproven++;
-      }
-    }
-  }
-  return { modules, fns, vcs, provedModulo, unproven };
+function statusCounts(rows: Array<{ status: string }>): Record<string, number> {
+  const counts: Record<string, number> = {};
+  for (const { status } of rows) counts[status] = (counts[status] ?? 0) + 1;
+  return counts;
+}
+
+function formatCounts(counts: Record<string, number>): string {
+  return Object.entries(counts).map(([status, count]) => `${count} ${status}`).join(", ") || "—";
 }
 
 function runCheckoutAuditCheck(binPath: string): StepResult {
@@ -467,7 +438,7 @@ function runCheckoutAuditCheck(binPath: string): StepResult {
   });
   const rDiff = spawnSync(
     binPath,
-    ["audit", "--diff", checkoutDir, "--separated", "--filmstrip", checkoutDir],
+    ["audit", "--diff", checkoutDir, checkoutDir],
     {
       cwd: REPO_ROOT,
       env: CHILD_ENV,
@@ -480,14 +451,13 @@ function runCheckoutAuditCheck(binPath: string): StepResult {
   const errs: string[] = [];
   if (rIx.status !== 0) errs.push(`--interactions exit=${rIx.status}`);
   if (rFs.status !== 0) errs.push(`--filmstrip exit=${rFs.status}`);
-  if (rDiff.status !== 0) errs.push(`--diff --separated --filmstrip exit=${rDiff.status}`);
+  if (rDiff.status !== 0) errs.push(`--diff exit=${rDiff.status}`);
 
   const ix = rIx.stdout ?? "";
   for (const tok of [
     "PayPressed",
     "CheckStatus",
     "Checkout.Payment.on_ui",
-    "[L3 Proved]",
     "Cmd.Submit",
     "Cmd.LookUp",
   ]) {
@@ -506,8 +476,8 @@ function runCheckoutAuditCheck(binPath: string): StepResult {
     if (!fsOut.includes(tok)) errs.push(`--filmstrip missing '${tok}'`);
   }
   const diffOut = rDiff.stdout ?? "";
-  for (const tok of ["Checkout.Pricing.total", "Checkout.Payment.on_ui", "Inhabitation Filmstrip Diff:"]) {
-    if (!diffOut.includes(tok)) errs.push(`--diff --separated --filmstrip missing '${tok}'`);
+  for (const tok of ["PolicyUnchanged"]) {
+    if (!diffOut.includes(tok)) errs.push(`--diff missing '${tok}'`);
   }
 
   const ok = errs.length === 0;
@@ -517,7 +487,7 @@ function runCheckoutAuditCheck(binPath: string): StepResult {
     ok,
     elapsedMs,
     detail: ok
-      ? "PayPressed, CheckStatus, Ready/Sending/Uncertain/Paid/Declined, [L3 Proved] Pricing/Payment"
+      ? "PayPressed, CheckStatus, Ready/Sending/Uncertain/Paid/Declined, Pricing/Payment"
       : errs.join("; "),
   };
   console.log(
@@ -530,7 +500,7 @@ function extractLinkerMetrics(stdout: string): Record<string, string> {
   const out: Record<string, string> = {};
   for (const line of stdout.split("\n")) {
     const trimmed = line.trim();
-    if (trimmed.includes("[§1]") && trimmed.includes("Pure L3")) out.pureL3 = trimmed;
+    if (trimmed.includes("[§1]") && trimmed.includes("Pure rules")) out.pureL3 = trimmed;
     if (trimmed.includes("[§2]") && (trimmed.includes("gz9") || trimmed.includes("_taut_rt."))) {
       out.linkedSummary = trimmed;
     }
@@ -558,7 +528,8 @@ function buildMarkdownSummary(report: {
   manifest: ManifestSummary | null;
   fmtCounts: { std: number; packages: number; workshopOtel: number };
   packageChecks: PackageCheckRecord[];
-  l3Verifications: L3VerifyRecord[];
+  verifications: VerificationRecord[];
+  coverage: ReturnType<typeof coverage>;
   rfc2Suites: DualSuiteRecord[];
   gate5Suites: DualSuiteRecord[];
   zombieZ3: number;
@@ -598,21 +569,20 @@ function buildMarkdownSummary(report: {
     lines.push(`| \`${k}\` | ${v.passed} | ${v.failed} | ${v.skipped} | ${Math.round(v.elapsedMs)} ms |`);
   }
   lines.push("");
-  const totalL3Mods = report.l3Verifications.reduce((a, r) => a + r.modules.length, 0);
-  const totalL3Fns = report.l3Verifications.reduce((a, r) => a + r.fns, 0);
-  const totalL3Vcs = report.l3Verifications.reduce((a, r) => a + r.vcs, 0);
-  const totalL3Unp = report.l3Verifications.reduce((a, r) => a + r.unproven + r.provedModulo, 0);
-  lines.push(
-    `## L3 Z3 Verification Totals (${totalL3Mods} modules, ${totalL3Fns} fns, ${totalL3Vcs} bare-Proved VCs, ${totalL3Unp} unproven/ProvedModulo)`,
-  );
-  lines.push("| Category | Target | Modules | Functions | Bare-Proved VCs | Unproven / Modulo |");
-  lines.push("|---|---|---:|---:|---:|---:|");
-  for (const v of report.l3Verifications) {
+  const totalMods = report.verifications.reduce((a, r) => a + r.modules.length, 0);
+  const totalFns = report.verifications.reduce((a, r) => a + r.fns, 0);
+  const totalVcs = report.verifications.reduce((a, r) => a + r.vcs, 0);
+  const unresolved = report.verifications.reduce((a, r) => a + r.unresolvedVcs, 0);
+  lines.push(`## Verification (${totalMods} modules, ${totalFns} functions, ${totalVcs} conditions, ${unresolved} undischarged)`);
+  lines.push("| Category | Target | Modules | Functions | Conditions | Undischarged | Rules | Safety |");
+  lines.push("|---|---|---:|---:|---:|---:|---|---|");
+  for (const v of report.verifications) {
     lines.push(
-      `| ${v.category} | \`${v.target}\` | ${v.modules.length} | ${v.fns} | ${v.vcs} | ${v.unproven} / ${v.provedModulo} |`,
+      `| ${v.category} | \`${v.target}\` | ${v.modules.length} | ${v.fns} | ${v.vcs} | ${v.unresolvedVcs} | ${formatCounts(v.rules)} | ${formatCounts(v.safety)} |`,
     );
   }
   lines.push("");
+  lines.push(...coverageMarkdown(report.coverage));
   lines.push(`## RFC-0002 Dual-Engine Suites (${report.rfc2Suites.length} suites × 2 engines)`);
   lines.push("| Suite | Bun | Node | Checks (Bun / Node) |");
   lines.push("|---|---:|---:|---|");
@@ -645,7 +615,9 @@ function main(): void {
   const releases: Record<string, ReleaseMeasurement> = {};
   const bloodTests: Record<string, BloodTestCounts> = {};
   const packageChecks: PackageCheckRecord[] = [];
-  const l3Verifications: L3VerifyRecord[] = [];
+  const verifications: VerificationRecord[] = [];
+  const projects: ReturnType<typeof evidence>[] = [];
+  const measurements: Measurements[] = [];
   const rfc2Suites: DualSuiteRecord[] = [];
   const gate5Suites: DualSuiteRecord[] = [];
   const linkerMetrics: Record<string, Record<string, string>> = {};
@@ -657,7 +629,8 @@ function main(): void {
   let manifestInfo: ManifestSummary | null = null;
   const fmtCounts = { std: 0, packages: 0, workshopOtel: 0 };
 
-  const gitSha = captureVersion("git", ["rev-parse", "HEAD"]);
+  const rev = captureVersion("git", ["rev-parse", "HEAD"]);
+  const gitSha = /^[a-f0-9]{40,64}$/.test(rev) ? rev : "unversioned";
   const bloodVersion = captureVersion(BLOOD_BIN, ["--version"]);
   const bunVersion = captureVersion("bun", ["--version"]);
   const nodeVersion = captureVersion("node", ["--version"]);
@@ -679,6 +652,7 @@ function main(): void {
   let orphanChr = 0;
 
   try {
+    steps.push(runStep("TSC", "strict tooling typecheck", "bun", ["run", "typecheck:tooling"], REPO_ROOT, 120_000).res);
     // =========================================================================
     // 1. Blood workspace checks & sanitizers
     // =========================================================================
@@ -840,7 +814,7 @@ function main(): void {
 
     // =========================================================================
     // 5. All 21 zero-dep `packages/*` (`tautc check` + zero-dep audit) & `examples/workshop-otel`
-    //    + L3 Z3 bare-Proved VC totals across packages, workshop-otel, and RFC-0002 L3 stdlib
+    //    + Z3 checked VC totals across packages, workshop-otel, and RFC-0002 stdlib
     // =========================================================================
     {
       const pkgDirs = readdirSync(PACKAGES_DIR, { withFileTypes: true })
@@ -863,7 +837,6 @@ function main(): void {
         const mjsFiles: string[] = [];
         walkFilesByExt(dir, "", ".tt", ttFiles);
         walkFilesByExt(dir, "", ".mjs", mjsFiles);
-        const l3Files = ttFiles.filter((rel) => /^level L3\b/m.test(readFileSync(join(dir, rel), "utf8")));
         const forbidden = hasForbiddenNodeDepFiles(dir);
         const zeroDeps = forbidden.length === 0;
         if (!zeroDeps) pkgErrs.push(`${name}: forbidden npm dep files ${forbidden.join(",")}`);
@@ -894,7 +867,6 @@ function main(): void {
           hasTautToml,
           ttFiles: ttFiles.length,
           mjsFiles: mjsFiles.length,
-          l3Files: l3Files.length,
           zeroDeps,
           checkOk,
           elapsedMs: Number((performance.now() - tOne).toFixed(1)),
@@ -929,241 +901,117 @@ function main(): void {
         ).res,
       );
 
-      // Measure L3 Z3 bare-Proved VC totals across every L3 package, workshop-otel, and RFC-0002 L3 stdlib
-      const tL3 = performance.now();
-      const l3Errs: string[] = [];
-
-      for (const pkg of packageChecks) {
-        if (!pkg.hasTautToml || pkg.l3Files === 0) continue;
-        const dir = join(PACKAGES_DIR, pkg.name);
-        const ttFiles: string[] = [];
-        walkFilesByExt(dir, "", ".tt", ttFiles);
-        const localL3Mods = new Set<string>();
-        const localL3Paths: string[] = [];
-        for (const rel of ttFiles) {
-          const abs = join(dir, rel);
-          const src = readFileSync(abs, "utf8");
-          if (/^level L3\b/m.test(src)) {
-            localL3Paths.push(abs);
-            const m = src.match(/^module\s+([A-Za-z0-9_.]+)/m);
-            if (m) localL3Mods.add(m[1]);
-          }
-        }
-
-        const tOne = performance.now();
-        // Pure-L3 packages or intra-dependent multi-L3 mixed packages (e.g. taut-cron): verify dir,
-        // checking all local L3 modules are 100% bare Proved.
-        // Single-L3 or independent-L3 mixed packages (e.g. taut-ai, taut-regex, taut-os, taut-cli, taut-intl, taut-sql-pg):
-        // verify each L3 .tt file individually (one path per `tautc verify` CLI invocation).
-        if (pkg.l3Files === pkg.ttFiles || pkg.name === "taut-cron") {
-          const vr = spawnSync(outBinOpt3, ["verify", "--ci", "--no-cache", "--json", dir], {
-            cwd: REPO_ROOT,
-            env: CHILD_ENV,
-            encoding: "utf8",
-            timeout: 180_000,
-            maxBuffer: 64 * 1024 * 1024,
-          });
-          const oneMs = performance.now() - tOne;
-          const rep = parseTrailingJson(vr.stdout) as VerifyJson | null;
-          if (!rep || !Array.isArray(rep.modules)) {
-            l3Errs.push(`${pkg.name}: verify --ci exit=${vr.status} invalid JSON`);
-            continue;
-          }
-          const sum = summarizeVerifyReport(rep, localL3Mods.size > 0 ? localL3Mods : undefined);
-          const allLocalL3Proved =
-            sum.modules.length === localL3Mods.size &&
-            sum.unproven === 0 &&
-            sum.provedModulo === 0 &&
-            sum.vcs > 0 &&
-            (pkg.l3Files !== pkg.ttFiles || (vr.status === 0 && rep.allProved));
-          if (!allLocalL3Proved) {
-            l3Errs.push(
-              `${pkg.name}: mods=${sum.modules.length}/${localL3Mods.size} vcs=${sum.vcs} unproven=${sum.unproven} modulo=${sum.provedModulo}`,
-            );
-          }
-          l3Verifications.push({
-            target: `packages/${pkg.name}`,
-            category: "package",
-            modules: sum.modules,
-            fns: sum.fns,
-            vcs: sum.vcs,
-            provedModulo: sum.provedModulo,
-            unproven: sum.unproven,
-            allProved: allLocalL3Proved,
-            elapsedMs: Number(oneMs.toFixed(1)),
-          });
-        } else {
-          const aggMods: string[] = [];
-          let aggFns = 0;
-          let aggVcs = 0;
-          let aggMod = 0;
-          let aggUnp = 0;
-          let allOk = true;
-          for (const abs of localL3Paths) {
-            const vr = spawnSync(outBinOpt3, ["verify", "--ci", "--no-cache", "--json", abs], {
-              cwd: REPO_ROOT,
-              env: CHILD_ENV,
-              encoding: "utf8",
-              timeout: 180_000,
-              maxBuffer: 64 * 1024 * 1024,
-            });
-            const rep = parseTrailingJson(vr.stdout) as VerifyJson | null;
-            if (vr.status !== 0 || vr.signal !== null || !rep) {
-              allOk = false;
-              l3Errs.push(`${pkg.name} (${abs}): verify --ci exit=${vr.status}`);
-              continue;
-            }
-            const sum = summarizeVerifyReport(rep, localL3Mods);
-            aggMods.push(...sum.modules);
-            aggFns += sum.fns;
-            aggVcs += sum.vcs;
-            aggMod += sum.provedModulo;
-            aggUnp += sum.unproven;
-            if (!rep.allProved || sum.unproven !== 0 || sum.provedModulo !== 0 || sum.vcs === 0) {
-              allOk = false;
-            }
-          }
-          const oneMs = performance.now() - tOne;
-          if (!allOk || aggMods.length !== localL3Mods.size) {
-            l3Errs.push(
-              `${pkg.name}: mods=${aggMods.length}/${localL3Mods.size} vcs=${aggVcs} unproven=${aggUnp} modulo=${aggMod}`,
-            );
-          }
-          l3Verifications.push({
-            target: `packages/${pkg.name}`,
-            category: "package",
-            modules: aggMods,
-            fns: aggFns,
-            vcs: aggVcs,
-            provedModulo: aggMod,
-            unproven: aggUnp,
-            allProved: allOk && aggMods.length === localL3Mods.size,
-            elapsedMs: Number(oneMs.toFixed(1)),
-          });
-        }
-      }
-
-      // examples/workshop-otel local L3 (`WorkshopOtel.Policy`)
-      {
-        const tOne = performance.now();
-        const vr = spawnSync(
-          outBinOpt3,
-          ["verify", "--ci", "--no-cache", "--json", WORKSHOP_OTEL_DIR],
-          {
-            cwd: REPO_ROOT,
-            env: CHILD_ENV,
-            encoding: "utf8",
-            timeout: 180_000,
-            maxBuffer: 64 * 1024 * 1024,
-          },
-        );
-        const oneMs = performance.now() - tOne;
-        const rep = parseTrailingJson(vr.stdout) as VerifyJson | null;
-        if (!rep || !Array.isArray(rep.modules)) {
-          l3Errs.push(`examples/workshop-otel: verify --ci exit=${vr.status} invalid JSON`);
-        } else {
-          const sum = summarizeVerifyReport(rep, new Set(["WorkshopOtel.Policy"]));
-          const policyMod = rep.modules.find((m) => m.module === "WorkshopOtel.Policy");
-          const okOne =
-            !!policyMod && policyMod.allProved && sum.unproven === 0 && sum.provedModulo === 0 && sum.vcs > 0;
-          if (!okOne) {
-            l3Errs.push(
-              `examples/workshop-otel: policyAllProved=${policyMod?.allProved} vcs=${sum.vcs} unproven=${sum.unproven} modulo=${sum.provedModulo}`,
-            );
-          }
-          l3Verifications.push({
-            target: "examples/workshop-otel",
-            category: "example",
-            modules: sum.modules,
-            fns: sum.fns,
-            vcs: sum.vcs,
-            provedModulo: sum.provedModulo,
-            unproven: sum.unproven,
-            allProved: okOne,
-            elapsedMs: Number(oneMs.toFixed(1)),
-          });
-        }
-      }
-
-      // RFC-0002 L3 stdlib modules (verified via a temporary user-namespace mirror project,
-      // matching `diff_rfc2_resilience_l3.ts`, because `Std.*` is a reserved namespace on direct CLI paths)
-      const rfc2StdL3Files = [
-        ["Std/Schedule.tt", "Std.Schedule", "VerifyStd.Schedule"],
-        ["Std/CircuitBreaker.tt", "Std.CircuitBreaker", "VerifyStd.CircuitBreaker"],
-        ["Std/RateLimiter.tt", "Std.RateLimiter", "VerifyStd.RateLimiter"],
-        ["Std/Outbox.tt", "Std.Outbox", "VerifyStd.Outbox"],
-        ["Std/Durable.tt", "Std.Durable", "VerifyStd.Durable"],
-      ] as const;
-      const tmpStdL3 = mkdtempSync(join(tmpdir(), "taut_rfc2_stdl3_"));
-      try {
-        mkdirSync(join(tmpStdL3, "src/VerifyStd"), { recursive: true });
-        writeFileSync(
-          join(tmpStdL3, "taut.toml"),
-          `[package]\nname = "verify-std-l3"\nversion = "0.1.0"\nedition = "2026"\n`,
-          "utf8",
-        );
-        for (const [rel, origMod, mirrorMod] of rfc2StdL3Files) {
-          let src = readFileSync(join(STD_DIR, rel), "utf8");
-          src = src.replace(`module ${origMod}`, `module ${mirrorMod}`);
-          src = src.replaceAll("import Std.Outbox", "import VerifyStd.Outbox");
-          src = src.replaceAll("Std.Outbox.", "VerifyStd.Outbox.");
-          const baseName = rel.split("/").pop()!;
-          writeFileSync(join(tmpStdL3, "src/VerifyStd", baseName), src, "utf8");
-        }
-        const tOne = performance.now();
-        const vr = spawnSync(outBinOpt3, ["verify", "--ci", "--no-cache", "--json", tmpStdL3], {
-          cwd: REPO_ROOT,
-          env: CHILD_ENV,
-          encoding: "utf8",
-          timeout: 180_000,
-          maxBuffer: 64 * 1024 * 1024,
+      // Apply the same policy to each complete project. Never select
+      // files by their headers or count a missing report as a success.
+      const verifyStart = performance.now();
+      const verifyErrors: string[] = [];
+      const targets = [
+        ...packageChecks.filter(p => p.hasTautToml).map(p => ({
+          name: p.name, dir: join(PACKAGES_DIR, p.name), category: "package" as const,
+        })),
+        ...["examples/checkout", "examples/workshop", "examples/workshop/c99", "examples/workshop-otel"]
+          .map(name => ({ name, dir: join(REPO_ROOT, name), category: "example" as const })),
+        { name: "std", dir: STD_DIR, category: "std" as const },
+      ];
+      for (const target of targets) {
+        const start = performance.now();
+        const vr = spawnSync(outBinOpt3, ["--std-dir", STD_DIR, "verify", "--ci", "--no-cache", "--json", target.dir], {
+          cwd: REPO_ROOT, env: CHILD_ENV, encoding: "utf8", timeout: 300_000, maxBuffer: 64 * 1024 * 1024,
         });
-        const oneMs = performance.now() - tOne;
-        const rep = parseTrailingJson(vr.stdout) as VerifyJson | null;
-        if (vr.status !== 0 || vr.signal !== null || !rep || !rep.allProved) {
-          l3Errs.push(`std L3 mirror verify --ci exit=${vr.status} allProved=${rep?.allProved}`);
-        } else {
-          for (const [rel, origMod, mirrorMod] of rfc2StdL3Files) {
-            const sum = summarizeVerifyReport(rep, new Set([mirrorMod]));
-            const okOne = sum.modules.length === 1 && sum.unproven === 0 && sum.provedModulo === 0 && sum.vcs > 0;
-            if (!okOne) {
-              l3Errs.push(`std/${rel}: vcs=${sum.vcs} unproven=${sum.unproven} modulo=${sum.provedModulo}`);
-            }
-            l3Verifications.push({
-              target: `std/${rel}`,
-              category: "std",
-              modules: [origMod],
-              fns: sum.fns,
-              vcs: sum.vcs,
-              provedModulo: sum.provedModulo,
-              unproven: sum.unproven,
-              allProved: okOne,
-              elapsedMs: Number((oneMs / rfc2StdL3Files.length).toFixed(1)),
-            });
+        const result = parseTrailingJson(vr.stdout) as VerifyResult | null;
+        if (!result?.report?.modules?.length || !Array.isArray(result.rules) || !Array.isArray(result.safety)) {
+          verifyErrors.push(`${target.name} missing verification report (exit ${vr.status}) ${result?.error ?? vr.stderr.slice(0, 240)}`);
+          continue;
+        }
+        const { report, rules, safety } = result;
+        projects.push(evidence(target.name, result));
+        if (vr.status !== 0 || !result.ok || rules.some(r => !r.required || r.status !== r.required)
+            || safety.some(f => f.status === "Refuted" || (f.required && f.status !== "ProvedSafe"))) {
+          verifyErrors.push(`${target.name} verification failed (exit ${vr.status})`);
+        }
+        // Keep the formerly unreplayable successful return paths covered.
+        for (const row of safety) {
+          if (["Workshop.RoomStore.verify_presenter_token_db", "TautPg.Outbox.sqlite_claim_rows_loop",
+            "TautPg.Outbox.pg_claim_rows_loop"].includes(row.function) && row.detail.startsWith("Unreplayed solver candidate")) {
+            verifyErrors.push(`${row.function} has an unreplayed solver candidate`);
           }
         }
-      } finally {
-        rmSync(tmpStdL3, { recursive: true, force: true });
+        // Preserve the original RFC-0002 unconditional proof checks in the real namespace.
+        if (target.category === "std") {
+          for (const name of ["Std.Schedule", "Std.CircuitBreaker", "Std.RateLimiter", "Std.Outbox", "Std.Durable"]) {
+            const mod = report.modules.find(m => m.module === name);
+            if (!mod?.allProved || !mod.functions.some(f => f.vcs.length > 0)
+                || mod.functions.some(f => f.status !== "Proved" || f.vcs.some(vc => !vc.passed))) {
+              verifyErrors.push(`${name} missing unconditional proof`);
+            }
+          }
+        }
+        const functions = report.modules.flatMap(m => m.functions);
+        // A raw candidate on these operations warrants investigation even
+        // when an effectful function cannot be replayed in the interpreter.
+        if (target.category !== "std") {
+          for (const mod of report.modules) for (const fn of mod.functions) {
+            // The typed prefix of an inlined filter must still trace to
+            // its input. Other effects here remain runtime guarded.
+            if (mod.module === "TautOs.Fs" && fn.fnName === "sim_write_node_op"
+                && fn.vcs.some(vc => !vc.passed && vc.kind === "IntOverflow")) {
+              verifyErrors.push("Simulated file writes lost filtered entry type information");
+            }
+            if (fn.status !== "Refuted" && mod.module !== "Regex.Nfa") continue;
+            for (const vc of fn.vcs) {
+              if (!vc.passed && (vc.kind === "ArrayBounds" || vc.kind === "DivByZero")) {
+                verifyErrors.push(`${target.name} ${mod.module}.${fn.fnName} unresolved ${vc.id}`);
+              }
+            }
+          }
+        }
+        const vcs = functions.flatMap(f => f.vcs);
+        verifications.push({
+          target: target.name, category: target.category, modules: report.modules.map(m => m.module),
+          fns: functions.length, vcs: vcs.length, unresolvedVcs: vcs.filter(vc => !vc.passed).length,
+          rules: statusCounts(rules), safety: statusCounts(safety), allProved: report.allProved,
+          elapsedMs: Number((performance.now() - start).toFixed(1)),
+        });
       }
 
-      const l3Elapsed = performance.now() - tL3;
-      const totMods = l3Verifications.reduce((a, x) => a + x.modules.length, 0);
-      const totFns = l3Verifications.reduce((a, x) => a + x.fns, 0);
-      const totVcs = l3Verifications.reduce((a, x) => a + x.vcs, 0);
-      const l3Step: StepResult = {
-        phase: "L3-Z3",
-        name: "tautc verify --ci --no-cache (packages + otel + L3 std)",
-        ok: l3Errs.length === 0 && totVcs > 0,
-        elapsedMs: l3Elapsed,
+      // A missing function or a new trust dependency must not silently
+      // turn one of the established proofs into an optional runtime check.
+      const bodies = projects.flatMap(p => p.bodies);
+      for (const name of [
+        "Core.Map.is_empty", "Core.Map.size", "Core.Map.get", "Core.Map.contains",
+        "Core.Map.min_entry", "Core.Map.max_entry",
+        "Std.HttpClient.effective_attempt_timeout", "Std.HttpClient.compute_wait_ms", "Std.HttpClient.settle",
+        "TautPg.Validator.collect_lower", "TautPg.Validator.collect_raw",
+        "Regex.Nfa.parse_uint_loop", "Regex.Nfa.flatten_states_loop", "Regex.Nfa.append_ranges_flat",
+        "Regex.Nfa.step_threads_loop", "Regex.Nfa.push_node",
+        "Workshop.RoomStore.build_live_options_loop", "Workshop.UiView.zip_options_loop", "Workshop.Wire.tally_unique_votes",
+      ]) {
+        const rows = bodies.filter(f => f.function === name);
+        if (rows.length !== 1 || rows[0].status !== "ProvedSafe" || rows[0].open) {
+          verifyErrors.push(`${name} missing unconditional safety proof`);
+        }
+      }
+      for (const p of coverage(projects, []).properties) {
+        if (!p.ok) verifyErrors.push(`${p.module} missing required evidence for ${p.label}`);
+      }
+      const verifyElapsed = performance.now() - verifyStart;
+      const totMods = verifications.reduce((a, x) => a + x.modules.length, 0);
+      const totFns = verifications.reduce((a, x) => a + x.fns, 0);
+      const totVcs = verifications.reduce((a, x) => a + x.vcs, 0);
+      const verifyStep: StepResult = {
+        phase: "Rules",
+        name: "tautc verify --ci --no-cache (packages + examples + std)",
+        ok: verifyErrors.length === 0 && totVcs > 0,
+        elapsedMs: verifyElapsed,
         detail:
-          l3Errs.length === 0
-            ? `${totMods} L3 modules, ${totFns} fns, ${totVcs} bare-Proved Z3 VCs (0 unproven, 0 ProvedModulo)`
-            : l3Errs.join("; ").slice(0, 260),
+          verifyErrors.length === 0
+            ? `${totMods} modules, ${totFns} fns, ${totVcs} verification conditions`
+            : verifyErrors.join("; ").slice(0, 260),
       };
       console.log(
-        `${l3Step.ok ? "PASS" : "FAIL"}  [${l3Step.phase.padEnd(7)}] ${l3Step.name.padEnd(56)} ${Math.round(l3Elapsed).toString().padStart(6)} ms  ${l3Step.detail}`,
+        `${verifyStep.ok ? "PASS" : "FAIL"}  [${verifyStep.phase.padEnd(7)}] ${verifyStep.name.padEnd(56)} ${Math.round(verifyElapsed).toString().padStart(6)} ms  ${verifyStep.detail}`,
       );
-      steps.push(l3Step);
+      steps.push(verifyStep);
     }
 
     // =========================================================================
@@ -1241,6 +1089,19 @@ function main(): void {
         nodeDetail: rNode.res.detail,
         nodeChecks: extractCheckCount(rNode.stdout),
       });
+      if (["diff_verification_rules.ts", "diff_verifier_integrity.ts", "bench_verification_rules.ts"].includes(label)) {
+        for (const [runtime, output] of [["bun", rBun], ["node", rNode]] as const) {
+          const data = parseTrailingJson(output.stdout) as Measurements | null;
+          const complete = data?.runtime === runtime && (label.startsWith("bench_")
+            ? !!data.latency?.changed && !!data.faults && !!data.schedules?.recovery
+            : !!data.mutations?.length && (label !== "diff_verification_rules.ts" || !!data.decoderChecks));
+          if (complete && data && output.res.ok) measurements.push(data);
+          else if (output.res.ok) {
+            output.res.ok = false;
+            output.res.detail = "Missing verification measurements";
+          }
+        }
+      }
       return { rBun, rNode };
     };
 
@@ -1370,7 +1231,7 @@ function main(): void {
       ["P6A", "diff_phase6a_sidecar.ts"],
       ["P6A", "diff_phase6a_caps.ts"],
       ["P6A", "diff_phase6a_rows.ts"],
-      ["P6A", "diff_phase6a_fp7.ts"],
+      ["P6A", "diff_rule_cache.ts"],
       ["P6.0", "diff_phase6_0.ts"],
     ];
     for (const [phase, file] of phase6aSpecs) {
@@ -1378,40 +1239,34 @@ function main(): void {
     }
 
     // 7j. Full Phase 5B / 4 / 3B / 3A / 2 / 1 regression suites (BOTH Bun & Node)
-    for (const file of ["diff_phase5b.ts", "diff_phase3b.ts", "diff_phase3a.ts", "diff_verify.ts"]) {
+    for (const file of ["diff_phase5b.ts", "diff_phase3b.ts", "diff_phase3a.ts", "diff_verify.ts", "diff_verification_rules.ts"]) {
       runDualGate5("REG", file, resolve(THIS_DIR, file), ["--bin", outBinOpt3], ["--bin", outBinOpt3], 300_000);
     }
 
-    if (existsSync(resolve(THIS_DIR, "diff_phase4.ts"))) {
-      runDualGate5(
-        "REG",
-        "diff_phase4.ts",
-        resolve(THIS_DIR, "diff_phase4.ts"),
-        ["--bin", outBinOpt3, "--runtime", "bun"],
-        ["--bin", outBinOpt3, "--runtime", "node"],
-        300_000,
-      );
+    runDualGate5("REG", "diff_phase4.ts", resolve(THIS_DIR, "diff_phase4.ts"),
+      ["--bin", outBinOpt3, "--runtime", "bun"], ["--bin", outBinOpt3, "--runtime", "node"], 300_000);
+    runDualGate5("REG", "diff_machine.ts", resolve(THIS_DIR, "diff_machine.ts"), [outBinOpt3], [outBinOpt3]);
+
+    for (const { file, extraArgs } of PHASE1_DIFF_SUITES) {
+      if (!file.startsWith("diff_")) continue;
+      const args = [outBinOpt3, ...(extraArgs ?? [])];
+      runDualGate5("REG", file, resolve(THIS_DIR, file), args, args, 300_000);
     }
 
-    for (const file of [
-      "diff_typecheck.ts",
-      "diff_l1_trust.ts",
-      "diff_cache.ts",
-      "diff_audit_cli.ts",
-      "diff_js_boundary.ts",
-      "diff_syntax.ts",
-    ]) {
-      runDualGate5("REG", file, resolve(THIS_DIR, file), [outBinOpt3], [outBinOpt3], 300_000);
+    // Run each remaining differential directly, including the discovery suites,
+    // so every file has its own result and a new suite cannot silently drop out.
+    const covered = new Set([...rfc2Suites, ...gate5Suites].map(s => s.file.split(" ")[0]));
+    const differentials = readdirSync(THIS_DIR).filter(f => /^diff_.*\.ts$/.test(f)).sort();
+    for (const file of differentials) {
+      if (covered.has(file)) continue;
+      const args = ["--bin", outBinOpt3];
+      runDualGate5("REG", file, resolve(THIS_DIR, file), args, args);
     }
-
-      runDualGate5(
-        "DISC",
-        "run_discovery_gate.ts",
-        resolve(THIS_DIR, "run_discovery_gate.ts"),
-        ["--bin", outBinOpt3],
-        ["--bin", outBinOpt3],
-        600_000,
-      );
+    const benchArgs = ["--bin", outBinOpt3];
+    runDualGate5("BENCH", "bench_verification_rules.ts", resolve(THIS_DIR, "bench_verification_rules.ts"), benchArgs, benchArgs);
+    const discoveryArgs = ["--bin", outBinOpt3, "--skip-suites"];
+    runDualGate5("DISC", "run_discovery_gate.ts", resolve(THIS_DIR, "run_discovery_gate.ts"),
+      discoveryArgs, discoveryArgs);
 
     // =========================================================================
     // 8. Final zero zombie Z3 & zero orphan Chromium checks
@@ -1467,14 +1322,14 @@ function main(): void {
     releases,
     bloodTests,
     packageChecks,
-    l3Verifications,
-    l3Totals: {
-      targets: l3Verifications.length,
-      modules: l3Verifications.reduce((a, r) => a + r.modules.length, 0),
-      functions: l3Verifications.reduce((a, r) => a + r.fns, 0),
-      vcs: l3Verifications.reduce((a, r) => a + r.vcs, 0),
-      provedModulo: l3Verifications.reduce((a, r) => a + r.provedModulo, 0),
-      unproven: l3Verifications.reduce((a, r) => a + r.unproven, 0),
+    verifications,
+    coverage: coverage(projects, measurements),
+    verificationTotals: {
+      targets: verifications.length,
+      modules: verifications.reduce((a, r) => a + r.modules.length, 0),
+      functions: verifications.reduce((a, r) => a + r.fns, 0),
+      vcs: verifications.reduce((a, r) => a + r.vcs, 0),
+      unresolvedVcs: verifications.reduce((a, r) => a + r.unresolvedVcs, 0),
     },
     linkerMetrics,
     rfc2Suites,

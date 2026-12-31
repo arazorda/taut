@@ -197,7 +197,6 @@ function normVal(v: any): any {
 // Taut Program 1: Comprehensive P1 Core.* + Generic Ord Differential Module
 // ============================================================================
 const P1_MOD_SRC = `module P1.Suite
-level L1
 
 import Core.Text
 import Core.Int
@@ -407,7 +406,6 @@ pub export fn prop_arr_batch(arrs: Array(Array(Int))) -> Int =
 // Taut Program 2: Outcome.attempt + Fallible/Sync-Cap Array HOFs (JS + Interp)
 // ============================================================================
 const OUTCOME_HOF_SRC = `module P1.Effects
-level L1
 
 import Core.Array
 import Core.Int
@@ -483,7 +481,6 @@ pub export fn attempt_obj_ok(x: Int) -> Array(Int) =
 
 // Pure module for 0 B overhead gate
 const PURE_SRC = `module P1.Pure
-level L1
 
 pub export fn add(a: Int, b: Int) -> Int = a + b
 `;
@@ -819,9 +816,9 @@ async function main() {
 
     // 1. Ambiguous Text.slice / Text.index_of / Text.len MUST remain rejected!
     for (const badText of [
-      `module T.Bad1\nlevel L1\nimport Core.Text\npub fn f(s: Text) -> Text = Text.slice(s, 0, 1)\n`,
-      `module T.Bad2\nlevel L1\nimport Core.Text\npub fn f(s: Text) -> Option(Int) = Text.index_of(s, "a")\n`,
-      `module T.Bad3\nlevel L1\nimport Core.Text\npub fn f(s: Text) -> Int = Text.len(s)\n`,
+      `module T.Bad1\nimport Core.Text\npub fn f(s: Text) -> Text = Text.slice(s, 0, 1)\n`,
+      `module T.Bad2\nimport Core.Text\npub fn f(s: Text) -> Option(Int) = Text.index_of(s, "a")\n`,
+      `module T.Bad3\nimport Core.Text\npub fn f(s: Text) -> Int = Text.len(s)\n`,
     ]) {
       const tj = typecheckStdin(badText);
       check(!tj.ok && tj.diagnostics.some((d) => d.code === "UnknownField"), `Ambiguous Text op must fail UnknownField: ${JSON.stringify(tj)}`);
@@ -829,7 +826,6 @@ async function main() {
 
     // 2. Sync Array HOFs MUST reject Async callbacks!
     const badAsyncHof = typecheckStdin(`module T.BadAsync
-level L1
 import Core.Array
 pub cap Net { fn fetch(x: Int) -> Int uses { Async } }
 pub fn f(xs: Array(Int)) -> Array(Int) uses { Net, Async } =
@@ -839,7 +835,6 @@ pub fn f(xs: Array(Int)) -> Array(Int) uses { Net, Async } =
 
     // 3. Outcome.attempt MUST reject multi-error callbacks!
     const badMultiErr = typecheckStdin(`module T.BadMulti
-level L1
 import Core.Outcome
 pub error E1 = | A
 pub error E2 = | B
@@ -850,7 +845,6 @@ pub fn f(x: Int) -> Outcome(Int, E1) = Outcome.attempt(fn() => boom(x: x))
 
     // 4. Outcome.attempt MUST reject Async callbacks!
     const badAsyncAttempt = typecheckStdin(`module T.BadAttemptAsync
-level L1
 import Core.Outcome
 pub error E1 = | A
 pub cap Net { fn fetch(x: Int) -> Int uses { Async } fails { E1 } }

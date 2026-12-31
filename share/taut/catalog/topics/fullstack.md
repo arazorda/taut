@@ -5,15 +5,16 @@ Scaffold a complete full-stack Taut project with zero compiler-checkout paths:
 tautc init my-app --template fullstack
 ```
 
-## Recommended 6-Layer Module Layout
-| Layer | File | Level | Realm | Responsibility |
-|---|---|---|---|---|
-| **Domain** | `src/App/Domain.tt` | `L3` | `shared` | Nominal `domain`s, `opaque` types, invariants, pure Z3-proved calculations |
-| **Machine** | `src/App/Machine.tt` | `L3` | `shared` | Split-channel `machine` (`state`, `ui_msg`, `server_msg`, `cmd`, `init`, `on_ui`, `on_server`) |
-| **Api** | `src/App/Api.tt` | `L1` | `shared` | `pub auth`, `pub remote fn` HTTP/SSE contracts & wire error ADTs |
-| **Server** | `src/App/Server.tt` | `L1` | `server` | `@auth_verifier`, `remote fn` handlers, `Std.Sql`/`taut-sql-pg`, `Std.HttpClient` |
-| **View** | `src/App/View.tt` | `L2` | `shared` | Pure `pub view` functions -> emits `<view>Ssr`, `<view>Block`, `__tautSsrMeta` |
-| **Client** | `src/App/Client.tt` | `L1` | `client` | `pub export app` binding `machine` + `view` + command performer (`Api` stubs) |
+## Template layout
+
+| Layer | File | Realm | Responsibility |
+|---|---|---|---|
+| **Domain** | `src/App/Domain.tt` | `shared` | Nominal `domain`s, `opaque` types, invariants, pure calculations |
+| **Machine** | `src/App/Machine.tt` | `shared` | Split-channel `machine` (`state`, `ui_msg`, `server_msg`, `cmd`, `init`, `on_ui`, `on_server`) |
+| **Api** | `src/App/Api.tt` | `shared` | `pub auth`, `pub remote fn` HTTP/SSE contracts & wire error ADTs |
+| **Server** | `src/App/Server.tt` | `server` | `@auth_verifier`, `remote fn` handlers, `Std.Sql`/`taut-sql-pg`, `Std.HttpClient` |
+| **View** | `src/App/View.tt` | `shared` | Pure `pub view` functions -> emits `<view>Ssr`, `<view>Block`, `__tautSsrMeta` |
+| **Client** | `src/App/Client.tt` | `client` | `pub export app` binding `machine` + `view` + command performer (`Api` stubs) |
 
 **Realm Firewall (compile-time enforced):**
 - `realm shared` imports ONLY `Core.*`, `Std.*` (`shared`), and other `shared` modules.
@@ -33,7 +34,6 @@ src_dir = "src"
 out_dir = "dist"
 sourcemap = true
 opt = true
-verified = true
 runtime_units = ["ssr", "dom", "hydrate", "router", "http_server"]
 ```
 - Inspect emitted JS exports after build: read `dist/_taut_artifacts.json` or run `tautc query --emitted`.
@@ -45,7 +45,7 @@ runtime_units = ["ssr", "dom", "hydrate", "router", "http_server"]
 
 ## Build, Verify & Ship Loop
 ```sh
-tautc check && tautc verify --ci && tautc test
+tautc check && tautc test && tautc lock && tautc verify --ci
 tautc build --js --verified --opt --out dist
 node server.mjs   # or: bun server.mjs
 ```

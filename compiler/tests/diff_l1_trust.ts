@@ -29,7 +29,7 @@ import { fileURLToPath } from "node:url";
 
 const THIS_DIR = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(THIS_DIR, "../..");
-const CORES_DIR = resolve(REPO_ROOT, "phase0/0b-verify/cores");
+const CORES_DIR = resolve(REPO_ROOT, "compiler/tests/cores");
 
 interface L1Diag {
   code: string;
@@ -145,7 +145,7 @@ function checkDefaultCaps(caps: L1Caps): string | null {
   return null;
 }
 
-const H1 = "module Test.L1\nlevel L1\nrealm server\n";
+const H1 = "module Test.L1\nrealm server\n";
 
 function buildCases(): L1Case[] {
   const cases: L1Case[] = [];

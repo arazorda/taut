@@ -130,7 +130,6 @@ async function main(): Promise<void> {
         clientCheckProj,
         "src/App/ClientCompat.tt",
         `module App.ClientCompat
-level L1
 realm client
 
 import Std.Log
@@ -177,7 +176,6 @@ pub export fn client_smoke() -> Bool uses { Host } =
         [
           "log_debug_with_effectful_cap_thunk",
           `module App.NegLogEff
-level L1
 realm server
 import Std.Log
 import Std.Clock
@@ -191,7 +189,6 @@ pub fn bad() -> Unit uses { Std.Log.Log, Std.Clock.Clock } =
         [
           "log_debug_with_log_effect_thunk",
           `module App.NegLogSelfEff
-level L1
 realm server
 import Std.Log
 pub fn bad() -> Unit uses { Std.Log.Log } =
@@ -204,7 +201,6 @@ pub fn bad() -> Unit uses { Std.Log.Log } =
         [
           "log_debug_with_fallible_thunk",
           `module App.NegLogFail
-level L1
 realm server
 import Std.Log
 pub error ThunkErr =
@@ -218,7 +214,6 @@ pub fn bad() -> Unit uses { Std.Log.Log } fails ThunkErr =
         [
           "log_field_static_runtime_key",
           `module App.NegLogKey
-level L1
 realm server
 import Std.Log
 pub fn bad(dyn_key: Text) -> Std.Log.LogField =
@@ -228,7 +223,6 @@ pub fn bad(dyn_key: Text) -> Std.Log.LogField =
         [
           "log_with_field_runtime_key",
           `module App.NegLogWithFieldKey
-level L1
 realm server
 import Std.Log
 pub fn bad(dyn_key: Text) -> Unit uses { Std.Log.Log } =
@@ -238,7 +232,6 @@ pub fn bad(dyn_key: Text) -> Unit uses { Std.Log.Log } =
         [
           "metrics_static_label_runtime_user_id",
           `module App.NegMetricUserId
-level L1
 realm server
 import Std.Metrics
 pub fn bad(user_id: Text) -> Unit uses { Std.Metrics.Metrics } =
@@ -252,7 +245,6 @@ pub fn bad(user_id: Text) -> Unit uses { Std.Metrics.Metrics } =
         [
           "metrics_static_struct_runtime_user_id",
           `module App.NegMetricStructUserId
-level L1
 realm server
 import Std.Metrics
 pub fn bad(user_id: Text) -> Std.Metrics.StaticLabel =
@@ -262,7 +254,6 @@ pub fn bad(user_id: Text) -> Std.Metrics.StaticLabel =
         [
           "metrics_dynamic_label_runtime_key",
           `module App.NegMetricDynKey
-level L1
 realm server
 import Std.Metrics
 pub fn bad(dyn_key: Text, v: Text) -> Std.Metrics.MetricLabel =
@@ -272,7 +263,6 @@ pub fn bad(dyn_key: Text, v: Text) -> Std.Metrics.MetricLabel =
         [
           "metrics_dynamic_label_secret_value",
           `module App.NegMetricDynSecret
-level L1
 realm server
 import Std.Metrics
 pub fn bad(tok: Secret(Text)) -> Std.Metrics.MetricLabel =
@@ -282,7 +272,6 @@ pub fn bad(tok: Secret(Text)) -> Std.Metrics.MetricLabel =
         [
           "trace_attr_static_runtime_key",
           `module App.NegTraceKey
-level L1
 realm server
 import Std.Trace
 pub fn bad(dyn_key: Text) -> Std.Trace.TraceAttr =
@@ -292,7 +281,6 @@ pub fn bad(dyn_key: Text) -> Std.Trace.TraceAttr =
         [
           "raw_logfield_runtime_key",
           `module App.NegRawLogFieldKey
-level L1
 realm server
 import Std.Log
 pub fn bad(dyn_key: Text) -> Std.Log.LogField =
@@ -302,7 +290,6 @@ pub fn bad(dyn_key: Text) -> Std.Log.LogField =
         [
           "raw_traceattr_runtime_key",
           `module App.NegRawTraceAttrKey
-level L1
 realm server
 import Std.Trace
 pub fn bad(dyn_key: Text) -> Std.Trace.TraceAttr =
@@ -312,7 +299,6 @@ pub fn bad(dyn_key: Text) -> Std.Trace.TraceAttr =
         [
           "raw_metriclabel_runtime_key",
           `module App.NegRawMetricLabelKey
-level L1
 realm server
 import Std.Metrics
 pub fn bad(dyn_key: Text) -> Std.Metrics.MetricLabel =
@@ -341,7 +327,6 @@ pub fn bad(dyn_key: Text) -> Std.Metrics.MetricLabel =
       proj,
       "src/App/TelemetryTier1.tt",
       `module App.TelemetryTier1
-level L1
 realm server
 
 import Core.Option

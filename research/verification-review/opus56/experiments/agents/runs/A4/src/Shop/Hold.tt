@@ -1,0 +1,127 @@
+module Shop.Hold
+level L3
+realm shared
+
+import Core.Array
+
+pub domain SeatId = Int in 1..=100_000
+
+pub struct Flags { seat: SeatId, charge_unanswered: Bool }
+
+pub type State =
+  | Holding(SeatId)
+  | Charging(SeatId)
+  | Unknown(SeatId)
+  | Confirmed(SeatId)
+  | Failed(SeatId)
+  | Released(SeatId)
+
+pub type UiMsg = | Buy | Check | Cancel
+
+pub type Answer = | Charged | Rejected | Timeout | Expired
+
+pub struct ServerMsg { seat: SeatId, answer: Answer }
+
+pub type Cmd = | Charge(SeatId) | Query(SeatId) | Release(SeatId)
+
+pub export fn init(flags: Flags) -> (State, Array(Cmd))
+  ensures match outcome {
+    Ok(p) => p.0 == (if flags.charge_unanswered { State.Unknown(flags.seat) } else { State.Holding(flags.seat) })
+      && Array.len(p.1) == 0,
+    Fail(_) => false,
+  }
+= (if flags.charge_unanswered { State.Unknown(flags.seat) } else { State.Holding(flags.seat) }, [])
+
+pub export fn on_ui(state: State, msg: UiMsg) -> (State, Array(Cmd))
+  ensures match outcome {
+    Ok(p) => match state {
+      Holding(s) => match msg {
+        Buy => p.0 == State.Charging(s) && Array.len(p.1) == 1 && p.1[0] == Cmd.Charge(s),
+        Cancel => p.0 == State.Released(s) && Array.len(p.1) == 1 && p.1[0] == Cmd.Release(s),
+        Check => p.0 == state && Array.len(p.1) == 0,
+      },
+      Unknown(s) => match msg {
+        Buy | Check => p.0 == State.Charging(s) && Array.len(p.1) == 1 && p.1[0] == Cmd.Query(s),
+        Cancel => p.0 == state && Array.len(p.1) == 0,
+      },
+      Charging(_) | Confirmed(_) | Failed(_) | Released(_) => p.0 == state && Array.len(p.1) == 0,
+    },
+    Fail(_) => false,
+  }
+= match state {
+  Holding(s) => match msg {
+    Buy => (State.Charging(s), [Cmd.Charge(s)]),
+    Cancel => (State.Released(s), [Cmd.Release(s)]),
+    Check => (state, []),
+  },
+  Unknown(s) => match msg {
+    Buy | Check => (State.Charging(s), [Cmd.Query(s)]),
+    Cancel => (state, []),
+  },
+  Charging(_) | Confirmed(_) | Failed(_) | Released(_) => (state, []),
+}
+
+pub export fn on_server(state: State, msg: ServerMsg) -> (State, Array(Cmd))
+  ensures match outcome {
+    Ok(p) => Array.len(p.1) == 0 && match state {
+      Holding(s) => p.0 == (if s == msg.seat && msg.answer == Answer.Expired { State.Released(s) } else { state }),
+      Charging(s) => p.0 == (if s != msg.seat { state } else {
+        match msg.answer {
+          Charged => State.Confirmed(s),
+          Rejected => State.Failed(s),
+          Timeout => State.Unknown(s),
+          Expired => state,
+        }
+      }),
+      Unknown(s) => p.0 == (if s != msg.seat { state } else {
+        match msg.answer {
+          Charged => State.Confirmed(s),
+          Rejected => State.Failed(s),
+          Timeout | Expired => state,
+        }
+      }),
+      Confirmed(_) | Failed(_) | Released(_) => p.0 == state,
+    },
+    Fail(_) => false,
+  }
+= (match state {
+  Holding(s) => match msg.answer {
+    Expired => if s == msg.seat { State.Released(s) } else { state },
+    Charged | Rejected | Timeout => state,
+  },
+  Charging(s) => if s != msg.seat { state } else {
+    match msg.answer {
+      Charged => State.Confirmed(s),
+      Rejected => State.Failed(s),
+      Timeout => State.Unknown(s),
+      Expired => state,
+    }
+  },
+  Unknown(s) => if s != msg.seat { state } else {
+    match msg.answer {
+      Charged => State.Confirmed(s),
+      Rejected => State.Failed(s),
+      Timeout | Expired => state,
+    }
+  },
+  Confirmed(_) | Failed(_) | Released(_) => state,
+}, [],)
+
+fn inert() -> (State, Array(Cmd)) = (State.Released(1), [])
+
+pub machine Hold {
+  state: State,
+  ui_msg: UiMsg,
+  server_msg: ServerMsg,
+  cmd: Cmd,
+  init: inert,
+  on_ui: on_ui,
+  on_server: on_server,
+}
+
+test "no second charge after a timeout" = {
+  let a = on_ui(state: State.Holding(7), msg: UiMsg.Buy)
+  let b = on_server(state: a.0, msg: ServerMsg { seat: 7, answer: Answer.Timeout })
+  let c = on_ui(state: b.0, msg: UiMsg.Buy)
+  b.0 == State.Unknown(7) && c.0 == State.Charging(7) && Array.len(c.1) == 1 && c.1[0] == Cmd.Query(7)
+}

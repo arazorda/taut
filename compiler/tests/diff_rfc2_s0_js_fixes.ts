@@ -105,7 +105,6 @@ async function main(): Promise<void> {
         proj,
         "src/App/AsyncLayerOps.tt",
         `module App.AsyncLayerOps
-level L1
 realm server
 
 pub cap Prefix in realm server {
@@ -290,7 +289,6 @@ simulate "sim_r010_async_layer_ops" uses { Async } = {
         proj,
         "src/App/CtxCorrel.tt",
         `module App.CtxCorrel
-level L1
 realm server
 
 pub cap SpanCtx in realm server {
@@ -450,7 +448,6 @@ pub export fn pure_fn_zero_ctx(x: Int) -> Int = x + 1
         proj,
         "src/App/PureOnly.tt",
         `module App.PureOnly
-level L1
 realm server
 
 pub export fn add(a: Int, b: Int) -> Int = a + b
@@ -492,7 +489,6 @@ pub export fn add(a: Int, b: Int) -> Int = a + b
         traceProj,
         "src/App/TracedDec.tt",
         `module App.TracedDec
-level L1
 realm server
 
 import Std.Trace
@@ -615,7 +611,6 @@ pub export fn run_traced_async() -> (Text, Text) uses { Async } = {
         proj,
         "src/App/TelSimCtx.tt",
         `module App.TelSimCtx
-level L1
 realm server
 
 pub cap BaseCap in realm server {
@@ -755,7 +750,6 @@ pub fn composed_fn() -> Text uses { ProbeCap } = {
         proj,
         "src/App/JsonCatch.tt",
         `module App.JsonCatch
-level L1
 realm server
 
 pub domain Qty = Int in 1..=100

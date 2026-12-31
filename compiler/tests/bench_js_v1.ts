@@ -28,7 +28,7 @@ import { gzipSync } from "node:zlib";
 const THIS_FILE = fileURLToPath(import.meta.url);
 const THIS_DIR = dirname(THIS_FILE);
 const REPO_ROOT = resolve(THIS_DIR, "../..");
-const CORES_DIR = resolve(REPO_ROOT, "phase0/0b-verify/cores");
+const CORES_DIR = resolve(REPO_ROOT, "compiler/tests/cores");
 
 const RATIO_GATE = 2.0;
 const FACADE_STRETCH = 1.25;

@@ -35,6 +35,7 @@ pub struct Z3QueryResult {
 }
 
 pub struct Z3SessionOptions {
+    own_group: bool = true,
     z3_path: str,
     default_rlimit: u64,
     random_seed: u64,
@@ -49,6 +50,10 @@ pub fn Z3SessionOptions.default() -> Z3SessionOptions {
 }
 
 pub struct Z3Session {
+    // A failed query invalidates the run even if an optional check or a
+    // successful retry would otherwise hide it from the final VC list.
+    first_error: str = "",
+    local: ObligationCache,
     child: std.sys.IoChild,
     default_rlimit: u64,
     random_seed: u64,
@@ -236,14 +241,29 @@ pub fn parse_z3_model(raw_model: view str) -> std.Map<str, str> {
         if cur == name_start { continue }
         let name = bytes_slice_str(raw_model, name_start, cur)
 
-        // Require empty parameter list `()`
+        // Keep constants, plus the text length functions a replay needs to
+        // rebuild a text of the size the solver chose.
         while cur < end && is_ascii_ws(raw_model.byte(cur)) {
             cur = cur + 1u64
         }
-        if cur + 2u64 > end || raw_model.byte(cur) != 40u8 || raw_model.byte(cur + 1u64) != 41u8 {
+        if cur + 2u64 > end || raw_model.byte(cur) != 40u8 { continue }
+        if raw_model.byte(cur + 1u64) == 41u8 {
+            cur = cur + 2u64
+        } else if name.starts_with("taut_text_") {
+            let open = 0u64
+            while cur < end {
+                let ch = raw_model.byte(cur)
+                cur = cur + 1u64
+                if ch == 40u8 { open = open + 1u64 }
+                if ch == 41u8 {
+                    open = open - 1u64
+                    if open == 0u64 { break }
+                }
+            }
+            name = ":fn:${name}"
+        } else {
             continue
         }
-        cur = cur + 2u64
 
         // Skip sort (atom, `|quoted|` symbol, or balanced S-expression like `(Array Int Int)`)
         while cur < end && is_ascii_ws(raw_model.byte(cur)) {
@@ -340,12 +360,13 @@ pub fn Z3Session.open(opts: Z3SessionOptions) -> Z3Session needs { std.sys.Proce
             stdin: std.sys.StdinMode.Pipe,
             stdout: std.sys.Stream.Capture,
             stderr: std.sys.Stream.Capture,
-            own_group: true,
+            own_group: opts.own_group,
             reset_sigpipe: true,
         },
     )?
     let rlimit = if opts.default_rlimit == 0u64 { 1000000u64 } else { opts.default_rlimit }
     Z3Session {
+        local: ObligationCache.disabled(),
         child,
         default_rlimit: rlimit,
         random_seed: opts.random_seed,
@@ -481,12 +502,36 @@ priv fn make_error_result(id: view str, msg: view str, dur_ns: u64) -> Z3QueryRe
 
 /// Runs a single isolated VC query preceded by a fresh `(reset)`.
 pub fn Z3Session.check(mut sess: Z3Session, query: Z3Query) -> Z3QueryResult needs { std.sys.Clock } {
+    let result = run_query(mut sess, query)
+    if result.status is Z3SatStatus.Error && sess.first_error.len() == 0u64 {
+        sess.first_error = "${query.id}: ${result.error_message}"
+    }
+    result
+}
+
+priv fn run_query(mut sess: Z3Session, query: Z3Query) -> Z3QueryResult needs { std.sys.Clock } {
     let t0 = std.sys.Clock.now()
     if sess.closed {
         return make_error_result(query.id, "Z3Session is closed", std.sys.Clock.now() - t0)
     }
 
+    if query.smt_body.len() > SMT_QUERY_BYTES || query.smt_body.contains(SMT_LIMIT_MARK) {
+        let limited = make_error_result(query.id, "SMT construction limit exceeded", std.sys.Clock.now() - t0)
+        limited.status = Z3SatStatus.Unknown
+        return limited
+    }
     let rlimit = if query.rlimit == 0u64 { sess.default_rlimit } else { query.rlimit }
+    let key = obligation_key(sess.local, query, sess.random_seed, rlimit)
+    if key.len() == 64u64 {
+        if sess.local.prior.contains(key.clone()) || sess.local.current.contains(key.clone()) {
+            sess.local.keep(key)
+            sess.local.hits = sess.local.hits + 1u64
+            let hit = make_error_result(query.id, "", 0u64)
+            hit.status = Z3SatStatus.Unsat
+            return hit
+        }
+        sess.local.misses = sess.local.misses + 1u64
+    }
     let payload = std.bytes.Bytes.with_capacity(query.smt_body.len() + 192u64)
     payload.push_str("(reset)\n(set-option :produce-models true)\n(set-option :random-seed ")
     push_u64_to_bytes(mut payload, sess.random_seed)
@@ -586,6 +631,7 @@ pub fn Z3Session.check(mut sess: Z3Session, query: Z3Query) -> Z3QueryResult nee
         }
     }
 
+    if status is Z3SatStatus.Unsat && errors.len() == 0u64 { sess.local.keep(key) }
     let dur_ns = std.sys.Clock.now() - t0
     Z3QueryResult {
         id: query.id.clone(),

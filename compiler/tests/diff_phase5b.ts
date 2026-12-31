@@ -9,8 +9,7 @@
  *        - `cc -std=c99 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -DTAUT_RC_STATS`
  *        - Exact value & error parity vs `tautc run` (`taut_interp`) AND `tautc build --js`
  *        - Hostile boundary violations (`DomainBound`, `OpaqueInvariant`, `StructInvariant`, `Requires`)
- *          NEVER erased under `--verified --opt`
- *        - Internal bare-`Proved` erasure (`erased_fns` non-empty + `taut-c-erased` marker)
+ *          rejected under `--verified --opt`, where every check stays
  *        - Zero leaks (`allocs == frees`) and Perceus in-place reuse (`reuses > 0`)
  *   §2 Core language & numeric semantics vs `tautc run`:
  *        - `Int` 53-bit checked arithmetic + overflow & div-by-zero traps
@@ -28,6 +27,7 @@
  *   node compiler/tests/diff_phase5b.ts --bin <path-to-tautc>
  */
 
+import { lockContracts } from "./rulesV1.ts";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -36,7 +36,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 const THIS_DIR = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(THIS_DIR, "../..");
-const CORES_DIR = resolve(REPO_ROOT, "phase0/0b-verify/cores");
+const CORES_DIR = resolve(REPO_ROOT, "compiler/tests/cores");
 
 function parseArg(flag: string): string | null {
   const idx = process.argv.indexOf(flag);
@@ -145,6 +145,7 @@ function runSuite(): void {
       { key: "inventory", dir: invDir, mod: "Inventory.Reserve", fn: "Inventory.Reserve.reserve" },
       { key: "invoice", dir: invoDir, mod: "Billing.Invoice", fn: "Billing.Invoice.compute_totals" },
     ];
+    for (const c of cores) lockContracts(BIN, c.dir);
     const exes: Record<string, { w2: string; san: string; outDir: string }> = {};
     for (const c of cores) {
       const outDir = join(tmp, `${c.key}_out`);
@@ -152,9 +153,8 @@ function runSuite(): void {
       check(bRes.status === 0, `§1 ${c.key} build --native --verified --opt --ci failed:\n${bRes.stderr}\n${bRes.stdout}`);
       const bj = JSON.parse(bRes.stdout.trim());
       check(bj.ok === true && bj.backend === "native", `§1 ${c.key} build JSON unexpected: ${bRes.stdout}`);
-      check(Array.isArray(bj.erased_fns) && bj.erased_fns.includes(c.fn), `§1 ${c.key} expected ${c.fn} in erased_fns: ${bRes.stdout}`);
       const cSrc = readFileSync(join(outDir, "taut_module.c"), "utf8");
-      check(cSrc.includes(`/* taut-c-erased: ${c.fn} */`), `§1 ${c.key} missing taut-c-erased comment`);
+      check(!cSrc.includes("erased"), `§1 ${c.key} claims to have removed a proved check`);
       check(existsSync(join(outDir, "taut_rt.h")) && existsSync(join(outDir, "taut_module.h")) && existsSync(join(outDir, "taut_app")), `§1 ${c.key} missing emitted files`);
       const bins = compileSan(outDir, c.key);
       exes[c.key] = { ...bins, outDir };
@@ -181,7 +181,7 @@ function runSuite(): void {
     check(lLimit.out?.ok === false && lLimit.out.error?.kind === "Billing.Ledger.TransferError.BalanceLimitExceeded", `§1 ledger BalanceLimitExceeded mismatch: ${lLimit.rawOut}`);
     assertNoLeak(lLimit, "ledger BalanceLimitExceeded");
 
-    // Hostile boundary checks NEVER erased under `--verified --opt`!
+    // Hostile boundary checks stay under `--verified --opt`
     const lBadOpaque = runNativeJson(exes.ledger.w2, "Billing.Ledger.transfer", '[{"id":"","balance":"10.00","frozen":false},{"id":"b","balance":"10.00","frozen":false},"1.00"]');
     check(lBadOpaque.exit !== 0 && lBadOpaque.stderr.includes("OpaqueInvariant"), `§1 ledger empty AccountId must trap OpaqueInvariant: ${lBadOpaque.stderr}`);
     const lBadReq = runNativeJson(exes.ledger.w2, "Billing.Ledger.transfer", '[{"id":"a","balance":"10.00","frozen":false},{"id":"b","balance":"10.00","frozen":false},"0.00"]');
@@ -235,7 +235,6 @@ function runSuite(): void {
     const coreDir = join(tmp, "core_sem");
     const coreSrc = [
       `module CoreSem`,
-      `level L1`,
       `realm shared`,
       `import Core.Array`,
       `import Core.Text`,
@@ -322,8 +321,8 @@ function runSuite(): void {
     // §3. Multi-module imports (`App.Math` + `App.Main`)
     // -------------------------------------------------------------------------
     const mmDir = join(tmp, "multimod");
-    writeProjFile(mmDir, "src/App/Math.tt", `module App.Math\nlevel L1\nrealm shared\npub fn double_it(x: Int) -> Int = x * 2\n`);
-    writeProjFile(mmDir, "src/App/Main.tt", `module App.Main\nlevel L1\nrealm shared\nimport App.Math\npub export fn quad(x: Int) -> Int = App.Math.double_it(x: App.Math.double_it(x: x))\n`);
+    writeProjFile(mmDir, "src/App/Math.tt", `module App.Math\nrealm shared\npub fn double_it(x: Int) -> Int = x * 2\n`);
+    writeProjFile(mmDir, "src/App/Main.tt", `module App.Main\nrealm shared\nimport App.Math\npub export fn quad(x: Int) -> Int = App.Math.double_it(x: App.Math.double_it(x: x))\n`);
     const mmOut = join(tmp, "mm_out");
     const mmB = runBin(BIN, ["build", "--native", mmDir, "--out", mmOut, "--json"]);
     check(mmB.status === 0, `§3 multi-module build --native failed:\n${mmB.stderr}\n${mmB.stdout}`);
@@ -337,10 +336,10 @@ function runSuite(): void {
     // §4. Fail-closed `UnsupportedTargetFeature` checks
     // -------------------------------------------------------------------------
     const badTargets = [
-      { name: "view", rel: "src/BadView.tt", src: `module BadView\nlevel L1\nrealm shared\npub type M = | Go\npub view h() -> View(M) content { Flow } = { div() { "hi" } }\n` },
-      { name: "foreign", rel: "src/BadFor.tt", src: `module BadFor\nlevel L1\nrealm server\npub foreign fn Ext.ping() -> Int\n  via Sync\n` },
-      { name: "remote", rel: "src/BadRem.tt", src: `module BadRem\nlevel L1\nrealm server\npub remote fn ping() -> Int = 1\n` },
-      { name: "machine", rel: "src/BadMac.tt", src: `module BadMac\nlevel L1\nrealm client\npub fn init() -> (Int, Array(Int)) = (0, [])\npub fn update(s: Int, m: Int) -> (Int, Array(Int)) = (s, [])\npub export machine M { state: Int, msg: Int, cmd: Int, init: init, update: update }\n` },
+      { name: "view", rel: "src/BadView.tt", src: `module BadView\nrealm shared\npub type M = | Go\npub view h() -> View(M) content { Flow } = { div() { "hi" } }\n` },
+      { name: "foreign", rel: "src/BadFor.tt", src: `module BadFor\nrealm server\npub foreign fn Ext.ping() -> Int\n  via Sync\n` },
+      { name: "remote", rel: "src/BadRem.tt", src: `module BadRem\nrealm server\npub remote fn ping() -> Int = 1\n` },
+      { name: "machine", rel: "src/BadMac.tt", src: `module BadMac\nrealm client\npub fn init() -> (Int, Array(Int)) = (0, [])\npub fn update(s: Int, m: Int) -> (Int, Array(Int)) = (s, [])\npub export machine M { state: Int, msg: Int, cmd: Int, init: init, update: update }\n` },
     ];
     for (const bt of badTargets) {
       const bd = join(tmp, `bad_${bt.name}`);
@@ -377,7 +376,6 @@ function runSuite(): void {
     const secDir = join(tmp, "sec_proj");
     const secSrc = [
       `module SecMod`,
-      `level L1`,
       `realm shared`,
       `import Core.Array`,
       `import Core.Text`,
@@ -454,13 +452,13 @@ function runSuite(): void {
 
     // #5 `try/catch` fail-closed (`UnsupportedTargetFeature`, never silent `0`!)
     const tryDir = join(tmp, "bad_try");
-    writeProjFile(tryDir, "src/BadTry.tt", `module BadTry\nlevel L1\nrealm shared\npub error Boom = | Boom\nfn boom() -> Int fails Boom = fail Boom\npub export fn f() -> Int = try { boom() } catch { Boom => 99 }\n`);
+    writeProjFile(tryDir, "src/BadTry.tt", `module BadTry\nrealm shared\npub error Boom = | Boom\nfn boom() -> Int fails Boom = fail Boom\npub export fn f() -> Int = try { boom() } catch { Boom => 99 }\n`);
     const rTry = runBin(BIN, ["build", "--c", tryDir, "--out", join(tmp, "bad_try_out"), "--json"]);
     check(rTry.status !== 0 && rTry.stdout.includes("UnsupportedTargetFeature"), `§6 #5 try/catch must fail-closed with UnsupportedTargetFeature: status=${rTry.status} out=${rTry.stdout}`);
 
     // #6 any non-empty `uses { AuditLog }` fail-closed
     const capDir = join(tmp, "bad_cap");
-    writeProjFile(capDir, "src/BadCap.tt", `module BadCap\nlevel L1\nrealm server\npub cap AuditLog in realm server\npub export fn write(x: Int) -> Int uses { AuditLog } = x\n`);
+    writeProjFile(capDir, "src/BadCap.tt", `module BadCap\nrealm server\npub cap AuditLog in realm server\npub export fn write(x: Int) -> Int uses { AuditLog } = x\n`);
     const rCap = runBin(BIN, ["build", "--c", capDir, "--out", join(tmp, "bad_cap_out"), "--json"]);
     check(rCap.status !== 0 && rCap.stdout.includes("UnsupportedTargetFeature"), `§6 #6 uses { AuditLog } must fail-closed with UnsupportedTargetFeature: status=${rCap.status} out=${rCap.stdout}`);
 
@@ -476,7 +474,6 @@ function runSuite(): void {
       "src/Str165.tt",
       [
         `module Str165`,
-        `level L1`,
         `realm shared`,
         `pub export fn lit_ret() -> Text = "hello static"`,
         `pub export fn lit_tri() -> Text = "a??/b"`,
@@ -512,7 +509,6 @@ function runSuite(): void {
       "src/Flt165.tt",
       [
         `module Flt165`,
-        `level L1`,
         `realm shared`,
         `pub export fn f_add(a: Float64, b: Float64) -> Float64 = a + b`,
         `pub export fn f_sub(a: Float64, b: Float64) -> Float64 = a - b`,
@@ -561,14 +557,13 @@ function runSuite(): void {
     writeProjFile(
       bndDir,
       "src/HelperA.tt",
-      [`module HelperA`, `level L1`, `realm shared`, `pub fn from_int(x: Int) -> Int = x + 7`, ``].join("\n"),
+      [`module HelperA`, `realm shared`, `pub fn from_int(x: Int) -> Int = x + 7`, ``].join("\n"),
     );
     writeProjFile(
       bndDir,
       "src/Bnd165.tt",
       [
         `module Bnd165`,
-        `level L1`,
         `realm shared`,
         `import HelperA`,
         `pub domain Pct = Int in 0..=100`,
@@ -619,7 +614,6 @@ function runSuite(): void {
       "src/Adt165.tt",
       [
         `module Adt165`,
-        `level L1`,
         `realm shared`,
         `import Core.Array`,
         `pub type A1 = | X(Int) | Y(Int)`,
@@ -682,7 +676,6 @@ function runSuite(): void {
       "src/Lib/Types.tt",
       [
         `module Lib.Types`,
-        `level L1`,
         `realm shared`,
         `pub domain Units = Int in 0..=500`,
         `pub let base_step: Int = 3`,
@@ -696,7 +689,6 @@ function runSuite(): void {
       "src/Lib/Main.tt",
       [
         `module Lib.Main`,
-        `level L1`,
         `realm shared`,
         `import Lib.Types`,
         `import Core.Array`,
@@ -750,9 +742,9 @@ function runSuite(): void {
 
     // §7f. Fail-closed UnsupportedTargetFeature (no SIGSEGV, no invalid C)
     const fcCases = [
-      { name: "bigint", src: `module FcBig\nlevel L1\nrealm shared\npub export fn f(x: BigInt) -> BigInt = x\n` },
-      { name: "decbig", src: `module FcDecB\nlevel L1\nrealm shared\npub export fn f(x: DecimalBig(2)) -> DecimalBig(2) = x\n` },
-      { name: "secret", src: `module FcSec\nlevel L1\nrealm shared\npub export fn f(x: Secret(Text)) -> Int = 0\n` },
+      { name: "bigint", src: `module FcBig\nrealm shared\npub export fn f(x: BigInt) -> BigInt = x\n` },
+      { name: "decbig", src: `module FcDecB\nrealm shared\npub export fn f(x: DecimalBig(2)) -> DecimalBig(2) = x\n` },
+      { name: "secret", src: `module FcSec\nrealm shared\npub export fn f(x: Secret(Text)) -> Int = 0\n` },
     ];
     for (const fc of fcCases) {
       const fd = join(tmp, `fc_${fc.name}`);
@@ -763,8 +755,8 @@ function runSuite(): void {
     }
     // Phase 6B-c99: Generic ADTs and recursive ADTs now compile natively under C99 + Perceus RC!
     const liftedCases = [
-      { name: "rec_adt", fn: "FcRec.f", args: '[{"tag":"Node","values":[[{"tag":"Leaf","values":[42]}]]}]', expect: 0, src: `module FcRec\nlevel L1\nrealm shared\npub type T = | Leaf(Int) | Node(Array(T))\npub export fn f(t: T) -> Int = 0\n` },
-      { name: "gen_adt", fn: "FcGen.f", args: '[{"tag":"W","values":[7]}]', expect: 7, src: `module FcGen\nlevel L1\nrealm shared\npub type Wrap(a) = | W(a)\npub export fn f(x: Wrap(Int)) -> Int = match x { W(n) => n }\n` },
+      { name: "rec_adt", fn: "FcRec.f", args: '[{"tag":"Node","values":[[{"tag":"Leaf","values":[42]}]]}]', expect: 0, src: `module FcRec\nrealm shared\npub type T = | Leaf(Int) | Node(Array(T))\npub export fn f(t: T) -> Int = 0\n` },
+      { name: "gen_adt", fn: "FcGen.f", args: '[{"tag":"W","values":[7]}]', expect: 7, src: `module FcGen\nrealm shared\npub type Wrap(a) = | W(a)\npub export fn f(x: Wrap(Int)) -> Int = match x { W(n) => n }\n` },
     ];
     for (const lc of liftedCases) {
       const ld = join(tmp, `lifted_${lc.name}`);
@@ -779,12 +771,12 @@ function runSuite(): void {
       assertNoLeak(res, `§7f lifted ${lc.name}`);
     }
     const mmLetDir = join(tmp, "fc_mm_let");
-    writeProjFile(mmLetDir, "src/L/A.tt", `module L.A\nlevel L1\nrealm shared\npub let base_step: Int = 3\n`);
-    writeProjFile(mmLetDir, "src/L/B.tt", `module L.B\nlevel L1\nrealm shared\nimport L.A\npub export fn f() -> Int = L.A.base_step\n`);
+    writeProjFile(mmLetDir, "src/L/A.tt", `module L.A\nrealm shared\npub let base_step: Int = 3\n`);
+    writeProjFile(mmLetDir, "src/L/B.tt", `module L.B\nrealm shared\nimport L.A\npub export fn f() -> Int = L.A.base_step\n`);
     const rMmLet = runBin(BIN, ["build", "--c", mmLetDir, "--out", join(tmp, "fc_mm_let_out"), "--json"]);
     check(rMmLet.status !== 0 && rMmLet.signal === null && rMmLet.stdout.includes("UnsupportedTargetFeature"), `§7f mm_let must fail-closed: ${rMmLet.stdout}`);
     const tupInvDir = join(tmp, "fc_tup_inv");
-    writeProjFile(tupInvDir, "src/FcTupInv.tt", `module FcTupInv\nlevel L1\nrealm shared\npub domain P = Int in 0..=10\npub opaque type W = (P, P)\n  invariant self.0 >= 0\npub export fn f(w: W) -> W = w\n`);
+    writeProjFile(tupInvDir, "src/FcTupInv.tt", `module FcTupInv\nrealm shared\npub domain P = Int in 0..=10\npub opaque type W = (P, P)\n  invariant self.0 >= 0\npub export fn f(w: W) -> W = w\n`);
     const rTupInv = runBin(BIN, ["build", "--c", tupInvDir, "--out", join(tmp, "fc_tup_inv_out"), "--json"]);
     check(rTupInv.status !== 0 && rTupInv.signal === null && rTupInv.stdout.includes("UnsupportedTargetFeature"), `§7f tup_inv must fail-closed: ${rTupInv.stdout}`);
 
@@ -795,7 +787,6 @@ function runSuite(): void {
       "src/Reent165.tt",
       [
         `module Reent165`,
-        `level L1`,
         `realm shared`,
         `pub struct BoxS { name: Text, xs: Array(Int), grid: Array(Array(Decimal53(2))) }`,
         `pub type Wrap = | Items(Array(Int)) | Grid(Array(Array(Decimal53(2))))`,
@@ -855,19 +846,18 @@ function runSuite(): void {
     writeProjFile(
       c166Dir,
       "src/A/B_C.tt",
-      [`module A.B_C`, `level L1`, `realm shared`, `pub struct Tag { v: Int }`, `pub fn make_v(n: Int) -> Tag = Tag { v: n + 1 }`, ``].join("\n"),
+      [`module A.B_C`, `realm shared`, `pub struct Tag { v: Int }`, `pub fn make_v(n: Int) -> Tag = Tag { v: n + 1 }`, ``].join("\n"),
     );
     writeProjFile(
       c166Dir,
       "src/A_B/C.tt",
-      [`module A_B.C`, `level L1`, `realm shared`, `pub struct Tag { v: Int }`, `pub fn make_v(n: Int) -> Tag = Tag { v: n + 100 }`, ``].join("\n"),
+      [`module A_B.C`, `realm shared`, `pub struct Tag { v: Int }`, `pub fn make_v(n: Int) -> Tag = Tag { v: n + 100 }`, ``].join("\n"),
     );
     writeProjFile(
       c166Dir,
       "src/C166.tt",
       [
         `module C166`,
-        `level L1`,
         `realm shared`,
         `import A.B_C`,
         `import A_B.C`,
@@ -975,7 +965,7 @@ function runSuite(): void {
 
     // Phase 6B-c99: Order-independent recursive ADT construction + Perceus RC drop (constructor evaluated before Array(T))
     const recOrdDir = join(tmp, "fc_rec_ord");
-    writeProjFile(recOrdDir, "src/FcRecOrd.tt", `module FcRecOrd\nlevel L1\nrealm shared\npub type T = | L(Int) | N(Array(T))\npub export fn f(a: Int) -> Int = {\n  let _ = T.N([T.L(a), T.L(2)])\n  a\n}\n`);
+    writeProjFile(recOrdDir, "src/FcRecOrd.tt", `module FcRecOrd\nrealm shared\npub type T = | L(Int) | N(Array(T))\npub export fn f(a: Int) -> Int = {\n  let _ = T.N([T.L(a), T.L(2)])\n  a\n}\n`);
     const recOrdOut = join(tmp, "fc_rec_ord_out");
     const rRecOrd = runBin(BIN, ["build", "--native", recOrdDir, "--out", recOrdOut, "--json"]);
     check(rRecOrd.status === 0 && rRecOrd.signal === null, `§7h rec_ord must compile natively: ${rRecOrd.stdout} ${rRecOrd.stderr}`);
@@ -989,29 +979,28 @@ function runSuite(): void {
     writeProjFile(
       specEqDir,
       "src/A/B__C.tt",
-      [`module A.B__C`, `level L1`, `realm shared`, `pub struct Y { v: Int }`, `  invariant self.v > 0`, `pub fn go(y: Y) -> Int = y.v + 1`, ``].join("\n"),
+      [`module A.B__C`, `realm shared`, `pub struct Y { v: Int }`, `  invariant self.v > 0`, `pub fn go(y: Y) -> Int = y.v + 1`, ``].join("\n"),
     );
     writeProjFile(
       specEqDir,
       "src/A__B/C.tt",
-      [`module A__B.C`, `level L1`, `realm shared`, `pub struct Y { v: Int }`, `  invariant self.v > 1`, `pub fn go(y: Y) -> Int = y.v + 10`, ``].join("\n"),
+      [`module A__B.C`, `realm shared`, `pub struct Y { v: Int }`, `  invariant self.v > 1`, `pub fn go(y: Y) -> Int = y.v + 10`, ``].join("\n"),
     );
     writeProjFile(
       specEqDir,
       "src/P/Q__R.tt",
-      [`module P.Q__R`, `level L1`, `realm shared`, `pub fn f() -> Int = 3`, ``].join("\n"),
+      [`module P.Q__R`, `realm shared`, `pub fn f() -> Int = 3`, ``].join("\n"),
     );
     writeProjFile(
       specEqDir,
       "src/P__Q/R.tt",
-      [`module P__Q.R`, `level L1`, `realm shared`, `pub fn f() -> Int = 7`, ``].join("\n"),
+      [`module P__Q.R`, `realm shared`, `pub fn f() -> Int = 7`, ``].join("\n"),
     );
     writeProjFile(
       specEqDir,
       "src/SpecEq.tt",
       [
         `module SpecEq`,
-        `level L1`,
         `realm shared`,
         `import A.B__C`,
         `import A__B.C`,
@@ -1048,7 +1037,6 @@ function runSuite(): void {
       "src/C167.tt",
       [
         `module C167`,
-        `level L1`,
         `realm shared`,
         `import Core.Decimal`,
         `pub struct Pt { x: Int, y: Int }`,
@@ -1132,7 +1120,7 @@ function runSuite(): void {
 
     // Phase 6B-c99: Recursive struct with invariant compiles natively & checks invariant cleanly
     const recStructInvDir = join(tmp, "fc_rec_struct_inv");
-    writeProjFile(recStructInvDir, "src/RecStructInv.tt", `module RecStructInv\nlevel L1\nrealm shared\nimport Core.Array\npub struct Node { kids: Array(Node) }\n  invariant Array.len(self.kids) >= 0\npub export fn f(n: Node) -> Int = Array.len(n.kids)\n`);
+    writeProjFile(recStructInvDir, "src/RecStructInv.tt", `module RecStructInv\nrealm shared\nimport Core.Array\npub struct Node { kids: Array(Node) }\n  invariant Array.len(self.kids) >= 0\npub export fn f(n: Node) -> Int = Array.len(n.kids)\n`);
     const recStructInvOut = join(tmp, "fc_rec_struct_inv_out");
     const rRecStInv = runBin(BIN, ["build", "--native", recStructInvDir, "--out", recStructInvOut, "--json"]);
     check(rRecStInv.status === 0 && rRecStInv.signal === null, `§7j rec_struct_inv must compile natively: ${rRecStInv.stdout} ${rRecStInv.stderr}`);
@@ -1150,7 +1138,6 @@ function runSuite(): void {
       "src/C168.tt",
       [
         `module C168`,
-        `level L1`,
         `realm shared`,
         `import Core.Array`,
         `pub domain Cap = Int in 0..=100`,
@@ -1229,7 +1216,6 @@ function runSuite(): void {
       "src/Q.tt",
       [
         `module Q`,
-        `level L3`,
         `realm shared`,
         `pub struct Box { x: Int }`,
         `pub type Wrap = | W(Int)`,
@@ -1270,6 +1256,7 @@ function runSuite(): void {
       ].join("\n"),
     );
     const qOpusOut = join(tmp, "c169_opus_out");
+    lockContracts(BIN, qOpusDir);
     const qOpusB = runBin(BIN, ["build", "--native", "--verified", "--opt", "--ci", qOpusDir, "--out", qOpusOut, "--json"]);
     check(qOpusB.status === 0, `§7l Q build --verified --opt --ci failed: ${qOpusB.stdout} ${qOpusB.stderr}`);
     const qOpusBins = compileSan(qOpusOut, "c169_opus");
@@ -1285,7 +1272,6 @@ function runSuite(): void {
       "src/QHelpers.tt",
       [
         `module QHelpers`,
-        `level L3`,
         `realm shared`,
         `pub struct Box { x: Int }`,
         `pub type Wrap = | W(Int)`,
@@ -1314,7 +1300,6 @@ function runSuite(): void {
       "src/QSmug.tt",
       [
         `module QSmug`,
-        `level L1`,
         `realm shared`,
         `import Core.Array`,
         `import QHelpers`,
@@ -1393,7 +1378,6 @@ function runSuite(): void {
     const fuzzRoot = join(tmp, "fuzz50");
     const fuzzLines: string[] = [
       `module Fuzz50`,
-      `level L1`,
       `realm shared`,
       `import Core.Array`,
       `import Core.Text`,

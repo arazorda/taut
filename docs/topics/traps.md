@@ -14,7 +14,7 @@
    - Raw `style`, `innerHTML`, `<script>`, `<iframe>` are banned — use `ClassList.of(...)` & `style_vars`.
    - For `Decimal53` inputs use `kind: "text"`, `input_mode: "decimal"` (`Std.Ui.Form.InputMode.DecimalInput`) — never `type="number"`.
 6. **`Secret(a)` is non-loggable:** Never pass `Secret` to `Debug.show` or logs; unwrap only via `Secret.expose(s)`.
-7. **L3 Verifier traps:** Recursive fns need `decreases`; 53-bit overflow traps (add `requires`/`domain`); `Array.fold` needs `invariant`.
+7. **Verifier traps:** Recursive proofs need `decreases`; 53-bit overflow traps (add `requires`/`domain`); `Array.fold` needs `invariant`.
 
 ## Runtime Honesty Notes (Zero Overclaiming!)
 - **Compiled-view in-place hydration is SHIPPED:** Emitted `<view>Block` (`_dom$...`) factories implement `.hydrate(...)` alongside `create/patch/destroy`. `hydrateDirect(rootEl, controller, pageBlock)` adopts SSR DOM nodes in-place (`adoptedInPlace: true`, preserving node identity & pre-hydration `<input>`/`<textarea>` edits) and cleanly clears + mounts a single fresh copy (`adoptedInPlace: false`, zero duplication) on SSR mismatch, empty root, or non-hydrating custom blocks.

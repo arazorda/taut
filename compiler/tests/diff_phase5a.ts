@@ -9,6 +9,8 @@
  *   TAUTC_BIN=<path> bun run compiler/tests/diff_phase5a.ts [--runtime bun|node]
  */
 
+import { countTestZ3 } from "./helpers/process_leaks.ts";
+import { scenarioReport } from "./rulesV1.ts";
 import { spawn, spawnSync } from "node:child_process";
 import {
   existsSync,
@@ -84,18 +86,6 @@ function writeProjFile(root: string, rel: string, content: string): void {
   const p = join(root, rel);
   mkdirSync(dirname(p), { recursive: true });
   writeFileSync(p, content, "utf8");
-}
-
-function countZombieZ3(): number {
-  const r = spawnSync("ps", ["-eo", "pid,ppid,comm"], { encoding: "utf8" });
-  if (r.status !== 0) return 0;
-  let count = 0;
-  for (const line of (r.stdout ?? "").split("\n")) {
-    const m = line.trim().match(/^(\d+)\s+(\d+)\s+(.+)$/);
-    if (!m) continue;
-    if (m[3]!.trim() === "z3" && Number(m[2]) === process.pid) count++;
-  }
-  return count;
 }
 
 const B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -225,6 +215,14 @@ class LspClient {
     }
   }
 
+  /** The background proof of the current buffers has been published. */
+  async proofDone(): Promise<any> {
+    while (true) {
+      const msg = await this.waitForNotification("taut/verification");
+      if (msg.params.phase === "verify") return msg;
+    }
+  }
+
   async waitForExit(): Promise<number | null> {
     if (this.proc.exitCode !== null) return this.proc.exitCode;
     return new Promise((resolve) => this.proc.once("close", (code) => resolve(code)));
@@ -259,7 +257,6 @@ async function runSuite(): Promise<void> {
       const cache = join(tmp, "sm_cache");
       const out = join(tmp, "sm_out");
       const ttSrc = `module SmDemo
-level L1
 realm shared
 
 pub domain Pos = Int in 1..=100
@@ -387,7 +384,7 @@ try { m._fn$SmDemo$boom$raw(10, 0); } catch (e) { console.log(e.stack || String(
 
       // Commit 149: Quoted dir `'a"b'` emits valid JSON `.mjs.map`, and `cd proj && --out ../sib .` resolves cleanly!
       const qSmDir = join(tmp, 'a"b');
-      check(runBin(bin, ["init", qSmDir, "--name", "quoted-sm"]).status === 0, `§1 init quoted-sm failed`);
+      check(runBin(bin, ["init", qSmDir, "--name", "quoted-sm", "--template", "core"]).status === 0, `§1 init quoted-sm failed`);
       check(runBin(bin, ["build", "--js", "--sourcemap", qSmDir, "--out", join(tmp, "q_out")]).status === 0, `§1 build quoted-sm failed`);
       const qMap = JSON.parse(readFileSync(join(tmp, "q_out/App.Ledger.mjs.map"), "utf8")) as { sources: string[] };
       check(qMap.sources.length >= 1 && qMap.sources[0]!.includes("Ledger.tt"), `§1 quoted-sm map sources invalid: ${JSON.stringify(qMap)}`);
@@ -444,12 +441,12 @@ try { m._fn$SmDemo$boom$raw(10, 0); } catch (e) { console.log(e.stack || String(
       writeProjFile(
         proj,
         "src/Billing/Math.tt",
-        `module Billing.Math\nlevel L1\nrealm shared\npub export fn add(a: Int, b: Int) -> Int = a + b\n`,
+        `module Billing.Math\nrealm shared\npub export fn add(a: Int, b: Int) -> Int = a + b\n`,
       );
       writeProjFile(
         proj,
         "src/Billing/Helper.tt",
-        `module Billing.Helper\nlevel L1\nrealm shared\npub fn twice(x: Int) -> Int = x + x\n`,
+        `module Billing.Helper\nrealm shared\npub fn twice(x: Int) -> Int = x + x\n`,
       );
       const r = runBin(bin, ["build", "--js", proj, "--out", out]);
       check(r.status === 0, `§2 --emit-pkg-json build failed: ${r.stderr}\n${r.stdout}`);
@@ -498,7 +495,7 @@ try { m._fn$SmDemo$boom$raw(10, 0); } catch (e) { console.log(e.stack || String(
       writeProjFile(
         proj,
         "src/Billing/Math.tt",
-        `module Billing.Math\nlevel L1\nrealm shared\npub export fn add(a: Int, b: Int) -> Int = a + b + 0\n`,
+        `module Billing.Math\nrealm shared\npub export fn add(a: Int, b: Int) -> Int = a + b + 0\n`,
       );
       const rInc = runBin(bin, ["build", "--js", proj, "--out", out]);
       check(rInc.status === 0, `§2 incremental rebuild failed: ${rInc.stderr}`);
@@ -515,15 +512,12 @@ try { m._fn$SmDemo$boom$raw(10, 0); } catch (e) { console.log(e.stack || String(
     {
       const tmp = mkTmp("taut_p5a_s3_");
       const proj = join(tmp, "lsp_proj");
-      const utilSrc = `module LspUtil\nlevel L3\nrealm shared\npub export fn inc(x: Int) -> Int\n  requires x >= 0 && x <= 100\n= x + 1\n`;
-      const mainBad = `module LspMain\nlevel L3\nrealm shared\nimport LspUtil\npub export fn run(a: Int) -> Int = "bad"\n`;
-      const mainGood = `module LspMain\nlevel L3\nrealm shared\nimport LspUtil\n\npub export fn run(a: Int) -> Int\n  requires a >= 0 && a <= 50\n= LspUtil.inc(x: a)\n`;
+      const utilSrc = `module LspUtil\nrealm shared\npub export fn inc(x: Int) -> Int\n  requires x >= 0 && x <= 100\n= x + 1\n`;
+      const mainBad = `module LspMain\nrealm shared\nimport LspUtil\npub export fn run(a: Int) -> Int = "bad"\n`;
+      const mainGood = `module LspMain\nrealm shared\nimport LspUtil\n\npub export fn run(a: Int) -> Int\n  requires a >= 0 && a <= 50\n= LspUtil.inc(x: a)\n`;
+      writeProjFile(proj, "taut.toml", `[package]\nname = "lsp"\n`);
       writeProjFile(proj, "src/LspUtil.tt", utilSrc);
       writeProjFile(proj, "src/LspMain.tt", mainGood);
-
-      // Verify first so `.taut-cache` has `.tmi` v3 `Proved` badge!
-      const vr = runBin(bin, ["verify", proj]);
-      check(vr.status === 0, `§3 pre-verify failed: ${vr.stderr}\n${vr.stdout}`);
 
       const rootUri = pathToFileURL(proj).href;
       const mainUri = pathToFileURL(join(proj, "src/LspMain.tt")).href;
@@ -558,10 +552,13 @@ try { m._fn$SmDemo$boom$raw(10, 0); } catch (e) { console.log(e.stack || String(
         const diag2 = await lsp.waitForNotification("textDocument/publishDiagnostics");
         check(diag2.params?.uri === mainUri && diag2.params?.diagnostics?.length === 0, `§3 expected empty diagnostics after fix: ${JSON.stringify(diag2)}`);
 
-        // hover on `LspUtil.inc` (line 7, char 10) -> signature + `.tmi` v3 `Proved` badge!
+        // hover on `LspUtil.inc` -> signature, unchecked until the live proof lands, then its verdict
+        const early = await lsp.request("textDocument/hover", { textDocument: { uri: mainUri }, position: { line: 6, character: 10 } });
+        check(!String(early.result?.contents?.value ?? "").includes("Proved"), `§3 hover claims a proof before it ran: ${JSON.stringify(early)}`);
+        await lsp.proofDone();
         const hov = await lsp.request("textDocument/hover", {
           textDocument: { uri: mainUri },
-          position: { line: 7, character: 10 },
+          position: { line: 6, character: 10 },
         });
         const hovText = String(hov.result?.contents?.value ?? "");
         check(hovText.includes("inc") && hovText.includes("Proved"), `§3 hover missing signature/Proved badge: ${JSON.stringify(hov)}`);
@@ -569,7 +566,7 @@ try { m._fn$SmDemo$boom$raw(10, 0); } catch (e) { console.log(e.stack || String(
         // definition on `LspUtil.inc` -> jumps to LspUtil.tt!
         const def = await lsp.request("textDocument/definition", {
           textDocument: { uri: mainUri },
-          position: { line: 7, character: 10 },
+          position: { line: 6, character: 10 },
         });
         check(def.result?.uri === utilUri || (Array.isArray(def.result) && def.result[0]?.uri === utilUri), `§3 definition did not jump to LspUtil.tt: ${JSON.stringify(def)}`);
 
@@ -578,7 +575,7 @@ try { m._fn$SmDemo$boom$raw(10, 0); } catch (e) { console.log(e.stack || String(
         check(Array.isArray(syms.result) && syms.result.some((s: any) => s.name === "run"), `§3 documentSymbol missing 'run': ${JSON.stringify(syms)}`);
 
         // completion (dot-trigger on `Array.` and user `LspUtil.` and bare)
-        const unfmt = `module LspMain\nlevel L3\nrealm shared\nimport LspUtil\npub export fn run(a: Int) -> Int\n  requires a >= 0 && a <= 50\n=   LspUtil.inc(x:   a)\n`;
+        const unfmt = `module LspMain\nrealm shared\nimport LspUtil\npub export fn run(a: Int) -> Int\n  requires a >= 0 && a <= 50\n=   LspUtil.inc(x:   a)\n`;
         lsp.notify("textDocument/didChange", {
           textDocument: { uri: mainUri, version: 3 },
           contentChanges: [{ text: unfmt }],
@@ -598,10 +595,10 @@ try { m._fn$SmDemo$boom$raw(10, 0); } catch (e) { console.log(e.stack || String(
         check(Array.isArray(ca.result) && ca.result.length >= 1, `§3 codeAction expected quick-fix: ${JSON.stringify(ca)}`);
 
         const cl = await lsp.request("textDocument/codeLens", { textDocument: { uri: mainUri } });
-        check(Array.isArray(cl.result) && cl.result.length >= 1 && JSON.stringify(cl.result).includes("L3"), `§3 codeLens missing L3 lens: ${JSON.stringify(cl)}`);
+        check(Array.isArray(cl.result) && cl.result.length >= 1 && JSON.stringify(cl.result).includes("Stale"), `§3 codeLens on an edited buffer must be stale: ${JSON.stringify(cl)}`);
 
         // Dot completion on `LspUtil.`
-        const dotSrc = `module LspMain\nlevel L3\nrealm shared\nimport LspUtil\npub export fn run(a: Int) -> Int = LspUtil.\n`;
+        const dotSrc = `module LspMain\nrealm shared\nimport LspUtil\npub export fn run(a: Int) -> Int = LspUtil.\n`;
         lsp.notify("textDocument/didChange", {
           textDocument: { uri: mainUri, version: 4 },
           contentChanges: [{ text: dotSrc }],
@@ -609,13 +606,13 @@ try { m._fn$SmDemo$boom$raw(10, 0); } catch (e) { console.log(e.stack || String(
         await lsp.waitForNotification("textDocument/publishDiagnostics");
         const compMod = await lsp.request("textDocument/completion", {
           textDocument: { uri: mainUri },
-          position: { line: 4, character: 44 },
+          position: { line: 3, character: 44 },
         });
         const modLabels = (compMod.result?.items ?? compMod.result ?? []).map((x: any) => x.label);
         check(modLabels.includes("inc"), `§3 dot completion on LspUtil. missing 'inc': ${JSON.stringify(modLabels)}`);
 
         // Dot completion on `Array.`
-        const arrSrc = `module LspMain\nlevel L3\nrealm shared\nimport Core.Array\npub export fn run(xs: Array(Int)) -> Int = Array.\n`;
+        const arrSrc = `module LspMain\nrealm shared\nimport Core.Array\npub export fn run(xs: Array(Int)) -> Int = Array.\n`;
         lsp.notify("textDocument/didChange", {
           textDocument: { uri: mainUri, version: 5 },
           contentChanges: [{ text: arrSrc }],
@@ -623,13 +620,13 @@ try { m._fn$SmDemo$boom$raw(10, 0); } catch (e) { console.log(e.stack || String(
         await lsp.waitForNotification("textDocument/publishDiagnostics");
         const compArr = await lsp.request("textDocument/completion", {
           textDocument: { uri: mainUri },
-          position: { line: 4, character: 49 },
+          position: { line: 3, character: 49 },
         });
         const arrLabels = (compArr.result?.items ?? compArr.result ?? []).map((x: any) => x.label);
         check(arrLabels.includes("map") && arrLabels.includes("fold"), `§3 dot completion on Array. missing map/fold: ${JSON.stringify(arrLabels)}`);
 
         // comment-preserving LSP formatting
-        const commentUnfmt = `-- Preserve this note\nmodule LspMain\nlevel L3\nrealm shared\nimport LspUtil\npub export fn run(a: Int) -> Int\n  requires a >= 0 && a <= 50\n=   LspUtil.inc(x:   a)\n`;
+        const commentUnfmt = `-- Preserve this note\nmodule LspMain\nrealm shared\nimport LspUtil\npub export fn run(a: Int) -> Int\n  requires a >= 0 && a <= 50\n=   LspUtil.inc(x:   a)\n`;
         lsp.notify("textDocument/didChange", {
           textDocument: { uri: mainUri, version: 6 },
           contentChanges: [{ text: commentUnfmt }],
@@ -641,20 +638,20 @@ try { m._fn$SmDemo$boom$raw(10, 0); } catch (e) { console.log(e.stack || String(
         });
         check(Array.isArray(fmtC.result) && String(fmtC.result[0]?.newText ?? "").includes("-- Preserve this note"), `§3 LSP formatting must preserve '--' comments: ${JSON.stringify(fmtC)}`);
 
-        // Stale `.tmi` detection after unsaved `didChange`
-        const staleSrc = `module LspUtil\nlevel L3\nrealm shared\npub export fn inc(x: Int) -> Int\n  requires x >= 0 && x <= 100\n= x + 2\n`;
+        // An unsaved edit invalidates the previous evidence at once
+        const staleSrc = `module LspUtil\nrealm shared\npub export fn inc(x: Int) -> Int\n  requires x >= 0 && x <= 100\n= x + 2\n`;
         lsp.notify("textDocument/didOpen", {
           textDocument: { uri: utilUri, languageId: "taut", version: 1, text: staleSrc },
         });
         await lsp.waitForNotification("textDocument/publishDiagnostics");
         const staleHov = await lsp.request("textDocument/hover", {
           textDocument: { uri: utilUri },
-          position: { line: 3, character: 15 },
+          position: { line: 2, character: 15 },
         });
         check(String(staleHov.result?.contents?.value ?? "").includes("Stale"), `§3 modified buffer hover must report Stale, got: ${JSON.stringify(staleHov)}`);
 
         // UTF-16 `position.character` indexing (`"🚀é"` before `LspUtil.inc`)
-        const u16Src = `module LspMain\nlevel L3\nrealm shared\nimport LspUtil\npub export fn run(a: Int) -> Int\n  requires a >= 0 && a <= 50\n= if "🚀é" == "" { 0 } else { LspUtil.inc(x: a) }\n`;
+        const u16Src = `module LspMain\nrealm shared\nimport LspUtil\npub export fn run(a: Int) -> Int\n  requires a >= 0 && a <= 50\n= if "🚀é" == "" { 0 } else { LspUtil.inc(x: a) }\n`;
         lsp.notify("textDocument/didChange", {
           textDocument: { uri: mainUri, version: 7 },
           contentChanges: [{ text: u16Src }],
@@ -663,7 +660,7 @@ try { m._fn$SmDemo$boom$raw(10, 0); } catch (e) { console.log(e.stack || String(
         const u16Prefix = `= if "🚀é" == "" { 0 } else { LspUtil.`;
         const u16Hov = await lsp.request("textDocument/hover", {
           textDocument: { uri: mainUri },
-          position: { line: 6, character: u16Prefix.length + 1 },
+          position: { line: 5, character: u16Prefix.length + 1 },
         });
         check(String(u16Hov.result?.contents?.value ?? "").includes("inc"), `§3 UTF-16 hover on LspUtil.inc failed: ${JSON.stringify(u16Hov)}`);
 
@@ -686,14 +683,14 @@ try { m._fn$SmDemo$boom$raw(10, 0); } catch (e) { console.log(e.stack || String(
       } finally {
         lsp.kill();
       }
-      console.log(`  [§3] Live tautc lsp JSON-RPC 2.0 (9/9 capabilities + .tmi badge + -32601 + exit 0): OK`);
+      console.log(`  [§3] Live tautc lsp JSON-RPC 2.0 (9/9 capabilities + live evidence + -32601 + exit 0): OK`);
 
-      // Commit 148: Transitive `.tmi` staleness (A -> B), `src_dir = "lib"`, and inline `#` comment in `cache_dir`
+      // Commit 148: Transitive staleness (A -> B), `src_dir = "lib"`, and inline `#` comment in `cache_dir`
       const tProj = join(tmp, "lsp_trans_proj");
       writeProjFile(tProj, "taut.toml", `[package]\nname = "lsp-trans"\n[build]\nsrc_dir = "lib"\ncache_dir = "evidence" # inline comment\n`);
-      const aV1 = `module A\nlevel L3\nrealm shared\npub fn one() -> Int\n  ensures match outcome { Ok(v) => v == 1, Fail(_) => false }\n= 1\n`;
-      const aV2 = `module A\nlevel L3\nrealm shared\npub fn one() -> Int\n  ensures match outcome { Ok(v) => v == 2, Fail(_) => false }\n= 2\n`;
-      const bSrc = `module B\nlevel L3\nrealm shared\nimport A\npub fn also_one() -> Int\n  ensures match outcome { Ok(v) => v == 1, Fail(_) => false }\n= A.one()\n`;
+      const aV1 = `module A\nrealm shared\npub fn one() -> Int\n= 1\n\nsummary rule "one" for one {\n  result == 1\n}\n`;
+      const aV2 = `module A\nrealm shared\npub fn one() -> Int\n= 2\n\nsummary rule "one" for one {\n  result == 2\n}\n`;
+      const bSrc = `module B\nrealm shared\nimport A\npub fn also_one() -> Int\n= A.one()\n\nsummary rule "also one" for also_one {\n  result == 1\n}\n`;
       writeProjFile(tProj, "lib/A.tt", aV1);
       writeProjFile(tProj, "lib/B.tt", bSrc);
       const tvr = runBin(bin, ["verify", tProj]);
@@ -707,24 +704,29 @@ try { m._fn$SmDemo$boom$raw(10, 0); } catch (e) { console.log(e.stack || String(
         tLsp.notify("textDocument/didOpen", { textDocument: { uri: bUri, languageId: "taut", version: 1, text: bSrc } });
         const bDiag = await tLsp.waitForNotification("textDocument/publishDiagnostics");
         check(bDiag.params?.diagnostics?.length === 0, `§3 lib/B.tt expected 0 diagnostics w/ src_dir='lib': ${JSON.stringify(bDiag)}`);
-        const bHov1 = await tLsp.request("textDocument/hover", { textDocument: { uri: bUri }, position: { line: 4, character: 9 } });
-        check(String(bHov1.result?.contents?.value ?? "").includes("Proved"), `§3 lib/B.tt hover must find evidence/.tmi Proved badge: ${JSON.stringify(bHov1)}`);
-        // Unsaved didChange on A.tt MUST make B.also_one stale immediately (0 Z3!)
+        await tLsp.proofDone();
+        const bHov1 = await tLsp.request("textDocument/hover", { textDocument: { uri: bUri }, position: { line: 3, character: 9 } });
+        check(String(bHov1.result?.contents?.value ?? "").includes("Proved"), `§3 lib/B.tt hover must report the live proof: ${JSON.stringify(bHov1)}`);
+        // Unsaved didChange on A.tt MUST make B.also_one stale immediately
         tLsp.notify("textDocument/didOpen", { textDocument: { uri: aUri, languageId: "taut", version: 1, text: aV2 } });
         await tLsp.waitForNotification("textDocument/publishDiagnostics");
-        const bHov2 = await tLsp.request("textDocument/hover", { textDocument: { uri: bUri }, position: { line: 4, character: 9 } });
+        const bHov2 = await tLsp.request("textDocument/hover", { textDocument: { uri: bUri }, position: { line: 3, character: 9 } });
         check(String(bHov2.result?.contents?.value ?? "").includes("Stale"), `§3 editing dependency A via didChange MUST mark B.also_one Stale, got: ${JSON.stringify(bHov2)}`);
+        // The new A breaks B's own rule: the lens must show the refutation, not the earlier proof.
+        await tLsp.proofDone();
+        const bLens = await tLsp.request("textDocument/codeLens", { textDocument: { uri: bUri } });
+        check(bLens.result.some((l: any) => l.command.title === "Refuted"), `§3 B's rule must be Refuted by the edited A: ${JSON.stringify(bLens)}`);
         await tLsp.request("shutdown", null);
         tLsp.notify("exit", null);
         await tLsp.waitForExit();
       } finally {
         tLsp.kill();
       }
-      console.log(`  [§3b] LSP transitive FP7 staleness + src_dir='lib' + inline '#' cache_dir comment: OK`);
+      console.log(`  [§3b] LSP transitive staleness + src_dir='lib' + inline '#' cache_dir comment: OK`);
 
-      // Commit 149: LSP `--no-verified` -> `"Unchecked"` (not `"Stale"`), stale `compiler_version` -> `"Stale (re-verify)"`
+      // Commit 149: a build is not evidence. Before the live proof the badge is `"Unchecked"` (not `"Stale"`)
       const uProj = join(tmp, "lsp_uncheck");
-      const uSrc = `module U\nlevel L3\nrealm shared\npub fn f(x: Int) -> Int\n  requires x >= 0\n= x + 1\n`;
+      const uSrc = `module U\nrealm shared\npub fn f(x: Int) -> Int\n  requires x >= 0\n= x + 1\n`;
       writeProjFile(uProj, "src/U.tt", uSrc);
       check(runBin(bin, ["build", "--js", "--no-verified", uProj, "--out", join(uProj, "dist")]).status === 0, `§3c build --no-verified failed`);
       const uLsp = new LspClient(bin, ["--stdio"]);
@@ -734,22 +736,22 @@ try { m._fn$SmDemo$boom$raw(10, 0); } catch (e) { console.log(e.stack || String(
         const uUri = pathToFileURL(join(uProj, "src/U.tt")).href;
         uLsp.notify("textDocument/didOpen", { textDocument: { uri: uUri, languageId: "taut", version: 1, text: uSrc } });
         await uLsp.waitForNotification("textDocument/publishDiagnostics");
-        const uHov = await uLsp.request("textDocument/hover", { textDocument: { uri: uUri }, position: { line: 3, character: 8 } });
+        const uHov = await uLsp.request("textDocument/hover", { textDocument: { uri: uUri }, position: { line: 2, character: 8 } });
         const uTxt = String(uHov.result?.contents?.value ?? "");
-        check(uTxt.includes("Unchecked") && !uTxt.includes("Stale"), `§3c unverified .tmi must show Unchecked (not Stale), got: ${JSON.stringify(uHov)}`);
+        check(uTxt.includes("Unchecked") && !uTxt.includes("Stale"), `§3c a plain build must show Unchecked (not Stale), got: ${JSON.stringify(uHov)}`);
         await uLsp.request("shutdown", null);
         uLsp.notify("exit", null);
         await uLsp.waitForExit();
       } finally {
         uLsp.kill();
       }
-      console.log(`  [§3c] LSP EVIDENCE_UNCHECKED -> Unchecked: OK`);
+      console.log(`  [§3c] LSP build without proof -> Unchecked: OK`);
 
       // Commit 150: LSP `src_dir = "."` root-level `Demo.tt` importing `Dep.tt` + quoted `cache_dir = "proof "` preserved!
       const dotLspDir = join(tmp, "lsp_dot_src");
       writeProjFile(dotLspDir, "taut.toml", `[package]\nname = "lsp-dot"\n[build]\nsrc_dir = "."\ncache_dir = "proof "\n`);
-      const depSrc = `module Dep\nlevel L3\nrealm shared\npub fn helper() -> Int\n  ensures match outcome { Ok(v) => v == 7, Fail(_) => false }\n= 7\n`;
-      const demoSrc = `module Demo\nlevel L3\nrealm shared\nimport Dep\npub fn run() -> Int\n  ensures match outcome { Ok(v) => v == 7, Fail(_) => false }\n= Dep.helper()\n`;
+      const depSrc = `module Dep\nrealm shared\npub fn helper() -> Int\n= 7\n\nsummary rule "helper" for helper {\n  result == 7\n}\n`;
+      const demoSrc = `module Demo\nrealm shared\nimport Dep\npub fn run() -> Int\n= Dep.helper()\n\nsummary rule "run" for run {\n  result == 7\n}\n`;
       writeProjFile(dotLspDir, "Dep.tt", depSrc);
       writeProjFile(dotLspDir, "Demo.tt", demoSrc);
       check(runBin(bin, ["verify", dotLspDir]).status === 0 && existsSync(join(dotLspDir, "proof ")), `§3d verify w/ src_dir='.' & cache_dir='proof ' failed`);
@@ -761,7 +763,8 @@ try { m._fn$SmDemo$boom$raw(10, 0); } catch (e) { console.log(e.stack || String(
         dLsp.notify("textDocument/didOpen", { textDocument: { uri: demoUri, languageId: "taut", version: 1, text: demoSrc } });
         const dDiag = await dLsp.waitForNotification("textDocument/publishDiagnostics");
         check(dDiag.params?.diagnostics?.length === 0, `§3d src_dir='.' Demo.tt expected 0 diagnostics: ${JSON.stringify(dDiag)}`);
-        const dHov = await dLsp.request("textDocument/hover", { textDocument: { uri: demoUri }, position: { line: 4, character: 9 } });
+        await dLsp.proofDone();
+        const dHov = await dLsp.request("textDocument/hover", { textDocument: { uri: demoUri }, position: { line: 3, character: 9 } });
         check(String(dHov.result?.contents?.value ?? "").includes("Proved"), `§3d src_dir='.' + cache_dir='proof ' hover must report Proved: ${JSON.stringify(dHov)}`);
         await dLsp.request("shutdown", null);
         dLsp.notify("exit", null);
@@ -771,10 +774,10 @@ try { m._fn$SmDemo$boom$raw(10, 0); } catch (e) { console.log(e.stack || String(
       }
       console.log(`  [§3d] LSP src_dir='.' + cache_dir='proof ': OK`);
 
-      // Commit 151: LSP escaped TOML `cache_dir = "c\\d"` reports `Proved (bare)`
+      // Commit 151: LSP escaped TOML `cache_dir = "c\\d"` reports `Proved safe`
       const escLspDir = join(tmp, "lsp_esc_cache");
       writeProjFile(escLspDir, "taut.toml", `[package]\nname = "lsp-esc"\n[build]\ncache_dir = "c\\\\d"\n`);
-      const escSrc = `module Esc\nlevel L3\nrealm shared\npub fn one() -> Int\n  ensures match outcome { Ok(v) => v == 1, Fail(_) => false }\n= 1\n`;
+      const escSrc = `module Esc\nrealm shared\npub fn one() -> Int\n= 1\n\nsummary rule "one" for one {\n  result == 1\n}\n`;
       writeProjFile(escLspDir, "src/Esc.tt", escSrc);
       check(runBin(bin, ["verify", escLspDir]).status === 0 && existsSync(join(escLspDir, "c\\d")), `§3e verify w/ cache_dir='c\\\\d' failed`);
       const eLsp = new LspClient(bin, ["--stdio"]);
@@ -784,8 +787,9 @@ try { m._fn$SmDemo$boom$raw(10, 0); } catch (e) { console.log(e.stack || String(
         const eUri = pathToFileURL(join(escLspDir, "src/Esc.tt")).href;
         eLsp.notify("textDocument/didOpen", { textDocument: { uri: eUri, languageId: "taut", version: 1, text: escSrc } });
         await eLsp.waitForNotification("textDocument/publishDiagnostics");
-        const eHov = await eLsp.request("textDocument/hover", { textDocument: { uri: eUri }, position: { line: 3, character: 8 } });
-        check(String(eHov.result?.contents?.value ?? "").includes("Proved (bare)"), `§3e escaped cache_dir='c\\\\d' hover must report Proved (bare): ${JSON.stringify(eHov)}`);
+        await eLsp.proofDone();
+        const eHov = await eLsp.request("textDocument/hover", { textDocument: { uri: eUri }, position: { line: 2, character: 8 } });
+        check(String(eHov.result?.contents?.value ?? "").includes("Proved safe"), `§3e escaped cache_dir='c\\\\d' hover must report Proved safe: ${JSON.stringify(eHov)}`);
         await eLsp.request("shutdown", null);
         eLsp.notify("exit", null);
         await eLsp.waitForExit();
@@ -818,6 +822,13 @@ try { m._fn$SmDemo$boom$raw(10, 0); } catch (e) { console.log(e.stack || String(
       const qJson = JSON.parse(qInit.stdout.trim()) as { ok: boolean; dir: string; name: string };
       check(qJson.ok && qJson.dir === qDir && qJson.name === "quoted-app", `§4 init quoted dir JSON round-trip mismatch: ${qInit.stdout}`);
 
+      check(readFileSync(join(qDir, "taut.toml"), "utf8").includes('edition = "2026"') && readFileSync(join(qDir, "src/App/Search.tt"), "utf8").includes("rule \""), "§4 default must use rules");
+      for (const args of [["fmt", "--check", "."], ["check"], ["test"], ["lock"], ["verify", "--ci"], ["build", "--js", "--verified"]]) {
+        const r = runBin(bin, args, { cwd: qDir });
+        check(r.status === 0, `§4 default ${args.join(" ")} failed: ${r.stdout} ${r.stderr}`);
+      }
+      check(existsSync(join(qDir, "dist/App.Search.mjs")), "§4 default build must emit the midpoint example");
+
       // Template: core
       const coreDir = join(tmp, "core-app");
       check(runBin(bin, ["init", coreDir, "--template", "core"]).status === 0, `§4 init core failed`);
@@ -839,21 +850,23 @@ try { m._fn$SmDemo$boom$raw(10, 0); } catch (e) { console.log(e.stack || String(
       // CLI flag `--no-sourcemap` overrides taut.toml `sourcemap = true`
       check(runBin(bin, ["build", "--js", "--no-sourcemap"], { cwd: coreDir }).status === 0, `§4 CLI --no-sourcemap override failed`);
       check(!existsSync(join(coreDir, "dist/App.Ledger.mjs.map")), `§4 CLI --no-sourcemap must override taut.toml sourcemap=true`);
-      // `--erase-proved-checks` works when `verified = true` comes from taut.toml, and `--no-*` flags override taut.toml
-      check(runBin(bin, ["build", "--js", "--erase-proved-checks"], { cwd: coreDir }).status === 0, `§4 --erase-proved-checks with manifest verified=true failed`);
-      check(runBin(bin, ["build", "--js", "--no-opt", "--no-verified", "--no-emit-pkg-json", "--no-z3-only"], { cwd: coreDir }).status === 0, `§4 --no-* manifest override flags failed`);
+      // Proof verdicts never remove guards, so the old erasure flag is gone. `--no-*` flags override taut.toml
+      check(runBin(bin, ["build", "--js", "--erase-proved-checks"], { cwd: coreDir }).status === 2, `§4 --erase-proved-checks must be rejected`);
+      check(runBin(bin, ["lock"], { cwd: coreDir }).status === 0, `§4 core tautc lock failed`);
+      check(runBin(bin, ["build", "--js", "--verified"], { cwd: coreDir }).status === 0, `§4 core tautc build --verified failed`);
+      check(runBin(bin, ["build", "--js", "--no-opt", "--no-verified", "--no-emit-pkg-json"], { cwd: coreDir }).status === 0, `§4 --no-* manifest override flags failed`);
       // `tautc cache clean` uses `[build].cache_dir`
       check(existsSync(join(coreDir, ".taut-cache")), `§4 expected core .taut-cache before clean`);
       check(runBin(bin, ["cache", "clean"], { cwd: coreDir }).status === 0 && !existsSync(join(coreDir, ".taut-cache")), `§4 tautc cache clean must honor taut.toml cache_dir`);
-      // Breaking pure `test` block in `core` quickstart MUST fail ordinary `tautc test`!
+      // Breaking the claim in the `core` quickstart MUST fail ordinary `tautc test`!
       const brokenCoreDir = join(tmp, "core-broken");
       check(runBin(bin, ["init", brokenCoreDir, "--template", "core"]).status === 0, `§4 init broken core failed`);
       const ledgerPath = join(brokenCoreDir, "src/App/Ledger.tt");
-      writeFileSync(ledgerPath, readFileSync(ledgerPath, "utf8").replace("p.from == 60", "p.from == 61"), "utf8");
+      writeFileSync(ledgerPath, readFileSync(ledgerPath, "utf8").replace("== from + to,", "== from + to + 1,"), "utf8");
       const brokenTest = runBin(bin, ["test", "--json"], { cwd: brokenCoreDir });
       check(brokenTest.status === 1, `§4 broken core tautc test must exit 1, got ${brokenTest.status}: ${brokenTest.stdout}`);
-      const brokenJson = JSON.parse(brokenTest.stdout.trim()) as { total: number; failed: number };
-      check(brokenJson.total >= 1 && brokenJson.failed >= 1, `§4 broken core tautc test expected total>=1,failed>=1, got ${brokenTest.stdout}`);
+      const brokenRules = JSON.parse(brokenTest.stdout).rules as Array<{ status: string }>;
+      check(brokenRules.length === 1 && brokenRules[0]!.status === "Refuted", `§4 broken core rule must be Refuted, got ${brokenTest.stdout}`);
 
       // Template: async
       const asyncDir = join(tmp, "async-app");
@@ -884,13 +897,13 @@ try { m._fn$SmDemo$boom$raw(10, 0); } catch (e) { console.log(e.stack || String(
       writeFileSync(uiCounterPath, readFileSync(uiCounterPath, "utf8") + `\ntest "smoke" = { true }\n`, "utf8");
       const uiTest = runBin(bin, ["test", "--runtime", runtimeFlag, "--no-cache", "--json", uiDir]);
       check(uiTest.status === 0, `§4 ui tautc test (${runtimeFlag}) failed: ${uiTest.stderr}\n${uiTest.stdout}`);
-      const uiTestJson = JSON.parse(uiTest.stdout.trim()) as { total: number; passed: number; failed: number };
+      const uiTestJson = scenarioReport(uiTest.stdout);
       check(uiTestJson.total === 1 && uiTestJson.passed === 1 && uiTestJson.failed === 0, `§4 ui tautc test unexpected JSON: ${uiTest.stdout}`);
 
       // Custom `src_dir = "lib"` end-to-end across check/verify/test/build/lock/run/query/mutate-spec/audit --diff
       const libDir = join(tmp, "custom-src");
-      writeProjFile(libDir, "taut.toml", `[package]\nname = "lib-app"\n[build]\nsrc_dir = "lib"\ncache_dir = ".custom-cache"\n[verify]\nz3_only = true\nseed = 7\n`);
-      writeProjFile(libDir, "lib/Demo.tt", `module Demo\nlevel L3\nrealm shared\npub export fn inc(x: Int) -> Int\n  requires x >= 0 && x <= 10\n  ensures match outcome { Ok(v) => v == x + 1, Fail(_) => false }\n= x + 1\ntest "inc ok" = inc(x: 1) == 2\n`);
+      writeProjFile(libDir, "taut.toml", `[package]\nname = "lib-app"\n[build]\nsrc_dir = "lib"\ncache_dir = ".custom-cache"\n[verification]\nrlimit = 1000000\n`);
+      writeProjFile(libDir, "lib/Demo.tt", `module Demo\nrealm shared\npub export fn inc(x: Int) -> Int\n  requires x >= 0 && x <= 10\n= x + 1\ntest "inc ok" = inc(x: 1) == 2\n\nsummary rule "inc" for inc {\n  result == x + 1\n}\n`);
       check(runBin(bin, ["check", libDir]).status === 0, `§4 src_dir=lib check failed`);
       check(runBin(bin, ["verify", libDir]).status === 0, `§4 src_dir=lib verify failed`);
       check(runBin(bin, ["test", libDir]).status === 0, `§4 src_dir=lib test failed`);
@@ -902,13 +915,13 @@ try { m._fn$SmDemo$boom$raw(10, 0); } catch (e) { console.log(e.stack || String(
       check(qLib.status === 0 && qLib.stdout.includes("Demo.inc"), `§4 src_dir=lib query failed: ${qLib.stdout}\n${qLib.stderr}`);
       const audPlain = runBin(bin, ["audit", "--diff", libDir, "--json", libDir]);
       check(audPlain.status === 0 && !audPlain.stdout.includes("added"), `§4 src_dir=lib audit --diff failed: ${audPlain.stdout}\n${audPlain.stderr}`);
-      const audZ3 = runBin(bin, ["audit", "--diff", libDir, "--z3", libDir]);
-      check(audZ3.status === 0 && audZ3.stdout.includes("AUTO-APPROVED"), `§4 src_dir=lib audit --diff --z3 failed: ${audZ3.stdout}\n${audZ3.stderr}`);
+      const audZ3 = runBin(bin, ["audit", "--diff", libDir, libDir]);
+      check(audZ3.status === 0 && audZ3.stdout.includes("PolicyUnchanged"), `§4 src_dir=lib audit --diff failed: ${audZ3.stdout}\n${audZ3.stderr}`);
       check(runBin(bin, ["mutate-spec", "--max-mutants", "2", libDir]).status === 0, `§4 src_dir=lib mutate-spec failed`);
       // `tautc cache clean` safety guard: MUST refuse `cache_dir = "src"` and `.` without deleting user source!
       const unsafeDir = join(tmp, "unsafe-clean");
       writeProjFile(unsafeDir, "taut.toml", `[package]\nname = "unsafe"\n[build]\ncache_dir = "src"\n`);
-      writeProjFile(unsafeDir, "src/Keep.tt", `module Keep\nlevel L1\nrealm shared\npub fn k() -> Int = 1\n`);
+      writeProjFile(unsafeDir, "src/Keep.tt", `module Keep\nrealm shared\npub fn k() -> Int = 1\n`);
       check(runBin(bin, ["cache", "clean"], { cwd: unsafeDir }).status === 1 && existsSync(join(unsafeDir, "src/Keep.tt")), `§4 cache clean must refuse cache_dir='src' and preserve src/Keep.tt`);
       check(runBin(bin, ["cache", "clean", "."], { cwd: unsafeDir }).status === 1 && existsSync(join(unsafeDir, "src/Keep.tt")), `§4 cache clean '.' must exit 1 and preserve files`);
       check(runBin(bin, ["cache", "clean", "src"], { cwd: unsafeDir }).status === 1 && existsSync(join(unsafeDir, "src/Keep.tt")), `§4 cache clean 'src' must exit 1 and preserve files`);
@@ -949,7 +962,7 @@ try { m._fn$SmDemo$boom$raw(10, 0); } catch (e) { console.log(e.stack || String(
       check(runBin(bin, ["check", gitManDir]).status === 1, `§4 manifest cache_dir='.git/objects' must exit 1`);
       const dotSrcDir = join(tmp, "dot-src");
       writeProjFile(dotSrcDir, "taut.toml", `[package]\nname = "dot-src"\n[build]\nsrc_dir = "."\n`);
-      writeProjFile(dotSrcDir, "A.tt", `module A\nlevel L1\nrealm shared\npub export fn one() -> Int = 1\n`);
+      writeProjFile(dotSrcDir, "A.tt", `module A\nrealm shared\npub export fn one() -> Int = 1\n`);
       check(runBin(bin, ["check", dotSrcDir]).status === 0, `§4 src_dir='.' check failed`);
       check(runBin(bin, ["build", "--js", dotSrcDir, "--out", join(dotSrcDir, "dist")]).status === 0, `§4 src_dir='.' build failed`);
       check(runBin(bin, ["cache", "clean"], { cwd: dotSrcDir }).status === 0, `§4 src_dir='.' cache clean .taut-cache failed`);
@@ -957,7 +970,7 @@ try { m._fn$SmDemo$boom$raw(10, 0); } catch (e) { console.log(e.stack || String(
       // P147-D: running from `.` with `src_dir = "lib"` and nested `out_dir = "out/dist"` resolves sourcemaps to real `lib/Demo.tt`!
       const libNestDir = join(tmp, "custom-src-nested");
       writeProjFile(libNestDir, "taut.toml", `[package]\nname = "lib-nest"\n[build]\nsrc_dir = "lib"\nout_dir = "out/dist"\ncache_dir = ".custom-cache"\n`);
-      writeProjFile(libNestDir, "lib/Demo.tt", `module Demo\nlevel L3\nrealm shared\npub export fn inc(x: Int) -> Int\n  requires x >= 0 && x <= 10\n= x + 1\n`);
+      writeProjFile(libNestDir, "lib/Demo.tt", `module Demo\nrealm shared\npub export fn inc(x: Int) -> Int\n  requires x >= 0 && x <= 10\n= x + 1\n`);
       check(runBin(bin, ["build", "--js"], { cwd: libNestDir }).status === 0, `§4 P147-D nested out_dir build from '.' failed`);
       const libNestOut = join(libNestDir, "out/dist");
       const lnPub = JSON.parse(readFileSync(join(libNestOut, "Demo.mjs.map"), "utf8")) as { sources: string[] };
@@ -975,12 +988,12 @@ try { m._fn$SmDemo$boom$raw(10, 0); } catch (e) { console.log(e.stack || String(
       check(bt.status === 1 && bt.stderr.includes("taut.toml"), `§4 malformed taut.toml must exit 1 with error: ${JSON.stringify(bt)}`);
       writeProjFile(badTomlDir, "taut.toml", "[build]\nverified = true\nverified = false\n");
       check(runBin(bin, ["check", badTomlDir]).status === 1, `§4 duplicate key in taut.toml must exit 1`);
-      writeProjFile(badTomlDir, "taut.toml", "[verify]\nseed = 01\n");
+      writeProjFile(badTomlDir, "taut.toml", "[verification]\nrlimit = 01\n");
       check(runBin(bin, ["check", badTomlDir]).status === 1, `§4 leading zero in taut.toml must exit 1`);
 
       // File/directory mode `tautc fmt` + stdin mode + unknown flag + missing dir + comment preservation
       const fmtDir = join(tmp, "fmt_dir");
-      const ugly = `-- Preserve this note\nmodule FmtDemo\nlevel L1\nrealm shared\npub fn add(a: Int, b: Int) -> Int =   a   +   b\n`;
+      const ugly = `-- Preserve this note\nmodule FmtDemo\nrealm shared\npub fn add(a: Int, b: Int) -> Int =   a   +   b\n`;
       const fmtFile = join(fmtDir, "src/FmtDemo.tt");
       writeProjFile(fmtDir, "src/FmtDemo.tt", ugly);
       check(runBin(bin, ["fmt", "--chekc", fmtFile]).status === 2, `§4 fmt unknown flag --chekc must exit 2`);
@@ -997,7 +1010,6 @@ try { m._fn$SmDemo$boom$raw(10, 0); } catch (e) { console.log(e.stack || String(
       // Commit 148: token-stream aligned comment positions (inline, prefix, duplicate-line) + idempotency
       const cmtCase = [
         `module CmtPos`,
-        `level L1`,
         `realm shared`,
         `pub fn alpha_two() -> Int = 2`,
         `-- doc for alpha`,
@@ -1023,43 +1035,44 @@ try { m._fn$SmDemo$boom$raw(10, 0); } catch (e) { console.log(e.stack || String(
       const cf2 = runBin(bin, ["fmt"], { input: outC });
       check(cf2.status === 0 && cf2.stdout === outC, `§4 fmt with comments must be strictly idempotent`);
       // Commit 149: `\\` SQL strings with `--` preserved verbatim + `pub type Color` + reordered `machine` fields
-      const sqlSrc = `module SqlFmt\nlevel L1\nrealm shared\npub fn q() -> Text =\n  \\\\SELECT id -- primary key\n  \\\\FROM gift_cards\n`;
+      const sqlSrc = `module SqlFmt\nrealm shared\npub fn q() -> Text =\n  \\\\SELECT id -- primary key\n  \\\\FROM gift_cards\n`;
       const sf1 = runBin(bin, ["fmt"], { input: sqlSrc });
       const sf2 = runBin(bin, ["fmt"], { input: sf1.stdout });
       check(sf1.status === 0 && sf2.status === 0 && sf1.stdout === sf2.stdout && sf1.stdout.includes("SELECT id -- primary key"), `§4 fmt corrupted '\\\\' SQL string:\n${sf1.stdout}`);
-      const c149Adv = `module AdvFmt\nlevel L3\nrealm shared\n-- doc for Color\npub type Color = Red | Green | Blue\n-- doc for f\npub fn f(x: Int) -> Int = {\n  -- body comment\n  let y = x + 1 -- inline y\n  y\n}\n`;
+      const c149Adv = `module AdvFmt\nrealm shared\n-- doc for Color\npub type Color = Red | Green | Blue\n-- doc for f\npub fn f(x: Int) -> Int = {\n  -- body comment\n  let y = x + 1 -- inline y\n  y\n}\n`;
       const af1 = runBin(bin, ["fmt"], { input: c149Adv });
       check(af1.status === 0 && af1.stdout.indexOf("-- doc for Color") < af1.stdout.indexOf("pub type Color") && af1.stdout.indexOf("-- doc for f") < af1.stdout.indexOf("pub fn f(") && af1.stdout.indexOf("-- body comment") > af1.stdout.indexOf("pub fn f(") && af1.stdout.includes("-- inline y"), `§4 fmt pipe-inserted type dropped/misplaced comments:\n${af1.stdout}`);
       // Commit 150: `\\` comma-comment safety, clause-bucketed `ensures`/`requires`, `uses {}` callback comment, 640-stmt perf
-      const recSql = `module RecSql\nlevel L1\nrealm shared\npub struct Q { sql: Text, n: Int }\npub fn mk() -> Q = Q {\n  sql: \\\\SELECT id\n  \\\\FROM gift_cards\n  , -- note\n  n: 1,\n}\n`;
+      const recSql = `module RecSql\nrealm shared\npub struct Q { sql: Text, n: Int }\npub fn mk() -> Q = Q {\n  sql: \\\\SELECT id\n  \\\\FROM gift_cards\n  , -- note\n  n: 1,\n}\n`;
       const rs1 = runBin(bin, ["fmt"], { input: recSql });
       check(rs1.status === 0 && !rs1.stdout.includes("FROM gift_cards  -- note") && !rs1.stdout.includes("FROM gift_cards -- note") && rs1.stdout.includes("-- note"), `§4 fmt appended comment onto '\\\\' line:\n${rs1.stdout}`);
-      const clSrc = `module ClFmt\nlevel L3\nrealm shared\npub fn g(b: Int) -> Int\n  -- POST\n  ensures match outcome { Ok(v) => v >= 0, Fail(_) => false }\n  -- PRE\n  requires b >= 0\n= b\npub fn h(f: fn(Int) -> Int uses {}) -> Int = f(1) -- callback\n`;
+      const clSrc = `module ClFmt\nrealm shared\npub fn g(b: Int) -> Int\n  -- MEASURE\n  decreases b\n  -- PRE\n  requires b >= 0\n= if b == 0 { 0 } else { g(b: b - 1) }\npub fn h(f: fn(Int) -> Int uses {}) -> Int = f(1) -- callback\n\nsummary rule "g" for g {\n  -- POST\n  result == 0\n}\n`;
       const cl1 = runBin(bin, ["fmt"], { input: clSrc });
-      check(cl1.status === 0 && cl1.stdout.indexOf("-- PRE") < cl1.stdout.indexOf("requires b >= 0") && cl1.stdout.indexOf("-- POST") > cl1.stdout.indexOf("requires b >= 0") && cl1.stdout.indexOf("-- POST") < cl1.stdout.indexOf("ensures match"), `§4 fmt swapped/merged clause comments:\n${cl1.stdout}`);
+      const clauseOrder = ["-- PRE", "requires b >= 0", "-- MEASURE", "decreases b", "-- callback", "-- POST", "result == 0"].map((part) => cl1.stdout.indexOf(part));
+      check(cl1.status === 0 && clauseOrder.every((at, i) => at >= 0 && (i === 0 || at > clauseOrder[i - 1]!)), `§4 fmt swapped/merged clause comments:\n${cl1.stdout}`);
       const bigBody = Array.from({ length: 640 }, (_, i) => `  let v${i} = ${i}`).join("\n");
-      const bigSrc = `module BigFmt\nlevel L1\nrealm shared\npub fn big() -> Int = {\n${bigBody}\n  0\n}\n`;
+      const bigSrc = `module BigFmt\nrealm shared\npub fn big() -> Int = {\n${bigBody}\n  0\n}\n`;
       const t0 = performance.now();
       const bf = runBin(bin, ["fmt"], { input: bigSrc });
       const fmtMs = performance.now() - t0;
       check(bf.status === 0 && fmtMs < 1000, `§4 fmt 640-stmt took ${fmtMs.toFixed(1)} ms (status=${bf.status})`);
       // Commit 151: `uses {}` next to `uses { Db }`, `\\` ++ concat runtime check, `[\\A ++ "x", "y"]`, parameterized reordered machine
-      const cbPair = `module CbPair\nlevel L1\nrealm shared\npub fn run(\n  a: fn(Int) -> Int uses {}, -- callback must be pure\n  b: fn(Int) -> Int uses { Db }, -- hits db\n) -> Int = a(1)\n`;
+      const cbPair = `module CbPair\nrealm shared\npub fn run(\n  a: fn(Int) -> Int uses {}, -- callback must be pure\n  b: fn(Int) -> Int uses { Db }, -- hits db\n) -> Int = a(1)\n`;
       const cbp = runBin(bin, ["fmt"], { input: cbPair });
       check(cbp.status === 0 && cbp.stdout.indexOf("-- callback must be pure") < cbp.stdout.indexOf("b: fn(") && cbp.stdout.includes("-- hits db"), `§4 fmt dropped-uses sibling drifted:\n${cbp.stdout}`);
-      const mlConcat = `module MlConcat\nlevel L1\nrealm shared\npub export fn q() -> Text =\n  \\\\SELECT id FROM gift_cards\n  ++ " WHERE active"\npub fn arr() -> Array(Text) = [\n  \\\\A\n  ++ "x",\n  "y",\n]\n`;
+      const mlConcat = `module MlConcat\nrealm shared\npub export fn q() -> Text =\n  \\\\SELECT id FROM gift_cards\n  ++ " WHERE active"\npub fn arr() -> Array(Text) = [\n  \\\\A\n  ++ "x",\n  "y",\n]\n`;
       const mlc = runBin(bin, ["fmt"], { input: mlConcat });
       check(mlc.status === 0, `§4 fmt ml concat failed: ${mlc.stderr}`);
       const mlcDir = join(tmp, "mlc_proj");
       writeProjFile(mlcDir, "src/MlConcat.tt", mlc.stdout);
       const mlcRun = runBin(bin, ["run", mlcDir, "--fn", "MlConcat.q"]);
       check(mlcRun.status === 0 && mlcRun.stdout.includes("SELECT id FROM gift_cards WHERE active"), `§4 ml concat runtime value corrupted:\n${mlc.stdout}\n${mlcRun.stdout}`);
-      const pmSrc = `module PmMach\nlevel L3\nrealm shared\nimport Core.Array\npub fn init() -> (Array(Int), Array(Array(Int))) = ([], [])\npub fn update(s: Array(Int), m: Array(Int)) -> (Array(Int), Array(Array(Int))) = (s, [])\npub export machine M {\n  cmd: Array(Int), -- cmd field\n  msg: Array(Int), -- msg field\n  state: Array(Int), -- state field\n  init: init,\n  update: update,\n}\n`;
+      const pmSrc = `module PmMach\nrealm shared\nimport Core.Array\npub fn init() -> (Array(Int), Array(Array(Int))) = ([], [])\npub fn update(s: Array(Int), m: Array(Int)) -> (Array(Int), Array(Array(Int))) = (s, [])\npub export machine M {\n  cmd: Array(Int), -- cmd field\n  msg: Array(Int), -- msg field\n  state: Array(Int), -- state field\n  init: init,\n  update: update,\n}\n`;
       const pmf = runBin(bin, ["fmt"], { input: pmSrc });
       const pmLines = pmf.stdout.split("\n");
       check(pmf.status === 0 && pmLines.some((l) => l.includes("cmd:") && l.includes("-- cmd field")) && pmLines.some((l) => l.includes("msg:") && l.includes("-- msg field")) && pmLines.some((l) => l.includes("state:") && l.includes("-- state field")), `§4 fmt parameterized machine fields drifted:\n${pmf.stdout}`);
       // Commit 152: universal FmtBuf `ends_with_ml_str`, exact two-pointer comment preservation, `src_dir = "assets\\"`, O(N) 16,384-string perf
-      const mlAll = `module MlAll\nlevel L1\nrealm shared\nimport Core.Array\npub export fn m() -> Int = match \\\\A\n{\n  "A" => 1,\n  _ => 2,\n}\npub export fn cond(s: Text) -> Int = if s == \\\\ready\n{ 1 } else { 0 }\npub export fn mp(xs: Array(Int)) -> Array(Text) = Array.map(xs, fn(x) => \\\\hello\n,)\n`;
+      const mlAll = `module MlAll\nrealm shared\nimport Core.Array\npub export fn m() -> Int = match \\\\A\n{\n  "A" => 1,\n  _ => 2,\n}\npub export fn cond(s: Text) -> Int = if s == \\\\ready\n{ 1 } else { 0 }\npub export fn mp(xs: Array(Int)) -> Array(Text) = Array.map(xs, fn(x) => \\\\hello\n,)\n`;
       const mlDir = join(tmp, "ml_all_proj");
       writeProjFile(mlDir, "src/MlAll.tt", mlAll);
       check(runBin(bin, ["check", mlDir]).status === 0, `§4 ml_all pre-fmt check failed`);
@@ -1069,7 +1082,6 @@ try { m._fn$SmDemo$boom$raw(10, 0); } catch (e) { console.log(e.stack || String(
       check(mRun.status === 0 && mRun.stdout.includes('"v":"1"'), `§4 ml_all MlAll.m expected 1: ${mRun.stdout}`);
       const c152Cmt = [
         `module C152Cmt`,
-        `level L1`,
         `realm shared`,
         `pub struct Holder {`,
         `  -- inside closing`,
@@ -1085,13 +1097,13 @@ try { m._fn$SmDemo$boom$raw(10, 0); } catch (e) { console.log(e.stack || String(
       const c152f = runBin(bin, ["fmt"], { input: c152Cmt });
       check(c152f.status === 0 && c152f.stdout.indexOf("-- tail before close") < c152f.stdout.indexOf("}") && c152f.stdout.indexOf("-- second") > c152f.stdout.indexOf("b: Array(Int)"), `§4 c152 comment alignment drifted:\n${c152f.stdout}`);
       const altStrs = Array.from({ length: 1024 }, (_, i) => `  let s${i} = "${i % 2 === 0 ? "a" : "b"}"`).join("\n");
-      const altSrc = `module AltStr\nlevel L1\nrealm shared\npub fn f() -> Int = {\n${altStrs}\n  0\n}\n`;
+      const altSrc = `module AltStr\nrealm shared\npub fn f() -> Int = {\n${altStrs}\n  0\n}\n`;
       const ta0 = performance.now();
       const af = runBin(bin, ["fmt"], { input: altSrc });
       check(af.status === 0 && performance.now() - ta0 < 500, `§4 fmt 1024 alternating strings took ${(performance.now() - ta0).toFixed(1)} ms`);
       const bsSrcProj = join(tmp, "bs-src-proj");
       writeProjFile(bsSrcProj, "taut.toml", `[package]\nname = "bs-src"\n[build]\nsrc_dir = "assets\\\\"\n`);
-      writeProjFile(bsSrcProj, "assets\\/Demo.tt", `module Demo\nlevel L3\nrealm shared\npub export fn inc(x: Int) -> Int\n  requires x >= 0 && x <= 10\n  ensures match outcome { Ok(v) => v == x + 1, Fail(_) => false }\n= x + 1\ntest "ok" = inc(x: 1) == 2\n`);
+      writeProjFile(bsSrcProj, "assets\\/Demo.tt", `module Demo\nrealm shared\npub export fn inc(x: Int) -> Int\n  requires x >= 0 && x <= 10\n= x + 1\ntest "ok" = inc(x: 1) == 2\n\nsummary rule "inc" for inc {\n  result == x + 1\n}\n`);
       check(runBin(bin, ["check", bsSrcProj]).status === 0, `§4 src_dir='assets\\\\' check failed`);
       check(runBin(bin, ["verify", bsSrcProj]).status === 0, `§4 src_dir='assets\\\\' verify failed`);
       check(runBin(bin, ["test", bsSrcProj]).status === 0, `§4 src_dir='assets\\\\' test failed`);
@@ -1100,7 +1112,7 @@ try { m._fn$SmDemo$boom$raw(10, 0); } catch (e) { console.log(e.stack || String(
       check(bsRunDemo.status === 0 && bsRunDemo.stdout.includes('"v":"4"'), `§4 src_dir='assets\\\\' run failed: ${bsRunDemo.stdout}`);
 
       // Commit 153: single-pass `item_strs` (24-deep nested calls < 200 ms), `Box`/`{}`/`@doc` ml_str, `-> fn uses {}`, `@attr machine`, Opus R1-R3
-      const c153Ml = `module C153Ml\nlevel L1\nrealm shared\npub struct Box {\n  cb: fn(Int) -> Text,\n}\npub fn mk() -> Box = Box {\n  cb: fn(x) => \\\\hello\n  , -- handler\n}\n`;
+      const c153Ml = `module C153Ml\nrealm shared\npub struct Box {\n  cb: fn(Int) -> Text,\n}\npub fn mk() -> Box = Box {\n  cb: fn(x) => \\\\hello\n  , -- handler\n}\n`;
       const c153MlDir = join(tmp, "c153_ml");
       writeProjFile(c153MlDir, "src/C153Ml.tt", c153Ml);
       check(runBin(bin, ["check", c153MlDir]).status === 0, `§4 c153 ml pre-check failed`);
@@ -1111,12 +1123,12 @@ try { m._fn$SmDemo$boom$raw(10, 0); } catch (e) { console.log(e.stack || String(
       check(c153MlSrc2.includes("-- handler"), `§4 c153 ml dropped -- handler comment:\n${c153MlSrc2}`);
       check(runBin(bin, ["fmt", "--check", join(c153MlDir, "src")]).status === 0, `§4 c153 ml fmt must be idempotent`);
 
-      const c153RetUses = `module C153Ret\nlevel L1\nrealm shared\npub fn f() -> fn(Int) -> Int uses {} = fn(x) => x\npub let g: fn(Int) -> Int uses {} = {\n  -- inside\n  fn(x) => x\n}\n`;
+      const c153RetUses = `module C153Ret\nrealm shared\npub fn f() -> fn(Int) -> Int uses {} = fn(x) => x\npub let g: fn(Int) -> Int uses {} = {\n  -- inside\n  fn(x) => x\n}\n`;
       const c153Rf1 = runBin(bin, ["fmt"], { input: c153RetUses });
       const c153Rf2 = runBin(bin, ["fmt"], { input: c153Rf1.stdout });
       check(c153Rf1.status === 0 && c153Rf2.stdout === c153Rf1.stdout && c153Rf1.stdout.indexOf("-- inside") > c153Rf1.stdout.indexOf("pub let g") && c153Rf1.stdout.indexOf("-- inside") < c153Rf1.stdout.indexOf("fn(x) => x", c153Rf1.stdout.indexOf("pub let g")), `§4 c153 ret uses {} drifted:\n${c153Rf1.stdout}`);
 
-      const c153Mach = `module C153Mach\nlevel L3\nrealm shared\nimport Core.Array\npub fn init() -> (Array(Int), Array(Array(Int))) = ([], [])\npub fn update(s: Array(Int), m: Array(Int)) -> (Array(Int), Array(Array(Int))) = (s, [])\n@doc("counter")\npub export machine Meter {\n  cmd: Array(Int), -- cmd f\n  msg: Array(Int), -- msg f\n  state: Array(Int), -- state f\n  init: init, -- init f\n  update: update, -- update f\n}\n`;
+      const c153Mach = `module C153Mach\nrealm shared\nimport Core.Array\npub fn init() -> (Array(Int), Array(Array(Int))) = ([], [])\npub fn update(s: Array(Int), m: Array(Int)) -> (Array(Int), Array(Array(Int))) = (s, [])\n@doc("counter")\npub export machine Meter {\n  cmd: Array(Int), -- cmd f\n  msg: Array(Int), -- msg f\n  state: Array(Int), -- state f\n  init: init, -- init f\n  update: update, -- update f\n}\n`;
       const c153Mf = runBin(bin, ["fmt"], { input: c153Mach });
       const c153Mlns = c153Mf.stdout.split("\n");
       check(
@@ -1131,20 +1143,19 @@ try { m._fn$SmDemo$boom$raw(10, 0); } catch (e) { console.log(e.stack || String(
 
       let nestedExpr = `Array.map(xs, fn(x) => \\\\hello\n,)`;
       for (let k = 0; k < 24; k++) nestedExpr = `keep(${nestedExpr})`;
-      const nestedSrc = `module Nest24\nlevel L1\nrealm shared\nimport Core.Array\nfn keep(v: Array(Text)) -> Array(Text) = v\npub fn run(xs: Array(Int)) -> Array(Text) = ${nestedExpr}\n`;
+      const nestedSrc = `module Nest24\nrealm shared\nimport Core.Array\nfn keep(v: Array(Text)) -> Array(Text) = v\npub fn run(xs: Array(Int)) -> Array(Text) = ${nestedExpr}\n`;
       const tn0 = performance.now();
       const nRes = runBin(bin, ["fmt"], { input: nestedSrc });
       const nestMs = performance.now() - tn0;
       check(nRes.status === 0 && nestMs < 500, `§4 c153 24-nested fmt took ${nestMs.toFixed(1)} ms (status=${nRes.status})`);
 
-      const c153R3 = `module C153R3\nlevel L1\nrealm shared\npub error E = | Bad\npub struct S {\n  a: fn(Int) -> Int fails {}, -- a\n  -- lead b\n  b: fn(Int) -> Int fails { E },\n}\n`;
+      const c153R3 = `module C153R3\nrealm shared\npub error E = | Bad\npub struct S {\n  a: fn(Int) -> Int fails {}, -- a\n  -- lead b\n  b: fn(Int) -> Int fails { E },\n}\n`;
       const r3f = runBin(bin, ["fmt"], { input: c153R3 });
       check(r3f.status === 0 && r3f.stdout.indexOf("-- a") < r3f.stdout.indexOf("-- lead b") && r3f.stdout.indexOf("-- lead b") < r3f.stdout.indexOf("b: fn("), `§4 c153 R3 drifted:\n${r3f.stdout}`);
 
       // Commit 154: decl-level empty uses/fails, foreign fn named timeout, @doc({ label }) machine, FnTy empty uses, >80-char single-line width (CLI + LSP)
       const c154Src = [
         `module C154Fmt`,
-        `level L1`,
         `realm server`,
         `import Core.Array`,
         `pub export fn price(n: Int) -> Int uses {} fails {} = {`,
@@ -1218,7 +1229,6 @@ try { m._fn$SmDemo$boom$raw(10, 0); } catch (e) { console.log(e.stack || String(
       // Commit 155: `where` resets `in_fn_ty`, return `FnTy` parens with decl clauses, defensive unmatched-block fallback, `foreign fn` `cancel timeout` (CLI + LSP + `tautc check`)
       const c155CheckSrc = [
         `module C155Fmt`,
-        `level L1`,
         `realm server`,
         `pub error E = | Bad`,
         `pub cap Db in realm server`,
@@ -1250,7 +1260,6 @@ try { m._fn$SmDemo$boom$raw(10, 0); } catch (e) { console.log(e.stack || String(
       ].join("\n");
       const c155ForeignSrc = [
         `module C155Foreign`,
-        `level L1`,
         `realm server`,
         `pub foreign fn Ext.fetch(url: Text) -> Int`,
         `  -- cancel mode`,
@@ -1324,10 +1333,9 @@ try { m._fn$SmDemo$boom$raw(10, 0); } catch (e) { console.log(e.stack || String(
         c155Lsp.kill();
       }
 
-      // Commit 156: nested `FnTy` parens, foreign-clause & contextual `unspecified` `in_fn_ty` reset, stateful `skip_foreign_arg`, return-type inline comments (CLI + LSP + `tautc check`)
+      // Commit 156: nested `FnTy` parens, foreign-clause `in_fn_ty` reset, stateful `skip_foreign_arg`, return-type inline comments (CLI + LSP + `tautc check`)
       const c156Src = [
         `module C156Fmt`,
-        `level L1`,
         `realm server`,
         `pub cap Async in realm server`,
         `pub cap Db in realm server`,
@@ -1346,7 +1354,6 @@ try { m._fn$SmDemo$boom$raw(10, 0); } catch (e) { console.log(e.stack || String(
       ].join("\n");
       const c156EdgeSrc = [
         `module C156Edge`,
-        `level L1`,
         `realm server`,
         `pub cap Db in realm server`,
         `pub error E = | Bad`,
@@ -1368,8 +1375,8 @@ try { m._fn$SmDemo$boom$raw(10, 0); } catch (e) { console.log(e.stack || String(
         `  via "fetch"`,
         `  -- trust mode`,
         `  trusted true`,
-        `pub fn unspec(x: a, n: Int) -> fn(Int) -> Int uses { Db }`,
-        `  unspecified extra -- sep_c`,
+        `pub fn eff(x: a, n: Int) -> fn(Int) -> Int uses { Db }`,
+        `  requires n >= 0 -- sep_c`,
         `  uses {} -- decl_u`,
         `= fn(y) => y`,
         ``,
@@ -1407,7 +1414,7 @@ try { m._fn$SmDemo$boom$raw(10, 0); } catch (e) { console.log(e.stack || String(
           c156EOut.includes("-- trust mode\n  trusted true"),
         `§4 c156 cancel timeout stateful skip comments drifted:\n${c156EOut}`,
       );
-      check(c156EOut.includes("unspecified extra  -- sep_c") && c156EOut.includes("uses {}  -- decl_u"), `§4 c156 contextual unspecified comments drifted:\n${c156EOut}`);
+      check(c156EOut.includes("requires n >= 0  -- sep_c") && c156EOut.includes("uses {}  -- decl_u"), `§4 c156 clause comments after an effectful FnTy drifted:\n${c156EOut}`);
 
       // Verify LSP formatting matches CLI fmt byte-for-byte on both Commit 156 fixtures
       const c156LspDir = join(tmp, "c156_lsp");
@@ -1440,17 +1447,18 @@ try { m._fn$SmDemo$boom$raw(10, 0); } catch (e) { console.log(e.stack || String(
         c156Lsp.kill();
       }
 
-      // Commit 157: restricted contextual `unspecified <ident>`, scoped `only_added_rparen`, `) ->` guard for last-param own-line/inline comments, `idx: 182` (CLI + LSP + `tautc check`)
+      // Commit 157: `unspecified` as an ordinary name, scoped `only_added_rparen`, `) ->` guard for last-param own-line/inline comments, `idx: 182` (CLI + LSP + `tautc check`)
       const c157Src = [
         `module C157Fmt`,
-        `level L1`,
         `realm server`,
         `pub error E = | Bad`,
         `pub struct R { unspecified: Bool }`,
         `pub fn u1(unspecified: Bool) -> Bool`,
-        `  ensures unspecified -- post`,
         `  requires unspecified -- pre`,
         `= unspecified`,
+        `summary rule "u1" for u1 {`,
+        `  unspecified -- post`,
+        `}`,
         `pub fn u2(r: R) -> Bool`,
         `  requires r.unspecified -- field pre`,
         `= r.unspecified`,
@@ -1482,7 +1490,7 @@ try { m._fn$SmDemo$boom$raw(10, 0); } catch (e) { console.log(e.stack || String(
       const c157Out = c157f1.stdout;
       check(
         c157Out.includes("requires unspecified  -- pre") &&
-          c157Out.includes("ensures unspecified  -- post") &&
+          c157Out.includes("  unspecified -- post") &&
           c157Out.includes("requires r.unspecified  -- field pre"),
         `§4 c157 unspecified param/field comments drifted:\n${c157Out}`,
       );
@@ -1531,26 +1539,24 @@ try { m._fn$SmDemo$boom$raw(10, 0); } catch (e) { console.log(e.stack || String(
         c157Lsp.kill();
       }
 
-      // Commit 158: `can_end_prev_clause` in `is_unspecified_clause`, `rparen_run_before_comma`, `"-> "`-scoped `only_added_rparen`, arrow-adjacent `) ->` guard (CLI + LSP + `tautc check`)
+      // Commit 158: `unspecified` operands between clauses, `rparen_run_before_comma`, `"-> "`-scoped `only_added_rparen`, arrow-adjacent `) ->` guard (CLI + LSP + `tautc check`)
       const c158Src = [
         `module C158Fmt`,
-        `level L1`,
         `realm server`,
         `pub struct Out { ok: Bool, extra: Int }`,
         `pub fn u1(unspecified: Bool) -> Out`,
-        `  ensures unspecified -- post1`,
         `  requires true -- pre1`,
-        `  unspecified extra -- sep_c`,
         `= Out { ok: unspecified, extra: 1 }`,
+        `summary rule "u1" for u1 {`,
+        `  result.ok == unspecified -- post1`,
+        `}`,
         `pub fn u2(n: Int, unspecified: Bool) -> Out`,
         `  requires n > 0 || unspecified`,
         `  uses {}`,
-        `  unspecified extra -- extra is free`,
         `= Out { ok: unspecified, extra: 2 }`,
         `pub fn u3(unspecified: Bool) -> Out`,
         `  requires unspecified -- pre3`,
-        `  unspecified extra -- unspec3`,
-        `  ensures true -- post3`,
+        `  uses {} -- pure3`,
         `= Out { ok: unspecified, extra: 3 }`,
         `pub struct B { a: Int, b: Int }`,
         `pub fn arr(x: Int) -> Array(Array(Int)) = [`,
@@ -1594,13 +1600,11 @@ try { m._fn$SmDemo$boom$raw(10, 0); } catch (e) { console.log(e.stack || String(
       const c158Out = c158f1.stdout;
       check(
         c158Out.includes("requires true  -- pre1") &&
-          c158Out.includes("ensures unspecified  -- post1") &&
-          c158Out.includes("unspecified extra  -- sep_c") &&
-          c158Out.includes("unspecified extra  -- extra is free") &&
+          c158Out.includes("result.ok == unspecified -- post1") &&
+          c158Out.includes("requires n > 0 || unspecified") &&
           c158Out.includes("requires unspecified  -- pre3") &&
-          c158Out.includes("unspecified extra  -- unspec3") &&
-          c158Out.includes("ensures true  -- post3"),
-        `§4 c158 mixed unspecified comments drifted:\n${c158Out}`,
+          c158Out.includes("uses {}  -- pure3"),
+        `§4 c158 unspecified operand comments drifted:\n${c158Out}`,
       );
       check(
         c158Out.includes("],  -- first\n") &&
@@ -1646,26 +1650,23 @@ try { m._fn$SmDemo$boom$raw(10, 0); } catch (e) { console.log(e.stack || String(
         c158Lsp.kill();
       }
 
-      // Commit 159: exact `paren_stripped` stack, token-stream `is_tok_in_sig_ret_type`, `KwUnreachable`/`Question` + `skip_unspec_name` (CLI + LSP + `tautc check`)
+      // Commit 159: exact `paren_stripped` stack, token-stream `is_tok_in_sig_ret_type`, `KwUnreachable`/`Question` (CLI + LSP + `tautc check`)
       const c159Src = [
         `module C159Fmt`,
-        `level L1`,
         `realm server`,
         `pub struct UOut { unspecified: Bool, extra: Int }`,
         `pub fn u1(x: Bool) -> UOut`,
         `  requires x || unreachable -- pre`,
-        `  unspecified extra -- free`,
-        `  ensures true`,
+        `  uses {} -- free`,
         `= UOut { unspecified: x, extra: 1 }`,
         `pub fn u2(x: Bool) -> UOut`,
-        `  ensures unreachable -- unreach`,
-        `  unspecified extra -- unspec2`,
-        `  ensures true -- ens2`,
+        `  requires unreachable -- unreach`,
+        `  requires true -- req2`,
         `= UOut { unspecified: x, extra: 2 }`,
         `pub fn u3(x: Bool) -> UOut`,
-        `  unspecified unspecified -- u1`,
+        `  requires x -- u1`,
         `  requires true`,
-        `  unspecified extra -- u2`,
+        `  uses {} -- u2`,
         `= UOut { unspecified: x, extra: 3 }`,
         `pub fn id(x: Int) -> Int = x`,
         `pub fn inner(a: Int, b: Int) -> Int = a + b`,
@@ -1718,13 +1719,12 @@ try { m._fn$SmDemo$boom$raw(10, 0); } catch (e) { console.log(e.stack || String(
       const c159Out = c159f1.stdout;
       check(
         c159Out.includes("requires x || unreachable  -- pre") &&
-          c159Out.includes("unspecified extra  -- free") &&
-          c159Out.includes("ensures unreachable  -- unreach") &&
-          c159Out.includes("unspecified extra  -- unspec2") &&
-          c159Out.includes("ensures true  -- ens2") &&
-          c159Out.includes("unspecified unspecified  -- u1") &&
-          c159Out.includes("unspecified extra  -- u2"),
-        `§4 c159 unreachable / unspecified unspecified comments drifted:\n${c159Out}`,
+          c159Out.includes("uses {}  -- free") &&
+          c159Out.includes("requires unreachable  -- unreach") &&
+          c159Out.includes("requires true  -- req2") &&
+          c159Out.includes("requires x  -- u1") &&
+          c159Out.includes("uses {}  -- u2"),
+        `§4 c159 unreachable operand comments drifted:\n${c159Out}`,
       );
       check(
         c159Out.includes("x,  -- second\n") &&
@@ -1781,7 +1781,6 @@ try { m._fn$SmDemo$boom$raw(10, 0); } catch (e) { console.log(e.stack || String(
       // Commit 160: `is_lparen_delim_head` guard in `is_redundant_outer_lparen`, `saw_arrow = false` on `Eq`/`FatArrow` for `opaque type Mapper` (CLI + LSP + `tautc check`)
       const c160Src = [
         `module C160Fmt`,
-        `level L1`,
         `realm shared`,
         `pub opaque type Mapper = fn(Int) -> Array(`,
         `  Int, -- elements`,
@@ -1875,7 +1874,6 @@ try { m._fn$SmDemo$boom$raw(10, 0); } catch (e) { console.log(e.stack || String(
       // Commit 161: `has_cmt_on_fmt_tok[fi + 1]` guard in `only_added_rparen` preserving comment order & preventing merge (CLI + LSP + `tautc check`)
       const c161Src = [
         `module C161Fmt`,
-        `level L1`,
         `realm server`,
         `pub error E = | Bad`,
         `pub opaque type MCtrl = fn(Int) -> Array(`,
@@ -1989,7 +1987,6 @@ try { m._fn$SmDemo$boom$raw(10, 0); } catch (e) { console.log(e.stack || String(
       // Commit 162: strict O(N) `ret_cmt_count` (no merge, no reversal, lone own-line `-- elements` inline, 16,384-element tuple < 30 ms)
       const c162Src = [
         `module C162Fmt`,
-        `level L1`,
         `realm server`,
         `pub error E = | Bad`,
         `pub fn f_ord(`,
@@ -2127,7 +2124,7 @@ try { m._fn$SmDemo$boom$raw(10, 0); } catch (e) { console.log(e.stack || String(
 
       // O(N) perf check: 16,384-element commented tuple must format in < 30 ms! (use single-line? multiline 16384 items)
       const tupItems = Array.from({ length: 16384 }, (_, i) => `  ${i}, -- c${i}`).join("\n");
-      const bigTupSrc = `module BigTup\nlevel L1\nrealm shared\npub fn t() -> Int = {\n  let x = (\n${tupItems}\n  )\n  0\n}\n`;
+      const bigTupSrc = `module BigTup\nrealm shared\npub fn t() -> Int = {\n  let x = (\n${tupItems}\n  )\n  0\n}\n`;
       const tb0 = performance.now();
       const bigTupRes = runBin(bin, ["fmt"], { input: bigTupSrc });
       const bigTupMs = performance.now() - tb0;
@@ -2136,7 +2133,6 @@ try { m._fn$SmDemo$boom$raw(10, 0); } catch (e) { console.log(e.stack || String(
       // Commit 163: universal O(N) `last_cmt_on_line` monotonicity & no-merge guard (Astra stripped-paren + Opus folded `uses {}` on multi-param/0-param `fn` & `opaque type`)
       const c163Src = [
         `module C163Fmt`,
-        `level L1`,
         `realm server`,
         `pub error E = | Bad`,
         `pub fn af(x: Int) -> (Int -- first`,
@@ -2234,10 +2230,10 @@ try { m._fn$SmDemo$boom$raw(10, 0); } catch (e) { console.log(e.stack || String(
         c163Lsp.kill();
       }
 
-      console.log(`  [§4] tautc init (3 templates), taut.toml defaults/overrides, fmt & --version: OK`);
+      console.log(`  [§4] tautc init (default, core, async and ui), taut.toml defaults/overrides, fmt & --version: OK`);
     }
 
-    const z3Left = countZombieZ3();
+    const z3Left = countTestZ3();
     check(z3Left === 0, `lingering zombie z3 processes: ${z3Left}`);
     console.log(`PASS diff_phase5a (${runtimeFlag}): ${checks}/${checks} checks, zombieZ3=${z3Left}`);
   } finally {

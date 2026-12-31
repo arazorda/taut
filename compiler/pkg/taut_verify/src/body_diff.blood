@@ -1,0 +1,144 @@
+namespace taut_verify
+
+// A relation for one checked entry. Only parameters, type constructors,
+// and equal literal tables may be shared between the two programs.
+struct BodyTerm {
+    name: str,
+    module_name: str,
+    function: str,
+    prefix: str,
+    domain: str,
+    outcome: str,
+    literals: Vec<str>,
+    params: Vec<str>,
+}
+
+pub struct BodyAudit {
+    enabled: bool,
+    complete: bool,
+    safe: bool,
+    bytes: u64,
+    bodies: Vec<BodyTerm>,
+}
+
+fn BodyAudit.empty() -> BodyAudit {
+    BodyAudit { enabled: false, complete: true, safe: true, bytes: 0u64, bodies: Vec.new() }
+}
+
+pub struct AuditInput {
+    pub tc: taut_typecheck.TypecheckResult,
+    pub index: std.Map<str, u64>,
+}
+
+fn body_terms(input: AuditInput, asts: Vec<taut_syntax.Ast>, rt: taut_interp.Interp) -> BodyAudit needs { std.sys.Host } fails { std.sys.IoError } {
+    let opts = VerifyOptions.default()
+    opts.unfold_package = true
+    opts.ci_mode = true
+    opts.z3_only = true
+    opts.replay_counterexamples = false
+    let deps = ProofDependencies.empty()
+    deps.audit.enabled = true
+    let local = ObligationCache.disabled()
+    let report = verify_checked_project(input.tc.clone(), asts.clone(), input.index.clone(), Vec.new(), Vec.new(),
+        opts, std.Set.new(), Vec.new(), std.sys.Clock.now(), mut local, mut deps)?
+    if report.solver_error.len() > 0u64 { deps.audit.complete = false }
+    // A missing observable body is never agreement.
+    let expected = 0u64
+    let i = 0u64
+    while i < rt.modules.len() {
+        if !rt.env.modules[i].is_std {
+            let j = 0u64
+            while j < rt.modules[i].fns.len() {
+                let f = rt.modules[i].fns[j]
+                if (f.is_pub || f.is_export) && !f.is_spec && !f.is_proof { expected = expected + 1u64 }
+                j = j + 1u64
+            }
+            if i >= report.modules.len() || !report.modules[i].all_proved { deps.audit.safe = false }
+        }
+        i = i + 1u64
+    }
+    if expected == 0u64 || deps.audit.bodies.len() != expected { deps.audit.complete = false }
+    deps.audit
+}
+
+fn matching_declarations(a: BodyTerm, b: BodyTerm) -> bool {
+    if a.prefix != b.prefix || a.literals.len() != b.literals.len() || a.params.len() != b.params.len() { return false }
+    let i = 0u64
+    while i < a.literals.len() {
+        if a.literals[i] != b.literals[i] { return false }
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < a.params.len() {
+        if a.params[i] != b.params[i] { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+fn query_body(mut sess: Z3Session, a: BodyTerm, formula: view str, model: bool) -> Z3QueryResult needs { std.sys.Clock } {
+    sess.check(Z3Query { id: a.name.clone(), smt_body: "${a.prefix}\n(assert ${formula})", want_model: model, rlimit: 1000000u64 })
+}
+
+fn compare_terms(mut sess: Z3Session, old: BodyAudit, current: BodyAudit,
+    mut left: taut_interp.Interp, mut right: taut_interp.Interp) -> (str, str) needs { std.sys.Clock } {
+    let i = 0u64
+    while i < old.bodies.len() {
+        let a = old.bodies[i]
+        let j = 0u64
+        while j < current.bodies.len() && current.bodies[j].name != a.name { j = j + 1u64 }
+        if j == current.bodies.len() { return ("Ineligible", "null") }
+        let b = current.bodies[j]
+        if !matching_declarations(a, b) { return ("Unknown", "null") }
+        if a.domain != b.domain {
+            let disagreement = query_body(mut sess, a, "(xor ${a.domain} ${b.domain})", false)
+            if disagreement.status is Z3SatStatus.Sat { return ("Ineligible", "null") }
+            if !(disagreement.status is Z3SatStatus.Unsat) { return ("Unknown", "null") }
+        }
+        let inhabited = query_body(mut sess, a, a.domain, false)
+        if !(inhabited.status is Z3SatStatus.Sat) { return ("Unknown", "null") }
+        let diff = query_body(mut sess, a, "(and ${a.domain} (distinct ${a.outcome} ${b.outcome}))", true)
+        if diff.status is Z3SatStatus.Sat && diff.has_model {
+            let args: Vec<str> = Vec.new()
+            let k = 0u64
+            while k < a.params.len() {
+                let key = "p_${smt_safe_id(a.params[k])}"
+                match diff.model.get_view_str(key) {
+                    .Some(v) => args.push(v.to_owned()),
+                    .None => return ("Unknown", "null"),
+                }
+                k = k + 1u64
+            }
+            k = 0u64
+            while k < a.literals.len() {
+                let atom = match diff.model.get_view_str("__taut_str_${k}") { .Some(v) => v.to_owned(), .None => "" }
+                if atom.len() > 0u64 { diff.model.insert(":literal:${atom}", a.literals[k].clone()) }
+                k = k + 1u64
+            }
+            let candidate = taut_interp.RuleModel { terms: args, bindings: diff.model }
+            return taut_interp.replay_difference(mut left, mut right, a.module_name, a.function, candidate)
+        }
+        if !(diff.status is Z3SatStatus.Unsat) { return ("Unknown", "null") }
+        i = i + 1u64
+    }
+    // A replayed difference stands on its own. Equality additionally
+    // requires totality and all safety obligations on both sides.
+    (if old.safe && current.safe { "Equivalent" } else { "Unknown" }, "null")
+}
+
+pub fn compare_checked_bodies(inputs: [AuditInput], old_asts: Vec<taut_syntax.Ast>,
+    new_asts: Vec<taut_syntax.Ast>) -> (str, str, str) needs { std.sys.Host } fails { std.sys.IoError } {
+    let left = taut_interp.Interp.new_with_reports(inputs[0u64].tc.env.clone(), old_asts, inputs[0u64].index, inputs[0u64].tc.reports, true)
+    let right = taut_interp.Interp.new_with_reports(inputs[1u64].tc.env.clone(), new_asts, inputs[1u64].index, inputs[1u64].tc.reports, true)
+    let (fast, concrete) = taut_interp.compare_rule_versions(mut left, mut right)
+    if fast != "Unknown" { return (fast.clone(), concrete, if fast == "Equivalent" { "Enumeration" } else { "Execution" }) }
+    let old = body_terms(inputs[0u64], old_asts, left)?
+    if !old.complete { return ("Unknown", "null", "IncompleteBody") }
+    let current = body_terms(inputs[1u64], new_asts, right)?
+    if !current.complete { return ("Unknown", "null", "IncompleteBody") }
+    if old.bodies.len() != current.bodies.len() { return ("Ineligible", "null", "ChangedSurface") }
+    let sess = Z3Session.open(Z3SessionOptions.default())?
+    let (status, witness) = compare_terms(mut sess, old, current, mut left, mut right)
+    Z3Session.close(move sess)
+    (status, witness, "Symbolic")
+}

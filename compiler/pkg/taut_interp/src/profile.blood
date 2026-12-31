@@ -1,0 +1,411 @@
+namespace taut_interp
+
+fn worker_fn(rt: Interp, mi: u32, name: view str) -> u32 fails { InterpTrap } {
+    match rt.modules[mi.to_u64()].find_fn(name) {
+        .Some(v) => v, .None => fail incomplete("Unresolved worker function '${name}'"),
+    }
+}
+
+fn worker_call(mut rt: Interp, mi: u32, fi: u32, args: Vec<ValId>) -> ValId fails { InterpTrap } {
+    let sig = rt.call_fn(mi, fi, args)?
+    if sig.kind != 0u8 { fail incomplete("Worker did not produce a value") }
+    sig.val
+}
+
+fn worker_bool(rt: Interp, v: ValId) -> bool fails { InterpTrap } {
+    match rt.vp.vals[v.raw.to_u64()] {
+        Value.Bool { val } => val,
+        _ => fail incomplete("Invalid worker predicate"),
+    }
+}
+
+fn schedule_intern(mut rt: Interp, mut g: ScheduleGraph, state: ValId, spent: u64,
+    parent: u32, via: u32) -> u32 fails { InterpTrap } {
+    check_run_state(rt.vp, state, 0u32)?
+    let b = std.bytes.Bytes.new()
+    b.push_str("${spent}:")
+    dump_tagged_val(mut b, rt.vp, state)
+    let key = try { b.into_str()? } catch { _ => fail incomplete("Invalid state key") }
+    match g.seen.get_view_str(key) {
+        .Some(i) => {
+            if !val_eq_checked(rt.vp, g.nodes[i.to_u64()].state, state, true)? { fail incomplete("State key collision") }
+            return i
+        },
+        .None => {},
+    }
+    let id = append_schedule_node(mut g, state, spent, parent, via)?
+    g.seen.insert(key, id)
+    id
+}
+
+fn append_schedule_node(mut g: ScheduleGraph, state: ValId, spent: u64, parent: u32, via: u32) -> u32 fails { InterpTrap } {
+    let id = g.nodes.len().to_u32()
+    if id >= 16384u32 { fail search_limit("Schedule state limit") }
+    let depth = if parent == NO_VAL { 0u64 } else { g.nodes[parent.to_u64()].depth + 1u64 }
+    g.nodes.push(ScheduleNode { state, flags: ValId { raw: NO_VAL }, spent, parent, via, depth, enabled: 0u64,
+        next: no_predecessors(g.actions.len()), incoming: Vec.new(), pending: false, goal: false, terminal: false })
+    id
+}
+
+fn action_mask(actions: [str], bindings: [str]) -> u64 fails { InterpTrap } {
+    let bits = 0u64
+    let i = 0u64
+    while i < bindings.len() {
+        let j = 0u64
+        while j < actions.len() && actions[j] != bindings[i] { j = j + 1u64 }
+        if j == actions.len() { fail incomplete("Missing action binding") }
+        bits = bits | action_bit(j)
+        i = i + 1u64
+    }
+    bits
+}
+
+fn worker_failure(vp: ValPool, g: ScheduleGraph, cursor: u64, mut r: RuleRun, reason: view str) fails { InterpTrap } {
+    let prefix = initial_path(g, cursor.to_u32())
+    let empty: Vec<u32> = Vec.new()
+    r.inputs = trace_schedule(vp, g, cursor, prefix.view_of(), empty.view_of())?
+    r.status = "Refuted"
+    r.detail = reason.to_owned()
+}
+
+fn command_range(vp: ValPool, value: ValId) -> ValRange fails { InterpTrap } {
+    match vp.vals[value.raw.to_u64()] {
+        Value.Array { elems } => elems,
+        _ => fail incomplete("Invalid command queue"),
+    }
+}
+
+// start() invokes each initial command separately. Its descendants drain
+// before the next initial command. During dispatch, new synchronous replies
+// join the tail of the current queue. Pure performers can be evaluated at
+// dequeue time because they have no access to state or the external world.
+fn app_snapshot(mut rt: Interp, state: ValId, output: ValId, previous: ValId) -> ValId fails { InterpTrap } {
+    let queue: Vec<ValId> = Vec.new()
+    let later: Vec<ValId> = Vec.new()
+    let initial = output
+    if previous.raw != NO_VAL {
+        initial = rt.eval_field_on(previous, "startup")?
+        let pending = rt.eval_field_on(previous, "pending")?
+        let rest = command_range(rt.vp, pending)?
+        let fresh = command_range(rt.vp, output)?
+        let i = 1u32
+        while i < rest.len {
+            queue.push(rt.vp.id_at(rest, i))
+            i = i + 1u32
+        }
+        i = 0u32
+        while i < fresh.len {
+            queue.push(rt.vp.id_at(fresh, i))
+            i = i + 1u32
+        }
+    }
+    let backlog = command_range(rt.vp, initial)?
+    let i = 0u32
+    if queue.len() == 0u64 && backlog.len != 0u32 {
+        queue.push(rt.vp.id_at(backlog, 0u32))
+        i = 1u32
+    }
+    if queue.len() + backlog.len.to_u64() - i.to_u64() > 1024u64 {
+        fail search_limit("Controller command queue budget")
+    }
+    while i < backlog.len {
+        later.push(rt.vp.id_at(backlog, i))
+        i = i + 1u32
+    }
+    let pending = rt.vp.mk_array(queue.view_of())
+    let startup = rt.vp.mk_array(later.view_of())
+    let names: [str; 4] = ["state", "cmds", "pending", "startup"]
+    let values: [ValId; 4] = [state, output, pending, startup]
+    rt.vp.mk_record(names, values)
+}
+
+fn command_reply(mut rt: Interp, index: u32, cmd: ValId) -> ValId fails { InterpTrap } {
+    let f = rt.env.fns[index.to_u64()]
+    let mi = f.mod_idx
+    let fi = worker_fn(rt, mi, f.name)?
+    let args: Vec<ValId> = Vec.new()
+    args.push(cmd)
+    worker_call(mut rt, mi, fi, args)?
+}
+
+// Include ordered output commands in state identity. Two edges reaching
+// the same state can have different progress predicates on their outputs.
+fn machine_initials(mut rt: Interp, root: RunRoot, mut g: ScheduleGraph, mut r: RuleRun) fails { InterpTrap } {
+    let flags = machine_flags(mut rt, root)?
+    for flag in move flags {
+        let result = machine_start(mut rt, root, flag, mut r)?
+        if result.raw == NO_VAL { continue }
+        let (state, output, _) = machine_output(mut rt, result, root.pair)?
+        let snapshot = if root.performer == NO_VAL { machine_snapshot(mut rt.vp, state, output) }
+            else { app_snapshot(mut rt, state, output, ValId { raw: NO_VAL })? }
+        let idx = schedule_intern(mut rt, mut g, snapshot, 0u64, NO_VAL, NO_VAL)?
+        if root.arity == 1u32 { g.nodes[idx.to_u64()].flags = flag }
+    }
+}
+
+// A machine action delivers one message. A worker action invokes the
+// exported dispatcher and checks that blocked actions preserve state.
+fn profile_step(mut rt: Interp, mi: u32, step: u32, root: RunRoot, server: bool,
+    snapshot: ValId, s: ValId, action: ValId) -> (bool, ValId) fails { InterpTrap } {
+    let args: Vec<ValId> = Vec.new()
+    args.push(s)
+    args.push(action)
+    if root.machine != NO_VAL {
+        let expr = if server { root.server } else { root.update }
+        let result = run_value(mut rt, expr, true, move args)?
+        let (state, output, _) = machine_output(mut rt, result, true)?
+        if root.performer != NO_VAL { return (true, app_snapshot(mut rt, state, output, snapshot)?) }
+        return (true, machine_snapshot(mut rt.vp, state, output))
+    }
+    let result = worker_call(mut rt, mi, step, args)?
+    let elems = match rt.vp.vals[result.raw.to_u64()] {
+        Value.Tuple { elems } => elems,
+        _ => fail incomplete("Invalid worker result"),
+    }
+    if elems.len != 2u32 { fail incomplete("Invalid worker result") }
+    let enabled = worker_bool(rt, rt.vp.id_at(elems, 0u32))?
+    let state = rt.vp.id_at(elems, 1u32)
+    if !enabled && !val_eq_checked(rt.vp, s, state, true)? { fail incomplete("Disabled action changed state") }
+    (enabled, state)
+}
+
+fn explore_profile(mut rt: Interp, mi: u32, root: RunRoot, spec: taut_syntax.RunSpec,
+    p: taut_syntax.RunProfile, mut g: ScheduleGraph, mut r: RuleRun, prove: bool, plan: SchedulePlan, key: view str) fails { InterpTrap } {
+    let terminal = worker_fn(rt, mi, p.terminal)?
+    let step = NO_VAL
+    let first = V_UNIT
+    let actions: Vec<ValId> = Vec.new()
+    let split = 0u64
+    if root.machine != NO_VAL {
+        reset_rule_case(mut rt, mi, NO_VAL)
+        let m = rt.env.machines[root.machine.to_u64()].clone()
+        actions = run_domain(mut rt, m.msg_ty, 0u32)?
+        split = actions.len()
+        if root.performer != NO_VAL { actions.push(V_UNIT) }
+        else if m.is_split {
+            let second = run_domain(mut rt, m.server_msg_ty, 0u32)?
+            for msg in move second { actions.push(msg) }
+        }
+    } else {
+        step = worker_fn(rt, mi, taut_core.module_leaf_name(spec.root))?
+        let initial = worker_fn(rt, mi, p.initial)?
+        reset_rule_case(mut rt, mi, step)
+        first = worker_call(mut rt, mi, initial, Vec.new())?
+        if root.guard.raw != NO_CORE {
+            let binding = rt.modules[mi.to_u64()].fns[step.to_u64()].params[0u64].clone()
+            if !observe_run(mut rt, root.observer, root.guard, binding, first)? {
+                r.status = "Vacuous"
+                r.detail = "No admissible initial state"
+                r.rejected = 1u64
+                return
+            }
+        }
+        if rt.modules[mi.to_u64()].fns[step.to_u64()].params.len() == 1u64 {
+            return explore_scope(mut rt, step, first, terminal, p, mut g, mut r, prove, plan, key)?
+        }
+        let action_ty = rt.modules[mi.to_u64()].fns[step.to_u64()].param_tys[1u64]
+        actions = run_domain(mut rt, action_ty, 0u32)?
+    }
+    if actions.len() == 0u64 || actions.len() > 63u64 { fail incomplete("Invalid action set") }
+    let i = 0u64
+    while i < actions.len() {
+        if root.performer != NO_VAL && i == split { g.actions.push("perform"); break }
+        match rt.vp.vals[actions[i].raw.to_u64()] {
+            Value.Variant { tag, .. } => g.actions.push(tag.clone()),
+            _ => fail incomplete("Expected an action constructor"),
+        }
+        i = i + 1u64
+    }
+    g.weak = action_mask(g.actions.view_of(), p.weak.view_of())?
+    g.strong = action_mask(g.actions.view_of(), p.strong.view_of())?
+    g.faults = action_mask(g.actions.view_of(), p.faults.view_of())?
+    let bounds: Vec<u64> = Vec.new()
+    let capacities: Vec<u32> = Vec.new()
+    i = 0u64
+    while i < p.capacity.len() {
+        capacities.push(worker_fn(rt, mi, p.capacity[i])?)
+        bounds.push(0u64)
+        i = i + 1u64
+    }
+    let exhausted: Vec<u64> = Vec.new()
+    while exhausted.len() < actions.len() { exhausted.push(0u64) }
+    if root.machine != NO_VAL {
+        machine_initials(mut rt, root, mut g, mut r)?
+        if g.nodes.len() == 0u64 { r.status = "Vacuous"; r.detail = "No admissible initial state"; return }
+    } else { let _ = schedule_intern(mut rt, mut g, first, 0u64, NO_VAL, NO_VAL)? }
+    let cursor = 0u64
+    let word = rule_seed(key, plan.seed)
+    let evaluations = 0u64
+    while cursor < g.nodes.len() {
+        // Bound each expansion and the whole search independently. One
+        // large graph must not consume a single expression's entire fuel.
+        evaluations = evaluations + rt.step_count
+        rt.step_count = 0u64
+        if evaluations > 4000000u64 { fail search_limit("Profile evaluation budget") }
+        let snapshot = g.nodes[cursor].state
+        let s = if root.machine == NO_VAL { snapshot } else { rt.eval_field_on(snapshot, "state")? }
+        let spent = g.nodes[cursor].spent
+        let args: Vec<ValId> = Vec.new()
+        args.push(s)
+        let terminal_value = worker_call(mut rt, mi, terminal, args)?
+        let done = worker_bool(rt, terminal_value)?
+        g.nodes[cursor].terminal = done
+        i = 0u64
+        while i < capacities.len() {
+            let value = worker_call(mut rt, mi, capacities[i], args)?
+            if worker_bool(rt, value)? { bounds[i] = bounds[i] + 1u64 }
+            i = i + 1u64
+        }
+        let command = ValId { raw: NO_VAL }
+        if root.performer != NO_VAL {
+            let pending = rt.eval_field_on(snapshot, "pending")?
+            let queue = command_range(rt.vp, pending)?
+            if queue.len > 0u32 { command = rt.vp.id_at(queue, 0u32) }
+        }
+        word = next_rule_word(word)
+        i = 0u64
+        while i < actions.len() {
+            let k = if prove { i } else { (i + word) % actions.len() }
+            let bit = action_bit(k)
+            i = i + 1u64
+            if root.performer != NO_VAL && ((k == split) != (command.raw != NO_VAL)) { continue }
+            if (spent & bit) != 0u64 { exhausted[k] = exhausted[k] + 1u64; continue }
+            if !prove && r.completed >= plan.completed {
+                r.status = "Bounded"
+                r.detail = "Remaining choices after ${r.completed} schedules. Progress unchecked"
+                return
+            }
+            if r.steps >= 65536u64 || rt.vp.vals.len() > 1000000u64 || rt.envs.len() > 500000u64 {
+                fail search_limit("Schedule exploration budget")
+            }
+            let input = if command.raw == NO_VAL { actions[k] } else { command_reply(mut rt, root.performer, command)? }
+            let (enabled, state) = profile_step(mut rt, mi, step, root, k >= split, snapshot, s, input)?
+            r.steps = r.steps + 1u64
+            if !enabled { continue }
+            if done { fail incomplete("Terminal predicate suppressed an enabled action") }
+            if !prove && g.nodes[cursor].depth >= plan.steps {
+                r.status = "ResourceLimit"
+                r.detail = "Schedule step bound reached before completion"
+                return
+            }
+            let size = g.nodes.len()
+            let dst = schedule_intern(mut rt, mut g, state, spent | (bit & g.faults), cursor.to_u32(), k.to_u32())?
+            if g.nodes.len() == size { r.completed = r.completed + 1u64 }
+            g.nodes[cursor].enabled = g.nodes[cursor].enabled | bit
+            g.nodes[cursor].next[k] = dst
+            g.nodes[dst.to_u64()].incoming.push(cursor.to_u32())
+            r.admitted = r.admitted + 1u64
+        }
+        if done { r.completed = r.completed + 1u64 }
+        else if g.nodes[cursor].enabled == 0u64 { return worker_failure(rt.vp, g, cursor, mut r, "Nonterminal deadlock")? }
+        cursor = cursor + 1u64
+    }
+    // In a total finite graph with unconstrained action scheduling, every
+    // prefix reaches a bottom SCC. A walk covering all its edges satisfies
+    // every positive weak and strong fairness obligation. Terminals stutter.
+    let info = "Closed ${p.name} from ${spec.root}"
+    if root.performer != NO_VAL { info = "${info}, synchronous command replies in queue order" }
+    else if root.machine != NO_VAL { info = "${info}, external messages, commands observed without host execution" }
+    i = 0u64
+    while i < bounds.len() {
+        info = "${info}, ${p.capacity[i]} in ${bounds[i]} states"
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < actions.len() {
+        if (g.faults & action_bit(i)) != 0u64 { info = "${info}, ${g.actions[i]} spent in ${exhausted[i]} states" }
+        i = i + 1u64
+    }
+    r.detail = info
+    r.exhausted = true
+    r.status = if prove { "Closed" } else { "Bounded" }
+}
+
+// Evaluate safety even at newly reached frontier nodes of a bounded
+// search. Fairness is used only after closing the entire schedule graph.
+fn check_schedule(mut rt: Interp, root: RunRoot, spec: taut_syntax.RunSpec,
+    mut g: ScheduleGraph, mut r: RuleRun) fails { InterpTrap } {
+    let progress = spec.kind == "leads_to"
+    if progress && (!r.exhausted || r.status == "Bounded") {
+        r.detail = "${r.detail}. Progress unchecked"
+        return
+    }
+    let observed = false
+    let cursor = 0u64
+    let evaluations = 0u64
+    g.work = 0u64
+    while cursor < g.nodes.len() {
+        evaluations = evaluations + rt.step_count
+        rt.step_count = 0u64
+        if evaluations > 4000000u64 || rt.vp.vals.len() > 1000000u64 { fail search_limit("Observation budget") }
+        let s = g.nodes[cursor].state
+        let predicate = observe_run(mut rt, root.observer, root.predicate, "snapshot", s)?
+        if progress {
+            g.nodes[cursor].pending = predicate
+            g.nodes[cursor].goal = observe_run(mut rt, root.observer, root.goal, "snapshot", s)?
+            if predicate { observed = true }
+        } else if !predicate { return worker_failure(rt.vp, g, cursor, mut r, "Snapshot predicate failed")? }
+        cursor = cursor + 1u64
+    }
+    if progress {
+        if !observed { r.status = "Vacuous"; r.detail = "Unreachable progress antecedent"; return }
+        let witness = fair_counterexample(rt.vp, mut g)?
+        if witness.len() > 0u64 {
+            r.status = "Refuted"
+            r.detail = "Fair repeating schedule violates progress. ${r.detail}"
+            r.inputs = witness
+            return
+        }
+    }
+    if r.status == "Closed" { r.status = "ModelChecked" }
+}
+
+// The graph refers to values in the interpreter arena. It may only be
+// shared by consecutive exhaustive observations of this same entry and
+// profile. Never reuse bounded work or a predicate verdict.
+pub struct ProfileSearch {
+    entry: str,
+    name: str,
+    graph: ScheduleGraph,
+    exploration: RuleRun,
+}
+
+pub fn ProfileSearch.empty() -> ProfileSearch {
+    let graph = ScheduleGraph { nodes: Vec.new(), seen: std.Map.new(), actions: Vec.new(), weak: 0u64, strong: 0u64, faults: 0u64, work: 0u64 }
+    let exploration = RuleRun { states: 0u64, steps: 0u64, completed: 0u64, status: "Unknown", admitted: 0u64, rejected: 0u64, exhausted: false, detail: "", trap: "", inputs: "[]" }
+    ProfileSearch { entry: "", name: "", graph, exploration }
+}
+
+pub fn execute_profile(mut rt: Interp, mut search: ProfileSearch, root: RunRoot, spec: taut_syntax.RunSpec,
+    profile: taut_syntax.RunProfile, prove: bool, plan: SchedulePlan, key: view str) -> RuleRun {
+    if !prove || root.guard.raw != NO_CORE || search.entry != spec.root || search.name != profile.name {
+        search = ProfileSearch.empty()
+        try { explore_profile(mut rt, root.entry, root, spec, profile, mut search.graph, mut search.exploration, prove, plan, key)? }
+        catch {
+            InterpTrap { kind, message } => {
+                search.exploration.status = stopped_run(kind)
+                search.exploration.trap = TrapKind.as_str(kind)
+                search.exploration.detail = message
+            },
+        }
+        search.exploration.states = search.graph.nodes.len()
+        if prove && root.guard.raw == NO_CORE && search.exploration.status == "Closed" {
+            search.entry = spec.root.clone()
+            search.name = profile.name.clone()
+        }
+    }
+    let r = search.exploration.clone()
+    if r.status == "Closed" || r.status == "Bounded" {
+        try { check_schedule(mut rt, root, spec, mut search.graph, mut r)? }
+        catch {
+            InterpTrap { kind, message } => {
+                r.status = stopped_run(kind)
+                r.exhausted = false
+                r.trap = TrapKind.as_str(kind)
+                r.detail = message
+                search.entry = ""
+            },
+        }
+    }
+    r
+}

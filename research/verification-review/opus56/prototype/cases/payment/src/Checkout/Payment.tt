@@ -1,0 +1,118 @@
+module Checkout.Payment
+
+import Core.Text
+import Std.Ui.OpKey
+import Checkout.Domain
+
+pub struct Flags {
+  order_id: Checkout.Domain.OrderId,
+  order_version: Checkout.Domain.OrderVersion,
+  install_id: Text,
+  op_seq: Int,
+  amount: Checkout.Domain.Usd,
+  restored_uncertain: Bool,
+}
+  invariant !Text.is_empty(self.install_id) && self.op_seq >= 0
+
+pub type State =
+  | Ready(Checkout.Domain.Intent)
+  | Sending(Checkout.Domain.Intent)
+  | Uncertain(Checkout.Domain.Intent)
+  | Paid { intent: Checkout.Domain.Intent, receipt: Checkout.Domain.Receipt }
+  | Declined { intent: Checkout.Domain.Intent, reason: Checkout.Domain.DeclineReason }
+
+pub type UiMsg =
+  | PayPressed
+  | CheckStatus
+
+pub type Reply =
+  | Accepted(Checkout.Domain.Receipt)
+  | Refused(Checkout.Domain.DeclineReason)
+  | StillUnknown
+
+pub struct ServerMsg {
+  intent: Checkout.Domain.Intent,
+  reply: Reply,
+}
+
+pub type Cmd =
+  | Submit(Checkout.Domain.Intent)
+  | LookUp(Checkout.Domain.Intent)
+
+pub export fn init(flags: Flags) -> (State, Array(Cmd)) = {
+  let intent = Checkout.Domain.Intent {
+    order_id: flags.order_id,
+    order_version: flags.order_version,
+    attempt: Std.Ui.OpKey.OpKey { install_id: flags.install_id, seq: flags.op_seq },
+    amount: flags.amount,
+  }
+  if flags.restored_uncertain {
+    (State.Uncertain(intent), [])
+  } else {
+    (State.Ready(intent), [])
+  }
+}
+
+pub export fn on_ui(state: State, msg: UiMsg) -> (State, Array(Cmd))
+= match state {
+  State.Ready(i) => match msg {
+    UiMsg.PayPressed => (State.Sending(i), [Cmd.Submit(i)]),
+    UiMsg.CheckStatus => (state, []),
+  },
+  State.Uncertain(i) => match msg {
+    UiMsg.CheckStatus => (State.Sending(i), [Cmd.LookUp(i)]),
+    UiMsg.PayPressed => (state, []),
+  },
+  State.Sending(_) => (state, []),
+  State.Paid { .. } => (state, []),
+  State.Declined { .. } => (state, []),
+}
+
+pub export fn on_server(state: State, msg: ServerMsg) -> (State, Array(Cmd))
+= match state {
+  State.Sending(i) => (settle(state: state, current: i, msg: msg), []),
+  State.Uncertain(i) => (settle(state: state, current: i, msg: msg), []),
+  State.Ready(_) => (state, []),
+  State.Paid { .. } => (state, []),
+  State.Declined { .. } => (state, []),
+}
+
+fn settle(state: State, current: Checkout.Domain.Intent, msg: ServerMsg) -> State
+= if msg.intent != current {
+  state
+} else {
+  match msg.reply {
+    Reply.Accepted(r) => State.Paid { intent: current, receipt: r },
+    Reply.Refused(why) => State.Declined { intent: current, reason: why },
+    Reply.StillUnknown => State.Uncertain(current),
+  }
+}
+
+pub export machine Payment {
+  state: State,
+  flags: Flags,
+  ui_msg: UiMsg,
+  server_msg: ServerMsg,
+  cmd: Cmd,
+  init: init,
+  on_ui: fn(s: State, m: UiMsg) => on_ui(state: s, msg: m),
+  on_server: fn(s: State, m: ServerMsg) => on_server(state: s, msg: m),
+}
+
+rule "a payment is submitted at most once" for run of Payment { at_most 1 Cmd.Submit }
+
+rule "the user alone can never reach Paid" for run of Payment using ui_msg { never State.Paid }
+
+rule "a restored uncertain payment is never submitted" for run of Payment when flags.restored_uncertain { never Cmd.Submit }
+
+rule "Paid is final" for run of Payment { final State.Paid }
+
+rule "Declined is final" for run of Payment { final State.Declined }
+
+rule "a reply for another payment changes nothing" for s: State, i: Checkout.Domain.Intent, m: ServerMsg when s == State.Sending(i) && m.intent != i {
+  on_server(state: s, msg: m).0 == s
+}
+
+rule "an uncertain payment can always be looked up" for i: Checkout.Domain.Intent {
+  on_ui(state: State.Uncertain(i), msg: UiMsg.CheckStatus).1 == [Cmd.LookUp(i)]
+}

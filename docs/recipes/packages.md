@@ -24,7 +24,6 @@ tautc check --locked
 ## 2. Import & Use Vendored Modules (`src/App/SplitBill.tt` — Taut)
 ```taut
 module App.SplitBill
-level L3
 realm shared
 
 import Money.Allocate

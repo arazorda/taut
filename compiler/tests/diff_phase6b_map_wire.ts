@@ -82,22 +82,6 @@ function preparePinnedStdDir(tmpRoot: string): string {
   return pinned;
 }
 
-/**
- * Stages verbatim `std/Core/{Option,Map,Set}.tt` into `projDir/src/Std/Core/*.tt`,
- * rewriting only the module/import header prefix (`Core.*` -> `Std.Core.*`) so every
- * type definition, contract, and function runs verbatim without modifying `std/manifest.json`.
- */
-function stageStdCollections(projDir: string): void {
-  for (const mod of ["Option", "Map", "Set"]) {
-    const raw = readFileSync(join(STD_DIR, `Core/${mod}.tt`), "utf8");
-    let staged = raw.replace(`module Core.${mod}`, `module Std.Core.${mod}`);
-    for (const dep of ["Option", "Outcome", "Map", "Set"]) {
-      staged = staged.replaceAll(`import Core.${dep}`, `import Std.Core.${dep}`);
-    }
-    writeProjFile(projDir, `src/Std/Core/${mod}.tt`, staged);
-  }
-}
-
 async function main(): Promise<void> {
   const bin = parseBin();
   const tmpDirs: string[] = [];
@@ -121,19 +105,17 @@ async function main(): Promise<void> {
     // =========================================================================
     const proj = mkTmp("taut_p6b_map_wire_");
     const out = join(proj, "dist");
-    stageStdCollections(proj);
 
     writeProjFile(
       proj,
       "src/App/WireMap.tt",
       `module App.WireMap
-level L1
 realm shared
 
 import Core.Text
-import Std.Core.Option
-import Std.Core.Map
-import Std.Core.Set
+import Core.Option
+import Core.Map
+import Core.Set
 
 pub domain EvenQty = Int in 2..=100
   invariant self % 2 == 0
@@ -278,7 +260,7 @@ pub export fn decode_portfolio_json(raw: Text) -> Portfolio = {
     );
     check(!/\bany\b/.test(dts), "§2 .d.ts must contain zero `any` types");
     check(
-      !dts.includes("Std.Core.Map.mjs") && !dts.includes("Std.Core.Set.mjs"),
+      !dts.includes("Core.Map.mjs") && !dts.includes("Core.Set.mjs"),
       `§2 .d.ts must NOT emit spurious Map/Set imports:\n${dts}`,
     );
 
@@ -851,11 +833,10 @@ pub export fn decode_portfolio_json(raw: Text) -> Portfolio = {
 
       for (const nc of negCases) {
         const np = mkTmp(`taut_p6b_neg_${nc.name}_`);
-        stageStdCollections(np);
         writeProjFile(
           np,
           `src/App/${nc.name}.tt`,
-          `module App.${nc.name}\nlevel L1\nrealm shared\nimport Std.Core.Map\nimport Std.Core.Set\n\n${nc.body}\n`,
+          `module App.${nc.name}\nrealm shared\nimport Core.Map\nimport Core.Set\n\n${nc.body}\n`,
         );
         const r = runCmd(bin, ["check", "--std-dir", pinnedStd, np]);
         const combined = `${r.stdout}\n${r.stderr}`;
@@ -876,7 +857,6 @@ pub export fn decode_portfolio_json(raw: Text) -> Portfolio = {
         pureProj,
         "src/App/PureMath.tt",
         `module App.PureMath
-level L1
 realm shared
 
 pub struct Pair {

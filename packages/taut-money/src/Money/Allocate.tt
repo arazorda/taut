@@ -1,20 +1,20 @@
 -- Taut Tier-2 Package — Money.Allocate
--- Pure L3, realm shared monetary allocation kernel:
+-- Pure realm shared monetary allocation kernel:
 --   - Nominal bounded domains (`Cents = Decimal53(2)`, `MinorUnits`, `MinorSum`, `PositiveInt`, `Bps`, `Rate`).
 --   - `split_even` & fixed-denominator weighted splits (`split_bps_2`, `split_bps_3`,
---     `split_percent_2`) bare Z3-`Proved` at L3: exact penny conservation `sum(parts) == total`,
+--     `split_percent_2`) preserve every penny `sum(parts) == total`,
 --     non-negativity, `max - min <= 1` fairness, and deterministic remainder distribution.
---   - General N-way Hamilton largest-remainder allocation (`allocate_weighted`) bare Z3-`Proved`
---     at L3: exact length preservation (`Array.len(out) == Array.len(weights)`), exact penny
+--   - General N-way Hamilton largest-remainder allocation (`allocate_weighted`)
+--     preserves length (`Array.len(out) == Array.len(weights)`), exact penny
 --     conservation (`Array.sum_by(out, fn(x) => x) == total` & `sum_minor(out) == total`),
 --     non-negativity, and deterministic tie-breaking by ascending input index (0 `ProvedModulo`).
---   - Pure L3 `tax_half_even` & `discount_capped` helpers.
+--   - Pure `tax_half_even` & `discount_capped` helpers.
 module Money.Allocate
-level L3
 realm shared
 
 import Core.Array
 import Core.Decimal
+import Core.Int
 
 pub domain Cents = Decimal53(2) in 0.00d..=10_000_000_000.00d
 
@@ -46,34 +46,88 @@ pub struct EvenSplitAcc {
 }
   invariant 1 <= self.target_parts && self.target_parts <= 10_000 && 0 <= self.count && self.count <= self.target_parts && Array.len(self.items) == self.count && 0 <= self.total && self.total <= 100_000_000_000 && 0 <= self.base_share && self.base_share <= self.total && 0 <= self.remainder && self.remainder < self.target_parts && self.base_share * self.target_parts + self.remainder == self.total && ((self.count < self.remainder && self.allocated_sum == self.count * self.base_share + self.count) || (self.count >= self.remainder && self.allocated_sum == self.count * self.base_share + self.remainder)) && self.min_share == self.base_share && ((self.remainder > 0 && self.max_share == self.base_share + 1) || (self.remainder == 0 && self.max_share == self.base_share)) && self.max_share - self.min_share <= 1
 
--- Internal tail-recursive builder for `split_even`.
-fn split_even_loop(
-  acc: EvenSplitAcc,
-) -> EvenSplitAcc
-  uses {}
-  decreases acc.target_parts - acc.count
-= if acc.count >= acc.target_parts {
-  acc
+pub spec fn count_if_equal(
+  x: Int,
+  target: Int,
+) -> Int
+= if x == target {
+  1
 } else {
-  let share = if acc.count < acc.remainder {
-    acc.base_share + 1
+  0
+}
+
+-- Count a value in the old prefix and the entire extended array.
+-- The split needs this for the extra pennies and for the base shares.
+proof fn count_after_push(
+  xs: Array(Int),
+  value: Int,
+  target: Int,
+  cut: Int,
+) -> ()
+  requires Array.len(xs) < 10_000 && 0 <= cut && cut <= Array.len(xs)
+  ensures Array.prefix_sum_by(Array.push(xs, value: value), cut, fn(x) => count_if_equal(x: x, target: target)) == Array.prefix_sum_by(xs, cut, fn(x) => count_if_equal(x: x, target: target))
+  ensures Array.sum_by(Array.push(xs, value: value), fn(x) => count_if_equal(x: x, target: target)) == Array.sum_by(xs, fn(x) => count_if_equal(x: x, target: target)) + (count_if_equal(x: value, target: target))
+= {
+  let next = Array.push(xs, value: value)
+  let n = Array.len(xs)
+  let _count = Array.fold(
+    next,
+    init: 0,
+    invariant (i, acc) => 0 <= acc && acc <= i && acc == Array.prefix_sum_by(next, i, fn(x) => count_if_equal(x: x, target: target)) && (if i <= n {
+      acc == Array.prefix_sum_by(xs, i, fn(x) => count_if_equal(x: x, target: target))
+    } else {
+      acc == Array.sum_by(xs, fn(x) => count_if_equal(x: x, target: target)) + (count_if_equal(x: value, target: target))
+    }) && (i < cut || Array.prefix_sum_by(next, cut, fn(x) => count_if_equal(x: x, target: target)) == Array.prefix_sum_by(xs, cut, fn(x) => count_if_equal(x: x, target: target))),
+    step: fn(acc, x) => acc + (count_if_equal(x: x, target: target)),
+  )
+  ()
+}
+
+-- All the first extra positions must contain base + 1. Exactly the
+-- remaining number of positions must contain base, leaving no other values.
+pub spec fn distributed(
+  items: Array(Int),
+  base: Int,
+  extra: Int,
+) -> Bool
+= {
+  let hi = base + 1
+  let cut = Int.min(Array.len(items), extra)
+  0 <= base && base <= 100_000_000_000 && 0 <= cut && Array.prefix_sum_by(items, cut, fn(x) => count_if_equal(x: x, target: hi)) == cut && Array.sum_by(items, fn(x) => count_if_equal(x: x, target: base)) == Array.len(items) - cut
+}
+
+-- The proof tracks the contents of the prefix. Runtime checks only
+-- inspect scalar bounds and length, never rescan an accumulating array.
+fn split_even_loop(
+  items: Array(Int),
+  base: Int,
+  extra: Int,
+  parts: Int,
+) -> Array(Int)
+  requires 0 <= base && base <= 100_000_000_000 && (extra == 0 || base < 100_000_000_000)
+  requires 0 <= extra && extra < parts && parts <= 10_000 && Array.len(items) <= parts
+  decreases parts - Array.len(items)
+= if Array.len(items) == parts {
+  items
+} else {
+  let n = Array.len(items)
+  let share = if n < extra {
+    base + 1
   } else {
-    acc.base_share
+    base
   }
-  let next = EvenSplitAcc { items: Array.push(acc.items, value: share), count: acc.count + 1, target_parts: acc.target_parts, total: acc.total, base_share: acc.base_share, remainder: acc.remainder, allocated_sum: acc.allocated_sum + share, min_share: acc.min_share, max_share: acc.max_share }
-  split_even_loop(acc: next)
+  use_lemma(lemma_sum_push(xs: items, val: share))
+  use_lemma(count_after_push(xs: items, value: share, target: base, cut: Int.min(n, extra)))
+  use_lemma(count_after_push(xs: items, value: share, target: base + 1, cut: Int.min(n, extra)))
+  split_even_loop(items: Array.push(items, value: share), base: base, extra: extra, parts: parts)
 }
 
 -- Converts integer minor units to `Cents` (`Decimal53(2)`), bare Z3-proved exact.
-@complete
+@transparent
 pub export fn minor_to_cents(
   units: MinorUnits,
 ) -> Cents
   uses {}
-  ensures match outcome {
-    Ok(c) => c == Cents.from_decimal(Decimal.mul_int(0.01d, units)) && 0.00d <= c,
-    Fail(_) => false,
-  }
 = Cents.from_decimal(Decimal.mul_int(0.01d, units))
 
 -- Exact overflow-free sum of bounded non-negative minor-unit amounts (`<= 10_000` elements).
@@ -82,17 +136,6 @@ pub export fn sum_minor(
 ) -> Int
   uses {}
   requires Array.len(xs) <= 10_000
-  ensures match outcome {
-    Ok(s) => s == Array.sum_by(
-      xs,
-      fn(x) => if 0 <= x && x <= 100_000_000_000 {
-        x
-      } else {
-        0
-      },
-    ) && 0 <= s && s <= Array.len(xs) * 100_000_000_000,
-    Fail(_) => false,
-  }
 = Array.fold(
   xs,
   init: 0,
@@ -118,16 +161,11 @@ pub export fn sum_minor_units(
 ) -> MinorSum
   uses {}
   requires Array.len(xs) <= 10_000
-  ensures match outcome {
-    Ok(s) => s == Array.sum_by(xs, fn(x) => MinorSum.from_int(x)) && 0 <= s && s <= MinorSum.from_int(Array.len(xs)) * 100_000_000_000,
-    Fail(_) => false,
-  }
 = Array.fold(xs, init: MinorSum.from_int(0), invariant (i, acc) => 0 <= acc && acc <= MinorSum.from_int(i) * 100_000_000_000 && acc == Array.prefix_sum_by(xs, i, fn(x) => MinorSum.from_int(x)), step: fn(acc, x) => acc + MinorSum.from_int(x))
 
 -- Bare Z3-proved per-slot share for even split (`0 <= index < parts`):
 -- guarantees non-negativity, `max - min <= 1` fairness, exact penny conservation identity
 -- `rem * (base + 1) + (parts - rem) * base == total`, and deterministic first-`rem` distribution.
-@complete
 pub export fn split_even_share(
   total: Int,
   parts: Int,
@@ -137,23 +175,6 @@ pub export fn split_even_share(
   requires 0 <= total && total <= 100_000_000_000
   requires 1 <= parts && parts <= 10_000
   requires 0 <= index && index < parts
-  ensures match outcome {
-    Ok(share) => {
-      let base = total / parts
-      let rem = total - base * parts
-      let hi = if rem > 0 {
-        base + 1
-      } else {
-        base
-      }
-      share >= 0 && base <= share && share <= hi && hi - base <= 1 && rem * (base + 1) + (parts - rem) * base == total && share == (if index < rem {
-        base + 1
-      } else {
-        base
-      })
-    },
-    Fail(_) => false,
-  }
 = {
   let base = total / parts
   let rem = total - base * parts
@@ -174,14 +195,6 @@ pub export fn split_even_checked(
   uses {}
   requires 0 <= total && total <= 100_000_000_000
   requires 1 <= parts && parts <= 10_000
-  ensures match outcome {
-    Ok(res) => res.count <= res.target_parts && Array.len(res.items) == res.count && res.max_share - res.min_share <= 1 && res.base_share * res.target_parts + res.remainder == res.total && res.allocated_sum == res.count * res.base_share + (if res.count < res.remainder {
-      res.count
-    } else {
-      res.remainder
-    }),
-    Fail(_) => false,
-  }
 = {
   let base = total / parts
   let rem = total - base * parts
@@ -190,9 +203,8 @@ pub export fn split_even_checked(
   } else {
     base
   }
-  let empty: Array(Int) = []
-  let init = EvenSplitAcc { items: empty, count: 0, target_parts: parts, total: total, base_share: base, remainder: rem, allocated_sum: 0, min_share: base, max_share: hi }
-  split_even_loop(acc: init)
+  let items = split_even_loop(items: [], base: base, extra: rem, parts: parts)
+  EvenSplitAcc { items: items, count: parts, target_parts: parts, total: total, base_share: base, remainder: rem, allocated_sum: total, min_share: base, max_share: hi }
 }
 
 -- Splits `total` evenly into `parts` non-negative minor-unit shares (bare Z3-`Proved`).
@@ -204,10 +216,6 @@ pub export fn split_even(
   uses {}
   requires 0 <= total && total <= 100_000_000_000
   requires 1 <= parts && parts <= 10_000
-  ensures match outcome {
-    Ok(out) => Array.len(out) <= 10_000,
-    Fail(_) => false,
-  }
 = {
   let res = split_even_checked(total: total, parts: parts)
   res.items
@@ -226,27 +234,6 @@ pub export fn split_bps_2(
   uses {}
   requires 0 <= total && total <= 100_000_000_000
   requires 0 <= bps0 && bps0 <= 10_000 && 0 <= bps1 && bps1 <= 10_000 && bps0 + bps1 == 10_000
-  ensures match outcome {
-    Ok(out) => {
-      let q0 = (total * bps0) / 10_000
-      let r0 = total * bps0 - q0 * 10_000
-      let q1 = (total * bps1) / 10_000
-      let r1 = total * bps1 - q1 * 10_000
-      let leftover = total - (q0 + q1)
-      let s0 = if leftover == 1 && r0 >= r1 {
-        q0 + 1
-      } else {
-        q0
-      }
-      let s1 = if leftover == 1 && r1 > r0 {
-        q1 + 1
-      } else {
-        q1
-      }
-      Array.len(out) == 2 && out[0] == s0 && out[1] == s1 && out[0] >= 0 && out[1] >= 0 && out[0] + out[1] == total && Array.sum_by(out, fn(x) => x) == total
-    },
-    Fail(_) => false,
-  }
 = {
   let n0 = total * bps0
   let n1 = total * bps1
@@ -299,64 +286,6 @@ pub export fn split_bps_3(
   uses {}
   requires 0 <= total && total <= 100_000_000_000
   requires 0 <= bps0 && bps0 <= 10_000 && 0 <= bps1 && bps1 <= 10_000 && 0 <= bps2 && bps2 <= 10_000 && bps0 + bps1 + bps2 == 10_000
-  ensures match outcome {
-    Ok(out) => {
-      let q0 = (total * bps0) / 10_000
-      let r0 = total * bps0 - q0 * 10_000
-      let q1 = (total * bps1) / 10_000
-      let r1 = total * bps1 - q1 * 10_000
-      let q2 = (total * bps2) / 10_000
-      let r2 = total * bps2 - q2 * 10_000
-      let leftover = total - (q0 + q1 + q2)
-      let b01 = r0 >= r1
-      let b02 = r0 >= r2
-      let b12 = r1 >= r2
-      let rk0 = (if b01 {
-        0
-      } else {
-        1
-      }) + (if b02 {
-        0
-      } else {
-        1
-      })
-      let rk1 = (if b01 {
-        1
-      } else {
-        0
-      }) + (if b12 {
-        0
-      } else {
-        1
-      })
-      let rk2 = (if b02 {
-        1
-      } else {
-        0
-      }) + (if b12 {
-        1
-      } else {
-        0
-      })
-      let s0 = if rk0 < leftover {
-        q0 + 1
-      } else {
-        q0
-      }
-      let s1 = if rk1 < leftover {
-        q1 + 1
-      } else {
-        q1
-      }
-      let s2 = if rk2 < leftover {
-        q2 + 1
-      } else {
-        q2
-      }
-      Array.len(out) == 3 && out[0] == s0 && out[1] == s1 && out[2] == s2 && out[0] >= 0 && out[1] >= 0 && out[2] >= 0 && out[0] + out[1] + out[2] == total && Array.sum_by(out, fn(x) => x) == total
-    },
-    Fail(_) => false,
-  }
 = {
   let n0 = total * bps0
   let n1 = total * bps1
@@ -443,28 +372,6 @@ pub export fn split_percent_2(
   uses {}
   requires 0 <= total && total <= 100_000_000_000
   requires 0 <= pct0 && pct0 <= 100
-  ensures match outcome {
-    Ok(out) => {
-      let pct1 = 100 - pct0
-      let q0 = (total * pct0) / 100
-      let r0 = total * pct0 - q0 * 100
-      let q1 = (total * pct1) / 100
-      let r1 = total * pct1 - q1 * 100
-      let leftover = total - (q0 + q1)
-      let s0 = if leftover == 1 && r0 >= r1 {
-        q0 + 1
-      } else {
-        q0
-      }
-      let s1 = if leftover == 1 && r1 > r0 {
-        q1 + 1
-      } else {
-        q1
-      }
-      Array.len(out) == 2 && out[0] == s0 && out[1] == s1 && out[0] >= 0 && out[1] >= 0 && out[0] + out[1] == total && Array.sum_by(out, fn(x) => x) == total
-    },
-    Fail(_) => false,
-  }
 = {
   let pct1 = 100 - pct0
   let n0 = total * pct0
@@ -510,17 +417,6 @@ pub fn sum_weights(
 ) -> Int
   uses {}
   requires 1 <= Array.len(weights) && Array.len(weights) <= 1_000
-  ensures match outcome {
-    Ok(s) => Array.len(weights) <= s && s <= Array.len(weights) * 10_000 && s == Array.sum_by(
-      weights,
-      fn(w) => if 1 <= w && w <= 10_000 {
-        w
-      } else {
-        1
-      },
-    ),
-    Fail(_) => false,
-  }
 = Array.fold(
   weights,
   init: 0,
@@ -547,25 +443,23 @@ proof fn lemma_sum_push(
   xs: Array(Int),
   val: Int,
 ) -> ()
-  requires Array.len(xs) < 1_000
+  requires Array.len(xs) < 10_000
   requires 0 <= val && val <= 100_000_000_000
-  requires Array.sum_by(
+  ensures Array.sum_by(
     xs,
     fn(x) => if 0 <= x && x <= 100_000_000_000 {
       0
     } else {
       1
     },
-  ) == 0
-  ensures Array.sum_by(Array.push(xs, value: val), fn(x) => x) == Array.sum_by(xs, fn(x) => x) + val
-  ensures Array.sum_by(
+  ) != 0 || (Array.sum_by(Array.push(xs, value: val), fn(x) => x) == Array.sum_by(xs, fn(x) => x) + val && Array.sum_by(
     Array.push(xs, value: val),
     fn(x) => if 0 <= x && x <= 100_000_000_000 {
       0
     } else {
       1
     },
-  ) == 0
+  ) == 0)
 = {
   let next = Array.push(xs, value: val)
   let n = Array.len(xs)
@@ -1086,24 +980,6 @@ pub export fn allocate_weighted(
   uses {}
   requires 0 <= total && total <= 100_000_000_000
   requires 1 <= Array.len(weights) && Array.len(weights) <= 1_000
-  ensures match outcome {
-    Ok(out) => Array.len(out) == Array.len(weights) && Array.sum_by(out, fn(x) => x) == total && Array.sum_by(
-      out,
-      fn(x) => if 0 <= x && x <= 100_000_000_000 {
-        x
-      } else {
-        0
-      },
-    ) == total && Array.sum_by(
-      out,
-      fn(x) => if 0 <= x && x <= 100_000_000_000 {
-        0
-      } else {
-        1
-      },
-    ) == 0,
-    Fail(_) => false,
-  }
 = {
   let n = Array.len(weights)
   let w_sum = sum_weights(weights: weights)
@@ -1193,43 +1069,22 @@ pub export fn allocate_weighted(
   rem_res.out
 }
 
--- Pure L3 bare-`Proved` HalfEven tax calculation (`Decimal53(2)`).
-@complete
+-- Pure bare-`Proved` HalfEven tax calculation (`Decimal53(2)`).
+@transparent
 pub export fn tax_half_even(
   subtotal: Cents,
   tax_rate: Rate,
 ) -> Cents
   uses {}
-  ensures match outcome {
-    Ok(tax) => tax == Cents.from_decimal(Decimal.mul(subtotal, tax_rate, to: 2, round: HalfEven)) && 0.00d <= tax && tax <= subtotal,
-    Fail(_) => false,
-  }
 = Cents.from_decimal(Decimal.mul(subtotal, tax_rate, to: 2, round: HalfEven))
 
--- Pure L3 bare-`Proved` capped flat discount helper (`0.00d <= result <= amount`).
-@complete
+-- Pure bare-`Proved` capped flat discount helper (`0.00d <= result <= amount`).
 pub export fn discount_capped(
   amount: Cents,
   discount: Cents,
   max_discount: Cents,
 ) -> Cents
   uses {}
-  ensures match outcome {
-    Ok(net) => {
-      let capped = if discount <= max_discount {
-        discount
-      } else {
-        max_discount
-      }
-      let applied = if capped <= amount {
-        capped
-      } else {
-        amount
-      }
-      net == amount - applied && 0.00d <= net && net <= amount
-    },
-    Fail(_) => false,
-  }
 = {
   let capped = if discount <= max_discount {
     discount
@@ -1244,31 +1099,13 @@ pub export fn discount_capped(
   amount - applied
 }
 
--- Pure L3 bare-`Proved` capped percentage discount helper (`HalfEven`).
-@complete
+-- Pure bare-`Proved` capped percentage discount helper (`HalfEven`).
 pub export fn discount_rate_capped(
   amount: Cents,
   rate: Rate,
   max_discount: Cents,
 ) -> Cents
   uses {}
-  ensures match outcome {
-    Ok(net) => {
-      let raw = Cents.from_decimal(Decimal.mul(amount, rate, to: 2, round: HalfEven))
-      let capped = if raw <= max_discount {
-        raw
-      } else {
-        max_discount
-      }
-      let applied = if capped <= amount {
-        capped
-      } else {
-        amount
-      }
-      net == amount - applied && 0.00d <= net && net <= amount
-    },
-    Fail(_) => false,
-  }
 = {
   let raw = Cents.from_decimal(Decimal.mul(amount, rate, to: 2, round: HalfEven))
   let capped = if raw <= max_discount {
@@ -1282,4 +1119,199 @@ pub export fn discount_rate_capped(
     amount
   }
   amount - applied
+}
+
+pub summary rule "minor to cents" for minor_to_cents {
+  0.00d <= result
+}
+
+pub summary rule "sum minor" for sum_minor {
+  result == Array.sum_by(
+      xs,
+      fn(x) => if 0 <= x && x <= 100_000_000_000 {
+        x
+      } else {
+        0
+      },
+    ) && 0 <= result && result <= Array.len(xs) * 100_000_000_000
+}
+
+pub summary rule "sum minor units" for sum_minor_units {
+  result == Array.sum_by(xs, fn(x) => MinorSum.from_int(x)) && 0 <= result && result <= MinorSum.from_int(Array.len(xs)) * 100_000_000_000
+}
+
+pub summary rule "split even share" for split_even_share {
+  {
+      let base = total / parts
+      let rem = total - base * parts
+      let hi = if rem > 0 {
+        base + 1
+      } else {
+        base
+      }
+      result >= 0 && base <= result && result <= hi && hi - base <= 1 && rem * (base + 1) + (parts - rem) * base == total && result == (if index < rem {
+        base + 1
+      } else {
+        base
+      })
+    }
+}
+
+summary rule "complete the remaining shares" for split_even_loop {
+  let left = if Array.len(items) < extra { extra - Array.len(items) } else { 0 }
+  Array.len(result) == parts &&
+    (!distributed(items: items, base: base, extra: extra) || distributed(items: result, base: base, extra: extra)) &&
+    (Array.sum_by(items, fn(x) => if 0 <= x && x <= 100_000_000_000 { 0 } else { 1 }) != 0 ||
+      Array.sum_by(result, fn(x) => x) == Array.sum_by(items, fn(x) => x) + (parts - Array.len(items)) * base + left)
+}
+
+pub summary rule "split even checked" for split_even_checked {
+  result.total == total && result.target_parts == parts && result.count == parts &&
+    result.base_share == total / parts && result.remainder == total - result.base_share * parts &&
+    result.allocated_sum == total && result.max_share - result.min_share <= 1 &&
+    Array.len(result.items) == parts && Array.sum_by(result.items, fn(x) => x) == total &&
+    distributed(items: result.items, base: result.base_share, extra: result.remainder)
+}
+
+pub summary rule "split even" for split_even {
+  Array.len(result) == parts && Array.sum_by(result, fn(x) => x) == total &&
+    distributed(items: result, base: total / parts, extra: total - (total / parts) * parts)
+}
+
+-- For two shares, largest remainder rounds the first share to the nearest
+-- penny, with half a penny rounded up. Conservation fixes the second share.
+pub summary rule "split bps 2" for split_bps_2 {
+  Array.len(result) == 2 && result[0] >= 0 && result[1] >= 0 &&
+    result[0] + result[1] == total && Array.sum_by(result, fn(x) => x) == total &&
+    result[0] == (total * bps0 + 5_000) / 10_000
+}
+
+pub summary rule "split bps 3" for split_bps_3 {
+  {
+      let q0 = (total * bps0) / 10_000
+      let r0 = total * bps0 - q0 * 10_000
+      let q1 = (total * bps1) / 10_000
+      let r1 = total * bps1 - q1 * 10_000
+      let q2 = (total * bps2) / 10_000
+      let r2 = total * bps2 - q2 * 10_000
+      let leftover = total - (q0 + q1 + q2)
+      let b01 = r0 >= r1
+      let b02 = r0 >= r2
+      let b12 = r1 >= r2
+      let rk0 = (if b01 {
+        0
+      } else {
+        1
+      }) + (if b02 {
+        0
+      } else {
+        1
+      })
+      let rk1 = (if b01 {
+        1
+      } else {
+        0
+      }) + (if b12 {
+        0
+      } else {
+        1
+      })
+      let rk2 = (if b02 {
+        1
+      } else {
+        0
+      }) + (if b12 {
+        1
+      } else {
+        0
+      })
+      let s0 = if rk0 < leftover {
+        q0 + 1
+      } else {
+        q0
+      }
+      let s1 = if rk1 < leftover {
+        q1 + 1
+      } else {
+        q1
+      }
+      let s2 = if rk2 < leftover {
+        q2 + 1
+      } else {
+        q2
+      }
+      Array.len(result) == 3 && result[0] == s0 && result[1] == s1 && result[2] == s2 && result[0] >= 0 && result[1] >= 0 && result[2] >= 0 && result[0] + result[1] + result[2] == total && Array.sum_by(result, fn(x) => x) == total
+    }
+}
+
+pub summary rule "split percent 2" for split_percent_2 {
+  Array.len(result) == 2 && result[0] >= 0 && result[1] >= 0 &&
+    result[0] + result[1] == total && Array.sum_by(result, fn(x) => x) == total &&
+    result[0] == (total * pct0 + 50) / 100
+}
+
+pub summary rule "sum weights" for sum_weights {
+  Array.len(weights) <= result && result <= Array.len(weights) * 10_000 && result == Array.sum_by(
+      weights,
+      fn(w) => if 1 <= w && w <= 10_000 {
+        w
+      } else {
+        1
+      },
+    )
+}
+
+pub summary rule "allocate weighted" for allocate_weighted {
+  Array.len(result) == Array.len(weights) && Array.sum_by(result, fn(x) => x) == total && Array.sum_by(
+      result,
+      fn(x) => if 0 <= x && x <= 100_000_000_000 {
+        x
+      } else {
+        0
+      },
+    ) == total && Array.sum_by(
+      result,
+      fn(x) => if 0 <= x && x <= 100_000_000_000 {
+        0
+      } else {
+        1
+      },
+    ) == 0
+}
+
+pub summary rule "tax half even" for tax_half_even {
+  0.00d <= result && result <= subtotal
+}
+
+pub summary rule "discount capped" for discount_capped {
+  {
+      let capped = if discount <= max_discount {
+        discount
+      } else {
+        max_discount
+      }
+      let applied = if capped <= amount {
+        capped
+      } else {
+        amount
+      }
+      result == amount - applied && 0.00d <= result && result <= amount
+    }
+}
+
+pub summary rule "discount rate capped" for discount_rate_capped {
+  {
+      let raw = Cents.from_decimal(Decimal.mul(amount, rate, to: 2, round: HalfEven))
+      let capped = if raw <= max_discount {
+        raw
+      } else {
+        max_discount
+      }
+      let applied = if capped <= amount {
+        capped
+      } else {
+        amount
+      }
+      result == amount - applied && 0.00d <= result && result <= amount
+    }
 }

@@ -162,7 +162,6 @@ function pctReduction(eager: number, resumable: number): number {
 // PART A: Genuine `.tt` E-Commerce / Dashboard Table Page (`SsrBench.Dashboard`)
 // =============================================================================
 const DASHBOARD_TT_SOURCE = `module SsrBench.Dashboard
-level L1
 realm shared
 
 import Core.Array

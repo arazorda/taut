@@ -13,14 +13,14 @@
  *       - Attempting to forge `PermitSeal` / `ProposalSeal` / `AuthorizedAction` outside `TautAi.Permit` -> rejected.
  *   §4. Real multi-package consumer project (`taut.toml [dependencies]` -> `taut-ai` + `taut-mcp`)
  *       compiled with `tautc build --js --no-cache` and executed LIVE on Bun & Node:
- *       - Adversarial prompt-injection against compiled L3 `TautAi.Guard` (forged approval, mismatched
+ *       - Adversarial prompt-injection against compiled `TautAi.Guard` (forged approval, mismatched
  *         `arg_hash`/`proposal_id`/`policy_revision`/`max_cost_cents`, budget cap exceeded, step cap
  *         exceeded, cost overrun clamping, mandatory `OpKey` on `ExecuteMutating`).
  *       - Adversarial lethal-trifecta, tenant-mismatch, and unlisted-egress attacks against compiled
- *         L3 `TautAi.Permit`.
+ *         `TautAi.Permit`.
  *       - OpenAI/Anthropic/Google request JSON builders + `Std.Http.SimHttp` provider invocation.
  *       - Compiled `TautMcp.Schema` + `TautMcp.Protocol` JSON Schema, `<Type>.schema` codecs, ingress
- *         caps, redaction, and L3-guarded tool dispatch.
+ *         caps, redaction, and guarded tool dispatch.
  *   §5. End-to-end `SimLanguageModel` (`runtime/taut_ai.mjs`) + `TautMcp` (`runtime/taut_mcp.mjs`)
  *       tool-call round-trip over Content-Length stdio, JSONL stdio, and HTTP JSON-RPC 2.0 transports
  *       with compiled Taut `<Type>.schema` validation, `Secret(a)` redaction, ingress caps, and
@@ -32,6 +32,7 @@
  *   node compiler/tests/diff_rfc2_ai_mcp.ts [--bin <path-to-tautc>]
  */
 
+import { lockedModule } from "./rulesV1.ts";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
@@ -233,7 +234,6 @@ interface VerifyJson {
   allProved: boolean;
   modules: Array<{
     module: string;
-    level: string;
     allProved: boolean;
     functions: Array<{
       fnName: string;
@@ -297,9 +297,10 @@ async function main(): Promise<void> {
         ["TautAi.Guard", join(PKG_AI, "src/TautAi/Guard.tt")],
         ["TautAi.Permit", join(PKG_AI, "src/TautAi/Permit.tt")],
       ] as const) {
-        const verRes = runTautc(bin, stdDir, ["verify", "--ci", "--no-cache", "--json", relPath]);
+        const project = lockedModule(bin, readFileSync(relPath, "utf8"), mkTmp("taut_ai_verify_"), stdDir);
+        const verRes = runTautc(bin, stdDir, ["verify", "--ci", "--no-cache", "--json", project]);
         check(verRes.status === 0, `§2 ${modName} verify --ci failed:\n${verRes.stdout}\n${verRes.stderr}`);
-        const rep = JSON.parse(verRes.stdout.trim()) as VerifyJson;
+        const rep = JSON.parse(verRes.stdout.trim()).report as VerifyJson;
         const sum = summarizeVerify(rep);
         totalFns += sum.fns;
         totalVcs += sum.vcs;
@@ -311,7 +312,7 @@ async function main(): Promise<void> {
           `  [§2] ${modName}: verify --ci=PROVED (${sum.fns} fns, ${sum.vcs} Z3 VCs, 0 ProvedModulo, 0 unproven)`,
         );
       }
-      console.log(`  [§2] Combined L3 proofs: ${totalFns} fns, ${totalVcs} Z3 VCs, 100% bare Proved`);
+      console.log(`  [§2] Combined proofs: ${totalFns} fns, ${totalVcs} Z3 VCs, 100% bare Proved`);
     }
 
     // =========================================================================
@@ -332,14 +333,13 @@ taut-ai = { path = "${relAi}", version = "0.1.0" }
 `,
           "src/Neg/Case.tt": src,
         });
-        return runTautc(bin, stdDir, ["check", dir]);
+        return runTautc(bin, stdDir, ["check", "--json", dir]);
       };
 
       // 3a. Passing `Secret(Text)` into Prompt / Message constructors MUST fail statically!
       const negSecretUser = mkNegProj(
         "secret_user",
         `module Neg.Case
-level L1
 realm server
 import TautAi.Model
 pub fn leak(s: Secret(Text)) -> TautAi.Model.Message = TautAi.Model.user_message(text: s)
@@ -353,7 +353,6 @@ pub fn leak(s: Secret(Text)) -> TautAi.Model.Message = TautAi.Model.user_message
       const negSecretPart = mkNegProj(
         "secret_part",
         `module Neg.Case
-level L1
 realm server
 import TautAi.Model
 pub fn leak(s: Secret(Text)) -> TautAi.Model.PromptPart = TautAi.Model.PromptPart.PlainText(s)
@@ -368,7 +367,6 @@ pub fn leak(s: Secret(Text)) -> TautAi.Model.PromptPart = TautAi.Model.PromptPar
       const negProposedSchema = mkNegProj(
         "proposed_schema",
         `module Neg.Case
-level L1
 realm server
 import Std.Http
 import TautAi.Permit
@@ -385,7 +383,6 @@ pub fn bad(raw: Text) -> Outcome(WireProposed, Std.Http.HttpError(Never)) = Std.
       const negAuthorizedSchema = mkNegProj(
         "authorized_schema",
         `module Neg.Case
-level L1
 realm server
 import Std.Http
 import TautAi.Permit
@@ -402,7 +399,6 @@ pub fn bad(raw: Text) -> Outcome(WireAuthorized, Std.Http.HttpError(Never)) = St
       const negActionSchema = mkNegProj(
         "action_schema",
         `module Neg.Case
-level L1
 realm server
 import Std.Http
 import TautAi.Permit
@@ -419,7 +415,6 @@ pub fn bad(raw: Text) -> Outcome(TautAi.Permit.AuthorizedAction, Std.Http.HttpEr
       const negForgeSeal = mkNegProj(
         "forge_seal",
         `module Neg.Case
-level L1
 realm server
 import TautAi.Permit
 pub fn forge() -> TautAi.Permit.Authorized = {
@@ -437,7 +432,6 @@ pub fn forge() -> TautAi.Permit.Authorized = {
       const negSwapAuthorized = mkNegProj(
         "swap_authorized_value",
         `module Neg.Case
-level L1
 realm server
 import TautAi.Permit
 pub fn swap_attack(ok: TautAi.Permit.Authorized) -> TautAi.Permit.Authorized =
@@ -453,7 +447,6 @@ pub fn swap_attack(ok: TautAi.Permit.Authorized) -> TautAi.Permit.Authorized =
       const negSwapProposed = mkNegProj(
         "swap_proposed_value",
         `module Neg.Case
-level L1
 realm server
 import TautAi.Permit
 pub fn swap_prop(ok: TautAi.Permit.Proposed) -> TautAi.Permit.Proposed =
@@ -468,7 +461,6 @@ pub fn swap_prop(ok: TautAi.Permit.Proposed) -> TautAi.Permit.Proposed =
       const negReadField = mkNegProj(
         "read_authorized_seal",
         `module Neg.Case
-level L1
 realm server
 import TautAi.Permit
 pub fn steal_seal(ok: TautAi.Permit.Authorized) -> TautAi.Permit.PermitSeal = ok.seal
@@ -502,7 +494,6 @@ taut-ai = { path = "${relAi}", version = "0.1.0" }
 taut-mcp = { path = "${relMcp}", version = "0.1.0" }
 `,
       "src/App/Agent.tt": `module App.Agent
-level L1
 realm server
 
 import Core.Array
@@ -837,7 +828,7 @@ pub export fn run_model_and_mcp_compiled_suite() -> Text
         compiledTransferSchema != null && typeof (compiledTransferSchema as { _decode?: unknown })._decode === "function",
         `§4 compiled TransferArgs.schema must expose _decode`,
       );
-      console.log(`  [§4] Multi-package consumer compiled & live adversarial L3 Guard/Permit/Model/MCP (${ENGINE}): OK`);
+      console.log(`  [§4] Multi-package consumer compiled & live adversarial Guard/Permit/Model/MCP (${ENGINE}): OK`);
     }
 
     // =========================================================================
@@ -1681,7 +1672,8 @@ pub export fn run_model_and_mcp_compiled_suite() -> Text
           const emittedFrames: Uint8Array[] = [];
           const stdioNotifParser = createStdioFrameParser({
             async onMessage(msg, detected) {
-              const resp = await p2Server.handleRequest(msg);
+              if (!msg || typeof msg !== "object" || Array.isArray(msg)) throw new Error("Expected an RPC request object");
+              const resp = await p2Server.handleRequest(msg as Record<string, unknown>);
               if (resp === null) return;
               emittedFrames.push(detected === "jsonl" ? encodeJsonlFrame(resp) : encodeContentLengthFrame(resp));
             },

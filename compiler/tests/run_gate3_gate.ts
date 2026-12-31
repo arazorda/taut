@@ -14,7 +14,7 @@
  *        - `--release --opt z --lto thin` (`<= 8.00 MiB` compact cap)
  *        - `--release --opt s --lto thin` (measured & recorded honestly; libc-only, `<= 12.00 MiB`)
  *   4. `tautc fmt --check` on ALL `41/41` `.tt` files under `std/` (recursively across `std/Core` & `std/Std`)
- *   5. End-to-End Checkout Audit Integration check (`tautc audit --interactions`, `--filmstrip`, `--diff --separated --filmstrip` on `examples/checkout`)
+ *   5. End-to-End Checkout Audit Integration check (`tautc audit --interactions`, `--filmstrip`, `--diff` on `examples/checkout`)
  *   6. ALL 4 Gate 3 suites on BOTH Bun & Node:
  *        - `diff_gate3_dom_perf.ts`
  *        - `diff_gate3_compiler_opt.ts`
@@ -250,7 +250,7 @@ function runCheckoutAuditCheck(binPath: string): StepResult {
     encoding: "utf8",
     timeout: 60_000,
   });
-  const rDiff = spawnSync(binPath, ["audit", "--diff", checkoutDir, "--separated", "--filmstrip", checkoutDir], {
+  const rDiff = spawnSync(binPath, ["audit", "--diff", checkoutDir, checkoutDir], {
     cwd: REPO_ROOT,
     env: CHILD_ENV,
     encoding: "utf8",
@@ -261,10 +261,10 @@ function runCheckoutAuditCheck(binPath: string): StepResult {
   const errs: string[] = [];
   if (rIx.status !== 0) errs.push(`--interactions exit=${rIx.status}`);
   if (rFs.status !== 0) errs.push(`--filmstrip exit=${rFs.status}`);
-  if (rDiff.status !== 0) errs.push(`--diff --separated --filmstrip exit=${rDiff.status}`);
+  if (rDiff.status !== 0) errs.push(`--diff exit=${rDiff.status}`);
 
   const ix = rIx.stdout ?? "";
-  for (const tok of ["PayPressed", "CheckStatus", "Checkout.Payment.on_ui", "[L3 Proved]", "Cmd.Submit", "Cmd.LookUp"]) {
+  for (const tok of ["PayPressed", "CheckStatus", "Checkout.Payment.on_ui", "Cmd.Submit", "Cmd.LookUp"]) {
     if (!ix.includes(tok)) errs.push(`--interactions missing '${tok}'`);
   }
   const fsOut = rFs.stdout ?? "";
@@ -272,8 +272,8 @@ function runCheckoutAuditCheck(binPath: string): StepResult {
     if (!fsOut.includes(tok)) errs.push(`--filmstrip missing '${tok}'`);
   }
   const diffOut = rDiff.stdout ?? "";
-  for (const tok of ["Checkout.Pricing.total", "Checkout.Payment.on_ui", "Inhabitation Filmstrip Diff:"]) {
-    if (!diffOut.includes(tok)) errs.push(`--diff --separated --filmstrip missing '${tok}'`);
+  for (const tok of ["PolicyUnchanged"]) {
+    if (!diffOut.includes(tok)) errs.push(`--diff missing '${tok}'`);
   }
 
   const ok = errs.length === 0;
@@ -283,7 +283,7 @@ function runCheckoutAuditCheck(binPath: string): StepResult {
     ok,
     elapsedMs,
     detail: ok
-      ? "PayPressed, CheckStatus, Ready/Sending/Uncertain/Paid/Declined, [L3 Proved] Pricing/Payment"
+      ? "PayPressed, CheckStatus, Ready/Sending/Uncertain/Paid/Declined, policy comparison"
       : errs.join("; "),
   };
   console.log(
@@ -456,7 +456,7 @@ function main(): void {
       if (file === "bench_gate3_dom.ts") benchResults.node = parseTrailingJson(rNode.stdout);
     }
 
-    // 6. End-to-End Checkout Audit Integration (`--interactions`, `--filmstrip`, `--diff --separated --filmstrip`)
+    // 6. End-to-End Checkout Audit Integration (`--interactions`, `--filmstrip`, `--diff`)
     steps.push(runCheckoutAuditCheck(outBinOpt3));
 
     // 7. ALL Gate 2 suites + Checkout & Workshop suites (BOTH Bun & Node)
@@ -538,7 +538,7 @@ function main(): void {
       ["P6A", "diff_phase6a_sidecar.ts"],
       ["P6A", "diff_phase6a_caps.ts"],
       ["P6A", "diff_phase6a_rows.ts"],
-      ["P6A", "diff_phase6a_fp7.ts"],
+      ["P6A", "diff_rule_cache.ts"],
       ["P6.0", "diff_phase6_0.ts"],
     ];
     for (const [phase, file] of phase6aSuites) {

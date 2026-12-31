@@ -139,7 +139,6 @@ async function main(): Promise<void> {
       proj,
       "src/P/Server.tt",
       `module P.Server
-level L1
 realm server
 
 import Core.Array

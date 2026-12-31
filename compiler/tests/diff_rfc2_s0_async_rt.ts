@@ -475,7 +475,7 @@ async function runSuite(): Promise<void> {
           try {
             await t2.join();
           } catch {}
-          check(sem.waiters.length === 0, "cancelled waiter must be removed from queue");
+          check(Number(sem.waiters.length) === 0, "cancelled waiter must be removed from queue");
           unlock();
           await t1.join();
         });

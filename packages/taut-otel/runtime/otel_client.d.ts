@@ -76,7 +76,7 @@ export interface ClientExporterOptions {
   timeoutMs?: number;
   maxRetryAfterMs?: number;
   flushIntervalMs?: number;
-  fetch?: typeof globalThis.fetch;
+  fetch?: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
   document?: Pick<Document, "visibilityState" | "addEventListener" | "removeEventListener"> | null;
   now?: () => number;
   mono?: () => number;

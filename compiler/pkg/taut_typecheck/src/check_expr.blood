@@ -134,12 +134,55 @@ fn check_expr_inner(mut ctx: CheckCtx, expr_id: u32, expected: TypeId) -> TypeId
             ctx.hint_only = cur_hint_only
             let r_s: TypeId = check_struct_lit(mut ctx, path, spread, fields, sp, expected)
             ctx.hint_only = prev_ho_s
+            // Map nodes cache their size and rely on key ordering. Only the
+            // defining module can construct the record variant. Resolve the
+            // actual declaration so aliases and unrelated Bin types work.
+            match ctx.env.pool.kind(r_s) {
+                TypeKind.Adt { def, .. } => match ctx.env.adt_by_def.get_view(def.raw) {
+                    .Some(idx) => {
+                        let ad = ctx.env.adts[idx.to_u64()]
+                        if ad.mod_idx != ctx.mod_idx && ad.name == "Map" && ctx.env.modules[ad.mod_idx.to_u64()].name == "Core.Map" {
+                            ctx.diag("PrivateConstructor", sp, "Use Core.Map.empty, singleton or insert to construct a map")
+                        }
+                    },
+                    .None => {},
+                },
+                _ => {},
+            }
             r_s
         },
         taut_syntax.ExprKind.Field { target, field } => check_field_expr(mut ctx, target, field, sp, expected),
         taut_syntax.ExprKind.TupleIndex { target, index } => check_tuple_index(mut ctx, target, index, sp),
         taut_syntax.ExprKind.Index { target, index } => check_index_expr(mut ctx, target, index, sp),
         taut_syntax.ExprKind.Call { callee, args, trailing_block } => {
+            if ctx.ast.captured_calls.len() > 0u64 && args.len == 1u32 {
+                let target = ctx.ast.call_args[args.start.to_u64()].value
+                if ctx.ast.is_captured(target) {
+                    let mark = ctx.try_body_errors.len()
+                    let collecting = ctx.collect_try_errors
+                    ctx.collect_try_errors = true
+                    let ok = check_expr(mut ctx, target, TypeId { raw: NO_TYPE })
+                    ctx.collect_try_errors = collecting
+                    let err = if ctx.try_body_errors.len() == mark + 1u64 {
+                        ctx.env.pool.mk_error(ctx.try_body_errors[mark])
+                    } else if ctx.try_body_errors.len() > mark + 1u64 {
+                        let tys: Vec<TypeId> = Vec.new()
+                        let i = mark
+                        while i < ctx.try_body_errors.len() {
+                            tys.push(ctx.env.pool.mk_error(ctx.try_body_errors[i]))
+                            i = i + 1u64
+                        }
+                        ctx.env.pool.mk_error_set(tys.view_of())
+                    } else {
+                        ctx.diag("TypeMismatch", sp, "capture requires a direct fallible call")
+                        TY_ERROR
+                    }
+                    ctx.try_body_errors.truncate(mark)
+                    ctx.last_expr_fallible = false
+                    let ts: [TypeId; 2] = [ok, err]
+                    return ctx.env.pool.mk_adt(ctx.env.outcome_def, ts, false)
+                }
+            }
             if trailing_block != taut_syntax.NO_ID && !ctx.in_view {
                 let _ = check_expr(mut ctx, trailing_block, TypeId { raw: NO_TYPE })
                 ctx.diag("TrailingBlockOutsideView", sp, "Unexpected trailing block argument outside a 'view'")
@@ -553,6 +596,7 @@ fn check_fn_as_value(
     sp: taut_syntax.NodeSpan,
     expected: TypeId,
 ) -> TypeId {
+    if finfo.is_spec { record_contract_call(mut ctx, finfo.def.raw) }
     // RFC-0002 R0-4: layer-discharge Host guard also covers first-class references to
     // non-std, non-@pure_foreign `foreign fn`s inside a layer body or cap op impl.
     if (ctx.in_layer_body || ctx.in_cap_op_impl)
@@ -578,9 +622,8 @@ fn check_fn_as_value(
             )
         }
     }
-    let mlevel: taut_syntax.AssuranceLevel = ctx.env.modules[ctx.mod_idx.to_u64()].level
-    if finfo.in_recursive_scc && (mlevel == taut_syntax.AssuranceLevel.L2 || mlevel == taut_syntax.AssuranceLevel.L3) {
-        ctx.diag("RecursiveFnAsValueForbidden", sp, "Recursive function '${finfo.name}' cannot escape as a first-class value in L2/L3 modules")
+    if finfo.in_recursive_scc && in_proof_context(ctx) {
+        ctx.diag("RecursiveFnAsValueForbidden", sp, "Recursive function '${finfo.name}' cannot escape as a first-class value in proofs")
         return TY_NEVER
     }
     if finfo.uses_row_var.len() > 0u64 || finfo.fails_row_var.len() > 0u64 {
@@ -2475,6 +2518,8 @@ fn check_pipe_expr(
             ctx.in_try_prop = if k == 0u64 { outer_in_try_prop } else { false }
             ctx.cur_expr_id = pipe_stack[k]
             lty = check_pipe_call_rhs_ex(mut ctx, lty, saw_ni, left_is_blk, rhs_stack[k], sp_stack[k], step_exp)
+            // Only the outermost pipe returns through `check_expr`, so record the inner steps here.
+            if k > 0u64 && pipe_stack[k].to_u64() < ctx.expr_types.len() { ctx.expr_types[pipe_stack[k].to_u64()] = lty }
             saw_ni = saw_ni || ctx.retry_saw_non_idempotent
         }
         ctx.in_try_prop = outer_in_try_prop
@@ -6551,8 +6596,8 @@ fn check_try_catch_expr(
     if try_eid.to_u64() < ctx.try_err_tys.len() {
         ctx.try_err_tys[try_eid.to_u64()] = err_ty
     }
-    // Run `patterns.blood` DecisionTree compiler against the caught error type(s)!
-    if !ctx.in_contract {
+    // Rule handlers require the same coverage as executable handlers.
+    if !ctx.in_contract || ctx.ast.rules.len() > 0u64 {
         let simple_arms: Vec<SimplePat> = Vec.with_capacity(arms.len.to_u64())
         let si: u32 = 0u32
         while si < arms.len {
@@ -6815,8 +6860,7 @@ fn check_lambda_expr(
         pi = pi + 1u32
     }
     let captured_regs: RegionSetId = RegionSetId { raw: 0u32 }
-    let mlevel_lam: taut_syntax.AssuranceLevel = ctx.env.modules[ctx.mod_idx.to_u64()].level
-    let is_l23_lam: bool = mlevel_lam == taut_syntax.AssuranceLevel.L2 || mlevel_lam == taut_syntax.AssuranceLevel.L3
+    let checking_proof: bool = in_proof_context(ctx)
     for rname in body_refs.items_view() {
         if !param_names.contains(rname.clone()) {
             match ctx.lookup_local(rname) {
@@ -6846,7 +6890,7 @@ fn check_lambda_expr(
                     }
                 },
                 Option.None => {
-                    if is_l23_lam {
+                    if checking_proof {
                         let m_view: view ModuleEnv = ctx.env.modules[ctx.mod_idx.to_u64()]
                         match m_view.name_to_kind.get_view_str(rname) {
                             Option.Some(kv) => {
@@ -6858,7 +6902,7 @@ fn check_lambda_expr(
                                                 ctx.diag(
                                                     "RecursiveFnAsValueForbidden",
                                                     sp,
-                                                    "Closure capturing recursive function '${rname}' cannot escape as a first-class value in L2/L3 modules",
+                                                    "Closure capturing recursive function '${rname}' cannot escape as a first-class value in proofs",
                                                 )
                                             }
                                         },
@@ -6873,7 +6917,7 @@ fn check_lambda_expr(
             }
         }
     }
-    if is_l23_lam {
+    if checking_proof {
         let qpaths: Vec<Vec<str>> = Vec.new()
         collect_qualified_expr_paths(ctx.ast, body, mut qpaths)
         let reported_q: std.Set<u32> = std.Set.new()
@@ -6892,7 +6936,7 @@ fn check_lambda_expr(
                             ctx.diag(
                                 "RecursiveFnAsValueForbidden",
                                 sp,
-                                "Closure capturing recursive function '${qname}' cannot escape as a first-class value in L2/L3 modules",
+                                "Closure capturing recursive function '${qname}' cannot escape as a first-class value in proofs",
                             )
                         }
                     }

@@ -9,7 +9,7 @@ Zero-dependency Tier-2 optional ecosystem package rendering valid **Prometheus 0
 taut-prom = { path = "../packages/taut-prom", version = "0.1.0" }
 ```
 
-## Taut Modules (`level L3`, 100% Z3 `Proved`)
+## Taut Modules
 
 - **`TautProm.Policy`** (`realm shared`) — Fail-closed `/metrics` scrape authorization (disabled by default; requires bearer auth, dedicated internal scrape port, or explicit `PublicOptIn`), exposition format negotiation, upper-inclusive histogram bucket selection, cumulative bucket monotonicity, and `PoolMetricsSnapshot` / `CacheMetricsSnapshot` bounds.
 

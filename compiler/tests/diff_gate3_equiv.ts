@@ -139,7 +139,6 @@ function countChromiumByPid(pid: number): number {
 //        split-channel UiMsg vs ServerMsg)
 // =============================================================================
 const APP_A_SOURCE = `module EquivSuite.Main
-level L1
 realm client
 
 import Core.Array
@@ -710,7 +709,6 @@ pub export app EquivApp {
 //        across insert, delete, swap, reverse, shuffle, clear, append!
 // =============================================================================
 const APP_B_SOURCE = `module EquivSuite.StructKeys
-level L1
 realm client
 
 import Core.Array
@@ -1703,7 +1701,6 @@ async function main(): Promise<void> {
     writeFiles(negDir, {
       "taut.toml": `[package]\nname = "neg_split"\nversion = "0.1.0"\n`,
       "src/Neg/Split.tt": `module Neg.Split
-level L1
 realm client
 
 pub type UiMsg = | Click

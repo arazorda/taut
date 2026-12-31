@@ -27,22 +27,15 @@ pub struct FunctionContractLock {
     pub is_pub: bool,
     pub is_export: bool,
     pub is_remote: bool,
-    pub is_complete: bool,
     pub unchecked_export: bool,
     pub realm: str,
-    pub level: str,
-    pub evidence: str,
-    pub proved_modulo_deps: Vec<str>,
-    pub determinacy: str,
-    pub waivers: Vec<str>,
     pub params: Vec<ParamLock>,
     pub return_type: str,
     pub fails: Vec<str>,
     pub uses: Vec<str>,
     pub requires_hash: str,
-    pub ensures_hash: str,
+    pub summary_hash: str,
     pub signature_hash: str,
-    pub body_hash: str,
     pub contract_hash: str,
     pub contract_deps_hash: str,
     pub row_graph: str,
@@ -121,7 +114,6 @@ pub struct WidgetContractLock {
 pub struct ModuleContractLock {
     pub module_name: str,
     pub realm: str,
-    pub level: str,
     pub types_hash: str,
     pub invariants_hash: str,
     pub assumes: Vec<str>,
@@ -199,7 +191,9 @@ priv fn lock_is_html_mod_expr(ast: taut_syntax.Ast, expr_id: u32) -> bool {
     false
 }
 
-priv fn lock_scan_has_html_trusted(ast: taut_syntax.Ast, expr_id: u32, _depth: u32) -> bool {
+// Finds `Html.trusted` and records each control's handlers in source order.
+priv fn scan_view_body(ast: taut_syntax.Ast, expr_id: u32, mut handlers: std.bytes.Bytes) -> bool {
+    let trusted = false
     if expr_id == taut_syntax.NO_ID || expr_id.to_u64() >= ast.exprs.len() {
         return false
     }
@@ -215,11 +209,11 @@ priv fn lock_scan_has_html_trusted(ast: taut_syntax.Ast, expr_id: u32, _depth: u
         match ast.exprs[cur.to_u64()].kind {
             taut_syntax.ExprKind.PathExpr { path } => {
                 let p = ast.path_str(path)
-                if p == "Html.trusted" || p.ends_with(".Html.trusted") { return true }
+                if p == "Html.trusted" || p.ends_with(".Html.trusted") { trusted = true }
             }
             taut_syntax.ExprKind.Field { target, field } => {
                 if ast.idents[field.to_u64()].name == "trusted" && lock_is_html_mod_expr(ast, target) {
-                    return true
+                    trusted = true
                 }
                 stack.push(target)
             }
@@ -246,7 +240,11 @@ priv fn lock_scan_has_html_trusted(ast: taut_syntax.Ast, expr_id: u32, _depth: u
                 stack.push(trailing_block)
                 let i: u32 = 0u32
                 while i < args.len {
-                    stack.push(ast.call_args[(args.start + i).to_u64()].value)
+                    let arg = ast.call_args[(args.start + i).to_u64()]
+                    if arg.label != taut_syntax.NO_ID && ast.idents[arg.label.to_u64()].name.starts_with("on_") {
+                        handlers.push_str("${ast.idents[arg.label.to_u64()].name}=${canon_lock_expr(ast, arg.value)};")
+                    }
+                    stack.push(arg.value)
                     i = i + 1u32
                 }
                 stack.push(callee)
@@ -307,7 +305,7 @@ priv fn lock_scan_has_html_trusted(ast: taut_syntax.Ast, expr_id: u32, _depth: u
             _ => {}
         }
     }
-    false
+    trusted
 }
 
 priv fn canon_lock_pat(ast: taut_syntax.Ast, pat_id: u32) -> str {
@@ -441,11 +439,37 @@ priv fn sort_field_init_indices(ast: taut_syntax.Ast, fields: taut_syntax.SliceR
 /// Produces a deterministic, span-free canonical representation of an AST expression.
 /// Implemented iteratively with an explicit work stack and active-node cycle guard so deeply
 /// nested expressions/contracts are NEVER silently truncated at an arbitrary depth cutoff.
-pub fn canon_lock_expr(ast: taut_syntax.Ast, expr_id: u32) -> str {
+pub fn canon_lock_expr(ast: taut_syntax.Ast, expr_id: u32) -> str { canon_expr(ast, expr_id, true) }
+
+// Literal text shown by a view. Rewording it changes neither the controls nor
+// their messages, so it does not belong to an app's locked behavior.
+priv fn is_copy(ast: taut_syntax.Ast, expr_id: u32) -> bool {
+    let id = unwrap_paren_blk(ast, expr_id)
+    if id == taut_syntax.NO_ID || id.to_u64() >= ast.exprs.len() { return false }
+    match ast.exprs[id.to_u64()].kind {
+        taut_syntax.ExprKind.StrLit { .. } => true,
+        taut_syntax.ExprKind.Call { callee, args, .. } => {
+            if args.len != 1u32 { return false }
+            is_text_fn(ast, callee) && ast.exprs[ast.call_args[args.start.to_u64()].value.to_u64()].kind is taut_syntax.ExprKind.StrLit
+        },
+        _ => false,
+    }
+}
+
+priv fn is_text_fn(ast: taut_syntax.Ast, callee: u32) -> bool {
+    match ast.exprs[callee.to_u64()].kind {
+        taut_syntax.ExprKind.Var { name } => ast.idents[name.to_u64()].name == "text",
+        _ => false,
+    }
+}
+
+priv fn canon_expr(ast: taut_syntax.Ast, expr_id: u32, with_copy: bool) -> str {
     if expr_id == taut_syntax.NO_ID || expr_id.to_u64() >= ast.exprs.len() { return "" }
     let out = std.bytes.Bytes.new()
     let stack: Vec<CanonExprTask> = Vec.new()
     let visiting: std.Set<u32> = std.Set.new()
+    // `++` chains inside `text(..)`: their literal parts are copy too.
+    let copy_text: std.Set<u32> = std.Set.new()
     stack.push(CanonExprTask.Visit(expr_id))
     while stack.len() > 0u64 {
         let task = try { stack.pop()? } catch { std.NotFound { .. } => break }
@@ -479,9 +503,14 @@ pub fn canon_lock_expr(ast: taut_syntax.Ast, expr_id: u32) -> str {
                     taut_syntax.ExprKind.Binary { op, left, right } => {
                         out.push_str("Bin(${taut_syntax.BinOp.as_str(op)},")
                         stack.push(CanonExprTask.Emit(")"))
-                        stack.push(CanonExprTask.Visit(right))
+                        let words = copy_text.contains(id)
+                        if words {
+                            let _ = copy_text.insert(unwrap_paren_blk(ast, left))
+                            let _ = copy_text.insert(unwrap_paren_blk(ast, right))
+                        }
+                        stack.push(if words && is_copy(ast, right) { CanonExprTask.Emit("copy") } else { CanonExprTask.Visit(right) })
                         stack.push(CanonExprTask.Emit(","))
-                        stack.push(CanonExprTask.Visit(left))
+                        stack.push(if words && is_copy(ast, left) { CanonExprTask.Emit("copy") } else { CanonExprTask.Visit(left) })
                     },
                     taut_syntax.ExprKind.Pipe { left, right } => {
                         out.push_str("Pipe(")
@@ -567,6 +596,9 @@ pub fn canon_lock_expr(ast: taut_syntax.Ast, expr_id: u32) -> str {
                     },
                     taut_syntax.ExprKind.Call { callee, args, trailing_block } => {
                         out.push_str("Call(")
+                        if !with_copy && args.len == 1u32 && is_text_fn(ast, callee) {
+                            let _ = copy_text.insert(unwrap_paren_blk(ast, ast.call_args[args.start.to_u64()].value))
+                        }
                         if trailing_block != taut_syntax.NO_ID {
                             stack.push(CanonExprTask.Emit("}"))
                             stack.push(CanonExprTask.Visit(trailing_block))
@@ -590,7 +622,7 @@ pub fn canon_lock_expr(ast: taut_syntax.Ast, expr_id: u32) -> str {
                         out.push_str("Blk{")
                         stack.push(CanonExprTask.Emit("}"))
                         if tail != taut_syntax.NO_ID {
-                            stack.push(CanonExprTask.Visit(tail))
+                            stack.push(if !with_copy && is_copy(ast, tail) { CanonExprTask.Emit("copy") } else { CanonExprTask.Visit(tail) })
                             if stmts.len > 0u32 { stack.push(CanonExprTask.Emit(";")) }
                         }
                         let i: u32 = stmts.len
@@ -603,7 +635,7 @@ pub fn canon_lock_expr(ast: taut_syntax.Ast, expr_id: u32) -> str {
                                     stack.push(CanonExprTask.Emit("let ${canon_lock_pat(ast, pat)}="))
                                 },
                                 taut_syntax.StmtKind.Expr { expr } => {
-                                    stack.push(CanonExprTask.Visit(expr))
+                                    stack.push(if !with_copy && is_copy(ast, expr) { CanonExprTask.Emit("copy") } else { CanonExprTask.Visit(expr) })
                                     stack.push(CanonExprTask.Emit("do "))
                                 },
                             }
@@ -937,10 +969,13 @@ priv fn compute_types_and_invariants_hash(tenv: taut_typecheck.TypeEnv, mod_idx:
                 while ck < clabels.len() { if ck > 0u64 { cb.push_byte(44u8) }; cb.push_str(clabels[ck]); ck = ck + 1u64 }
                 let vps_s = try { std.bytes.Bytes.into_str(move vps_b)? } catch { std.Malformed { .. } => "" }
                 let cl_s = try { std.bytes.Bytes.into_str(move cb)? } catch { std.Malformed { .. } => "" }
-                let vbody_s = if vd.body != taut_syntax.NO_ID { canon_lock_expr(ast, vd.body) } else { "" }
-                let vbody_hash = sha256_hex_safe(vbody_s)
-                let vtrusted = if lock_scan_has_html_trusted(ast, vd.body, 0u32) { "1" } else { "0" }
-                type_parts.push("view:${view_realm}:${if vd.is_pub { "1" } else { "0" }}:${vname}(${vps_s})->${vrt_s}|content={${cl_s}}|trusted=${vtrusted}|body=${vbody_hash}")
+                // The policy protects the interface, the trust boundary and the
+                // message each control sends. The structural audit reports other
+                // implementation changes.
+                let handlers = std.bytes.Bytes.new()
+                let vtrusted = if scan_view_body(ast, vd.body, mut handlers) { "1" } else { "0" }
+                let vhandlers = sha256_hex_safe(try { handlers.into_str()? } catch { _ => "" })
+                type_parts.push("view:${view_realm}:${if vd.is_pub { "1" } else { "0" }}:${vname}(${vps_s})->${vrt_s}|content={${cl_s}}|trusted=${vtrusted}|handlers=${vhandlers}")
             },
             taut_syntax.TopDecl.Struct(sd) => {
                 let sname = ast.idents[sd.name.to_u64()].name
@@ -1040,15 +1075,6 @@ priv fn canon_variant_info(tenv: taut_typecheck.TypeEnv, v: taut_typecheck.Varia
         b.push_byte(125u8)
     }
     try { std.bytes.Bytes.into_str(move b)? } catch { std.Malformed { .. } => v.name.clone() }
-}
-
-priv fn find_fn_report(rep: ModuleVerifyReport, fn_name: view str) -> Option<u64> {
-    let i: u64 = 0u64
-    while i < rep.functions.len() {
-        if rep.functions[i].fn_name == fn_name { return Option.Some(i) }
-        i = i + 1u64
-    }
-    Option.None
 }
 
 priv fn push_row_graph_ur(mut out: std.bytes.Bytes, rnm: view str, excl: [str]) {
@@ -1421,12 +1447,12 @@ priv fn clone_layer_lock(l: LayerContractLock) -> LayerContractLock {
 pub fn build_module_lock(
     tenv: taut_typecheck.TypeEnv,
     mod_idx: u64,
-    ast: taut_syntax.Ast,
-    vrep: ModuleVerifyReport,
+    asts: Vec<taut_syntax.Ast>,
+    index: std.Map<str, u64>,
 ) -> ModuleContractLock {
     let menv = tenv.modules[mod_idx]
+    let ast = asts[index.get_view_str(menv.path) ?? 0u64]
     let m_realm = taut_syntax.Realm.as_str(menv.realm)
-    let m_level = taut_syntax.AssuranceLevel.as_str(menv.level)
     let (types_hash, invariants_hash) = compute_types_and_invariants_hash(tenv, mod_idx, ast)
 
     let assumes: Vec<str> = Vec.new()
@@ -1542,7 +1568,6 @@ pub fn build_module_lock(
                 }
                 let fails_sorted = dedup_sort_strs(fails_raw.view_of())
                 let uses_sorted = dedup_sort_strs(fi.uses_names.view_of())
-                let waivers_sorted = dedup_sort_strs(fi.unspecified_fields.view_of())
 
                 let req_b = std.bytes.Bytes.new()
                 let ri: u32 = 0u32
@@ -1562,31 +1587,11 @@ pub fn build_module_lock(
                 let ens_txt = try { std.bytes.Bytes.into_str(move ens_b)? } catch { std.Malformed { .. } => "" }
                 let sig_txt = try { std.bytes.Bytes.into_str(move sig_b)? } catch { std.Malformed { .. } => "" }
                 let contract_deps_hash = compute_fn_deps_hash_mode(tenv, ast, fd, false)
-                let body_deps_hash = compute_fn_deps_hash_mode(tenv, ast, fd, true)
-                let body_txt = "${canon_lock_expr(ast, fd.body)}|cdeps:${contract_deps_hash}|bdeps:${body_deps_hash}"
                 let deps_hash = contract_deps_hash
                 let req_hash = sha256_hex_safe(req_txt)
                 let ens_hash = sha256_hex_safe(ens_txt)
                 let sig_hash = sha256_hex_safe(sig_txt)
-                let body_hash = sha256_hex_safe(body_txt)
 
-                let ev_str = "Unchecked"
-                let det_str = "Skipped"
-                let pm_deps: Vec<str> = Vec.new()
-                match find_fn_report(vrep, fname) {
-                    Option.Some(fri) => {
-                        let fr = vrep.functions[fri]
-                        ev_str = EvidenceStatus.as_str(fr.status)
-                        det_str = DeterminacyStatus.as_str(fr.determinacy.status)
-                        let dpi: u64 = 0u64
-                        while dpi < fr.assumed_deps.len() { pm_deps.push(fr.assumed_deps[dpi].clone()); dpi = dpi + 1u64 }
-                        let upi: u64 = 0u64
-                        while upi < fr.unverified_deps.len() { pm_deps.push(fr.unverified_deps[upi].clone()); upi = upi + 1u64 }
-                    },
-                    Option.None => {},
-                }
-                let pm_sorted = dedup_sort_strs(pm_deps.view_of())
-                let is_complete = fn_has_attr(ast, fd, "complete")
                 let is_remote = fd.modifier is taut_syntax.FnModifier.Remote
                 let is_stub = is_remote && fd.body == taut_syntax.NO_ID
                 let unchecked_export = fn_has_attr(ast, fd, "unchecked_export")
@@ -1623,7 +1628,7 @@ pub fn build_module_lock(
                 } else {
                     ""
                 }
-                let c_input = "${m_realm}|${m_level}|${mod_s}|${if fd.is_pub { "1" } else { "0" }}|${if fd.is_export { "1" } else { "0" }}|${if is_remote { "1" } else { "0" }}|${if is_stub { "1" } else { "0" }}|${if is_complete { "1" } else { "0" }}|${if unchecked_export { "1" } else { "0" }}|${sig_hash}|${req_hash}|${ens_hash}|${deps_hash}|${types_hash}|${invariants_hash}${remote_extra}"
+                let c_input = "${m_realm}|${mod_s}|${if fd.is_pub { "1" } else { "0" }}|${if fd.is_export { "1" } else { "0" }}|${if is_remote { "1" } else { "0" }}|${if is_stub { "1" } else { "0" }}|${if unchecked_export { "1" } else { "0" }}|${sig_hash}|${req_hash}|${ens_hash}|${deps_hash}|${types_hash}|${invariants_hash}${remote_extra}"
                 let contract_hash = sha256_hex_safe(c_input)
 
                 fn_locks.push(FunctionContractLock {
@@ -1631,22 +1636,15 @@ pub fn build_module_lock(
                     is_pub: fd.is_pub,
                     is_export: fd.is_export,
                     is_remote,
-                    is_complete,
                     unchecked_export,
                     realm: m_realm.clone(),
-                    level: m_level.clone(),
-                    evidence: ev_str,
-                    proved_modulo_deps: pm_sorted,
-                    determinacy: det_str,
-                    waivers: waivers_sorted,
                     params,
                     return_type: ret_str,
                     fails: fails_sorted,
                     uses: uses_sorted,
                     requires_hash: req_hash,
-                    ensures_hash: ens_hash,
+                    summary_hash: ens_hash,
                     signature_hash: sig_hash,
-                    body_hash,
                     contract_hash,
                     contract_deps_hash: deps_hash,
                     row_graph,
@@ -2061,9 +2059,13 @@ pub fn build_module_lock(
                 let vi_a = tenv.views[ap.view_idx.to_u64()]
                 vb_w.push_str("|mask=${vi_a.content_mask}|msg=")
                 vb_w.push_str(format_type_lock(tenv, vi_a.msg_ty))
-                if vi_a.mod_idx.to_u64() == mod_idx && vi_a.body_expr != taut_syntax.NO_ID {
-                    vb_w.push_str("|body=")
-                    vb_w.push_str(canon_lock_expr(ast, vi_a.body_expr))
+                // An app usually takes its view from another module.
+                match index.get_view_str(tenv.modules[vi_a.mod_idx.to_u64()].path) {
+                    Option.Some(vai) => if vi_a.body_expr != taut_syntax.NO_ID {
+                        vb_w.push_str("|body=")
+                        vb_w.push_str(canon_expr(asts[vai], vi_a.body_expr, false))
+                    },
+                    Option.None => {},
                 }
             } else if ap.view_expr != taut_syntax.NO_ID {
                 vb_w.push_str("|fn=")
@@ -2242,7 +2244,6 @@ pub fn build_module_lock(
     ModuleContractLock {
         module_name: menv.name.clone(),
         realm: m_realm,
-        level: m_level,
         types_hash,
         invariants_hash,
         assumes,
@@ -2472,22 +2473,15 @@ pub fn clone_fn_lock(fl: FunctionContractLock) -> FunctionContractLock {
         is_pub: fl.is_pub,
         is_export: fl.is_export,
         is_remote: fl.is_remote,
-        is_complete: fl.is_complete,
         unchecked_export: fl.unchecked_export,
         realm: fl.realm.clone(),
-        level: fl.level.clone(),
-        evidence: fl.evidence.clone(),
-        proved_modulo_deps: clone_str_vec(fl.proved_modulo_deps.view_of()),
-        determinacy: fl.determinacy.clone(),
-        waivers: clone_str_vec(fl.waivers.view_of()),
         params: ps,
         return_type: fl.return_type.clone(),
         fails: clone_str_vec(fl.fails.view_of()),
         uses: clone_str_vec(fl.uses.view_of()),
         requires_hash: fl.requires_hash.clone(),
-        ensures_hash: fl.ensures_hash.clone(),
+        summary_hash: fl.summary_hash.clone(),
         signature_hash: fl.signature_hash.clone(),
-        body_hash: fl.body_hash.clone(),
         contract_hash: fl.contract_hash.clone(),
         contract_deps_hash: fl.contract_deps_hash.clone(),
         row_graph: fl.row_graph.clone(),
@@ -2522,15 +2516,15 @@ priv fn clone_str_vec(xs: [str]) -> Vec<str> {
     out
 }
 
-pub fn build_lockfile_from_source(rel_path: view str, src: view str, vrep: ModuleVerifyReport) -> ContractLockfile {
+pub fn build_lockfile_from_source(rel_path: view str, src: view str) -> ContractLockfile {
     let paths: Vec<str> = Vec.new()
     paths.push(rel_path.to_owned())
     let contents: Vec<str> = Vec.new()
     contents.push(src.to_owned())
-    let (tc_res, asts, _p2a) = taut_typecheck.check_files_reuse_asts(paths, contents)
+    let (tc_res, asts, p2a) = taut_typecheck.check_files_reuse_asts(paths, contents)
     let mods: Vec<ModuleContractLock> = Vec.new()
     if tc_res.env.diagnostics.len() == 0u64 && tc_res.env.modules.len() > 0u64 && asts.len() > 0u64 {
-        mods.push(build_module_lock(tc_res.env, 0u64, asts[0u64], vrep))
+        mods.push(build_module_lock(tc_res.env, 0u64, asts, p2a))
     }
     ContractLockfile { schema_version: 1u32, std_sha256: taut_core.PINNED_STD_SHA256.clone(), modules: mods }
 }
@@ -2598,7 +2592,6 @@ pub fn clone_mod_lock(ml: ModuleContractLock) -> ModuleContractLock {
     ModuleContractLock {
         module_name: ml.module_name.clone(),
         realm: ml.realm.clone(),
-        level: ml.level.clone(),
         types_hash: ml.types_hash.clone(),
         invariants_hash: ml.invariants_hash.clone(),
         assumes: clone_str_vec(ml.assumes.view_of()),
@@ -2659,8 +2652,6 @@ pub fn serialize_lockfile(lf: ContractLockfile) -> str {
         push_ljson_str(mut out, m.module_name)
         out.push_str(",\"realm\":")
         push_ljson_str(mut out, m.realm)
-        out.push_str(",\"level\":")
-        push_ljson_str(mut out, m.level)
         out.push_str(",\"typesHash\":")
         push_ljson_str(mut out, m.types_hash)
         out.push_str(",\"invariantsHash\":")
@@ -2832,22 +2823,10 @@ pub fn serialize_lockfile(lf: ContractLockfile) -> str {
             out.push_str(if f.is_export { "true" } else { "false" })
             out.push_str(",\"isRemote\":")
             out.push_str(if f.is_remote { "true" } else { "false" })
-            out.push_str(",\"isComplete\":")
-            out.push_str(if f.is_complete { "true" } else { "false" })
             out.push_str(",\"uncheckedExport\":")
             out.push_str(if f.unchecked_export { "true" } else { "false" })
             out.push_str(",\"realm\":")
             push_ljson_str(mut out, f.realm)
-            out.push_str(",\"level\":")
-            push_ljson_str(mut out, f.level)
-            out.push_str(",\"evidence\":")
-            push_ljson_str(mut out, f.evidence)
-            out.push_str(",\"provedModuloDeps\":")
-            push_ljson_strs(mut out, f.proved_modulo_deps.view_of())
-            out.push_str(",\"determinacy\":")
-            push_ljson_str(mut out, f.determinacy)
-            out.push_str(",\"waivers\":")
-            push_ljson_strs(mut out, f.waivers.view_of())
             out.push_str(",\"returnType\":")
             push_ljson_str(mut out, f.return_type)
             out.push_str(",\"fails\":")
@@ -2856,12 +2835,10 @@ pub fn serialize_lockfile(lf: ContractLockfile) -> str {
             push_ljson_strs(mut out, f.uses.view_of())
             out.push_str(",\"requiresHash\":")
             push_ljson_str(mut out, f.requires_hash)
-            out.push_str(",\"ensuresHash\":")
-            push_ljson_str(mut out, f.ensures_hash)
+            out.push_str(",\"summaryHash\":")
+            push_ljson_str(mut out, f.summary_hash)
             out.push_str(",\"signatureHash\":")
             push_ljson_str(mut out, f.signature_hash)
-            out.push_str(",\"bodyHash\":")
-            push_ljson_str(mut out, f.body_hash)
             out.push_str(",\"contractHash\":")
             push_ljson_str(mut out, f.contract_hash)
             out.push_str(",\"contractDepsHash\":")
@@ -3043,11 +3020,10 @@ priv fn LJson.skip_any(mut p: LJson) {
 
 priv fn parse_fn_lock_obj(mut p: LJson) -> FunctionContractLock {
     let fl = FunctionContractLock {
-        name: "", is_pub: false, is_export: false, is_remote: false, is_complete: false,
-        unchecked_export: false, realm: "", level: "L0", evidence: "Unchecked",
-        proved_modulo_deps: Vec.new(), determinacy: "Skipped", waivers: Vec.new(),
+        name: "", is_pub: false, is_export: false, is_remote: false,
+        unchecked_export: false, realm: "",
         params: Vec.new(), return_type: "", fails: Vec.new(), uses: Vec.new(),
-        requires_hash: "", ensures_hash: "", signature_hash: "", body_hash: "",
+        requires_hash: "", summary_hash: "", signature_hash: "",
         contract_hash: "", contract_deps_hash: "",
         row_graph: "", uses_row_exclusions: Vec.new(), is_transparent: false, transparent_body_hash: "",
         remote_http_method: "", remote_http_path: "", remote_auth_policy: "",
@@ -3064,21 +3040,14 @@ priv fn parse_fn_lock_obj(mut p: LJson) -> FunctionContractLock {
         else if key == "isPub" { fl.is_pub = p.read_bool() }
         else if key == "isExport" { fl.is_export = p.read_bool() }
         else if key == "isRemote" { fl.is_remote = p.read_bool() }
-        else if key == "isComplete" { fl.is_complete = p.read_bool() }
         else if key == "uncheckedExport" { fl.unchecked_export = p.read_bool() }
         else if key == "realm" { fl.realm = p.read_str() ?? "" }
-        else if key == "level" { fl.level = p.read_str() ?? "" }
-        else if key == "evidence" { fl.evidence = p.read_str() ?? "" }
-        else if key == "provedModuloDeps" { fl.proved_modulo_deps = p.read_str_vec() }
-        else if key == "determinacy" { fl.determinacy = p.read_str() ?? "" }
-        else if key == "waivers" { fl.waivers = p.read_str_vec() }
         else if key == "returnType" { fl.return_type = p.read_str() ?? "" }
         else if key == "fails" { fl.fails = p.read_str_vec() }
         else if key == "uses" { fl.uses = p.read_str_vec() }
         else if key == "requiresHash" { fl.requires_hash = p.read_str() ?? "" }
-        else if key == "ensuresHash" { fl.ensures_hash = p.read_str() ?? "" }
+        else if key == "summaryHash" { fl.summary_hash = p.read_str() ?? "" }
         else if key == "signatureHash" { fl.signature_hash = p.read_str() ?? "" }
-        else if key == "bodyHash" { fl.body_hash = p.read_str() ?? "" }
         else if key == "contractHash" { fl.contract_hash = p.read_str() ?? "" }
         else if key == "contractDepsHash" { fl.contract_deps_hash = p.read_str() ?? "" }
         else if key == "rowGraph" { fl.row_graph = p.read_str() ?? "" }
@@ -3279,7 +3248,7 @@ priv fn parse_auth_lock_obj(mut p: LJson) -> AuthContractLock {
 
 priv fn parse_mod_lock_obj(mut p: LJson) -> ModuleContractLock {
     let ml = ModuleContractLock {
-        module_name: "", realm: "", level: "L0", types_hash: "", invariants_hash: "",
+        module_name: "", realm: "", types_hash: "", invariants_hash: "",
         assumes: Vec.new(), machines: Vec.new(), ffi_approvals: Vec.new(),
         caps: Vec.new(), layers: Vec.new(), apps: Vec.new(), widgets: Vec.new(), auths: Vec.new(), functions: Vec.new(),
     }
@@ -3291,7 +3260,6 @@ priv fn parse_mod_lock_obj(mut p: LJson) -> ModuleContractLock {
         let _ = p.expect(58u8)
         if key == "moduleName" { ml.module_name = p.read_str() ?? "" }
         else if key == "realm" { ml.realm = p.read_str() ?? "" }
-        else if key == "level" { ml.level = p.read_str() ?? "" }
         else if key == "typesHash" { ml.types_hash = p.read_str() ?? "" }
         else if key == "invariantsHash" { ml.invariants_hash = p.read_str() ?? "" }
         else if key == "assumes" { ml.assumes = p.read_str_vec() }
@@ -3471,7 +3439,7 @@ test "lockfile_std_sha256_and_deep_ast_no_truncation" {
 
     // M6: Deep expression (> 96 depth for Html.trusted scan, > 512 depth for canon_lock_expr) MUST NOT truncate!
     let b1 = std.bytes.Bytes.new()
-    b1.push_str("module Deep.Html\nlevel L1\nrealm shared\npub fn f() -> Int = ")
+    b1.push_str("module Deep.Html\nrealm shared\npub fn f() -> Int = ")
     let d1: u32 = 0u32
     while d1 < 110u32 { b1.push_str("if true { "); d1 = d1 + 1u32 }
     b1.push_str("Html.trusted(\"x\")")
@@ -3484,7 +3452,7 @@ test "lockfile_std_sha256_and_deep_ast_no_truncation" {
     let di1: u64 = 0u64
     while di1 < ast1.decls.len() {
         match ast1.decls[di1] {
-            taut_syntax.TopDecl.Fn(fd) => { found_ht = lock_scan_has_html_trusted(ast1, fd.body, 0u32) },
+            taut_syntax.TopDecl.Fn(fd) => { let seen = std.bytes.Bytes.new(); found_ht = scan_view_body(ast1, fd.body, mut seen) },
             _ => {},
         }
         di1 = di1 + 1u64
@@ -3493,7 +3461,7 @@ test "lockfile_std_sha256_and_deep_ast_no_truncation" {
 
     // M6: > 560 deep left-associative expression canonicalization MUST preserve the innermost leaf (not truncate at depth 512!)
     let b2 = std.bytes.Bytes.new()
-    b2.push_str("module Deep.Canon\nlevel L1\nrealm shared\npub fn g(x: Int) -> Int = 987654321")
+    b2.push_str("module Deep.Canon\nrealm shared\npub fn g(x: Int) -> Int = 987654321")
     let d3: u32 = 0u32
     while d3 < 560u32 { b2.push_str(" + 1"); d3 = d3 + 1u32 }
     b2.push_str("\n")
@@ -3512,10 +3480,10 @@ test "lockfile_std_sha256_and_deep_ast_no_truncation" {
 }
 
 test "lockfile_rfc2_s1a_transitive_cross_module_layer_hash" {
-    let mod_c_1 = "module App.ModC\nlevel L1\nrealm server\npub fn deep(_ x: Int) -> Int = x + 1\n"
-    let mod_c_2 = "module App.ModC\nlevel L1\nrealm server\npub fn deep(_ x: Int) -> Int = x + 99\n"
-    let mod_b = "module App.ModB\nlevel L1\nrealm server\nimport App.ModC\nfn local_step(_ x: Int) -> Int = ModC.deep(x) * 2\npub fn compute(_ x: Int) -> Int = local_step(x)\n"
-    let mod_a = "module App.ModA\nlevel L1\nrealm server\nimport App.ModB\npub cap Calc in realm server {\n  pub fn run(_ x: Int) -> Int\n}\npub layer LiveCalc(bias: Int) provides { Calc } = provide {\n  Calc: { run: fn(x: Int) => ModB.compute(x) + bias },\n}\n"
+    let mod_c_1 = "module App.ModC\nrealm server\npub fn deep(_ x: Int) -> Int = x + 1\n"
+    let mod_c_2 = "module App.ModC\nrealm server\npub fn deep(_ x: Int) -> Int = x + 99\n"
+    let mod_b = "module App.ModB\nrealm server\nimport App.ModC\nfn local_step(_ x: Int) -> Int = ModC.deep(x) * 2\npub fn compute(_ x: Int) -> Int = local_step(x)\n"
+    let mod_a = "module App.ModA\nrealm server\nimport App.ModB\npub cap Calc in realm server {\n  pub fn run(_ x: Int) -> Int\n}\npub layer LiveCalc(bias: Int) provides { Calc } = provide {\n  Calc: { run: fn(x: Int) => ModB.compute(x) + bias },\n}\n"
 
     let p1: Vec<str> = Vec.new()
     p1.push("src/App/ModC.tt"); p1.push("src/App/ModB.tt"); p1.push("src/App/ModA.tt")
@@ -3535,16 +3503,8 @@ test "lockfile_rfc2_s1a_transitive_cross_module_layer_hash" {
     while mi1 < tc1.env.modules.len() && tc1.env.modules[mi1].name != "App.ModA" { mi1 = mi1 + 1u64 }
     let mi2: u64 = 0u64
     while mi2 < tc2.env.modules.len() && tc2.env.modules[mi2].name != "App.ModA" { mi2 = mi2 + 1u64 }
-    let ai1: u64 = match p2a1.get_view_str(tc1.env.modules[mi1].path) { Option.Some(v) => v, Option.None => 0u64 }
-    let ai2: u64 = match p2a2.get_view_str(tc2.env.modules[mi2].path) { Option.Some(v) => v, Option.None => 0u64 }
-    let empty_vr = ModuleVerifyReport {
-        module_name: "App.ModA", level: "L1", all_proved: true, z3_version: "", functions: Vec.new(), total_duration_ms: 0u64,
-    }
-    let ml1 = build_module_lock(tc1.env, mi1, asts1[ai1], empty_vr)
-    let empty_vr2 = ModuleVerifyReport {
-        module_name: "App.ModA", level: "L1", all_proved: true, z3_version: "", functions: Vec.new(), total_duration_ms: 0u64,
-    }
-    let ml2 = build_module_lock(tc2.env, mi2, asts2[ai2], empty_vr2)
+    let ml1 = build_module_lock(tc1.env, mi1, asts1, p2a1)
+    let ml2 = build_module_lock(tc2.env, mi2, asts2, p2a2)
     assert(ml1.layers.len() == 1u64 && ml2.layers.len() == 1u64)
     assert(ml1.layers[0u64].body_hash != ml2.layers[0u64].body_hash)
 }

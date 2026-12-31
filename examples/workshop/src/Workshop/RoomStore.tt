@@ -1,5 +1,4 @@
 module Workshop.RoomStore
-level L1
 realm server
 
 import Core.Array
@@ -302,6 +301,22 @@ fn sql_all_writing(
   Std.Sql.SqlError.DriverError(m) => fail StoreError.SqlFailure(m),
 }
 
+-- A write with a mandatory RETURNING row must fail inside the transaction
+-- if the database returns no row or more than one.
+fn sql_one_writing(
+  q: Std.Sql.Sql(Std.Sql.SqlWrite),
+  row: Schema(a, rd, re),
+) -> a
+  fails StoreError
+  uses { Std.Sql.Db, Write }
+= {
+  let rows = sql_all_writing(q: q, row: row)?
+  if Array.len(rows) != 1 {
+    fail StoreError.SqlFailure("Expected exactly one RETURNING row")
+  }
+  rows[0]
+}
+
 fn run_tx(
   body: fn(Std.Sql.Tx(Std.Sql.TxScope)) -> a fails StoreError uses { Std.Sql.Db, Write },
 ) -> a
@@ -350,8 +365,8 @@ fn bump_room_revision() -> Int
   fails StoreError
   uses { Std.Sql.Db, Write }
 = {
-  let rows = sql_all_writing(q: Std.Sql.write(sql: "UPDATE room_meta SET revision = revision + 1 WHERE id = 1 RETURNING id, join_code, join_code_version, revision", params: []), row: RoomMetaRow.schema)?
-  rows[0].revision
+  let returned = sql_one_writing(q: Std.Sql.write(sql: "UPDATE room_meta SET revision = revision + 1 WHERE id = 1 RETURNING id, join_code, join_code_version, revision", params: []), row: RoomMetaRow.schema)?
+  returned.revision
 }
 
 fn create_presentation(
@@ -364,8 +379,7 @@ fn create_presentation(
   if Text.is_empty(trimmed) || Text.utf16_len(trimmed) > 100 {
     fail StoreError.InvalidTitle
   }
-  let rows = sql_all_writing(q: Std.Sql.write(sql: "INSERT INTO presentations (title) VALUES (?) RETURNING id, title", params: [Std.Sql.SqlParam.Text(trimmed)]), row: PresentationRow.schema)?
-  rows[0]
+  sql_one_writing(q: Std.Sql.write(sql: "INSERT INTO presentations (title) VALUES (?) RETURNING id, title", params: [Std.Sql.SqlParam.Text(trimmed)]), row: PresentationRow.schema)?
 }
 
 fn rename_presentation(
@@ -398,6 +412,7 @@ fn insert_options_loop(
 ) -> Unit
   fails StoreError
   uses { Std.Sql.Db, Write }
+  requires idx >= 0
 = if idx >= Array.len(options) {
   ()
 } else {
@@ -428,8 +443,7 @@ fn create_mc_poll(
         Core.Option.Option.Some(_) => (),
       }
       let rev = bump_room_revision()?
-      let rows = sql_all_writing(q: Std.Sql.write(sql: "INSERT INTO polls (presentation_id, kind, question, status, results_visibility, response_count, revision) VALUES (?, 'MultipleChoice', ?, 'Draft', 'Shown', 0, ?) RETURNING id, presentation_id, kind, question, status, results_visibility, response_count, revision", params: [Std.Sql.SqlParam.Int(presentation_id), Std.Sql.SqlParam.Text(q), Std.Sql.SqlParam.Int(rev)]), row: PollRow.schema)?
-      let poll = rows[0]
+      let poll = sql_one_writing(q: Std.Sql.write(sql: "INSERT INTO polls (presentation_id, kind, question, status, results_visibility, response_count, revision) VALUES (?, 'MultipleChoice', ?, 'Draft', 'Shown', 0, ?) RETURNING id, presentation_id, kind, question, status, results_visibility, response_count, revision", params: [Std.Sql.SqlParam.Int(presentation_id), Std.Sql.SqlParam.Text(q), Std.Sql.SqlParam.Int(rev)]), row: PollRow.schema)?
       insert_options_loop(poll_id: poll.id, options: options, idx: 0)?
       poll
     },
@@ -467,9 +481,9 @@ fn activate_poll_tx(
     } else {
       let rev = bump_room_revision()?
       let _ = sql_exec(q: Std.Sql.write(sql: "UPDATE polls SET status = 'Closed', revision = ? WHERE status = 'Active'", params: [Std.Sql.SqlParam.Int(rev)]))?
-      let rows = sql_all_writing(q: Std.Sql.write(sql: "UPDATE polls SET status = 'Active', revision = ? WHERE id = ? RETURNING id, presentation_id, kind, question, status, results_visibility, response_count, revision", params: [Std.Sql.SqlParam.Int(rev), Std.Sql.SqlParam.Int(poll_id)]), row: PollRow.schema)?
+      let returned = sql_one_writing(q: Std.Sql.write(sql: "UPDATE polls SET status = 'Active', revision = ? WHERE id = ? RETURNING id, presentation_id, kind, question, status, results_visibility, response_count, revision", params: [Std.Sql.SqlParam.Int(rev), Std.Sql.SqlParam.Int(poll_id)]), row: PollRow.schema)?
       Std.Sql.after_commit(tx: tx, f: fn() => Ref.set(outbox, Array.push(Ref.get(outbox), value: RoomFeedEvent { kind: "ActivePollChanged", poll_id: poll_id, revision: rev })))
-      rows[0]
+      returned
     }
   },
 )?
@@ -493,9 +507,9 @@ fn edit_poll_tx(
         fail StoreError.PollHasResponses
       }
       let rev = bump_room_revision()?
-      let rows = sql_all_writing(q: Std.Sql.write(sql: "UPDATE polls SET question = ?, revision = ? WHERE id = ? RETURNING id, presentation_id, kind, question, status, results_visibility, response_count, revision", params: [Std.Sql.SqlParam.Text(q), Std.Sql.SqlParam.Int(rev), Std.Sql.SqlParam.Int(poll_id)]), row: PollRow.schema)?
+      let returned = sql_one_writing(q: Std.Sql.write(sql: "UPDATE polls SET question = ?, revision = ? WHERE id = ? RETURNING id, presentation_id, kind, question, status, results_visibility, response_count, revision", params: [Std.Sql.SqlParam.Text(q), Std.Sql.SqlParam.Int(rev), Std.Sql.SqlParam.Int(poll_id)]), row: PollRow.schema)?
       Std.Sql.after_commit(tx: tx, f: fn() => Ref.set(outbox, Array.push(Ref.get(outbox), value: RoomFeedEvent { kind: "PollEdited", poll_id: poll_id, revision: rev })))
-      rows[0]
+      returned
     },
   )?
 }
@@ -516,9 +530,9 @@ fn set_hidden_results_tx(
     } else {
       "Shown"
     }
-    let rows = sql_all_writing(q: Std.Sql.write(sql: "UPDATE polls SET results_visibility = ?, revision = ? WHERE id = ? RETURNING id, presentation_id, kind, question, status, results_visibility, response_count, revision", params: [Std.Sql.SqlParam.Text(vis), Std.Sql.SqlParam.Int(rev), Std.Sql.SqlParam.Int(poll_id)]), row: PollRow.schema)?
+    let returned = sql_one_writing(q: Std.Sql.write(sql: "UPDATE polls SET results_visibility = ?, revision = ? WHERE id = ? RETURNING id, presentation_id, kind, question, status, results_visibility, response_count, revision", params: [Std.Sql.SqlParam.Text(vis), Std.Sql.SqlParam.Int(rev), Std.Sql.SqlParam.Int(poll_id)]), row: PollRow.schema)?
     Std.Sql.after_commit(tx: tx, f: fn() => Ref.set(outbox, Array.push(Ref.get(outbox), value: RoomFeedEvent { kind: "VisibilityChanged", poll_id: poll_id, revision: rev })))
-    rows[0]
+    returned
   },
 )?
 
@@ -535,9 +549,9 @@ fn reveal_results_tx(
       target
     } else {
       let rev = bump_room_revision()?
-      let rows = sql_all_writing(q: Std.Sql.write(sql: "UPDATE polls SET results_visibility = 'Revealed', revision = ? WHERE id = ? RETURNING id, presentation_id, kind, question, status, results_visibility, response_count, revision", params: [Std.Sql.SqlParam.Int(rev), Std.Sql.SqlParam.Int(poll_id)]), row: PollRow.schema)?
+      let returned = sql_one_writing(q: Std.Sql.write(sql: "UPDATE polls SET results_visibility = 'Revealed', revision = ? WHERE id = ? RETURNING id, presentation_id, kind, question, status, results_visibility, response_count, revision", params: [Std.Sql.SqlParam.Int(rev), Std.Sql.SqlParam.Int(poll_id)]), row: PollRow.schema)?
       Std.Sql.after_commit(tx: tx, f: fn() => Ref.set(outbox, Array.push(Ref.get(outbox), value: RoomFeedEvent { kind: "ResultsRevealed", poll_id: poll_id, revision: rev })))
-      rows[0]
+      returned
     }
   },
 )?
@@ -569,9 +583,9 @@ fn submit_response_tx(
     let _ = sql_exec(q: Std.Sql.write(sql: "INSERT INTO responses (poll_id, participant_id, option_id, entry_text) VALUES (?, ?, ?, ?) ON CONFLICT(poll_id, participant_id) DO UPDATE SET option_id = excluded.option_id, entry_text = excluded.entry_text", params: [Std.Sql.SqlParam.Int(poll_id), Std.Sql.SqlParam.Text(participant_id), Std.Sql.SqlParam.Int(option_id), Std.Sql.SqlParam.Text(entry_text)]))?
     let cnt_row = sql_one(q: Std.Sql.read(sql: "SELECT COUNT(*) AS cnt FROM responses WHERE poll_id = ?", params: [Std.Sql.SqlParam.Int(poll_id)]), row: CountRow.schema)?
     let rev = bump_room_revision()?
-    let rows = sql_all_writing(q: Std.Sql.write(sql: "UPDATE polls SET response_count = ?, revision = ? WHERE id = ? RETURNING id, presentation_id, kind, question, status, results_visibility, response_count, revision", params: [Std.Sql.SqlParam.Int(cnt_row.cnt), Std.Sql.SqlParam.Int(rev), Std.Sql.SqlParam.Int(poll_id)]), row: PollRow.schema)?
+    let returned = sql_one_writing(q: Std.Sql.write(sql: "UPDATE polls SET response_count = ?, revision = ? WHERE id = ? RETURNING id, presentation_id, kind, question, status, results_visibility, response_count, revision", params: [Std.Sql.SqlParam.Int(cnt_row.cnt), Std.Sql.SqlParam.Int(rev), Std.Sql.SqlParam.Int(poll_id)]), row: PollRow.schema)?
     Std.Sql.after_commit(tx: tx, f: fn() => Ref.set(outbox, Array.push(Ref.get(outbox), value: RoomFeedEvent { kind: "ResponseChanged", poll_id: poll_id, revision: rev })))
-    rows[0]
+    returned
   },
 )?
 
@@ -603,8 +617,7 @@ fn rotate_join_code_tx(
   }
   run_tx(
     body: fn(tx) => {
-      let rows = sql_all_writing(q: Std.Sql.write(sql: "UPDATE room_meta SET join_code = ?, join_code_version = join_code_version + 1, revision = revision + 1 WHERE id = 1 RETURNING id, join_code, join_code_version, revision", params: [Std.Sql.SqlParam.Text(trimmed)]), row: RoomMetaRow.schema)?
-      let meta = rows[0]
+      let meta = sql_one_writing(q: Std.Sql.write(sql: "UPDATE room_meta SET join_code = ?, join_code_version = join_code_version + 1, revision = revision + 1 WHERE id = 1 RETURNING id, join_code, join_code_version, revision", params: [Std.Sql.SqlParam.Text(trimmed)]), row: RoomMetaRow.schema)?
       Std.Sql.after_commit(tx: tx, f: fn() => Ref.set(outbox, Array.push(Ref.get(outbox), value: RoomFeedEvent { kind: "JoinCodeChanged", poll_id: 0, revision: meta.revision })))
       meta
     },
@@ -654,8 +667,7 @@ fn create_presenter_token_db() -> CreatedPresenterToken
     Workshop.Auth.AuthError.RandomFailure => fail StoreError.AuthFailure,
     Workshop.Auth.AuthError.CryptoFailure => fail StoreError.AuthFailure,
   }
-  let rows = sql_all_writing(q: Std.Sql.write(sql: "INSERT INTO presenter_tokens (secret_hash, created_at, expires_at, revoked_at) VALUES (?, ?, ?, NULL) RETURNING id, secret_hash, created_at, expires_at, COALESCE(revoked_at, 0) AS revoked_at", params: [Std.Sql.SqlParam.Text(gen.secret_hash), Std.Sql.SqlParam.Int(gen.created_at), Std.Sql.SqlParam.Int(gen.expires_at)]), row: PresenterTokenRow.schema)?
-  let r = rows[0]
+  let r = sql_one_writing(q: Std.Sql.write(sql: "INSERT INTO presenter_tokens (secret_hash, created_at, expires_at, revoked_at) VALUES (?, ?, ?, NULL) RETURNING id, secret_hash, created_at, expires_at, COALESCE(revoked_at, 0) AS revoked_at", params: [Std.Sql.SqlParam.Text(gen.secret_hash), Std.Sql.SqlParam.Int(gen.created_at), Std.Sql.SqlParam.Int(gen.expires_at)]), row: PresenterTokenRow.schema)?
   CreatedPresenterToken { id: r.id, secret: gen.secret, created_at: r.created_at, expires_at: r.expires_at }
 }
 
@@ -732,6 +744,7 @@ fn flush_events_loop(
   idx: Int,
 ) -> Int
   uses { Async }
+  requires idx >= 0
 = if idx >= Array.len(events) {
   idx
 } else {
@@ -797,6 +810,9 @@ fn scenario_crud_impl() -> CrudScenarioSummary
   let all_pres = list_presentations()?
   let poll = create_mc_poll(presentation_id: p1.id, question: "Favorite backend?", options: ["Bun", "Node", "C99"])?
   let opts = list_poll_options(poll_id: poll.id)?
+  if Array.len(opts) != 3 {
+    fail StoreError.InvalidOptionCount
+  }
   let edited_before = edit_poll_tx(poll_id: poll.id, question: "Preferred runtime?", outbox: outbox)?
   let edit_before_ok = edited_before.question == "Preferred runtime?"
   let _active = activate_poll_tx(poll_id: poll.id, outbox: outbox)?
@@ -945,6 +961,9 @@ fn scenario_live_feed_impl() -> LiveFeedScenarioSummary
   let pres = create_presentation(title: "Live Room")?
   let poll = create_mc_poll(presentation_id: pres.id, question: "Live poll?", options: ["Yes", "No"])?
   let opts = list_poll_options(poll_id: poll.id)?
+  if Array.len(opts) != 2 {
+    fail StoreError.InvalidOptionCount
+  }
   -- Part A: `KeyedFeed.snapshot_then_changes` subscribe-before-snapshot + `after_commit` fan-out!
   let snap_events: Array(Text) = with_scope(
     fn(snap_scope) => {
@@ -1362,7 +1381,8 @@ fn find_option_votes_loop(
   option_id: Int,
   idx: Int,
 ) -> Int
-= if idx >= Array.len(counts) {
+  decreases Array.len(counts) - idx
+= if idx < 0 || idx >= Array.len(counts) {
   0
 } else if counts[idx].option_id == option_id {
   counts[idx].votes
@@ -1376,7 +1396,9 @@ fn build_live_options_loop(
   idx: Int,
   acc: Array(LiveOptionTally),
 ) -> Array(LiveOptionTally)
-= if idx >= Array.len(opts) {
+  requires Array.len(acc) == idx
+  decreases Array.len(opts) - idx
+= if idx < 0 || idx >= Array.len(opts) {
   acc
 } else {
   let o = opts[idx]
@@ -1397,9 +1419,9 @@ fn close_poll_tx(
       target
     } else {
       let rev = bump_room_revision()?
-      let rows = sql_all_writing(q: Std.Sql.write(sql: "UPDATE polls SET status = 'Closed', revision = ? WHERE id = ? RETURNING id, presentation_id, kind, question, status, results_visibility, response_count, revision", params: [Std.Sql.SqlParam.Int(rev), Std.Sql.SqlParam.Int(poll_id)]), row: PollRow.schema)?
+      let returned = sql_one_writing(q: Std.Sql.write(sql: "UPDATE polls SET status = 'Closed', revision = ? WHERE id = ? RETURNING id, presentation_id, kind, question, status, results_visibility, response_count, revision", params: [Std.Sql.SqlParam.Int(rev), Std.Sql.SqlParam.Int(poll_id)]), row: PollRow.schema)?
       Std.Sql.after_commit(tx: tx, f: fn() => Ref.set(outbox, Array.push(Ref.get(outbox), value: RoomFeedEvent { kind: "ActivePollChanged", poll_id: poll_id, revision: rev })))
-      rows[0]
+      returned
     }
   },
 )?

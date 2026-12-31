@@ -154,67 +154,67 @@ async function main(): Promise<void> {
       const negCases: Array<[string, string]> = [
         [
           "exact_repro_L0",
-          `module M1.P07L0\nlevel L0\nrealm server\n${mkCounterFn}\nlet c = mk()\npub export fn bump() -> Int = c()\n`,
+          `module M1.P07L0\nrealm server\n${mkCounterFn}\nlet c = mk()\npub export fn bump() -> Int = c()\n`,
         ],
         [
           "exact_repro_L1",
-          `module M1.P07L1\nlevel L1\nrealm server\n${mkCounterFn}\nlet c = mk()\npub export fn bump() -> Int = c()\n`,
+          `module M1.P07L1\nrealm server\n${mkCounterFn}\nlet c = mk()\npub export fn bump() -> Int = c()\n`,
         ],
         [
           "exact_repro_L2",
-          `module M1.P07L2\nlevel L2\nrealm server\n${mkCounterFn}\nlet c = mk()\npub export fn bump() -> Int = c()\n`,
+          `module M1.P07L2\nrealm server\n${mkCounterFn}\nlet c = mk()\npub export fn bump() -> Int = c()\n`,
         ],
         [
           "exact_repro_L3",
-          `module M1.P07L3\nlevel L3\nrealm server\n${mkCounterFn}\nlet c = mk()\npub export fn bump() -> Int = c()\n`,
+          `module M1.P07L3\nrealm server\n${mkCounterFn}\nlet c = mk()\npub export fn bump() -> Int = c()\n`,
         ],
         [
           "record_wrapped_mk",
-          `module M1.P07Rec\nlevel L1\nrealm server\n${mkCounterFn}\nlet c = { f: mk() }\npub export fn bump() -> Int = c.f()\n`,
+          `module M1.P07Rec\nrealm server\n${mkCounterFn}\nlet c = { f: mk() }\npub export fn bump() -> Int = c.f()\n`,
         ],
         [
           "struct_wrapped_mk",
-          `module M1.P07Struct\nlevel L1\nrealm server\npub struct Box { f: fn() -> Int }\n${mkCounterFn}\nlet c = Box { f: mk() }\npub export fn bump() -> Int = c.f()\n`,
+          `module M1.P07Struct\nrealm server\npub struct Box { f: fn() -> Int }\n${mkCounterFn}\nlet c = Box { f: mk() }\npub export fn bump() -> Int = c.f()\n`,
         ],
         [
           "fn_returning_struct_with_fn",
-          `module M1.P07StructRet\nlevel L1\nrealm server\npub struct Box { f: fn() -> Int }\nfn mk_box() -> Box = {\n  let r = Ref.new(0)\n  Box { f: fn() => {\n    Ref.set(r, Ref.get(r) + 1)\n    Ref.get(r)\n  } }\n}\nlet c = mk_box()\npub export fn bump() -> Int = c.f()\n`,
+          `module M1.P07StructRet\nrealm server\npub struct Box { f: fn() -> Int }\nfn mk_box() -> Box = {\n  let r = Ref.new(0)\n  Box { f: fn() => {\n    Ref.set(r, Ref.get(r) + 1)\n    Ref.get(r)\n  } }\n}\nlet c = mk_box()\npub export fn bump() -> Int = c.f()\n`,
         ],
         [
           "tuple_wrapped_mk",
-          `module M1.P07Tup\nlevel L1\nrealm server\n${mkCounterFn}\nlet c = (1, mk())\npub export fn bump() -> Int = c.1()\n`,
+          `module M1.P07Tup\nrealm server\n${mkCounterFn}\nlet c = (1, mk())\npub export fn bump() -> Int = c.1()\n`,
         ],
         [
           "option_wrapped_mk",
-          `module M1.P07Opt\nlevel L1\nrealm server\npub type Opt(a) = | None | Some(a)\n${mkCounterFn}\nlet c = Opt.Some(mk())\n`,
+          `module M1.P07Opt\nrealm server\npub type Opt(a) = | None | Some(a)\n${mkCounterFn}\nlet c = Opt.Some(mk())\n`,
         ],
         [
           "array_wrapped_mk",
-          `module M1.P07Arr\nlevel L1\nrealm server\n${mkCounterFn}\nlet c = [mk()]\n`,
+          `module M1.P07Arr\nrealm server\n${mkCounterFn}\nlet c = [mk()]\n`,
         ],
         [
           "block_scoped_ref_closure",
-          `module M1.P07BlkRef\nlevel L1\nrealm server\nlet c = {\n  let r = Ref.new(0)\n  fn() => {\n    Ref.set(r, Ref.get(r) + 1)\n    Ref.get(r)\n  }\n}\npub export fn bump() -> Int = c()\n`,
+          `module M1.P07BlkRef\nrealm server\nlet c = {\n  let r = Ref.new(0)\n  fn() => {\n    Ref.set(r, Ref.get(r) + 1)\n    Ref.get(r)\n  }\n}\npub export fn bump() -> Int = c()\n`,
         ],
         [
           "iife_ref_closure",
-          `module M1.P07Iife\nlevel L1\nrealm server\nlet c = (fn() => {\n  let r = Ref.new(0)\n  fn() => {\n    Ref.set(r, Ref.get(r) + 1)\n    Ref.get(r)\n  }\n})()\npub export fn bump() -> Int = c()\n`,
+          `module M1.P07Iife\nrealm server\nlet c = (fn() => {\n  let r = Ref.new(0)\n  fn() => {\n    Ref.set(r, Ref.get(r) + 1)\n    Ref.get(r)\n  }\n})()\npub export fn bump() -> Int = c()\n`,
         ],
         [
           "block_calling_mk_ref",
-          `module M1.P07BlkMkRef\nlevel L1\nrealm server\nfn mk_ref() -> Ref(Int) = Ref.new(0)\nlet c = {\n  let r = mk_ref()\n  fn() => {\n    Ref.set(r, Ref.get(r) + 1)\n    Ref.get(r)\n  }\n}\npub export fn bump() -> Int = c()\n`,
+          `module M1.P07BlkMkRef\nrealm server\nfn mk_ref() -> Ref(Int) = Ref.new(0)\nlet c = {\n  let r = mk_ref()\n  fn() => {\n    Ref.set(r, Ref.get(r) + 1)\n    Ref.get(r)\n  }\n}\npub export fn bump() -> Int = c()\n`,
         ],
         [
           "block_wrapping_mk_call",
-          `module M1.P07BlkWrapMk\nlevel L1\nrealm server\n${mkCounterFn}\nlet c = {\n  let f = mk()\n  fn() => f()\n}\npub export fn bump() -> Int = c()\n`,
+          `module M1.P07BlkWrapMk\nrealm server\n${mkCounterFn}\nlet c = {\n  let f = mk()\n  fn() => f()\n}\npub export fn bump() -> Int = c()\n`,
         ],
         [
           "pipe_mk_counter",
-          `module M1.P07Pipe\nlevel L1\nrealm server\nfn mk_from(start: Int) -> (fn() -> Int) = {\n  let r = Ref.new(start)\n  fn() => {\n    Ref.set(r, Ref.get(r) + 1)\n    Ref.get(r)\n  }\n}\nlet c = 0 |> mk_from\npub export fn bump() -> Int = c()\n`,
+          `module M1.P07Pipe\nrealm server\nfn mk_from(start: Int) -> (fn() -> Int) = {\n  let r = Ref.new(start)\n  fn() => {\n    Ref.set(r, Ref.get(r) + 1)\n    Ref.get(r)\n  }\n}\nlet c = 0 |> mk_from\npub export fn bump() -> Int = c()\n`,
         ],
         [
           "lambda_body_ref_new_in_top_level_let",
-          `module M1.P07LamRefNew\nlevel L1\nrealm server\nlet f = fn() -> Int => {\n  let r = Ref.new(0)\n  Ref.get(r)\n}\n`,
+          `module M1.P07LamRefNew\nrealm server\nlet f = fn() -> Int => {\n  let r = Ref.new(0)\n  Ref.get(r)\n}\n`,
         ],
       ];
 
@@ -233,7 +233,6 @@ async function main(): Promise<void> {
         posProj,
         "src/App/PureLets.tt",
         `module App.PureLets
-level L1
 realm server
 
 pub type Opt(a) =
@@ -285,7 +284,6 @@ pub export fn run_pure_lets() -> Int = {
         proj,
         "src/App/JsonLambdaHelper.tt",
         `module App.JsonLambdaHelper
-level L1
 realm server
 
 import Core.Array
@@ -440,7 +438,6 @@ pub export fn uncaught_raw_decode(raw: Text) -> User =
         proj,
         "src/App/BytesEq.tt",
         `module App.BytesEq
-level L1
 realm server
 
 import Core.Array

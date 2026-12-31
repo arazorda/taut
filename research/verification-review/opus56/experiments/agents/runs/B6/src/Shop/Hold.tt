@@ -1,0 +1,88 @@
+module Shop.Hold
+
+pub domain SeatId = Int in 1..=100_000
+
+pub struct Flags { seat: SeatId, charge_unanswered: Bool }
+
+pub type State = | Holding(SeatId) | Charging(SeatId) | Unknown(SeatId) | Confirmed(SeatId) | Failed(SeatId) | Released(SeatId)
+pub type UiMsg = | Buy | Check | Cancel
+pub type Answer = | Charged | Rejected | Timeout | Expired
+pub struct ServerMsg { seat: SeatId, answer: Answer }
+pub type Cmd = | Charge(SeatId) | Query(SeatId) | Release(SeatId)
+
+pub export fn init(flags: Flags) -> (State, Array(Cmd)) =
+  if flags.charge_unanswered { (State.Unknown(flags.seat), []) } else { (State.Holding(flags.seat), []) }
+
+pub export fn on_ui(state: State, msg: UiMsg) -> (State, Array(Cmd)) =
+  match (state, msg) {
+    (State.Holding(s), UiMsg.Buy) => (State.Charging(s), [Cmd.Charge(s)]),
+    (State.Holding(s), UiMsg.Cancel) => (State.Released(s), [Cmd.Release(s)]),
+    (State.Unknown(s), UiMsg.Check | UiMsg.Buy) => (State.Charging(s), [Cmd.Query(s)]),
+    (State.Holding(_), UiMsg.Check)
+      | (State.Charging(_), UiMsg.Buy | UiMsg.Check | UiMsg.Cancel)
+      | (State.Unknown(_), UiMsg.Cancel)
+      | (State.Confirmed(_) | State.Failed(_) | State.Released(_), UiMsg.Buy | UiMsg.Check | UiMsg.Cancel) => (state, []),
+  }
+
+fn seat_of(_ state: State) -> SeatId =
+  match state {
+    State.Holding(s) | State.Charging(s) | State.Unknown(s) => s,
+    State.Confirmed(s) | State.Failed(s) | State.Released(s) => s,
+  }
+
+pub export fn on_server(state: State, msg: ServerMsg) -> (State, Array(Cmd)) =
+  if msg.seat != seat_of(state) {
+    (state, [])
+  } else {
+    match (state, msg.answer) {
+      (State.Charging(s), Answer.Charged) | (State.Unknown(s), Answer.Charged) => (State.Confirmed(s), []),
+      (State.Charging(s), Answer.Rejected) | (State.Unknown(s), Answer.Rejected) => (State.Failed(s), []),
+      (State.Charging(s), Answer.Timeout) => (State.Unknown(s), []),
+      (State.Holding(s), Answer.Expired) => (State.Released(s), []),
+      (State.Holding(_), Answer.Charged | Answer.Rejected | Answer.Timeout)
+        | (State.Charging(_), Answer.Expired)
+        | (State.Unknown(_), Answer.Timeout | Answer.Expired)
+        | (State.Confirmed(_) | State.Failed(_) | State.Released(_), Answer.Charged | Answer.Rejected | Answer.Timeout | Answer.Expired) => (state, []),
+    }
+  }
+
+fn fresh() -> (State, Array(Cmd)) = init(flags: Flags { seat: 1, charge_unanswered: false })
+fn reopened() -> (State, Array(Cmd)) = init(flags: Flags { seat: 1, charge_unanswered: true })
+
+pub export machine Hold {
+  state: State, ui_msg: UiMsg, server_msg: ServerMsg, cmd: Cmd,
+  init: fresh, on_ui: on_ui, on_server: on_server,
+}
+
+machine Reopened {
+  state: State, ui_msg: UiMsg, server_msg: ServerMsg, cmd: Cmd,
+  init: reopened, on_ui: on_ui, on_server: on_server,
+}
+
+rule "a reopened tab never charges again" for run of Reopened { at_most 0 Cmd.Charge }
+
+rule "the card is charged at most once" for run of Hold { at_most 1 Cmd.Charge }
+rule "a user alone can never confirm a seat" for run of Hold using ui_msg { never State.Confirmed }
+rule "Confirmed is final" for run of Hold { final State.Confirmed }
+rule "Failed is final" for run of Hold { final State.Failed }
+rule "Released is final" for run of Hold { final State.Released }
+
+rule "answers about another seat are ignored" for s: State, m: ServerMsg when m.seat != seat_of(s) {
+  on_server(state: s, msg: m) == (s, [])
+}
+
+example "a reopened tab with an unanswered charge starts unknown" from "requirements, item 1" {
+  init(flags: Flags { seat: 1, charge_unanswered: true }) == (State.Unknown(1), [])
+}
+example "expiry releases a held seat without a command" from "requirements, item 7" {
+  on_server(state: State.Holding(1), msg: ServerMsg { seat: 1, answer: Answer.Expired }) == (State.Released(1), [])
+}
+example "expiry is ignored while charging" from "requirements, item 7" {
+  on_server(state: State.Charging(1), msg: ServerMsg { seat: 1, answer: Answer.Expired }) == (State.Charging(1), [])
+}
+example "expiry is ignored while unknown" from "requirements, item 7" {
+  on_server(state: State.Unknown(1), msg: ServerMsg { seat: 1, answer: Answer.Expired }) == (State.Unknown(1), [])
+}
+example "buy in unknown asks about the charge and never charges again" from "change.md, item 2, with requirements, item 3" {
+  on_ui(state: State.Unknown(1), msg: UiMsg.Buy) == (State.Charging(1), [Cmd.Query(1)])
+}

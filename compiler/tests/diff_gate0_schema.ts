@@ -112,7 +112,6 @@ async function main(): Promise<void> {
         proj,
         "src/App/CodecDemo.tt",
         `module App.CodecDemo
-level L1
 realm shared
 
 import Core.Option
@@ -674,7 +673,6 @@ pub export fn echo_method(m: PaymentMethod) -> PaymentMethod = m
         proj,
         "src/App/SqlOptionDemo.tt",
         `module App.SqlOptionDemo
-level L1
 realm server
 
 import Core.Option
@@ -903,7 +901,6 @@ pub export fn e2e_sql_option_bad_inv() -> Array(TaskRow)
         proj,
         "src/App/PureSync.tt",
         `module App.PureSync
-level L2
 realm shared
 
 pub export fn sum2(a: Int, b: Int) -> Int = a + b

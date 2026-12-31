@@ -8,7 +8,6 @@
 --   5. Clean timeout reconciliation via `lookup_attempt` + `record_provider_outcome`, and
 --      safe previous-client-vs-new-server deploy-skew handling (`protocol_version`).
 module Checkout.Server
-level L1
 realm server
 
 import Core.Array
@@ -16,6 +15,7 @@ import Core.Decimal
 import Core.Option
 import Core.Text
 import Std.Sql
+import Checkout.Attempt
 import Checkout.Domain
 import Checkout.Pricing
 
@@ -40,6 +40,7 @@ struct AuthorizedOrderInner {
   items: Array(Checkout.Domain.LineItem),
   status: Text,
 }
+  invariant Array.len(self.items) <= 5
 
 pub opaque type AuthorizedOrder = AuthorizedOrderInner
 
@@ -263,13 +264,21 @@ fn parse_line_items_loop(
   acc: Array(Checkout.Domain.LineItem),
 ) -> Array(Checkout.Domain.LineItem)
   fails ServerError
+  requires Array.len(acc) == idx && idx <= Array.len(rows)
+  decreases Array.len(rows) - idx
 = if idx >= Array.len(rows) {
   acc
 } else {
   let r = rows[idx]
+  if Text.is_empty(r.name) || Text.is_empty(r.sku) || r.qty < 1 || r.qty > 100 {
+    fail ServerError.InvalidAmount
+  }
   let up = match Decimal.parse(r.unit_price_text, scale: 2) {
     Core.Option.Option.Some(d) => d,
     Core.Option.Option.None => fail ServerError.InvalidAmount,
+  }
+  if up < 0.00d || up > 1_000.00d {
+    fail ServerError.InvalidAmount
   }
   let qty = Checkout.Domain.Qty.from_int(r.qty)
   let item = Checkout.Domain.LineItem { sku: r.sku, name: r.name, unit_price: up, qty: qty }
@@ -295,10 +304,17 @@ fn authorize_payment(
   }
   let item_rows = sql_all(q: Std.Sql.read(sql: "SELECT id, order_id, sku, name, unit_price_text, qty FROM order_items WHERE order_id = ? ORDER BY id ASC", params: [Std.Sql.SqlParam.Int(oid_raw)]), row: OrderItemRow.schema)?
   let items = parse_line_items_loop(rows: item_rows, idx: 0, acc: [])?
-  let tr = match Decimal.parse(order.tax_rate_text, scale: 4) {
-    Core.Option.Option.Some(d) => Checkout.Domain.TaxRate.from_decimal(d),
+  if Array.len(items) > 5 {
+    fail ServerError.InvalidAmount
+  }
+  let tax = match Decimal.parse(order.tax_rate_text, scale: 4) {
+    Core.Option.Option.Some(d) => d,
     Core.Option.Option.None => fail ServerError.InvalidAmount,
   }
+  if tax < 0.0000d || tax > 0.3000d {
+    fail ServerError.InvalidAmount
+  }
+  let tr = Checkout.Domain.TaxRate.from_decimal(tax)
   let ov = parse_order_version(raw: order.order_version)?
   AuthorizedOrderInner { order_id: order_id, customer_id: order.customer_id, order_version: ov, tax_rate: tr, items: items, status: order.status }
 }
@@ -359,20 +375,18 @@ fn reserve_or_resume_tx(
   run_tx(
     body: fn(_tx) => {
       let existing = sql_maybe_one(q: Std.Sql.read(sql: "SELECT id, order_id, order_version, op_key, install_id, op_seq, amount_text, status, receipt, decline_reason, provider_tx_id FROM payment_attempts WHERE order_id = ? AND order_version = ?", params: [Std.Sql.SqlParam.Int(oid_int), Std.Sql.SqlParam.Int(ov_int)]), row: AttemptRow.schema)?
+      let saved = match existing {
+        Core.Option.Option.Some(att) => Checkout.Attempt.Reservation.Saved { key: att.op_key, status: att.status },
+        Core.Option.Option.None => Checkout.Attempt.Reservation.Fresh,
+      }
+      let decision = Checkout.Attempt.decide(requested: op_key, saved: saved)
       match existing {
         Core.Option.Option.Some(att) => {
-          let action = if att.status == "Accepted" {
-            "AlreadyAccepted"
-          } else if att.status == "Refused" {
-            "AlreadyRefused"
-          } else {
-            "ReconcileExisting"
-          }
-          ReserveDecision { action: action, order_id: att.order_id, order_version: att.order_version, canonical_op_key: att.op_key, canonical_install_id: att.install_id, canonical_op_seq: att.op_seq, authoritative_amount_text: att.amount_text, status: att.status, receipt: att.receipt, decline_reason: att.decline_reason, provider_tx_id: att.provider_tx_id, protocol_version: 2 }
+          ReserveDecision { action: decision.0, order_id: att.order_id, order_version: att.order_version, canonical_op_key: decision.1, canonical_install_id: att.install_id, canonical_op_seq: att.op_seq, authoritative_amount_text: att.amount_text, status: att.status, receipt: att.receipt, decline_reason: att.decline_reason, provider_tx_id: att.provider_tx_id, protocol_version: 2 }
         },
         Core.Option.Option.None => {
           let _ = sql_exec(q: Std.Sql.write(sql: "INSERT INTO payment_attempts (order_id, order_version, op_key, install_id, op_seq, amount_text, status, receipt, decline_reason, provider_tx_id) VALUES (?, ?, ?, ?, ?, ?, 'Pending', '', '', '')", params: [Std.Sql.SqlParam.Int(oid_int), Std.Sql.SqlParam.Int(ov_int), Std.Sql.SqlParam.Text(op_key), Std.Sql.SqlParam.Text(install_id), Std.Sql.SqlParam.Int(op_seq), Std.Sql.SqlParam.Text(total_text)]))?
-          ReserveDecision { action: "CallProvider", order_id: oid_int, order_version: ov_int, canonical_op_key: op_key, canonical_install_id: install_id, canonical_op_seq: op_seq, authoritative_amount_text: total_text, status: "Pending", receipt: "", decline_reason: "", provider_tx_id: "", protocol_version: 2 }
+          ReserveDecision { action: decision.0, order_id: oid_int, order_version: ov_int, canonical_op_key: decision.1, canonical_install_id: install_id, canonical_op_seq: op_seq, authoritative_amount_text: total_text, status: "Pending", receipt: "", decline_reason: "", provider_tx_id: "", protocol_version: 2 }
         },
       }
     },
@@ -386,6 +400,7 @@ fn insert_seed_items_loop(
 ) -> Unit
   fails ServerError
   uses { Std.Sql.Db, Write }
+  requires idx >= 0
 = if idx >= Array.len(items) {
   ()
 } else {

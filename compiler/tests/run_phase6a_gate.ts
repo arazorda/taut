@@ -5,12 +5,12 @@
  *   1. `blood check --all-errors`, `blood test`, `blood test --asan`, `blood test --ubsan`
  *   2. Release builds:
  *        - `--opt 3 --lto thin` (strictly libc-only, <= 12.00 MiB Phase 6 cap)
- *        - `--opt s --lto thin` (strictly libc-only, <= 8.00 MiB)
+ *        - `--opt s --lto thin` and `--opt z --lto thin` (libc-only, <= 12 and 8 MiB)
  *   3. ALL Phase 6A + 6B-c99 + 6.0 suites on BOTH Bun & Node:
- *        - `diff_phase6a.ts`, `diff_phase6a_sidecar.ts`, `diff_phase6a_fp7.ts`,
+ *        - `diff_phase6a.ts`, `diff_phase6a_sidecar.ts`, `diff_rule_cache.ts`,
  *          `diff_phase6a_caps.ts`, `diff_phase6a_rows.ts`, `diff_phase6b_c99.ts`, `diff_phase6_0.ts`
  *   4. Living Workshop Harness M1:
- *        - `tautc check`, `tautc fmt --check`, `tautc verify --ci` (100% bare `Proved`),
+ *        - `tautc check`, `tautc fmt --check`, `tautc verify --ci` (every Workshop rule proved),
  *          `tautc build --js --verified --opt`, `Polling.test.ts` on BOTH Bun & Node
  *   5. Key prior regression gates on Bun & Node:
  *        - `diff_typecheck`, `diff_verify`, `diff_cache`, `diff_l1_trust`,
@@ -21,6 +21,7 @@
  *   bun run test:phase6a [--json-out <path>]
  */
 
+import { checkLibcOnly, MAX_OPT3_BYTES, MAX_OPTZ_BYTES } from "./helpers/release.ts";
 import { countTestZ3 as countZombieZ3 } from "./helpers/process_leaks.ts";
 import { spawnSync } from "node:child_process";
 import { existsSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -34,8 +35,6 @@ const REPO_ROOT = resolve(THIS_DIR, "../..");
 const COMPILER_DIR = resolve(REPO_ROOT, "compiler");
 const WORKSHOP_DIR = resolve(REPO_ROOT, "examples/workshop");
 
-const MAX_OPT3_BYTES = 12 * 1024 * 1024; // 12.00 MiB measured Phase 6 libc-only cap at --opt 3
-const MAX_OPTS_BYTES = 8 * 1024 * 1024;  // 8.00 MiB measured Phase 6 libc-only cap at --opt s
 
 const BLOOD_BIN = existsSync(resolve(homedir(), ".blood/bin/blood"))
   ? resolve(homedir(), ".blood/bin/blood")
@@ -81,25 +80,6 @@ function runStep(
   return { res, stdout: r.stdout ?? "", stderr: r.stderr ?? "" };
 }
 
-function checkLibcOnly(binPath: string): boolean {
-  if (!existsSync(binPath)) return false;
-  if (process.platform === "darwin") {
-    const ot = spawnSync("otool", ["-L", binPath], { encoding: "utf8" });
-    const libs = ot.stdout
-      .split("\n")
-      .slice(1)
-      .map((l) => l.trim().split(" ")[0])
-      .filter(Boolean);
-    return libs.length === 1 && libs[0].includes("libSystem.B.dylib");
-  }
-  if (process.platform === "linux") {
-    const ld = spawnSync("ldd", [binPath], { encoding: "utf8" });
-    const libs = ld.stdout.split("\n").map((l) => l.trim()).filter(Boolean);
-    return libs.every((l) => /libc\.so|libm\.so|libdl\.so|libpthread\.so|ld-linux|linux-vdso/.test(l));
-  }
-  return true;
-}
-
 function main(): void {
   const jsonOut = parseJsonOut();
   const tAll = performance.now();
@@ -107,10 +87,12 @@ function main(): void {
   const stamp = `${process.pid}_${Date.now()}`;
   const outBinOpt3 = `/tmp/tautc_phase6a_opt3_${stamp}`;
   const outBinOptS = `/tmp/tautc_phase6a_opts_${stamp}`;
+  const outBinOptZ = `/tmp/tautc_phase6a_optz_${stamp}`;
   const wsDistDir = `/tmp/tautc_phase6a_ws_dist_${stamp}`;
 
   let opt3Bytes = 0;
   let optsBytes = 0;
+  let optzBytes = 0;
 
   try {
     // 1. Blood compiler checks & sanitizers
@@ -119,10 +101,11 @@ function main(): void {
     steps.push(runStep("BLOOD", "blood test --asan", BLOOD_BIN, ["test", "--asan"], COMPILER_DIR).res);
     steps.push(runStep("BLOOD", "blood test --ubsan", BLOOD_BIN, ["test", "--ubsan"], COMPILER_DIR).res);
 
-    // 2. Release builds: --opt 3 --lto thin (<= 12 MiB) AND --opt s --lto thin (<= 8 MiB)
+    // 2. Measure both standard release profiles and the compact build.
     for (const [label, optArg, outPath, maxBytes] of [
       ["release --opt 3 (<= 12 MiB libc-only)", "3", outBinOpt3, MAX_OPT3_BYTES],
-      ["release --opt s (<= 8 MiB libc-only)", "s", outBinOptS, MAX_OPTS_BYTES],
+      ["release --opt s (<= 12 MiB libc-only)", "s", outBinOptS, MAX_OPT3_BYTES],
+      ["release --opt z (<= 8 MiB libc-only)", "z", outBinOptZ, MAX_OPTZ_BYTES],
     ] as Array<[string, string, string, number]>) {
       const tb = performance.now();
       const b = spawnSync(
@@ -132,9 +115,10 @@ function main(): void {
       );
       const bMs = performance.now() - tb;
       const bytes = b.status === 0 && existsSync(outPath) ? statSync(outPath).size : 0;
-      const libcOnly = b.status === 0 ? checkLibcOnly(outPath) : false;
+      const libcOnly = b.status === 0 ? checkLibcOnly(outPath).libcOnly : false;
       if (optArg === "3") opt3Bytes = bytes;
       if (optArg === "s") optsBytes = bytes;
+      if (optArg === "z") optzBytes = bytes;
       const ok = b.status === 0 && bytes > 0 && bytes <= maxBytes && libcOnly;
       const step: StepResult = {
         phase: "RELEASE",
@@ -153,7 +137,7 @@ function main(): void {
     const phase6Suites: Array<[string, string]> = [
       ["P6A", "diff_phase6a.ts"],
       ["P6A", "diff_phase6a_sidecar.ts"],
-      ["P6A", "diff_phase6a_fp7.ts"],
+      ["P6A", "diff_rule_cache.ts"],
       ["P6A", "diff_phase6a_caps.ts"],
       ["P6A", "diff_phase6a_rows.ts"],
       ["P6B-C99", "diff_phase6b_c99.ts"],
@@ -172,26 +156,21 @@ function main(): void {
     steps.push(runStep("WS-M1", "tautc check examples/workshop", outBinOpt3, ["check", WORKSHOP_DIR], REPO_ROOT, 120_000).res);
     steps.push(runStep("WS-M1", "tautc fmt --check examples/workshop/src", outBinOpt3, ["fmt", "--check", resolve(WORKSHOP_DIR, "src")], REPO_ROOT, 120_000).res);
     {
-      const vr = runStep("WS-M1", "tautc verify --ci examples/workshop", outBinOpt3, ["verify", "--ci", "--json", WORKSHOP_DIR], REPO_ROOT, 180_000);
-      if (vr.res.ok) {
-        try {
-          const vj = JSON.parse(vr.stdout.trim()) as {
-            allProved: boolean;
-            modules: Array<{ functions: Array<{ name: string; status: string }> }>;
-          };
-          const allBareProved =
-            vj.allProved &&
-            vj.modules.every((m) => m.functions.every((f) => f.status === "Proved"));
-          if (!allBareProved) {
-            vr.res.ok = false;
-            vr.res.detail = "Not 100% bare Proved";
-          }
-        } catch (e) {
-          vr.res.ok = false;
-          vr.res.detail = `invalid JSON: ${String(e)}`;
-        }
-      }
-      steps.push(vr.res);
+      const started = performance.now();
+      const verify = spawnSync(outBinOpt3, ["verify", "--ci", "--json", WORKSHOP_DIR], {
+        cwd: REPO_ROOT, encoding: "utf8", timeout: 180_000, maxBuffer: 64 * 1024 * 1024,
+      });
+      const result = JSON.parse(verify.stdout || "{}") as {
+        ok: boolean;
+        rules?: Array<{ required: string; status: string }>;
+      };
+      const rules = result.rules ?? [];
+      const proved = rules.filter(r => r.required === "Proved" && r.status === "Proved").length;
+      const ok = verify.status === 0 && result.ok && rules.length > 0 && proved === rules.length;
+      const detail = ok ? `${proved}/${rules.length} Workshop rules proved`
+        : `exit=${verify.status} proved=${proved}/${rules.length} ${(verify.stderr || verify.stdout).slice(0, 180)}`;
+      console.log(`${ok ? "PASS" : "FAIL"}  [WS-M1  ] tautc verify --ci examples/workshop  ${detail}`);
+      steps.push({ phase: "WS-M1", name: "tautc verify --ci examples/workshop", ok, elapsedMs: performance.now() - started, detail });
     }
     steps.push(
       runStep(
@@ -204,10 +183,10 @@ function main(): void {
       ).res,
     );
     steps.push(
-      runStep("WS-M1", "bun: workshop Polling.test.ts", "bun", ["run", resolve(WORKSHOP_DIR, "test/Polling.test.ts"), wsDistDir], REPO_ROOT, 120_000).res,
+      runStep("WS-M1", "bun: workshop Polling.test.ts", "bun", ["run", resolve(WORKSHOP_DIR, "test/Polling.test.ts"), "--bin", outBinOpt3, wsDistDir], REPO_ROOT, 120_000).res,
     );
     steps.push(
-      runStep("WS-M1", "node: workshop Polling.test.ts", "node", [resolve(WORKSHOP_DIR, "test/Polling.test.ts"), wsDistDir], REPO_ROOT, 120_000).res,
+      runStep("WS-M1", "node: workshop Polling.test.ts", "node", [resolve(WORKSHOP_DIR, "test/Polling.test.ts"), "--bin", outBinOpt3, wsDistDir], REPO_ROOT, 120_000).res,
     );
 
     // 5. Key prior regression gates (Bun & Node)
@@ -263,6 +242,7 @@ function main(): void {
   } finally {
     rmSync(outBinOpt3, { force: true });
     rmSync(outBinOptS, { force: true });
+    rmSync(outBinOptZ, { force: true });
     rmSync(wsDistDir, { recursive: true, force: true });
   }
 
@@ -276,6 +256,7 @@ function main(): void {
     failed,
     opt3Bytes,
     optsBytes,
+    optzBytes,
     totalElapsedMs: Number(totalElapsedMs.toFixed(1)),
     steps,
   };

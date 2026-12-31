@@ -1,11 +1,10 @@
 -- Taut Optional Ecosystem Package — TautWs.Protocol (RFC-0002 §5.3 & §6 P5)
--- Pure L3, realm shared Z3-verified WebSocket protocol, auth-before-upgrade,
+-- Pure realm shared Z3-verified WebSocket protocol, auth-before-upgrade,
 -- ingress-cap, bounded-channel backpressure, RFC 6455 close-code, heartbeat,
 -- and Durable Object Hibernatable attachment policy module.
 -- Explicitly separates `ScopedLongLived` (`Scope(r)` stateful WS on Bun/Node/Browser)
 -- from `DoHibernatable` (stateless Cloudflare DO WS with serialized attachments).
 module TautWs.Protocol
-level L3
 realm shared
 
 pub type WsMode =
@@ -52,27 +51,19 @@ pub struct WsConfig {
 
 -- Default long-lived `Scope(r)` WebSocket configuration (Bun/Node/Browser):
 -- 64 KiB ingress frame cap (§5.3), 128 bounded outbound frames, 30 s heartbeat.
-@complete
+@transparent
 pub fn default_scoped_config() -> WsConfig
-  ensures match outcome {
-    Ok(c) => c.mode == WsMode.ScopedLongLived && c.max_frame_bytes == 65536 && c.max_outbound_queue == 128 && c.max_connections == 1024 && c.max_attachment_bytes == 2048 && c.heartbeat_interval_ms == 30000 && c.heartbeat_timeout_ms == 10000 && c.max_missed_pongs == 2,
-    Fail(_) => false,
-  }
 = WsConfig { mode: WsMode.ScopedLongLived, max_frame_bytes: 65536, max_outbound_queue: 128, max_connections: 1024, max_attachment_bytes: 2048, heartbeat_interval_ms: 30000, heartbeat_timeout_ms: 10000, max_missed_pongs: 2 }
 
 -- Default stateless Durable Object Hibernatable WebSocket configuration:
 -- enforces Cloudflare DO's 2048-byte serialized attachment cap and explicit codec.
-@complete
+@transparent
 pub fn default_hibernatable_config() -> WsConfig
-  ensures match outcome {
-    Ok(c) => c.mode == WsMode.DoHibernatable && c.max_frame_bytes == 65536 && c.max_outbound_queue == 64 && c.max_connections == 4096 && c.max_attachment_bytes == 2048 && c.heartbeat_interval_ms == 30000 && c.heartbeat_timeout_ms == 10000 && c.max_missed_pongs == 2,
-    Fail(_) => false,
-  }
 = WsConfig { mode: WsMode.DoHibernatable, max_frame_bytes: 65536, max_outbound_queue: 64, max_connections: 4096, max_attachment_bytes: 2048, heartbeat_interval_ms: 30000, heartbeat_timeout_ms: 10000, max_missed_pongs: 2 }
 
 -- Auth-before-upgrade gate: authentication, Origin allowlist, and connection
 -- capacity are enforced BEFORE HTTP 101 Switching Protocols.
-@complete
+@transparent
 pub fn authorize_upgrade(
   cfg: WsConfig,
   authenticated: Bool,
@@ -80,18 +71,6 @@ pub fn authorize_upgrade(
   active_connections: Int,
 ) -> UpgradeDecision
   requires active_connections >= 0
-  ensures match outcome {
-    Ok(dec) => if !authenticated {
-      dec == UpgradeDecision.RejectUnauthorized401
-    } else if !origin_allowed {
-      dec == UpgradeDecision.RejectOrigin403
-    } else if active_connections >= cfg.max_connections {
-      dec == UpgradeDecision.RejectCapacity503
-    } else {
-      dec == UpgradeDecision.AcceptUpgrade
-    },
-    Fail(_) => false,
-  }
 = if !authenticated {
   UpgradeDecision.RejectUnauthorized401
 } else if !origin_allowed {
@@ -104,7 +83,7 @@ pub fn authorize_upgrade(
 
 -- Ingress frame guard enforcing §5.3 byte cap, per-connection rate limit,
 -- and `<InMsg>.schema` decoding validity with clean RFC 6455 close codes.
-@complete
+@transparent
 pub fn check_ingress_frame(
   cfg: WsConfig,
   frame_bytes: Int,
@@ -112,18 +91,6 @@ pub fn check_ingress_frame(
   schema_valid: Bool,
 ) -> IngressDecision
   requires frame_bytes >= 0
-  ensures match outcome {
-    Ok(dec) => if frame_bytes > cfg.max_frame_bytes {
-      dec == IngressDecision.CloseTooBig1009
-    } else if !within_rate_limit {
-      dec == IngressDecision.CloseRateLimited1008
-    } else if !schema_valid {
-      dec == IngressDecision.CloseInvalidPayload1007
-    } else {
-      dec == IngressDecision.AdmitFrame
-    },
-    Fail(_) => false,
-  }
 = if frame_bytes > cfg.max_frame_bytes {
   IngressDecision.CloseTooBig1009
 } else if !within_rate_limit {
@@ -136,7 +103,6 @@ pub fn check_ingress_frame(
 
 -- Bounded outbound `Channel` backpressure policy: queue length NEVER exceeds
 -- `cfg.max_outbound_queue` under any `OverflowPolicy`.
-@complete
 pub fn decide_outbound_enqueue(
   cfg: WsConfig,
   policy: OverflowPolicy,
@@ -144,24 +110,6 @@ pub fn decide_outbound_enqueue(
   is_closed: Bool,
 ) -> OutboundDecision
   requires 0 <= queued && queued <= cfg.max_outbound_queue
-  ensures match outcome {
-    Ok(dec) => if is_closed {
-      dec == OutboundDecision.ConnectionClosed
-    } else if queued < cfg.max_outbound_queue {
-      match dec {
-        OutboundDecision.Enqueued(n) => n == queued + 1 && n <= cfg.max_outbound_queue,
-        OutboundDecision.WaitBackpressure(_) | OutboundDecision.DroppedOldest(_) | OutboundDecision.DroppedNewest(_) | OutboundDecision.FailedFull(_) | OutboundDecision.ConnectionClosed => false,
-      }
-    } else {
-      match policy {
-        OverflowPolicy.Suspend => dec == OutboundDecision.WaitBackpressure(queued),
-        OverflowPolicy.DropOldest => dec == OutboundDecision.DroppedOldest(queued),
-        OverflowPolicy.DropNewest => dec == OutboundDecision.DroppedNewest(queued),
-        OverflowPolicy.Fail => dec == OutboundDecision.FailedFull(queued),
-      }
-    },
-    Fail(_) => false,
-  }
 = if is_closed {
   OutboundDecision.ConnectionClosed
 } else if queued < cfg.max_outbound_queue {
@@ -178,30 +126,17 @@ pub fn decide_outbound_enqueue(
 -- RFC 6455 §7.4.1 sendable close code validator:
 -- Permits 1000..=1003, 1007..=1011, and 3000..=4999; forbids reserved/internal
 -- codes (1004, 1005, 1006, 1015, < 1000, >= 5000) from being sent on the wire.
-@complete
+@transparent
 pub fn is_sendable_close_code(
   code: Int,
 ) -> Bool
-  ensures match outcome {
-    Ok(ok) => ok == ((1000 <= code && code <= 1003) || (1007 <= code && code <= 1011) || (3000 <= code && code <= 4999)),
-    Fail(_) => false,
-  }
 = (1000 <= code && code <= 1003) || (1007 <= code && code <= 1011) || (3000 <= code && code <= 4999)
 
 -- Normalizes an arbitrary close code to a wire-legal RFC 6455 close code
 -- (falling back to `1000` Normal Closure for any reserved/invalid code).
-@complete
 pub fn sanitize_close_code(
   code: Int,
 ) -> Int
-  ensures match outcome {
-    Ok(c) => ((1000 <= c && c <= 1003) || (1007 <= c && c <= 1011) || (3000 <= c && c <= 4999)) && if (1000 <= code && code <= 1003) || (1007 <= code && code <= 1011) || (3000 <= code && code <= 4999) {
-      c == code
-    } else {
-      c == 1000
-    },
-    Fail(_) => false,
-  }
 = if is_sendable_close_code(code: code) {
   code
 } else {
@@ -210,44 +145,58 @@ pub fn sanitize_close_code(
 
 -- Durable Object Hibernatable WebSocket attachment cap (`<= 2048 B`) AND
 -- explicit proof that JS heap memory is NOT assumed to survive hibernation.
-@complete
 pub fn check_hibernatable_attachment(
   cfg: WsConfig,
   encoded_bytes: Int,
 ) -> Bool
   requires encoded_bytes >= 0
-  ensures match outcome {
-    Ok(ok) => ok == (cfg.mode == WsMode.DoHibernatable && encoded_bytes <= cfg.max_attachment_bytes && encoded_bytes <= 2048),
-    Fail(_) => false,
-  }
 = cfg.mode == WsMode.DoHibernatable && encoded_bytes <= cfg.max_attachment_bytes
 
 -- Explicit mode honesty: only `ScopedLongLived` retains in-memory JS `Scope` state.
-@complete
+@transparent
 pub fn preserves_in_memory_scope(
   mode: WsMode,
 ) -> Bool
-  ensures match outcome {
-    Ok(ok) => match mode {
-      WsMode.ScopedLongLived => ok == true,
-      WsMode.DoHibernatable => ok == false,
-    },
-    Fail(_) => false,
-  }
 = match mode {
   WsMode.ScopedLongLived => true,
   WsMode.DoHibernatable => false,
 }
 
 -- Heartbeat liveness rule: closes connection once `missed_pongs >= cfg.max_missed_pongs`.
-@complete
+@transparent
 pub fn heartbeat_should_close(
   cfg: WsConfig,
   missed_pongs: Int,
 ) -> Bool
   requires missed_pongs >= 0
-  ensures match outcome {
-    Ok(should) => should == (missed_pongs >= cfg.max_missed_pongs),
-    Fail(_) => false,
-  }
 = missed_pongs >= cfg.max_missed_pongs
+
+pub summary rule "decide outbound enqueue" for decide_outbound_enqueue {
+  if is_closed {
+      result == OutboundDecision.ConnectionClosed
+    } else if queued < cfg.max_outbound_queue {
+      match result {
+        OutboundDecision.Enqueued(n) => n == queued + 1 && n <= cfg.max_outbound_queue,
+        OutboundDecision.WaitBackpressure(_) | OutboundDecision.DroppedOldest(_) | OutboundDecision.DroppedNewest(_) | OutboundDecision.FailedFull(_) | OutboundDecision.ConnectionClosed => false,
+      }
+    } else {
+      match policy {
+        OverflowPolicy.Suspend => result == OutboundDecision.WaitBackpressure(queued),
+        OverflowPolicy.DropOldest => result == OutboundDecision.DroppedOldest(queued),
+        OverflowPolicy.DropNewest => result == OutboundDecision.DroppedNewest(queued),
+        OverflowPolicy.Fail => result == OutboundDecision.FailedFull(queued),
+      }
+    }
+}
+
+pub summary rule "sanitize close code" for sanitize_close_code {
+  ((1000 <= result && result <= 1003) || (1007 <= result && result <= 1011) || (3000 <= result && result <= 4999)) && if (1000 <= code && code <= 1003) || (1007 <= code && code <= 1011) || (3000 <= code && code <= 4999) {
+      result == code
+    } else {
+      result == 1000
+    }
+}
+
+pub summary rule "check hibernatable attachment" for check_hibernatable_attachment {
+  result == (cfg.mode == WsMode.DoHibernatable && encoded_bytes <= cfg.max_attachment_bytes && encoded_bytes <= 2048)
+}

@@ -1,0 +1,51 @@
+module Reservation
+realm server
+import ReadStock
+
+pub struct Orders { first: Bool, second: Bool, remaining: Int }
+pub struct Stock { available: Bool, orders: Orders }
+
+fn start() -> Stock = Stock {
+  available: true,
+  orders: Orders { first: false, second: false, remaining: 2 },
+}
+fn done(s: Stock) -> Bool = s.orders.remaining == 0
+
+fn sell(inventory: Ref(Bool), orders: Ref(Orders), first: Bool) -> () uses { Async } = {
+  Scope.step_write("inventory", fn() => {
+    let now = Ref.get(orders)
+    if Ref.get(inventory) {
+      Ref.set(inventory, false)
+      Ref.set(orders, Orders { ..now, first: first || now.first, second: !first || now.second })
+    } else { () }
+  }).await
+}
+
+fn claim(inventory: Ref(Bool), orders: Ref(Orders), first: Bool) -> () uses { Async } = {
+  let seen = ReadStock.available(item: inventory).await
+  if seen { sell(inventory: inventory, orders: orders, first: first).await } else { () }
+  Scope.step_write("orders", fn() => {
+    let now = Ref.get(orders)
+    Ref.set(orders, Orders { ..now, remaining: now.remaining - 1 })
+  }).await
+}
+
+pub export fn reserve(initial: Stock) -> Stock uses { Async } = {
+  let inventory = Ref.new(initial.available)
+  let orders = Ref.new(initial.orders)
+  with_scope(fn(scope) => {
+    let alice = Scope.spawn(scope, fn() => claim(inventory: inventory, orders: orders, first: true).await)
+    let bob = Scope.spawn(scope, fn() => claim(inventory: inventory, orders: orders, first: false).await)
+    alice.await
+    Task.join(bob).await
+  }).await
+  Stock { orders: Ref.get(orders), available: Ref.get(inventory) }
+}
+
+rule "at most one receipt" for run of reserve within race {
+  always !(snapshot.orders.first && snapshot.orders.second)
+}
+
+rule "both contenders finish" for run of reserve within race {
+  snapshot.available leads_to done(s: snapshot)
+}

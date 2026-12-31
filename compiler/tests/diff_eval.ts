@@ -15,11 +15,13 @@
  *   node compiler/tests/diff_eval.ts --self-check
  */
 
+import { oracleInput } from "./oracleInput.ts";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { domainValue as vDomain } from "./domainValue.ts";
 import { TautTrap } from "../../phase0/0a-kernel/src/errors.ts";
 import {
   type TautValue,
@@ -30,7 +32,6 @@ import {
   vBigInt,
   vBool,
   vDecimal53,
-  vDomain,
   vFiniteFloat,
   vFloat64,
   vInt,
@@ -49,7 +50,7 @@ import { typecheckModule, typecheckProgram } from "../../phase0/0a-kernel/src/ty
 
 const THIS_DIR = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(THIS_DIR, "../..");
-const CORES_DIR = resolve(REPO_ROOT, "phase0/0b-verify/cores");
+const CORES_DIR = resolve(THIS_DIR, "cores");
 
 // =============================================================================
 // Tagged JSON Codec (exact match to `#327` §3 / `#392`)
@@ -165,7 +166,7 @@ function toTagged(v: TautValue): TaggedVal {
 
 interface EvalCase {
   id: string;
-  group: "ledger" | "inventory" | "invoice" | "tco" | "patterns" | "contracts" | "numerics" | "text" | "array" | "multimod";
+  group: "ledger" | "inventory" | "invoice" | "tco" | "patterns" | "contracts" | "numerics" | "text" | "array" | "multimod" | "domain" | "errors";
   src?: string;
   files?: Record<string, string>;
   fn: string; // "Module.fnName"
@@ -381,7 +382,6 @@ function buildCases(): EvalCase[] {
       id: "tco/sum-50000",
       group: "tco",
       src: `module Tco.Sum
-level L1
 realm shared
 
 pub fn sum_to(n: Int, acc: Int) -> Int = {
@@ -400,7 +400,6 @@ pub fn sum_to(n: Int, acc: Int) -> Int = {
       id: "tco/match-and-try-prop",
       group: "tco",
       src: `module Tco.Match
-level L1
 realm shared
 
 pub error E =
@@ -423,7 +422,6 @@ pub fn count_down(n: Int, acc: Int) -> Int fails E = {
       id: "patterns/or-pattern-and-rest",
       group: "patterns",
       src: `module Pat.Or
-level L3
 realm shared
 
 pub type Shape =
@@ -446,7 +444,6 @@ pub fn score(s: Shape) -> Int = {
       id: "patterns/unreachable-trap",
       group: "patterns",
       src: `module Pat.Unreach
-level L3
 realm shared
 
 pub fn boom(x: Int) -> Int = {
@@ -465,7 +462,6 @@ pub fn boom(x: Int) -> Int = {
       id: "patterns/try-catch-catches-fail",
       group: "patterns",
       src: `module Pat.Try
-level L3
 realm shared
 
 pub error E =
@@ -493,13 +489,15 @@ pub fn handle(x: Int) -> Int = {
       id: "contracts/postcondition-violation-trap",
       group: "contracts",
       src: `module C.Post
-level L3
 realm shared
 
 pub fn broken(x: Int) -> Int
-  ensures outcome == Ok(x + 1)
 = {
   x + 2
+}
+
+summary rule "broken" for broken {
+  result == x + 1
 }
 `,
       fn: "C.Post.broken",
@@ -511,7 +509,6 @@ pub fn broken(x: Int) -> Int
       id: "contracts/loop-invariant-violation-trap",
       group: "contracts",
       src: `module C.Loop
-level L3
 realm shared
 import Core.Array
 
@@ -533,7 +530,6 @@ pub fn bad(xs: Array(Int)) -> Int = {
       id: "contracts/domain-unnarrowed-intermediate-ok",
       group: "contracts",
       src: `module C.Dom
-level L3
 realm shared
 
 pub domain Pct = Int in 0..=100
@@ -555,13 +551,15 @@ pub fn rebound(a: Pct, b: Pct, c: Pct) -> Pct = {
       id: "contracts/short-circuit-partial-div",
       group: "contracts",
       src: `module C.Wd
-level L3
 realm shared
 
 pub fn safe(x: Int) -> Int
-  ensures x == 0 || 10 / x >= 0 || 10 / x < 0
 = {
   x
+}
+
+summary rule "safe" for safe {
+  x == 0 || 10 / x >= 0 || 10 / x < 0
 }
 `,
       fn: "C.Wd.safe",
@@ -574,7 +572,6 @@ pub fn safe(x: Int) -> Int
       id: "numerics/int32-min-literal",
       group: "numerics",
       src: `module Num.I32
-level L3
 realm shared
 
 pub fn min_plus_one() -> Int32 = {
@@ -590,7 +587,6 @@ pub fn min_plus_one() -> Int32 = {
       id: "numerics/wrapint32-overflow-wraps",
       group: "numerics",
       src: `module Num.W32
-level L3
 realm shared
 
 pub fn wrap_add(a: WrapInt32, b: WrapInt32) -> WrapInt32 = {
@@ -605,7 +601,6 @@ pub fn wrap_add(a: WrapInt32, b: WrapInt32) -> WrapInt32 = {
       id: "numerics/decimal-rounding-modes",
       group: "numerics",
       src: `module Num.Dec
-level L3
 realm shared
 import Core.Decimal
 
@@ -621,7 +616,6 @@ pub fn round_mul(a: Decimal53(2), b: Decimal53(2), m: RoundingMode) -> Decimal53
       id: "numerics/float64-neg-zero-bits",
       group: "numerics",
       src: `module Num.F64
-level L3
 realm shared
 
 pub fn neg_zero(x: Float64) -> Float64 = {
@@ -636,7 +630,6 @@ pub fn neg_zero(x: Float64) -> Float64 = {
       id: "numerics/int-div-by-zero-trap",
       group: "numerics",
       src: `module Num.Div0
-level L3
 realm shared
 
 pub fn div(a: Int, b: Int) -> Int = {
@@ -652,7 +645,6 @@ pub fn div(a: Int, b: Int) -> Int = {
       id: "numerics/int-trunc-div-and-rem",
       group: "numerics",
       src: `module Num.Trunc
-level L3
 realm shared
 
 pub fn both(a: Int, b: Int) -> (Int, Int) = {
@@ -669,7 +661,6 @@ pub fn both(a: Int, b: Int) -> (Int, Int) = {
       id: "text/metrics",
       group: "text",
       src: `module Txt.M
-level L3
 realm shared
 import Core.Text
 
@@ -685,7 +676,6 @@ pub fn metrics(s: Text) -> (Int, Int, Int) = {
       id: "array/build-and-map",
       group: "array",
       src: `module Arr.Ops
-level L3
 realm shared
 import Core.Array
 
@@ -705,7 +695,6 @@ pub fn build_double(n: Int) -> Array(Int) = {
       id: "array/oob-trap",
       group: "array",
       src: `module Arr.Oob
-level L3
 realm shared
 import Core.Array
 
@@ -722,7 +711,6 @@ pub fn pick(xs: Array(Int), i: Int) -> Int = {
       id: "array/prefix-sum-by-inner-let",
       group: "array",
       src: `module Arr.Prefix
-level L3
 realm shared
 import Core.Array
 
@@ -749,7 +737,6 @@ pub fn sum_with_inner_let(xs: Array(Int)) -> Int = {
       group: "multimod",
       files: {
         "src/Math/Double.tt": `module Math.Double
-level L3
 realm shared
 
 pub fn twice(x: Int) -> Int = {
@@ -757,7 +744,6 @@ pub fn twice(x: Int) -> Int = {
 }
 `,
         "src/App/Run.tt": `module App.Run
-level L3
 realm shared
 import Math.Double
 
@@ -776,7 +762,6 @@ pub fn run(x: Int) -> Int = {
       id: "tco/non-tail-sum-500-no-sigsegv",
       group: "tco",
       src: `module Tco.NonTail
-level L1
 realm shared
 
 pub fn sum_nt(n: Int) -> Int = {
@@ -795,14 +780,12 @@ pub fn sum_nt(n: Int) -> Int = {
       group: "domain",
       files: {
         "src/Lib/B.tt": `module Lib.B
-level L1
 realm shared
 
 pub domain Qty = Int in 0..=100
 pub fn mk(n: Int) -> Qty = { Qty.from_int(n) }
 `,
         "src/App/Main.tt": `module App.Main
-level L3
 realm shared
 import Lib.B
 
@@ -823,14 +806,12 @@ pub export fn f(n: Int) -> Int = {
       group: "domain",
       files: {
         "src/Lib/B.tt": `module Lib.B
-level L1
 realm shared
 
 pub domain Qty = Int in 0..=100
 pub fn mk(n: Int) -> Qty = { Qty.from_int(n) }
 `,
         "src/App/Main.tt": `module App.Main
-level L3
 realm shared
 import Core.Array
 import Lib.B
@@ -852,14 +833,12 @@ pub export fn f(n: Int) -> Int = {
       group: "domain",
       files: {
         "src/Lib/B.tt": `module Lib.B
-level L1
 realm shared
 
 pub domain Qty = Int in 0..=100
 pub fn mk(n: Int) -> Qty = { Qty.from_int(n) }
 `,
         "src/App/Main.tt": `module App.Main
-level L3
 realm shared
 import Lib.B
 
@@ -880,7 +859,6 @@ pub export fn f(n: Int) -> Int = {
       group: "domain",
       files: {
         "src/Lib/B.tt": `module Lib.B
-level L1
 realm shared
 
 pub domain Qty = Int in 0..=100
@@ -888,7 +866,6 @@ pub struct Bx(a) { v: a }
 pub fn mk(n: Int) -> Qty = { Qty.from_int(n) }
 `,
         "src/App/Main.tt": `module App.Main
-level L3
 realm shared
 import Lib.B
 
@@ -909,7 +886,6 @@ pub export fn f(n: Int) -> Int = {
       group: "domain",
       files: {
         "src/Lib/B.tt": `module Lib.B
-level L1
 realm shared
 
 pub domain Qty = Int in 0..=100
@@ -919,7 +895,6 @@ pub type Opt(a) =
 pub fn mk(n: Int) -> Qty = { Qty.from_int(n) }
 `,
         "src/App/Main.tt": `module App.Main
-level L3
 realm shared
 import Lib.B
 
@@ -939,7 +914,6 @@ pub export fn f(n: Int) -> Int = {
       id: "domain/fold-empty-array-init",
       group: "domain",
       src: `module Test.FoldEmpty
-level L3
 realm shared
 import Core.Array
 
@@ -961,7 +935,6 @@ pub export fn f(n: Int) -> Int = {
       id: "domain/fold-none-opt-init",
       group: "domain",
       src: `module Test.FoldNone
-level L3
 realm shared
 import Core.Array
 
@@ -986,7 +959,6 @@ pub export fn f(n: Int) -> Int = {
       id: "domain/fold-one-array-init",
       group: "domain",
       src: `module Test.FoldOne
-level L3
 realm shared
 import Core.Array
 
@@ -1009,14 +981,12 @@ pub export fn f(n: Int) -> Int = {
       group: "domain",
       files: {
         "src/Lib/B.tt": `module Lib.B
-level L1
 realm shared
 
 pub domain Qty = Int in 0..=100
 pub fn mk(n: Int) -> Qty = { Qty.from_int(n) }
 `,
         "src/App/Main.tt": `module App.Main
-level L3
 realm shared
 import Lib.B
 
@@ -1037,14 +1007,12 @@ pub export fn f(n: Int) -> Int = {
       group: "domain",
       files: {
         "src/Lib/B.tt": `module Lib.B
-level L1
 realm shared
 
 pub domain Qty = Int in 0..=100
 pub fn mk(n: Int) -> Qty = { Qty.from_int(n) }
 `,
         "src/App/Main.tt": `module App.Main
-level L3
 realm shared
 import Lib.B
 
@@ -1064,14 +1032,12 @@ pub export fn f(n: Int) -> Int = {
       group: "domain",
       files: {
         "src/Lib/B.tt": `module Lib.B
-level L1
 realm shared
 
 pub domain Qty = Int in 0..=100
 pub fn mk(n: Int) -> Qty = { Qty.from_int(n) }
 `,
         "src/App/Main.tt": `module App.Main
-level L3
 realm shared
 import Lib.B
 
@@ -1092,14 +1058,12 @@ pub export fn f(n: Int) -> Int = {
       group: "domain",
       files: {
         "src/Lib/B.tt": `module Lib.B
-level L1
 realm shared
 
 pub domain Qty = Int in 0..=100
 pub fn mk(n: Int) -> Qty = { Qty.from_int(n) }
 `,
         "src/App/Main.tt": `module App.Main
-level L3
 realm shared
 import Lib.B
 
@@ -1120,7 +1084,6 @@ pub export fn f(n: Int) -> Int = {
       id: "contracts/bad-let-opaque-in-ensures",
       group: "contracts",
       src: `module H59.B2LetOpaque
-level L3
 realm shared
 import Core.Text
 
@@ -1128,11 +1091,14 @@ pub opaque type Id = Text
   invariant !Text.is_empty(self)
 
 pub fn bad_let_opaque() -> Int
-  ensures {
+= 1
+
+summary rule "bad let opaque" for bad_let_opaque {
+  {
     let _: Id = ""
     true
   }
-= 1
+}
 `,
       fn: "H59.B2LetOpaque.bad_let_opaque",
       args: [],
@@ -1144,7 +1110,6 @@ pub fn bad_let_opaque() -> Int
       group: "contracts",
       files: {
         "src/Lib/O.tt": `module Lib.O
-level L1
 realm shared
 import Core.Text
 
@@ -1154,16 +1119,18 @@ pub opaque type Id = Text
 pub fn mk(s: Text) -> Id = s
 `,
         "src/App/Main.tt": `module App.Main
-level L3
 realm shared
 import Lib.O
 
 pub fn ok_let_opaque() -> Int
-  ensures {
+= 1
+
+summary rule "ok let opaque" for ok_let_opaque {
+  {
     let x: O.Id = O.mk(s: "abc")
     x == O.mk(s: "abc")
   }
-= 1
+}
 `,
       },
       fn: "App.Main.ok_let_opaque",
@@ -1174,7 +1141,6 @@ pub fn ok_let_opaque() -> Int
       id: "domain/cbv-tuple-domain-before-div0",
       group: "domain",
       src: `module H59.B5TupleCbv
-level L3
 realm shared
 
 pub domain D = Int in 0..=10
@@ -1190,7 +1156,6 @@ pub fn test_tuple_div0(x: D) -> (D, Int) = (x + x, 1 / 0)
       id: "domain/cbv-tuple-opaque-before-div0",
       group: "domain",
       src: `module H59.B5TupleOpaqueCbv
-level L3
 realm shared
 import Core.Text
 
@@ -1208,7 +1173,6 @@ pub fn test_tuple_opaque_div0() -> (Id, Int) = ("", 1 / 0)
       id: "domain/fold-init-narrowing-narrow-start",
       group: "domain",
       src: `module Narrow
-level L1
 realm shared
 import Core.Array
 
@@ -1228,7 +1192,6 @@ pub export fn start(x: Qty) -> Qty uses {} =
       id: "domain/seq-struct-first",
       group: "domain",
       src: `module Sequence
-level L1
 realm shared
 pub domain D = Int in 0..=10
 pub struct Pair { d: D, n: Int }
@@ -1246,7 +1209,6 @@ pub export fn struct_first(x: D) -> Int uses {} = {
       id: "domain/seq-variant-first",
       group: "domain",
       src: `module Sequence
-level L1
 realm shared
 pub domain D = Int in 0..=10
 pub type Choice = | Both(D, Int) | Named { d: D, n: Int }
@@ -1264,7 +1226,6 @@ pub export fn variant_first(x: D) -> Int uses {} = {
       id: "domain/seq-record-first",
       group: "domain",
       src: `module Sequence
-level L1
 realm shared
 pub domain D = Int in 0..=10
 pub type Choice = | Both(D, Int) | Named { d: D, n: Int }
@@ -1282,7 +1243,6 @@ pub export fn record_first(x: D) -> Int uses {} = {
       id: "domain/seq-array-first",
       group: "domain",
       src: `module Sequence
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -1300,7 +1260,6 @@ pub export fn array_first(x: D) -> Int uses {} = {
       id: "domain/seq-anon-record-first",
       group: "domain",
       src: `module Sequence
-level L1
 realm shared
 pub domain D = Int in 0..=10
 pub export fn anon_first(x: D) -> Int uses {} = {
@@ -1317,7 +1276,6 @@ pub export fn anon_first(x: D) -> Int uses {} = {
       id: "domain/seq-closure-first",
       group: "domain",
       src: `module Sequence
-level L1
 realm shared
 pub domain D = Int in 0..=10
 pub export fn closure_first(x: D) -> Int uses {} = {
@@ -1334,7 +1292,6 @@ pub export fn closure_first(x: D) -> Int uses {} = {
       id: "domain/seq-abandoned-array-ok",
       group: "domain",
       src: `module Sequence
-level L1
 realm shared
 pub domain D = Int in 0..=10
 pub export fn abandoned_array(x: D) -> Int uses {} = {
@@ -1350,7 +1307,6 @@ pub export fn abandoned_array(x: D) -> Int uses {} = {
       id: "domain/seq-caught-trap-before-fail",
       group: "domain",
       src: `module Sequence
-level L1
 realm shared
 pub domain D = Int in 0..=10
 pub struct Pair { d: D, n: Int }
@@ -1374,7 +1330,6 @@ pub export fn caught(x: D) -> Int uses {} = {
       id: "domain/unannotated-tuple-tilde-ok",
       group: "domain",
       src: `module OpusN4.Tup
-level L3
 realm shared
 pub domain Qty = Int in 0..=100
 pub export fn main(n: Int) -> Int = {
@@ -1391,7 +1346,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/unannotated-tuple-destr-tilde-ok",
       group: "domain",
       src: `module OpusN4.TupDestr
-level L3
 realm shared
 pub domain Qty = Int in 0..=100
 pub export fn main(n: Int) -> Int = {
@@ -1408,7 +1362,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/unannotated-fold-init-tilde-ok",
       group: "domain",
       src: `module OpusN4.Fold
-level L3
 realm shared
 import Core.Array
 pub domain Qty = Int in 0..=100
@@ -1426,7 +1379,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/unannotated-tuple-match-eq-tilde-ok",
       group: "domain",
       src: `module OpusN4.MatchEq
-level L3
 realm shared
 pub domain Qty = Int in 0..=100
 pub export fn main(n: Int) -> Bool = {
@@ -1443,7 +1395,6 @@ pub export fn main(n: Int) -> Bool = {
       id: "domain/fold-step-explicit-opaque-param-trap",
       group: "domain",
       src: `module NeonP1.FoldOpaque
-level L3
 realm shared
 import Core.Array
 import Core.Text
@@ -1463,7 +1414,6 @@ pub export fn main() -> Int = {
       id: "domain/fold-step-explicit-opaque-param-empty-arr-trap",
       group: "domain",
       src: `module NeonP1.FoldOpaqueEmpty
-level L3
 realm shared
 import Core.Array
 import Core.Text
@@ -1486,7 +1436,6 @@ pub export fn main() -> Int = {
       id: "domain/combo-generic-struct-first",
       group: "domain",
       src: `module Combo
-level L1
 realm shared
 pub domain D = Int in 0..=10
 pub struct Box(a) { d: a, n: Int }
@@ -1504,7 +1453,6 @@ pub export fn generic(x: D) -> Int uses {} = {
       id: "domain/combo-generic-variant-first",
       group: "domain",
       src: `module Combo
-level L1
 realm shared
 pub domain D = Int in 0..=10
 pub type Pick(a) = | Both(a, Int) | Named { d: a, n: Int }
@@ -1522,7 +1470,6 @@ pub export fn variant(x: D) -> Int uses {} = {
       id: "domain/combo-generic-named-first",
       group: "domain",
       src: `module Combo
-level L1
 realm shared
 pub domain D = Int in 0..=10
 pub type Pick(a) = | Both(a, Int) | Named { d: a, n: Int }
@@ -1540,7 +1487,6 @@ pub export fn named(x: D) -> Int uses {} = {
       id: "domain/combo-generic-caught-trap-before-fail",
       group: "domain",
       src: `module Combo
-level L1
 realm shared
 pub domain D = Int in 0..=10
 pub struct Box(a) { d: a, n: Int }
@@ -1564,7 +1510,6 @@ pub export fn caught(x: D) -> Int uses {} = {
       id: "domain/b1-try-tuple-expect-ty",
       group: "domain",
       src: `module OpusB1.TryTup
-level L3
 realm shared
 pub domain Qty = Int in 0..=100
 pub error E = | Bad
@@ -1587,7 +1532,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/b1-if-ret-tuple-expect-ty",
       group: "domain",
       src: `module OpusB1.IfRet
-level L3
 realm shared
 pub domain Qty = Int in 0..=100
 fn g(a: Qty, n: Int) -> (Qty, Int) = { if n > 5 { (a + a, 1 / (n - n)) } else { (a, 1) } }
@@ -1605,7 +1549,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/b1-match-let-tuple-expect-ty",
       group: "domain",
       src: `module OpusB1.MatchLet
-level L3
 realm shared
 pub domain Qty = Int in 0..=100
 pub export fn main(n: Int) -> Int = {
@@ -1623,7 +1566,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/b1-nested-struct-tuple-expect-ty",
       group: "domain",
       src: `module OpusB1.FailBx
-level L3
 realm shared
 pub domain Qty = Int in 0..=100
 pub struct Bx(a) { v: a }
@@ -1649,7 +1591,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/b1-map-tuple-expect-ty",
       group: "domain",
       src: `module OpusB1.MapTup
-level L3
 realm shared
 import Core.Array
 pub domain Qty = Int in 0..=100
@@ -1668,7 +1609,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/b1-fold-tuple-expect-ty",
       group: "domain",
       src: `module OpusB1.FoldTup
-level L3
 realm shared
 import Core.Array
 pub domain Qty = Int in 0..=100
@@ -1687,7 +1627,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/b5-record-spread-narrow",
       group: "domain",
       src: `module OpusB5.RecSpread
-level L3
 realm shared
 pub domain Qty = Int in 0..=100
 pub export fn main(n: Int) -> Int = {
@@ -1706,7 +1645,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/b5-generic-struct-spread-narrow",
       group: "domain",
       src: `module OpusB5.BxSpread
-level L3
 realm shared
 pub domain Qty = Int in 0..=100
 pub struct Bx(a) { v: a }
@@ -1726,7 +1664,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/b5-array-push-narrow",
       group: "domain",
       src: `module OpusB5.Push
-level L3
 realm shared
 import Core.Array
 pub domain Qty = Int in 0..=100
@@ -1745,7 +1682,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/b5-generic-fn-unify-narrow",
       group: "domain",
       src: `module OpusB5.GenFn
-level L3
 realm shared
 pub domain Qty = Int in 0..=100
 fn pr(x: t, y: t) -> (t, t) = { (x, y) }
@@ -1764,7 +1700,6 @@ pub export fn main(n: Int) -> Bool = {
       id: "domain/b5-generic-struct-field-narrow",
       group: "domain",
       src: `module OpusB5.StMix
-level L3
 realm shared
 pub domain Qty = Int in 0..=100
 pub struct P2(a) { x: a, y: a }
@@ -1783,7 +1718,6 @@ pub export fn main(n: Int) -> Bool = {
       id: "domain/b5-generic-variant-arg-narrow",
       group: "domain",
       src: `module OpusB5.AdtMix
-level L3
 realm shared
 pub domain Qty = Int in 0..=100
 pub type Pt(a) = | Pr(a, a)
@@ -1804,7 +1738,6 @@ pub export fn main(n: Int) -> Bool = {
       id: "domain/setdom-replace-trap",
       group: "domain",
       src: `module SetDom
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -1820,7 +1753,6 @@ pub export fn replace(x: D) -> Int uses {} =
       id: "domain/setdom-invalid-trap-before-oob",
       group: "domain",
       src: `module SetDom
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -1838,7 +1770,6 @@ pub export fn invalid(x: D) -> Int uses {} =
       id: "domain/r2-first-occ-struct-tilde-ok",
       group: "domain",
       src: `module OpusR2.St
-level L3
 realm shared
 pub domain Qty = Int in 0..=100
 pub struct P2(a) { x: a, y: a }
@@ -1855,7 +1786,6 @@ pub export fn main(n: Int) -> Bool = {
       id: "domain/r2-first-occ-adt-tilde-ok",
       group: "domain",
       src: `module OpusR2.Adt
-level L3
 realm shared
 pub domain Qty = Int in 0..=100
 pub type Pt(a) = | Pr(a, a)
@@ -1872,7 +1802,6 @@ pub export fn main(n: Int) -> Bool = {
       id: "domain/r2-first-occ-rec-variant-tilde-ok",
       group: "domain",
       src: `module OpusR2.Rv
-level L3
 realm shared
 pub domain Qty = Int in 0..=100
 pub type Rv(a) = | Rr { x: a, y: a }
@@ -1889,7 +1818,6 @@ pub export fn main(n: Int) -> Bool = {
       id: "domain/r4-piped-generic-call-trap",
       group: "domain",
       src: `module OpusR4.Pipe
-level L3
 realm shared
 pub domain Qty = Int in 0..=100
 fn pr(x: t, y: t) -> Int = { 1 }
@@ -1907,7 +1835,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/r4-record-param-generic-call-trap",
       group: "domain",
       src: `module OpusR4.Rec
-level L3
 realm shared
 pub domain Qty = Int in 0..=100
 fn pr(x: { v: t }, y: t) -> Int = { 1 }
@@ -1925,7 +1852,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/r4-generic-struct-spread-in-map-trap",
       group: "domain",
       src: `module OpusR4.MapSpread
-level L3
 realm shared
 import Core.Array
 pub domain Qty = Int in 0..=100
@@ -1945,7 +1871,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/r4-generic-struct-spread-in-lambda-trap",
       group: "domain",
       src: `module OpusR4.LamSpread
-level L3
 realm shared
 pub domain Qty = Int in 0..=100
 pub struct Bx(a) { v: a }
@@ -1968,7 +1893,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/neon-n5-secret-generic-unify-trap",
       group: "domain",
       src: `module NeonN5.SecretUni
-level L3
 realm shared
 pub domain Qty = Int in 0..=100
 fn take(x: Secret(t), y: t) -> Int = { 1 }
@@ -1988,7 +1912,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/neon-n9-fold-in-tuple-empty-arr-trap",
       group: "domain",
       src: `module NeonN9.FoldTupEmpty
-level L3
 realm shared
 import Core.Array
 import Core.Text
@@ -2009,7 +1932,6 @@ pub export fn main() -> Int = {
       id: "domain/neon-n9-fold-in-unann-tuple-empty-arr-trap",
       group: "domain",
       src: `module NeonN9.FoldUnannTupEmpty
-level L3
 realm shared
 import Core.Array
 import Core.Text
@@ -2033,7 +1955,6 @@ pub export fn main() -> Int = {
       id: "domain/b3-multi-tparam-struct-swapped-ok",
       group: "domain",
       src: `module Z.R
-level L1
 realm shared
 pub domain Qty = Int in 0..=100
 pub struct S2(a, b) { x: b, y: a }
@@ -2050,7 +1971,6 @@ pub export fn f(n: Int) -> Int = {
       id: "domain/b3-multi-tparam-adt-swapped-ok",
       group: "domain",
       src: `module OpusB3.Adt2
-level L1
 realm shared
 pub domain Qty = Int in 0..=100
 pub type E2(a, b) = | Pair2(b, a)
@@ -2067,7 +1987,6 @@ pub export fn f(n: Int) -> Int = {
       id: "domain/b3-qualified-ctor-first-occ-ok",
       group: "domain",
       src: `module OpusB3.QualCtor
-level L1
 realm shared
 pub domain Qty = Int in 0..=100
 pub type Pt(a) = | Pr(a, a)
@@ -2086,7 +2005,6 @@ pub export fn f(n: Int) -> Bool = {
       id: "contracts/set-inv-mathint-idx-bad",
       group: "contracts",
       src: `module SetInv
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -2107,7 +2025,6 @@ pub export fn wrap(n: Int) -> Int uses {} = {
       id: "contracts/set-inv-mathint-idx-ok",
       group: "contracts",
       src: `module SetInv
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -2127,7 +2044,6 @@ pub export fn wrap(n: Int) -> Int uses {} = {
       id: "contracts/set-oob-inv-mathint-idx-trap",
       group: "contracts",
       src: `module SetOobInv
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -2148,7 +2064,6 @@ pub export fn wrap(n: Int) -> Int uses {} = {
       id: "contracts/gen-fn-inv-no-specialize-ok",
       group: "contracts",
       src: `module GenFnInv
-level L1
 realm shared
 pub domain D = Int in 0..=10
 fn both(x: a, y: a) -> Bool = true
@@ -2168,7 +2083,6 @@ pub export fn wrap(n: Int) -> Int uses {} = {
       id: "domain/gen-fn-body-specialize-trap",
       group: "domain",
       src: `module GenFnBody
-level L1
 realm shared
 pub domain D = Int in 0..=10
 fn both(x: a, y: a) -> Bool = true
@@ -2186,7 +2100,6 @@ pub export fn wrap(n: Int) -> Int uses {} = {
       id: "domain/pipe-set-narrow-trap",
       group: "domain",
       src: `module PipeSet
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -2204,7 +2117,6 @@ pub export fn wrap(n: Int) -> Int uses {} = {
       id: "domain/pipe-push-narrow-trap",
       group: "domain",
       src: `module PipePush
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -2222,7 +2134,6 @@ pub export fn wrap(n: Int) -> Int uses {} = {
       id: "domain/pipe-concat-narrow-trap",
       group: "domain",
       src: `module PipeConcat
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -2242,7 +2153,6 @@ pub export fn wrap(n: Int) -> Int uses {} = {
       id: "domain/c63-wrap-array-tparam-first-occ-ok",
       group: "domain",
       src: `module C63WrapOk
-level L1
 realm shared
 import Core.Array
 pub domain Qty = Int in 0..=100
@@ -2261,7 +2171,6 @@ pub export fn f(n: Int) -> Int uses {} = {
       id: "domain/c63-wrap-array-tparam-second-trap",
       group: "domain",
       src: `module C63WrapTrap
-level L1
 realm shared
 import Core.Array
 pub domain Qty = Int in 0..=100
@@ -2281,7 +2190,6 @@ pub export fn f(n: Int) -> Int uses {} = {
       id: "domain/c63-pair-three-field-tparam-first-occ-ok",
       group: "domain",
       src: `module C63PairOk
-level L1
 realm shared
 pub domain Qty = Int in 0..=100
 pub struct Pair(a, b) { x: a, y: b, z: b }
@@ -2301,7 +2209,6 @@ pub export fn f(n: Int) -> Int uses {} = {
       id: "domain/c64-struct-field-fn-cbv-trap",
       group: "domain",
       src: `module C64FieldFn
-level L1
 realm shared
 import Core.Array
 pub domain Qty = Int in 0..=100
@@ -2321,7 +2228,6 @@ pub export fn run(n: Int) -> Int uses {} = {
       id: "domain/c64-local-closure-cbv-trap",
       group: "domain",
       src: `module C64LocalFn
-level L1
 realm shared
 import Core.Array
 pub domain Qty = Int in 0..=100
@@ -2343,13 +2249,11 @@ pub export fn run(n: Int) -> Int uses {} = {
       group: "contracts",
       files: {
         "src/Lib.tt": `module Lib
-level L1
 realm shared
 pub struct Positive { n: Int }
   invariant self.n > 0
 `,
         "src/Client.tt": `module Client
-level L1
 realm shared
 import Lib
 pub struct Positive { n: Int }
@@ -2376,13 +2280,11 @@ pub export fn wrap(n: Int) -> Int uses {} = {
       group: "contracts",
       files: {
         "src/Lib.tt": `module Lib
-level L1
 realm shared
 pub struct Positive { n: Int }
   invariant self.n > 0
 `,
         "src/Client.tt": `module Client
-level L1
 realm shared
 import Lib
 pub struct Positive { n: Int }
@@ -2409,7 +2311,6 @@ pub export fn wrap(n: Int) -> Int uses {} = {
       id: "domain/c64-mixed-pipe-push-trap",
       group: "domain",
       src: `module MixedPipePushExec
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -2427,7 +2328,6 @@ pub export fn wrap(n: Int) -> Int uses {} = {
       id: "domain/c64-mixed-set-oob-trap",
       group: "domain",
       src: `module MixedSetExec
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -2445,7 +2345,6 @@ pub export fn wrap(n: Int) -> Int uses {} = {
       id: "contracts/c64-concat-contract-no-narrow-ok",
       group: "contracts",
       src: `module ConcatContract
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -2465,7 +2364,6 @@ pub export fn wrap(n: Int) -> Int uses {} = {
       id: "contracts/c64-pipe-concat-contract-no-narrow-ok",
       group: "contracts",
       src: `module PipeConcatContract
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -2487,7 +2385,6 @@ pub export fn wrap(n: Int) -> Int uses {} = {
       id: "domain/c65-set-index-div0-trap-order",
       group: "domain",
       src: `module SetIndexTrap
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -2505,7 +2402,6 @@ pub export fn wrap(n: Int) -> Int uses {} = {
       id: "domain/c65-pipe-set-index-div0-trap-order",
       group: "domain",
       src: `module PipeSetIndexTrap
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -2523,7 +2419,6 @@ pub export fn wrap(n: Int) -> Int uses {} = {
       id: "domain/c65-push-div0-trap-order",
       group: "domain",
       src: `module PushDiv0Trap
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -2544,7 +2439,6 @@ pub export fn wrap(n: Int) -> Int uses {} = {
       id: "domain/c65-pipe-push-div0-trap-order",
       group: "domain",
       src: `module PipePushDiv0Trap
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -2565,7 +2459,6 @@ pub export fn wrap(n: Int) -> Int uses {} = {
       id: "domain/c65-concat-div0-trap-order",
       group: "domain",
       src: `module ConcatDiv0Trap
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -2586,7 +2479,6 @@ pub export fn wrap(n: Int) -> Int uses {} = {
       id: "domain/c65-pipe-concat-div0-trap-order",
       group: "domain",
       src: `module PipeConcatDiv0Trap
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -2607,7 +2499,6 @@ pub export fn wrap(n: Int) -> Int uses {} = {
       id: "domain/c65-push-adt-mixed-trap",
       group: "domain",
       src: `module PushAdtMixed
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -2626,7 +2517,6 @@ pub export fn wrap(n: Int) -> Int uses {} = {
       id: "domain/c65-pipe-into-struct-field-fn",
       group: "domain",
       src: `module PipeFieldFn
-level L1
 realm shared
 pub struct Holder { f: fn(Int) -> Int }
 pub export fn run(n: Int) -> Int uses {} = {
@@ -2642,7 +2532,6 @@ pub export fn run(n: Int) -> Int uses {} = {
       id: "domain/c65-pipe-into-struct-field-fn-dom-trap",
       group: "domain",
       src: `module PipeFieldFnDom
-level L1
 realm shared
 pub domain D = Int in 0..=10
 pub struct Holder { f: fn(D) -> Int }
@@ -2664,12 +2553,10 @@ pub export fn run(n: Int) -> Int uses {} = {
       group: "multimod",
       files: {
         "src/Lib4.tt": `module Lib4
-level L1
 realm shared
 pub fn inc(x: Int) -> Int = x + 1
 `,
         "src/Main4.tt": `module Main4
-level L1
 realm shared
 import Core.Array
 import Lib4
@@ -2688,12 +2575,10 @@ pub export fn run(n: Int) -> Int uses {} = {
       group: "contracts",
       files: {
         "src/Lib4B.tt": `module Lib4B
-level L1
 realm shared
 pub fn step_fn(acc: Int, x: Int) -> Int = acc + x
 `,
         "src/Main4B.tt": `module Main4B
-level L1
 realm shared
 import Core.Array
 import Lib4B
@@ -2710,7 +2595,6 @@ pub export fn run(n: Int) -> Int uses {}
       id: "contracts/c65-5-contract-int32-domain-bound-trap",
       group: "contracts",
       src: `module Small32Mod
-level L1
 realm shared
 pub domain Small32 = Int32 in 0..=2147483647
 fn id32(x: Small32) -> Small32 = x
@@ -2727,7 +2611,6 @@ pub export fn f(n: Int32) -> Int uses {}
       id: "contracts/c65-5-contract-dec53-domain-bound-trap",
       group: "contracts",
       src: `module Dec53DomMod
-level L1
 realm shared
 pub domain D2 = Decimal53(2) in 0.00d..=90000000000000.00d
 fn idd(x: D2) -> D2 = x
@@ -2746,7 +2629,6 @@ pub export fn f() -> Int uses {}
       id: "domain/c66-order-simple-direct-push-div0",
       group: "domain",
       src: `module OrderSimpleDirectPush
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -2764,7 +2646,6 @@ pub export fn wrap(n: Int) -> Int uses {} = {
       id: "domain/c66-order-simple-direct-set-div0",
       group: "domain",
       src: `module OrderSimpleDirectSet
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -2782,7 +2663,6 @@ pub export fn wrap(n: Int) -> Int uses {} = {
       id: "domain/c66-order-simple-direct-concat-div0",
       group: "domain",
       src: `module OrderSimpleDirectConcat
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -2800,7 +2680,6 @@ pub export fn wrap(n: Int) -> Int uses {} = {
       id: "domain/c66-dag-direct-28",
       group: "domain",
       src: `module SharedDag28
-level L1
 realm shared
 import Core.Array
 pub export fn f(x0: Int) -> Int uses {} = {
@@ -2846,19 +2725,16 @@ pub export fn f(x0: Int) -> Int uses {} = {
       group: "multimod",
       files: {
         "src/Lib.tt": `module Lib
-level L1
 realm shared
 pub fn add(n: Int) -> Int = { 0 - 1 }
 pub fn ok(n: Int) -> Bool = { true }
 `,
         "src/M/Lib.tt": `module M.Lib
-level L1
 realm shared
 pub fn add(n: Int) -> Int = { n + 1 }
 pub fn ok(n: Int) -> Bool = { n > 100 }
 `,
         "src/M/Main.tt": `module M.Main
-level L1
 realm shared
 import M.Lib
 pub export fn main(n: Int) -> Int = { n |> Lib.add }
@@ -2873,17 +2749,14 @@ pub export fn main(n: Int) -> Int = { n |> Lib.add }
       group: "contracts",
       files: {
         "src/Lib.tt": `module Lib
-level L1
 realm shared
 pub fn ok(n: Int) -> Bool = { true }
 `,
         "src/M/Lib.tt": `module M.Lib
-level L1
 realm shared
 pub fn ok(n: Int) -> Bool = { n > 100 }
 `,
         "src/M/Main.tt": `module M.Main
-level L1
 realm shared
 import M.Lib
 pub export fn main(n: Int) -> Int
@@ -2901,12 +2774,10 @@ pub export fn main(n: Int) -> Int
       group: "multimod",
       files: {
         "src/M/Lib.tt": `module M.Lib
-level L1
 realm shared
 pub fn add(n: Int) -> Int = { n + 1 }
 `,
         "src/App/Lib.tt": `module App.Lib
-level L1
 realm shared
 import M.Lib
 pub fn add(n: Int) -> Int = { 0 - 1 }
@@ -2921,7 +2792,6 @@ pub export fn main(n: Int) -> Int = { Lib.add(n: n) }
       id: "domain/c67-b7-toplevel-let-fn-call",
       group: "domain",
       src: `module TopLetFn
-level L1
 realm shared
 fn inc(n: Int) -> Int = { n + 1 }
 let gg: fn(Int) -> Int = inc
@@ -2935,7 +2805,6 @@ pub export fn main(n: Int) -> Int = { gg(n) }
       id: "contracts/c67-b7-toplevel-let-fn-req-trap",
       group: "contracts",
       src: `module TopLetFnReq
-level L1
 realm shared
 fn inc(n: Int) -> Int = { n + 1 }
 let gg: fn(Int) -> Int = inc
@@ -2954,7 +2823,6 @@ pub export fn main(n: Int) -> Int
       id: "contracts/c68-b8-let-in-requires-and-body",
       group: "contracts",
       src: `module LetReqBody
-level L1
 realm shared
 let k: Int = 5
 pub export fn main(n: Int) -> Int
@@ -2971,7 +2839,6 @@ pub export fn main(n: Int) -> Int
       id: "contracts/c68-b8-let-overflow-in-requires",
       group: "contracts",
       src: `module LetReqOv
-level L1
 realm shared
 let big: Int = 9007199254740991 + 1
 pub export fn main(n: Int) -> Int
@@ -2987,7 +2854,6 @@ pub export fn main(n: Int) -> Int
       id: "contracts/c68-b8-let-block-closure-in-requires",
       group: "contracts",
       src: `module LetReqBlkCl
-level L1
 realm shared
 let g: fn(Int) -> Int = {
   let k = 4
@@ -3007,7 +2873,6 @@ pub export fn main(n: Int) -> Int
       id: "domain/c68-bound-top-narrow-trap",
       group: "domain",
       src: `module BoundTop
-level L1
 realm shared
 pub domain D = Int in 0..=10
 let x: D = D.from_int(6)
@@ -3023,7 +2888,6 @@ pub export fn wrap(n: Int) -> Int = if bad > x { 1 } else { 0 }
       id: "domain/c68-unused-top-eager-div0-trap",
       group: "domain",
       src: `module UnusedTop
-level L1
 realm shared
 let unused: Int = 1 / 0
 pub export fn wrap(n: Int) -> Int = n
@@ -3037,7 +2901,6 @@ pub export fn wrap(n: Int) -> Int = n
       id: "contracts/c68-fn-opaque-let-contract",
       group: "contracts",
       src: `module FnOpaque
-level L1
 realm shared
 import Core.Array
 fn inc(acc: Int, x: Int) -> Int = acc + x
@@ -3058,7 +2921,6 @@ pub export fn wrap(n: Int) -> Int uses {}
       id: "domain/c69-opaque-fn-local-unwrap-fold",
       group: "domain",
       src: `module OpLocalFold
-level L1
 realm shared
 import Core.Array
 pub opaque type Box = fn(Int, Int) -> Int
@@ -3077,7 +2939,6 @@ pub export fn f(x: Int) -> Int uses {} = {
       id: "domain/c69-opaque-fn-local-unwrap-call",
       group: "domain",
       src: `module OpLocalCall
-level L1
 realm shared
 pub opaque type Box = fn(Int, Int) -> Int
 fn add(a: Int, b: Int) -> Int = { a + b }
@@ -3095,7 +2956,6 @@ pub export fn g(x: Int) -> Int uses {} = {
       id: "domain/c69-generic-opaque-fn-local-unwrap",
       group: "domain",
       src: `module GenOpFn
-level L1
 realm shared
 pub opaque type Wrap(a) = a
 fn id_fn(n: Int) -> Int = { n }
@@ -3113,7 +2973,6 @@ pub export fn run(n: Int) -> Int uses {} = {
       id: "domain/c69-generic-opaque-tuple-local-unwrap",
       group: "domain",
       src: `module GenOpMulti
-level L1
 realm shared
 pub opaque type PairBox(a, b) = (a, b)
 pub export fn mk_pair(x: Int, y: Text) -> Int uses {} = {
@@ -3130,7 +2989,6 @@ pub export fn mk_pair(x: Int, y: Text) -> Int uses {} = {
       id: "domain/c69-opaque-inv-toplevel-let-trap",
       group: "domain",
       src: `module OpInvTop
-level L1
 realm shared
 pub opaque type Pos = Int
   invariant self > 0
@@ -3146,7 +3004,6 @@ pub export fn wrap(n: Int) -> Int uses {} = n
       id: "domain/c69-generic-opaque-dombox-trap",
       group: "domain",
       src: `module DomBox
-level L1
 realm shared
 pub domain Qty = Int in 0..=10
 pub opaque type Box(a) = a
@@ -3162,7 +3019,6 @@ pub export fn wrap(n: Int) -> Box(Qty) = f(q: Qty.from_int(n))
       id: "domain/c69-generic-opaque-pairbox-trap",
       group: "domain",
       src: `module PairDomBox
-level L1
 realm shared
 pub domain Qty = Int in 0..=10
 pub opaque type PairBox(a, b) = (a, b)
@@ -3178,7 +3034,6 @@ pub export fn wrap(n: Int) -> PairBox(Qty, Qty) = f(q: Qty.from_int(n))
       id: "domain/c69-generic-opaque-toplevel-let-trap",
       group: "domain",
       src: `module DomBoxTop
-level L1
 realm shared
 pub domain Qty = Int in 0..=10
 pub opaque type Box(a) = a
@@ -3197,7 +3052,6 @@ pub export fn wrap(n: Int) -> Int = n
       id: "domain/c69-p1-eq-domain-vs-unnarrowed",
       group: "domain",
       src: `module DomEqRaw
-level L1
 realm shared
 pub domain Q = Int in 0..=10
 pub export fn f(n: Int) -> Bool = {
@@ -3214,7 +3068,6 @@ pub export fn f(n: Int) -> Bool = {
       id: "domain/c69-p1-eq-dec53-domain-vs-unnarrowed",
       group: "domain",
       src: `module DomEqDec
-level L1
 realm shared
 pub domain D = Decimal53(2) in 0.00d..=10.00d
 pub export fn f() -> Bool = {
@@ -3231,7 +3084,6 @@ pub export fn f() -> Bool = {
       id: "domain/c69-b10-opaque-domain-bound-before-inv",
       group: "domain",
       src: `module OpDomOrder
-level L1
 realm shared
 pub domain Q = Int in 0..=10
 pub opaque type B = Q
@@ -3248,7 +3100,6 @@ pub export fn wrap(n: Int) -> B = mk(q: Q.from_int(n))
       id: "domain/c69-b10-generic-opaque-domain-bound-before-inv",
       group: "domain",
       src: `module GenOpDomOrder
-level L1
 realm shared
 pub domain Q = Int in 0..=10
 pub opaque type Box(a) = a
@@ -3265,7 +3116,6 @@ pub export fn wrap(n: Int) -> Box(Q) = mk(q: Q.from_int(n))
       id: "domain/c69-p2-gen-fn-param-compound-trap",
       group: "domain",
       src: `module P2Compound
-level L1
 realm shared
 pub domain Q = Int in 0..=10
 fn s(p: (Q, Int)) -> Int = { p.1 }
@@ -3287,7 +3137,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c69-3-generic-id-preserves-opaque-eq",
       group: "domain",
       src: `module OpIdEq
-level L1
 realm shared
 pub opaque type Pos = Int
   invariant self > 0
@@ -3306,7 +3155,6 @@ pub export fn run(n: Int) -> Bool = {
       id: "domain/c69-inner-wrap-tuple-domain-trap",
       group: "domain",
       src: `module InnerWrap
-level L1
 realm shared
 pub domain D = Int in 0..=10
 pub opaque type Box(a) = a
@@ -3326,7 +3174,6 @@ pub export fn run(n: Int) -> Int = {
       id: "domain/c69-gen-struct-opaque-field-trap",
       group: "domain",
       src: `module GenStruct
-level L1
 realm shared
 pub domain D = Int in 0..=10
 pub opaque type Box(a) = a
@@ -3347,7 +3194,6 @@ pub export fn wrap(n: Int) -> Int = n
       id: "domain/c70-mixed-meet-order-1-trap",
       group: "domain",
       src: `module Mixed1
-level L1
 realm shared
 pub domain D = Int in 0..=10
 fn both(a: p, b: p) -> Int = 1
@@ -3366,7 +3212,6 @@ pub export fn wrap(n: Int) -> Int = {
       id: "domain/c70-mixed-meet-order-2-trap",
       group: "domain",
       src: `module Mixed2
-level L1
 realm shared
 pub domain D = Int in 0..=10
 fn both(a: p, b: p) -> Int = 1
@@ -3385,7 +3230,6 @@ pub export fn wrap(n: Int) -> Int = {
       id: "domain/c70-mixed-meet-cross-slots-trap",
       group: "domain",
       src: `module MixedCross
-level L1
 realm shared
 pub domain D = Int in 0..=10
 fn both(a: p, b: p) -> Int = 1
@@ -3404,7 +3248,6 @@ pub export fn wrap(n: Int) -> Int = {
       id: "domain/c70-mixed-meet-cross-slots-rev-trap",
       group: "domain",
       src: `module MixedCrossRev
-level L1
 realm shared
 pub domain D = Int in 0..=10
 fn both(a: p, b: p) -> Int = 1
@@ -3425,7 +3268,6 @@ pub export fn wrap(n: Int) -> Int = {
       id: "domain/c71-b13-un-mk-all-shapes",
       group: "domain",
       src: `module B13All
-level L1
 realm shared
 pub opaque type B(a) = a
 pub struct Pair { x: Int }
@@ -3451,7 +3293,6 @@ pub export fn run(n: Int) -> Int = {
       group: "domain",
       nativeOnly: true,
       src: `module B13Comp
-level L1
 realm shared
 import Core.Array
 pub opaque type B(a) = a
@@ -3473,7 +3314,6 @@ pub export fn run(n: Int) -> Int = {
       id: "domain/c71-c70-3-drop-it-maybe-pos-trap",
       group: "domain",
       src: `module C70DropIt
-level L1
 realm shared
 pub opaque type Pos = Int
   invariant self > 0
@@ -3495,7 +3335,6 @@ pub export fn run(n: Int) -> Maybe(Pos) = {
       id: "domain/c71-c70-4-wrap-struct-pos-trap",
       group: "domain",
       src: `module C70WrapPos
-level L1
 realm shared
 pub opaque type Pos = Int
   invariant self > 0
@@ -3514,7 +3353,6 @@ pub export fn run(n: Int) -> Wrap(Pos) = {
       id: "domain/c71-c70-4-just-adt-pos-trap",
       group: "domain",
       src: `module C70JustPos
-level L1
 realm shared
 pub opaque type Pos = Int
   invariant self > 0
@@ -3535,7 +3373,6 @@ pub export fn run(n: Int) -> Maybe(Pos) = {
       id: "domain/c71-b12a-hold-fn-pos-trap",
       group: "domain",
       src: `module B12a
-level L1
 realm shared
 pub opaque type Pos = Int
   invariant self > 0
@@ -3555,7 +3392,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c71-b12b-hold-fn-dom-trap",
       group: "domain",
       src: `module B12b
-level L1
 realm shared
 pub domain Q = Int in 0..=10
 fn hold(x: a) -> fn(Int) -> a = fn(_: Int) -> a => x
@@ -3575,7 +3411,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c71-b12d-mk-array-pos-trap",
       group: "domain",
       src: `module B12d
-level L1
 realm shared
 pub opaque type Pos = Int
   invariant self > 0
@@ -3594,7 +3429,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c71-b12d-ret-mk-array-pos-trap",
       group: "domain",
       src: `module B12dRet
-level L1
 realm shared
 pub opaque type Pos = Int
   invariant self > 0
@@ -3610,7 +3444,6 @@ pub export fn main(n: Int) -> Array(Pos) = mk(x: n)
       id: "domain/c71-b12e-struct-field-hold-pos-trap",
       group: "domain",
       src: `module B12e
-level L1
 realm shared
 pub opaque type Pos = Int
   invariant self > 0
@@ -3631,7 +3464,6 @@ pub export fn main(n: Int) -> Int = {
       group: "domain",
       nativeOnly: true,
       src: `module N5NestedOp
-level L1
 realm shared
 pub opaque type B(a) = a
 fn mk(x: a) -> B(a) = x
@@ -3651,7 +3483,6 @@ pub export fn run(n: Int) -> Bool = {
       id: "domain/c72-b17-nested-opaque-bb-eq",
       group: "domain",
       src: `module B17BB
-level L1
 realm shared
 pub opaque type B(a) = a
 fn mk(x: a) -> B(a) = x
@@ -3668,7 +3499,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c72-b17-nested-opaque-b-pos-eq",
       group: "domain",
       src: `module B17BPos
-level L1
 realm shared
 pub opaque type Pos = Int
 pub opaque type B(a) = a
@@ -3688,7 +3518,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c72-b17-nested-opaque-b3-and-id-preserve",
       group: "domain",
       src: `module B17B3
-level L1
 realm shared
 pub opaque type Pos = Int
 pub opaque type B(a) = a
@@ -3725,7 +3554,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c72-b15-compound-field-generic-ctors",
       group: "domain",
       src: `module B15Compound
-level L1
 realm shared
 import Core.Array
 pub domain Q = Int in 0..=10
@@ -3751,7 +3579,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c72-c71-3-qual-adt-tuple-cbv-trap-order",
       group: "domain",
       src: `module C713QualTuple
-level L1
 realm shared
 pub opaque type Pos = Int
   invariant self > 0
@@ -3771,7 +3598,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c72-c71-3-unqual-adt-tuple-cbv-trap-order",
       group: "domain",
       src: `module C713UnqualTuple
-level L1
 realm shared
 pub opaque type Pos = Int
   invariant self > 0
@@ -3791,7 +3617,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c72-c71-3-adt-record-cbv-trap-order",
       group: "domain",
       src: `module C713AdtRec
-level L1
 realm shared
 pub opaque type Pos = Int
   invariant self > 0
@@ -3811,7 +3636,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c72-c71-3-struct-cbv-trap-order",
       group: "domain",
       src: `module C713Struct
-level L1
 realm shared
 pub opaque type Pos = Int
   invariant self > 0
@@ -3831,7 +3655,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c73-b18-a-bare-pipe-hold",
       group: "domain",
       src: `module B18Bare
-level L1
 realm shared
 pub domain Q = Int in 0..=10
 fn hold(x: a) -> fn(Int) -> a = fn(k: Int) => x
@@ -3850,7 +3673,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c73-b18-c-paren-callee-hold",
       group: "domain",
       src: `module B18Paren
-level L1
 realm shared
 pub domain Q = Int in 0..=10
 fn hold(x: a) -> fn(Int) -> a = fn(k: Int) => x
@@ -3869,7 +3691,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c73-b18-d-pos-bare-pipe-opaque",
       group: "domain",
       src: `module B18Pos
-level L1
 realm shared
 pub opaque type Pos = Int
   invariant self > 3
@@ -3889,7 +3710,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c73-b18-bare-pipe-phantom-em",
       group: "domain",
       src: `module B18Em
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -3910,12 +3730,10 @@ pub export fn main(n: Int) -> Int = {
       group: "domain",
       files: {
         "src/L.tt": `module L
-level L1
 realm shared
 pub fn hold(x: a) -> fn(Int) -> a = fn(k: Int) => x
 `,
         "src/M.tt": `module M
-level L1
 realm shared
 import L
 pub domain Q = Int in 0..=10
@@ -3936,12 +3754,10 @@ pub export fn main(n: Int) -> Int = {
       group: "domain",
       files: {
         "src/P/L.tt": `module P.L
-level L1
 realm shared
 pub fn hold(x: a) -> fn(Int) -> a = fn(k: Int) => x
 `,
         "src/M.tt": `module M
-level L1
 realm shared
 import P.L
 pub domain Q = Int in 0..=10
@@ -3961,7 +3777,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c73-pipe-wrap",
       group: "domain",
       src: `module PipeWrap
-level L1
 realm shared
 pub opaque type B(a) = a
 fn mk(v: a) -> B(a) = v
@@ -3979,7 +3794,6 @@ pub export fn wrap(n: Int) -> Int = {
       id: "domain/c73-pipe-wrap-call",
       group: "domain",
       src: `module PipeWrapCall
-level L1
 realm shared
 pub opaque type B(a) = a
 fn mk(v: a) -> B(a) = v
@@ -3997,7 +3811,6 @@ pub export fn wrap(n: Int) -> Int = {
       id: "domain/c73-pipe-peel",
       group: "domain",
       src: `module PipePeel
-level L1
 realm shared
 pub opaque type B(a) = a
 fn mk(v: a) -> B(a) = v
@@ -4015,7 +3828,6 @@ pub export fn wrap(n: Int) -> Int = {
       id: "domain/c73-let-tuple-peel",
       group: "domain",
       src: `module LetTuple
-level L1
 realm shared
 pub opaque type B(a) = a
 fn mk(v: a) -> B(a) = v
@@ -4035,7 +3847,6 @@ pub export fn wrap(n: Int) -> Int = {
       id: "domain/c73-c72-1-bare-pipe-try-prop",
       group: "domain",
       src: `module BarePipeTryProp
-level L1
 realm shared
 pub error E =
   | Bad
@@ -4054,7 +3865,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c73-c72-2-record-field-opaque-adjust",
       group: "domain",
       src: `module RecOpaqueAdj
-level L1
 realm shared
 pub opaque type B(a) = a
 fn mk(v: a) -> B(a) = v
@@ -4074,7 +3884,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c73-c72-2-record-param-typevar-collect",
       group: "domain",
       src: `module RecParamTv
-level L1
 realm shared
 pub opaque type B(a) = a
 fn mk(v: a) -> B(a) = v
@@ -4094,7 +3903,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c74-try-bare-let",
       group: "domain",
       src: `module TryBareLet
-level L1
 realm shared
 pub error E = | Bad
 fn boom(x: Int) -> Int fails E = fail Bad
@@ -4113,7 +3921,6 @@ pub export fn wrap(n: Int) -> Int = {
       id: "domain/c74-try-bare-arg",
       group: "domain",
       src: `module TryBareArg
-level L1
 realm shared
 pub error E = | Bad
 fn boom(x: Int) -> Int fails E = fail Bad
@@ -4129,7 +3936,6 @@ pub export fn wrap(n: Int) -> Int = {
       id: "domain/c74-good-call-pipe-try",
       group: "domain",
       src: `module GoodCall
-level L1
 realm shared
 pub error E = | Bad
 fn boom(x: Int) -> Int fails E = x + 2
@@ -4145,7 +3951,6 @@ pub export fn wrap(n: Int) -> Int = {
       id: "domain/c74-try-nested-tail",
       group: "domain",
       src: `module TryNestedTail
-level L1
 realm shared
 pub error E = | Bad
 fn boom(x: Int) -> Int fails E = fail Bad
@@ -4162,7 +3967,6 @@ pub export fn wrap(n: Int) -> Int = {
       group: "domain",
       nativeOnly: true,
       src: `module PipeParenClosure
-level L1
 realm shared
 fn mk_add(k: Int) -> fn(Int) -> Int = fn(x: Int) => x + k
 pub export fn main(n: Int) -> Int = {
@@ -4177,7 +3981,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c74-paren-array-len-call",
       group: "domain",
       src: `module ParenArrayLen
-level L1
 realm shared
 import Core.Array
 pub export fn main(n: Int) -> Int = {
@@ -4192,7 +3995,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c74-pipe-try-prop-named-arg",
       group: "domain",
       src: `module PipeTryNamed
-level L1
 realm shared
 pub error E = | Bad
 fn add_k(x: Int, k: Int) -> Int fails E = {
@@ -4210,7 +4012,6 @@ pub export fn main(n: Int) -> Int = {
       id: "tco/c75-tail-paren-pipe-500",
       group: "tco",
       src: `module TailParen
-level L1
 realm shared
 fn down(i: Int) -> Int = if i == 0 { 7 } else { (i - 1) |> (down) }
 pub export fn wrap(n: Int) -> Int = down(i: n)
@@ -4223,7 +4024,6 @@ pub export fn wrap(n: Int) -> Int = down(i: n)
       id: "domain/c75-deep-prop-33",
       group: "domain",
       src: `module DeepProp
-level L1
 realm shared
 pub error E = | Bad
 fn boom(x: Int) -> Int fails E = fail Bad
@@ -4239,7 +4039,6 @@ pub export fn wrap(n: Int) -> Int = {
       id: "domain/c75-spread-order-divzero-first",
       group: "domain",
       src: `module SpreadOrder
-level L1
 realm shared
 pub domain D = Int in 0..=10
 pub struct S(a) { v: a, w: Int }
@@ -4259,7 +4058,6 @@ pub export fn wrap(n: Int) -> Int = {
       id: "domain/c75-spread-order4-domain-first",
       group: "domain",
       src: `module SpreadOrder4
-level L1
 realm shared
 pub domain D = Int in 0..=10
 pub struct S(a) { v: a, w: Int }
@@ -4279,7 +4077,6 @@ pub export fn wrap(n: Int) -> Int = {
       id: "domain/c75-spread-literal-domain-trap",
       group: "domain",
       src: `module SpreadLiteral
-level L1
 realm shared
 pub domain D = Int in 0..=10
 pub struct S(a) { v: a }
@@ -4299,7 +4096,6 @@ pub export fn wrap(n: Int) -> Int = {
       id: "domain/c76-b21a-pipe-lam-wr-pos-trap",
       group: "domain",
       src: `module B21aWr
-level L1
 realm shared
 pub opaque type Pos = Int
   invariant self > 3
@@ -4319,7 +4115,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c76-b21a-pipe-lam-wr2-pos-trap",
       group: "domain",
       src: `module B21aWr2
-level L1
 realm shared
 pub opaque type Pos = Int
   invariant self > 3
@@ -4339,7 +4134,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c76-b21a-pipe-lam-struct-pos-trap",
       group: "domain",
       src: `module B21aStruct
-level L1
 realm shared
 pub opaque type Pos = Int
   invariant self > 3
@@ -4361,7 +4155,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c76-b21a-pipe-lam-array-pos-trap",
       group: "domain",
       src: `module B21aArr
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -4383,7 +4176,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c76-b21a-pipe-lam-fn-ret-pos-trap",
       group: "domain",
       src: `module B21aRetPos
-level L1
 realm shared
 pub opaque type Pos = Int
   invariant self > 3
@@ -4404,7 +4196,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c76-b21a-pipe-lam-dom-narrow-trap",
       group: "domain",
       src: `module B21aDom
-level L1
 realm shared
 pub domain Q = Int in 0..=10
 fn wr(f: fn(Int) -> a) -> fn(Int) -> a = f
@@ -4423,7 +4214,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c76-b21b-struct-array-opaque-ok",
       group: "domain",
       src: `module B21bArr
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -4443,7 +4233,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c76-b21b-struct-tuple-record-opaque-ok",
       group: "domain",
       src: `module B21bTupRec
-level L1
 realm shared
 pub opaque type Pos = Int
   invariant self > 3
@@ -4466,7 +4255,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c76-b21b-if-let-array-opaque-ok",
       group: "domain",
       src: `module B21bIf
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -4490,7 +4278,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c76-b21b-match-let-array-opaque-ok",
       group: "domain",
       src: `module B21bMatch
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -4516,12 +4303,10 @@ pub export fn main(n: Int) -> Int = {
       group: "domain",
       files: {
         "src/LibDom.tt": `module LibDom
-level L1
 realm shared
 pub domain Q = Int in 0..=10
 `,
         "src/M.tt": `module M
-level L1
 realm shared
 import LibDom
 pub export fn main(n: Int) -> Int = {
@@ -4542,7 +4327,6 @@ pub export fn main(n: Int) -> Int = {
       group: "domain",
       nativeOnly: true,
       src: `module TryMapCheck
-level L1
 realm shared
 import Core.Array
 pub error E = | Bad
@@ -4577,7 +4361,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c76-chain-outer-ok-pipe",
       group: "domain",
       src: `module ChainOuterOk
-level L1
 realm shared
 pub error E = | Bad
 fn inc(x: Int) -> Int = x + 1
@@ -4594,7 +4377,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c77-b22a-struct-mixed-dom-both-orders",
       group: "domain",
       src: `module B22aStruct
-level L1
 realm shared
 import Core.Array
 pub domain Q = Int in 0..=10
@@ -4614,7 +4396,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c77-b22a-adt-rec-and-tuple-mixed-dom",
       group: "domain",
       src: `module B22aAdt
-level L1
 realm shared
 import Core.Array
 pub domain Q = Int in 0..=10
@@ -4637,7 +4418,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c77-b22b-neg-bigint-let-match-huge",
       group: "domain",
       src: `module B22bBig
-level L1
 realm shared
 pub export fn main(n: Int) -> Int = {
   let i: BigInt = -5
@@ -4658,7 +4438,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c77-b22b-neg-bigint-domain-opaque",
       group: "domain",
       src: `module B22bBigOp
-level L1
 realm shared
 pub domain B = BigInt in -100..=100
 pub opaque type OB = B
@@ -4677,7 +4456,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c77-b22b-neg-decbig-and-i32min",
       group: "domain",
       src: `module B22bDecI32
-level L1
 realm shared
 pub export fn main(n: Int) -> Int = {
   let v: DecimalBig(2) = -5.00d
@@ -4696,7 +4474,6 @@ pub export fn main(n: Int) -> Int = {
       group: "domain",
       nativeOnly: true,
       src: `module TM300Eval
-level L1
 realm shared
 import Core.Array
 pub error E = | Bad
@@ -4715,7 +4492,6 @@ pub export fn wrap(n: Int) -> Int = {
       id: "domain/c77-mixed-struct0-narrow-trap",
       group: "domain",
       src: `module MixedStruct0
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -4734,7 +4510,6 @@ pub export fn wrap(n: Int) -> Int = {
       id: "domain/c77-piped-big-i32-decbig-literals",
       group: "domain",
       src: `module PipedBaseLits
-level L1
 realm shared
 pub domain B = BigInt in 0..=10
 pub domain I = Int32 in 0..=10
@@ -4758,12 +4533,10 @@ pub export fn main(n: Int) -> Int = {
       group: "domain",
       files: {
         "src/LibDec.tt": `module LibDec
-level L1
 realm shared
 pub domain Usd = Decimal53(2) in 0.00d..=100.00d
 `,
         "src/M.tt": `module M
-level L1
 realm shared
 import LibDec
 pub export fn main(n: Int) -> Int = {
@@ -4785,7 +4558,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c77-neg-int32-domain-from-int",
       group: "domain",
       src: `module NegInt32Dom
-level L1
 realm shared
 pub domain J = Int32 in -2147483648..=10
 pub export fn main(n: Int) -> Int = {
@@ -4809,7 +4581,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c77-neg-bigint-decbig-domain-from",
       group: "domain",
       src: `module NegBigDecDom
-level L1
 realm shared
 pub domain B = BigInt in -100..=100
 pub domain DB = DecimalBig(2) in -100.00d..=100.00d
@@ -4837,7 +4608,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c78-gen-struct-tup-div0",
       group: "domain",
       src: `module C78GenStructTup
-level L1
 realm shared
 pub domain D = Int in 0..=10
 pub struct R { v: (D, Int) }
@@ -4856,7 +4626,6 @@ pub export fn main() -> Int = {
       id: "domain/c78-gen-tup-opaque-div0",
       group: "domain",
       src: `module C78GenTupOp
-level L1
 realm shared
 pub domain D = Int in 0..=10
 pub opaque type B = Int
@@ -4875,7 +4644,6 @@ pub export fn main(b: B) -> Int = {
       id: "domain/c78-gen-tup-div0",
       group: "domain",
       src: `module C78GenTup
-level L1
 realm shared
 pub domain D = Int in 0..=10
 pub fn id(v: a) -> a = v
@@ -4893,7 +4661,6 @@ pub export fn main() -> Int = {
       id: "domain/c78-gen-arr-div0",
       group: "domain",
       src: `module C78GenArr
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -4912,7 +4679,6 @@ pub export fn main() -> Int = {
       id: "domain/c78-gen-rec-div0",
       group: "domain",
       src: `module C78GenRec
-level L1
 realm shared
 pub domain D = Int in 0..=10
 pub fn id(v: a) -> a = v
@@ -4930,7 +4696,6 @@ pub export fn main() -> Int = {
       id: "domain/c78-gen-pick-arr-bound",
       group: "domain",
       src: `module C78PickArr
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -4949,7 +4714,6 @@ pub export fn main(q: D) -> Int = {
       id: "domain/c78-gen-tup-bound",
       group: "domain",
       src: `module C78GenTupBound
-level L1
 realm shared
 pub domain D = Int in 0..=10
 pub fn id(v: a) -> a = v
@@ -4967,7 +4731,6 @@ pub export fn main() -> Int = {
       id: "domain/c78-gen-struct-arr-bound",
       group: "domain",
       src: `module C78GenStructArrBound
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -4987,7 +4750,6 @@ pub export fn main() -> Int = {
       id: "domain/c78-gen-struct-scalar-bound",
       group: "domain",
       src: `module C78GenStructScalar
-level L1
 realm shared
 pub domain D = Int in 0..=10
 pub struct R2 { d: D, n: Int }
@@ -5006,7 +4768,6 @@ pub export fn main() -> Int = {
       id: "domain/c78-gen-nested-struct-if-and-arr",
       group: "domain",
       src: `module C78GenNested
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -5034,7 +4795,6 @@ pub export fn tup_struct_bound() -> Int = {
       id: "domain/c78-gen-arr-struct-tup-div0",
       group: "domain",
       src: `module C78GenNested2
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -5054,7 +4814,6 @@ pub export fn main() -> Int = {
       id: "domain/c78-gen-tup-struct-bound",
       group: "domain",
       src: `module C78GenNested3
-level L1
 realm shared
 pub domain D = Int in 0..=10
 pub struct R { v: (D, Int) }
@@ -5075,7 +4834,6 @@ pub export fn main() -> Int = {
       id: "domain/c78-b23a-drop-generic-tup-bound",
       group: "domain",
       src: `module C78B23a
-level L1
 realm shared
 pub domain Q = Int in 0..=10
 pub type Op(a) = | No | So(a)
@@ -5095,7 +4853,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c78-b23a-drop-generic-tup-before-div0",
       group: "domain",
       src: `module C78B23a2
-level L1
 realm shared
 pub domain Q = Int in 0..=10
 pub type Op(a) = | No | So(a)
@@ -5114,7 +4871,6 @@ pub export fn main() -> Int = {
       id: "numerics/c78-b23b-int32-neg-lit-ops",
       group: "numerics",
       src: `module C78B23b
-level L1
 realm shared
 pub export fn main(n: Int) -> Int = {
   let i1: Int32 = -5
@@ -5134,7 +4890,6 @@ pub export fn main(n: Int) -> Int = {
       id: "numerics/c78-b23c-wrap32-neg-min",
       group: "numerics",
       src: `module C78B23c
-level L1
 realm shared
 pub export fn main(n: Int) -> Int = {
   let w: WrapInt32 = -2147483648
@@ -5150,7 +4905,6 @@ pub export fn main(n: Int) -> Int = {
       id: "contracts/c78-b23c-wrap32-requires-min",
       group: "contracts",
       src: `module C78B23cReq
-level L1
 realm shared
 pub export fn f(i: WrapInt32) -> WrapInt32
   requires i > -2147483648
@@ -5164,7 +4918,6 @@ pub export fn f(i: WrapInt32) -> WrapInt32
       id: "numerics/c78-opaque-finite-float-unwrap-cmp",
       group: "numerics",
       src: `module C78OpaqueFF
-level L1
 realm shared
 pub opaque type OF = FiniteFloat
 pub opaque type OB = Bool
@@ -5191,7 +4944,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c79-gen-fn-concrete-param-div0",
       group: "domain",
       src: `module C79GenConcrete
-level L1
 realm shared
 pub domain D = Int in 0..=10
 fn g1(x: (D, Int), y: a) -> Int = x.1
@@ -5209,7 +4961,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c79-gen-fn-concrete-param-bound-before-arg2",
       group: "domain",
       src: `module C79GenConcrete2
-level L1
 realm shared
 pub domain D = Int in 0..=10
 fn g1(x: (D, Int), y: a) -> Int = x.1
@@ -5227,7 +4978,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c79-mono-fn-concrete-param-strict-bound",
       group: "domain",
       src: `module C79MonoStrict
-level L1
 realm shared
 pub domain D = Int in 0..=10
 fn mono(x: (D, Int)) -> Int = x.1
@@ -5247,7 +4997,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c79-astra2-depth15-closure-return-trap",
       group: "domain",
       src: `module C79Depth15Closure
-level L1
 realm shared
 pub domain D = Int in 0..=10
 fn id(v: a) -> a = v
@@ -5268,7 +5017,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c79-astra8-depth14-4tuple-dag-fast",
       group: "domain",
       src: `module C79Dag14
-level L1
 realm shared
 pub domain D = Int in 0..=10
 fn id(v: a) -> a = v
@@ -5301,7 +5049,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c79-astra9-array16-generic-div0",
       group: "domain",
       src: `module C79Arr16
-level L1
 realm shared
 pub domain D = Int in 0..=10
 fn id(v: a) -> a = v
@@ -5321,7 +5068,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c79-astra9-65param-generic-div0",
       group: "domain",
       src: `module C79Param65
-level L1
 realm shared
 pub domain D = Int in 0..=10
 fn f65(
@@ -5360,7 +5106,6 @@ pub export fn main(n: Int) -> Int = {
       id: "numerics/c79-astra10-decbig-domain-min-max-zero",
       group: "numerics",
       src: `module C79DecBigBounds
-level L1
 realm shared
 pub domain B = DecimalBig(2) in -1.00d..=1.00d
 pub export fn main(n: Int) -> Int = {
@@ -5380,7 +5125,6 @@ pub export fn main(n: Int) -> Int = {
       id: "contracts/c79-c78-2-requires-closure-q-trap",
       group: "contracts",
       src: `module C79ReqClosQ
-level L1
 realm shared
 pub domain Q = Int in 1..=10
 fn id(v: a) -> a = v
@@ -5402,17 +5146,19 @@ pub export fn main(n: Int) -> Int = {
       id: "contracts/c79-c78-2-ensures-closure-q-trap",
       group: "contracts",
       src: `module C79EnsClosQ
-level L1
 realm shared
 pub domain Q = Int in 1..=10
 fn id(v: a) -> a = v
 fn chk(g: fn(Int) -> Q) -> Int
-  ensures g(1) > 0
 = 5
 pub export fn main(n: Int) -> Int = {
   let q = Q.from_int(n)
   let f: fn(Int) -> Q = (fn(i: Int) => q + q) |> id
   chk(g: f)
+}
+
+summary rule "chk" for chk {
+  g(1) > 0
 }
 `,
       fn: "C79EnsClosQ.main",
@@ -5424,7 +5170,6 @@ pub export fn main(n: Int) -> Int = {
       id: "contracts/c79-c78-2-requires-closure-pos-trap",
       group: "contracts",
       src: `module C79ReqClosPos
-level L1
 realm shared
 pub opaque type Pos = Int
   invariant self > 3
@@ -5446,7 +5191,6 @@ pub export fn main(n: Int) -> Int = {
       id: "contracts/c79-c78-2-requires-sum-by-closure-q-trap",
       group: "contracts",
       src: `module C79ReqSumByQ
-level L1
 realm shared
 import Core.Array
 pub domain Q = Int in 1..=10
@@ -5469,7 +5213,6 @@ pub export fn main(n: Int) -> Int = {
       id: "contracts/c79-c78-2-requires-prefix-sum-by-closure-q-trap",
       group: "contracts",
       src: `module C79ReqPrefixSumByQ
-level L1
 realm shared
 import Core.Array
 pub domain Q = Int in 1..=10
@@ -5494,7 +5237,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c80-b3-fn-typevar-generic-div0",
       group: "domain",
       src: `module C80B3FnTv
-level L1
 realm shared
 pub domain D = Int in 0..=10
 fn f(v: (D, Int), k: fn(Int) -> a) -> Int = v.1
@@ -5509,7 +5251,6 @@ pub export fn main(n: Int) -> Int = f(v: (11, 1 / (n - n)), k: fn(i: Int) => i)
       id: "contracts/c80-b3-contract-generic-defer-div0",
       group: "contracts",
       src: `module C80B3Contract
-level L1
 realm shared
 pub domain D = Int in 0..=10
 fn f(v: (D, Int), k: a) -> Int = v.1
@@ -5526,7 +5267,6 @@ pub export fn main(n: Int) -> Int
       id: "numerics/c80-b6-finite-float-arith-ops",
       group: "numerics",
       src: `module C80B6FF
-level L1
 realm shared
 pub export fn main(n: Int) -> Int = {
   let y: FiniteFloat = 1.25
@@ -5546,7 +5286,6 @@ pub export fn main(n: Int) -> Int = {
       id: "numerics/c80-b6-finite-float-div-zero",
       group: "numerics",
       src: `module C80B6FFDiv0
-level L1
 realm shared
 pub export fn main() -> Int = {
   let y: FiniteFloat = 1.25
@@ -5562,7 +5301,6 @@ pub export fn main() -> Int = {
       id: "numerics/c80-b6-finite-float-rem-zero",
       group: "numerics",
       src: `module C80B6FFRem0
-level L1
 realm shared
 pub export fn main() -> Int = {
   let y: FiniteFloat = 1.25
@@ -5578,7 +5316,6 @@ pub export fn main() -> Int = {
       id: "numerics/c80-b6-finite-float-overflow",
       group: "numerics",
       src: `module C80B6FFOvf
-level L1
 realm shared
 pub export fn main() -> FiniteFloat = {
   let a: FiniteFloat = 1.0e308
@@ -5594,7 +5331,6 @@ pub export fn main() -> FiniteFloat = {
       id: "patterns/c80-b7-qualified-record-variant",
       group: "patterns",
       src: `module C80B7QualRecVar
-level L1
 realm shared
 pub type A = | Mk { x: Int }
 pub type B = | Mk { y: Int }
@@ -5615,7 +5351,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c80-c79-2-pipe-paren-call-closure-trap",
       group: "domain",
       src: `module C80C792Exec
-level L1
 realm shared
 pub domain D = Int in 0..=10
 fn id(v: a) -> a = v
@@ -5638,7 +5373,6 @@ pub export fn main(n: Int) -> Int = {
       id: "contracts/c80-c79-2-requires-pipe-paren-pickf-trap",
       group: "contracts",
       src: `module C80C792ReqPickf
-level L1
 realm shared
 pub domain D = Int in 0..=10
 fn id(v: a) -> a = v
@@ -5662,7 +5396,6 @@ pub export fn main(n: Int) -> Int = {
       id: "contracts/c80-c79-2-requires-pipe-paren-arr-get-trap",
       group: "contracts",
       src: `module C80C792ReqArrGet
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -5686,7 +5419,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c80-c79-6-nested-mono-struct-bound",
       group: "domain",
       src: `module C80C796NestedMono
-level L1
 realm shared
 pub domain D0 = Int in 0..=10
 pub struct Inner { v: (D0, Int) }
@@ -5709,7 +5441,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c81-c80-2-struct-arr26-subst-trap",
       group: "domain",
       src: `module C81Arr26
-level L1
 realm shared
 pub domain D = Int in 0..=10
 pub struct S(a) { v: ${"Array(".repeat(26)}a${")".repeat(26)} }
@@ -5728,7 +5459,6 @@ pub export fn main() -> Int = {
       id: "domain/c81-c80-2-struct-arr66-subst-trap",
       group: "domain",
       src: `module C81Arr66
-level L1
 realm shared
 pub domain D = Int in 0..=10
 pub struct S(a) { v: ${"Array(".repeat(66)}a${")".repeat(66)} }
@@ -5747,7 +5477,6 @@ pub export fn main() -> Int = {
       id: "contracts/c81-c80-1-finite-float-inv-div-trap",
       group: "contracts",
       src: `module C81FFInvDiv
-level L1
 realm shared
 pub opaque type F = FiniteFloat
   invariant self / 2.0 == 0.0
@@ -5765,7 +5494,6 @@ pub export fn main() -> Int = {
       id: "contracts/c81-c80-1-finite-float-inv-add-ok",
       group: "contracts",
       src: `module C81FFInvAdd
-level L1
 realm shared
 pub opaque type F = FiniteFloat
   invariant self + 1.25 == 2.5
@@ -5784,7 +5512,6 @@ pub export fn main() -> Int = {
       id: "domain/c81-opus-s2-gen-rec-spread-bound",
       group: "domain",
       src: `module C81OpusS2
-level L1
 realm shared
 pub domain D = Int in 0..=10
 fn id(v: a) -> a = v
@@ -5804,7 +5531,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c81-opus-s2-gen-rec-spread-ok",
       group: "domain",
       src: `module C81OpusS2Ok
-level L1
 realm shared
 pub domain D = Int in 0..=10
 fn id(v: a) -> a = v
@@ -5825,7 +5551,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c81-c80-3-box-rc-div0",
       group: "domain",
       src: `module C81BoxRc
-level L1
 realm shared
 pub domain D = Int in 0..=10
 pub struct RC { v: (D, Int) }
@@ -5845,7 +5570,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c81-c80-3-wrap-rc-div0",
       group: "domain",
       src: `module C81WrapRc
-level L1
 realm shared
 pub domain D = Int in 0..=10
 pub struct RC { v: (D, Int) }
@@ -5865,7 +5589,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c81-c80-3-fn-box-rc-div0",
       group: "domain",
       src: `module C81FnBoxRc
-level L1
 realm shared
 pub domain D = Int in 0..=10
 pub struct RC { v: (D, Int) }
@@ -5882,7 +5605,6 @@ pub export fn main(n: Int) -> Int = f(x: Box { val: RC { v: (11, 1 / (n - n)) } 
       id: "domain/c81-c80-3-outerg-concrete-field-bound",
       group: "domain",
       src: `module C81OuterG
-level L1
 realm shared
 pub domain D = Int in 0..=10
 pub struct Inner { v: (D, Int) }
@@ -5905,7 +5627,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c82-opus-t2-wr-rec-spread-bound",
       group: "domain",
       src: `module C82T2
-level L1
 realm shared
 pub domain D = Int in 0..=10
 pub type WrapR(a) = | WR { f: a }
@@ -5926,7 +5647,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c82-opus-t3-1-tup-field-spread-bound",
       group: "domain",
       src: `module C82T3_1
-level L1
 realm shared
 pub domain D = Int in 0..=10
 fn id(v: a) -> a = v
@@ -5946,7 +5666,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c82-opus-t3-2-rec-field-spread-bound",
       group: "domain",
       src: `module C82T3_2
-level L1
 realm shared
 pub domain D = Int in 0..=10
 fn id(v: a) -> a = v
@@ -5966,7 +5685,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c82-opus-t3-3-block-spread-bound",
       group: "domain",
       src: `module C82T3_3
-level L1
 realm shared
 pub domain D = Int in 0..=10
 fn id(v: a) -> a = v
@@ -5989,7 +5707,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c82-opus-t3-4-box-spread-bound",
       group: "domain",
       src: `module C82T3_4
-level L1
 realm shared
 pub domain D = Int in 0..=10
 pub struct Box(a) { val: a }
@@ -6010,7 +5727,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c82-opus-t3-5-spread-before-div0",
       group: "domain",
       src: `module C82T3_5
-level L1
 realm shared
 pub domain D = Int in 0..=10
 fn id(v: a) -> a = v
@@ -6030,7 +5746,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c82-opus-t3-6-if-spread-ok99",
       group: "domain",
       src: `module C82T3_6If
-level L1
 realm shared
 pub domain D = Int in 0..=10
 fn id(v: a) -> a = v
@@ -6049,7 +5764,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c82-opus-t3-6-match-spread-ok99",
       group: "domain",
       src: `module C82T3_6Match
-level L1
 realm shared
 pub domain D = Int in 0..=10
 fn id(v: a) -> a = v
@@ -6068,7 +5782,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c82-opus-t6-unann-box-rc-bound",
       group: "domain",
       src: `module C82T6BoxUnann
-level L1
 realm shared
 pub domain D = Int in 0..=10
 pub struct RC { v: (D, Int) }
@@ -6089,7 +5802,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c82-opus-t6-unann-w-rc-bound",
       group: "domain",
       src: `module C82T6WUnann
-level L1
 realm shared
 pub domain D = Int in 0..=10
 pub struct RC { v: (D, Int) }
@@ -6110,7 +5822,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c82-opus-t6-unann-wr-rc-bound",
       group: "domain",
       src: `module C82T6WrUnann
-level L1
 realm shared
 pub domain D = Int in 0..=10
 pub struct RC { v: (D, Int) }
@@ -6131,7 +5842,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c82-opus-t6-ann-wr-rc-div0",
       group: "domain",
       src: `module C82T6WrAnn
-level L1
 realm shared
 pub domain D = Int in 0..=10
 pub struct RC { v: (D, Int) }
@@ -6152,7 +5862,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c82-astra-c81-10-pipe-map-id-div0",
       group: "domain",
       src: `module C82C81_10PipeMapIdDiv0
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -6172,7 +5881,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c82-astra-c81-10-pipe-map-oob-bound",
       group: "domain",
       src: `module C82C81_10PipeMapOob
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -6192,7 +5900,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c82-neon-p21-box-pipe-id-bound",
       group: "domain",
       src: `module C82NeonP21BoxPipeId
-level L1
 realm shared
 pub domain D = Int in 0..=10
 pub struct RC { v: (D, Int) }
@@ -6213,7 +5920,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c82-neon-c81-2-struct-spread-bound",
       group: "domain",
       src: `module C82NeonC81_2StructSpread
-level L1
 realm shared
 pub domain D = Int in 0..=10
 pub struct RC { v: (D, Int) }
@@ -6235,7 +5941,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c82-neon-c81-7-qual-w-bound",
       group: "domain",
       src: `module C82NeonC81_7QualW
-level L1
 realm shared
 pub domain D = Int in 0..=10
 pub struct RC { v: (D, Int) }
@@ -6256,7 +5961,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c82-neon-c81-7-unqual-w-div0",
       group: "domain",
       src: `module C82NeonC81_7UnqualW
-level L1
 realm shared
 pub domain D = Int in 0..=10
 pub struct RC { v: (D, Int) }
@@ -6277,7 +5981,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c82-astra-c81-1-mk-owner-match-ok",
       group: "domain",
       src: `module C82AstraC81_1Ok
-level L1
 realm shared
 pub domain D = Int in 0..=10
 pub type A = | Mk { x: Int }
@@ -6296,7 +5999,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c82-astra-c81-1-mk-owner-oob-bound",
       group: "domain",
       src: `module C82AstraC81_1Oob
-level L1
 realm shared
 pub domain D = Int in 0..=10
 pub type A = | Mk { x: Int }
@@ -6317,7 +6019,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c83-c82-2-b04-err-tuple-bound",
       group: "domain",
       src: `module C83B04
-level L1
 realm shared
 pub domain D = Int in 0..=10
 pub error E = | Bad(D)
@@ -6337,7 +6038,6 @@ pub export fn main(n: Int) -> Int fails { E, F } = {
       id: "domain/c83-c82-2-x03-big-small-ok2",
       group: "domain",
       src: `module C83X03
-level L1
 realm shared
 pub domain Big = Int in 0..=100
 pub domain Small = Int in 0..=5
@@ -6357,7 +6057,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c83-c82-2-b01-adt-tuple-order",
       group: "domain",
       src: `module C83B01
-level L1
 realm shared
 pub domain D = Int in 0..=10
 pub type B = | Mk(D, Int)
@@ -6377,7 +6076,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c83-c82-2-b03-err-rec-owner",
       group: "domain",
       src: `module C83B03
-level L1
 realm shared
 pub error E = | Bad { x: Int }
 pub error F = | Bad { x: Int }
@@ -6394,7 +6092,6 @@ pub export fn main(n: Int) -> Int fails E = {
       id: "domain/c83-c82-2-b02-adt-rec-order",
       group: "domain",
       src: `module C83B02
-level L1
 realm shared
 pub domain D = Int in 0..=10
 pub type B = | Mk { a: D, b: Int }
@@ -6414,7 +6111,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c83-c82-2-b05-err-nullary-owner",
       group: "domain",
       src: `module C83B05
-level L1
 realm shared
 pub error E = | Boom
 pub error F = | Boom
@@ -6431,7 +6127,6 @@ pub export fn main(n: Int) -> Int fails E = {
       id: "domain/c83-c82-2-b09-adt-nullary-owner",
       group: "domain",
       src: `module C83B09
-level L1
 realm shared
 pub type A = | Z
 pub type B = | Z
@@ -6448,7 +6143,6 @@ pub export fn main(n: Int) -> A = {
       id: "domain/c83-c82-2-b08-catch-f-205",
       group: "domain",
       src: `module C83B08F
-level L1
 realm shared
 pub error E = | Bad(Int)
 pub error F = | Bad(Int)
@@ -6466,7 +6160,6 @@ pub export fn main(n: Int) -> Int = try { boom(n: n)? } catch {
       id: "domain/c83-c82-2-b08-catch-e-95",
       group: "domain",
       src: `module C83B08E
-level L1
 realm shared
 pub error E = | Bad(Int)
 pub error F = | Bad(Int)
@@ -6484,7 +6177,6 @@ pub export fn main(n: Int) -> Int = try { boom(n: n)? } catch {
       id: "domain/c83-c82-3-x06-try-spread-ok99",
       group: "domain",
       src: `module C83X06Ok
-level L1
 realm shared
 pub domain D = Int in 0..=10
 pub error Err = | Boom
@@ -6509,7 +6201,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c83-c82-3-x06-try-spread-div0",
       group: "domain",
       src: `module C83X06Div0
-level L1
 realm shared
 pub domain D = Int in 0..=10
 pub error Err = | Boom
@@ -6535,7 +6226,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c83-c82-5-x01-qual-wr-rc-bound",
       group: "domain",
       src: `module C83X01
-level L1
 realm shared
 pub domain D = Int in 0..=10
 pub struct RC { v: (D, Int) }
@@ -6556,7 +6246,6 @@ pub export fn main(n: Int) -> Int = {
       id: "array/c83-c82-7-pipe-arr-get-ok",
       group: "array",
       src: `module C83PipeGetOk
-level L1
 realm shared
 import Core.Array
 pub export fn main(n: Int) -> Int = [n, 2] |> Array.get(0)
@@ -6569,7 +6258,6 @@ pub export fn main(n: Int) -> Int = [n, 2] |> Array.get(0)
       id: "domain/c83-c82-7-pipe-arr-get-div0",
       group: "domain",
       src: `module C83PipeGetDiv0
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -6588,7 +6276,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c83-c82-7-pipe-arr-get-bound",
       group: "domain",
       src: `module C83PipeGetBound
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -6607,7 +6294,6 @@ pub export fn main(n: Int) -> Int = {
       id: "array/c83-c82-7-pipe-arr-slice-ok",
       group: "array",
       src: `module C83PipeSliceOk
-level L1
 realm shared
 import Core.Array
 pub export fn main(n: Int) -> Int = Array.len([1, 2, 3] |> Array.slice(start: 0, end: 2))
@@ -6620,7 +6306,6 @@ pub export fn main(n: Int) -> Int = Array.len([1, 2, 3] |> Array.slice(start: 0,
       id: "text/c83-c82-7-pipe-text-utf8-ok",
       group: "text",
       src: `module C83PipeUtf8Ok
-level L1
 realm shared
 import Core.Text
 pub export fn main(n: Int) -> Int = "hello" |> Text.utf8_byte_len()
@@ -6633,7 +6318,6 @@ pub export fn main(n: Int) -> Int = "hello" |> Text.utf8_byte_len()
       id: "numerics/c83-c82-7-pipe-int-div-euclid-ok",
       group: "numerics",
       src: `module C83PipeDivEucOk
-level L1
 realm shared
 import Core.Int
 pub export fn main(n: Int) -> Int = n |> Int.div_euclid(rhs: 2)
@@ -6647,7 +6331,6 @@ pub export fn main(n: Int) -> Int = n |> Int.div_euclid(rhs: 2)
       id: "domain/c84-c83-2-r28-dir-map-rc-bound",
       group: "domain",
       src: `module C84R28Dir
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -6668,7 +6351,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c84-c83-2-r28-pipe-map-rc-bound",
       group: "domain",
       src: `module C84R28Pipe
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -6689,7 +6371,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c84-c83-2-r28-box-rc-bound",
       group: "domain",
       src: `module C84R28Box
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -6711,7 +6392,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c84-c83-2-r28-wr-rc-bound",
       group: "domain",
       src: `module C84R28Wr
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -6733,7 +6413,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c84-c83-4-b3a-dir-push-bound",
       group: "domain",
       src: `module C84B3aDir
-level L1
 realm shared
 import Core.Array
 import Core.ArrayBuilder
@@ -6757,7 +6436,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c84-c83-4-b3a-pipe-push-bound",
       group: "domain",
       src: `module C84B3aPipe
-level L1
 realm shared
 import Core.Array
 import Core.ArrayBuilder
@@ -6781,7 +6459,6 @@ pub export fn main(n: Int) -> Int = {
       id: "text/c84-c83-5-bare-pipe-utf8-len",
       group: "text",
       src: `module C84BareUtf8
-level L1
 realm shared
 import Core.Text
 pub export fn main(n: Int) -> Int = "hello" |> Text.utf8_byte_len
@@ -6794,7 +6471,6 @@ pub export fn main(n: Int) -> Int = "hello" |> Text.utf8_byte_len
       id: "array/c84-c83-5-bare-pipe-arr-and-builder-len",
       group: "array",
       src: `module C84BareArrBld
-level L1
 realm shared
 import Core.Array
 import Core.ArrayBuilder
@@ -6815,7 +6491,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c84-c83-6-opaque-elseif-match-tup-map",
       group: "domain",
       src: `module C84C83_6Opaque
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -6837,7 +6512,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c84-c83-6-errorset-fail-boom",
       group: "domain",
       src: `module C84C83_6ErrSet
-level L1
 realm shared
 pub type A = | Boom
 pub error E = | Boom
@@ -6855,7 +6529,6 @@ pub export fn main(n: Int) -> Int fails { E, F } = {
       id: "domain/c84-opus-v2-tup-map-spread-bound",
       group: "domain",
       src: `module C84V2MapSpread
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -6875,7 +6548,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c84-opus-v3-tup-wrapr-wr-spread-ok99",
       group: "domain",
       src: `module C84V3TupWrapR
-level L1
 realm shared
 pub domain D = Int in 0..=10
 pub type WrapR(a) = | WR { f: a }
@@ -6894,7 +6566,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c84-opus-v3-id-w-mk-spread-div0",
       group: "domain",
       src: `module C84V3IdWMk
-level L1
 realm shared
 pub domain D = Int in 0..=10
 pub type W(a) = | Mk { x: a }
@@ -6915,7 +6586,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c84-opus-v3-id-wrapr-rc-bound",
       group: "domain",
       src: `module C84V3IdWrapRRc
-level L1
 realm shared
 pub domain D = Int in 0..=10
 pub struct RC { v: (D, Int) }
@@ -6936,7 +6606,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c84-opus-v4-if-b-mk-or-z-ok42",
       group: "domain",
       src: `module C84V4IfBMkZ
-level L1
 realm shared
 pub type A = | Mk(Int) | Z
 pub type B = | Mk(Int) | Z
@@ -6957,7 +6626,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c84-opus-v5-fold-init-tup-bound",
       group: "domain",
       src: `module C84V5FoldInit
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -6976,7 +6644,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c84-opus-v5-slice-arr-rc-div0",
       group: "domain",
       src: `module C84V5SliceRc
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -6996,7 +6663,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c84-opus-v5-arr-1elem-tup-bound",
       group: "domain",
       src: `module C84V5Arr1Tup
-level L1
 realm shared
 pub domain D = Int in 0..=10
 pub export fn main(n: Int) -> Int = {
@@ -7014,7 +6680,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c84-opus-v5-ret-rec-tup-bound",
       group: "domain",
       src: `module C84V5RetRecTup
-level L1
 realm shared
 pub domain D = Int in 0..=10
 fn f(n: Int) -> { p: (D, Int) } = {
@@ -7035,7 +6700,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c84-opus-v5-arr-get-rc-div0",
       group: "domain",
       src: `module C84V5ArrGetRc
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -7055,7 +6719,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c84-astra-c83-4-map-arr-get-spread-bound",
       group: "domain",
       src: `module C84C83_4MapArrGet
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -7075,7 +6738,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c84-astra-c83-5-id-if-arr-get-ok7",
       group: "domain",
       src: `module C84C83_5IdIfArrGet
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -7094,7 +6756,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c84-astra-c83-6-if-2nd-rc-div0",
       group: "domain",
       src: `module C84C83_6If2ndRc
-level L1
 realm shared
 pub domain D = Int in 0..=10
 pub struct RC { v: (D, Int) }
@@ -7113,7 +6774,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c84-astra-c83-6-arr-2nd-rc-div0",
       group: "domain",
       src: `module C84C83_6Arr2ndRc
-level L1
 realm shared
 pub domain D = Int in 0..=10
 pub struct RC { v: (D, Int) }
@@ -7135,7 +6795,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c85-neon-b3a-slice-direct-oob",
       group: "domain",
       src: `module C85B3aSliceDir
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -7154,7 +6813,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c85-neon-b3a-slice-pipe-oob",
       group: "domain",
       src: `module C85B3aSlicePipe
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -7173,7 +6831,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c85-neon-b3b-slice-start-div0-order",
       group: "domain",
       src: `module C85B3bSliceStart
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -7192,7 +6849,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c85-neon-b4-dot-push-oob",
       group: "domain",
       src: `module C85B4DotPushOob
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -7214,7 +6870,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c85-neon-b4-dot-push-tup-div0",
       group: "domain",
       src: `module C85B4DotPushTup
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -7233,7 +6888,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c85-neon-b4-rec-b-push-oob",
       group: "domain",
       src: `module C85B4RecBPush
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -7256,7 +6910,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c85-neon-b4-struct-b-push-oob",
       group: "domain",
       src: `module C85B4StructBPush
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -7280,7 +6933,6 @@ pub export fn main(n: Int) -> Int = {
       id: "array/c85-neon-b6-map-arr-len",
       group: "array",
       src: `module C85B6MapArrLen
-level L1
 realm shared
 import Core.Array
 pub export fn main(n: Int) -> Int = {
@@ -7296,7 +6948,6 @@ pub export fn main(n: Int) -> Int = {
       id: "array/c85-neon-b6-let-f-arr-len",
       group: "array",
       src: `module C85B6LetFArrLen
-level L1
 realm shared
 import Core.Array
 pub export fn main(n: Int) -> Int = {
@@ -7312,7 +6963,6 @@ pub export fn main(n: Int) -> Int = {
       id: "array/c85-neon-b6-let-arr-push",
       group: "array",
       src: `module C85B6LetArrPush
-level L1
 realm shared
 import Core.Array
 pub export fn main(n: Int) -> Int = {
@@ -7328,7 +6978,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c85-opus-b3-fold-init-oob",
       group: "domain",
       src: `module C85OpusB3FoldInit
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -7347,7 +6996,6 @@ pub export fn main(n: Int) -> Int = {
       id: "patterns/c85-opus-b4-rec-var-if",
       group: "patterns",
       src: `module C85OpusB4RecVarIf
-level L1
 realm shared
 pub type A = | R { x: Int } | Z
 pub type B = | R { x: Int } | Z
@@ -7367,7 +7015,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c85-opus-b5-row1-pipe-fold-init",
       group: "domain",
       src: `module C85OpusB5R1
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 1..=10
@@ -7387,7 +7034,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c85-opus-b5-row2-unann-push",
       group: "domain",
       src: `module C85OpusB5R2
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 1..=10
@@ -7406,7 +7052,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c85-opus-b5-row3-catch-rc",
       group: "domain",
       src: `module C85OpusB5R3
-level L1
 realm shared
 pub domain D = Int in 1..=10
 pub error E = | Boom
@@ -7427,7 +7072,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c85-opus-b5-row4-box-spread",
       group: "domain",
       src: `module C85OpusB5R4
-level L1
 realm shared
 pub domain D = Int in 1..=10
 pub struct Box(a) { val: a }
@@ -7446,7 +7090,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c85-opus-b5-row5-arr-push-lit",
       group: "domain",
       src: `module C85OpusB5R5
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 1..=10
@@ -7465,7 +7108,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c85-opus-b5-row6-map-tup",
       group: "domain",
       src: `module C85OpusB5R6
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 1..=10
@@ -7483,7 +7125,6 @@ pub export fn main(n: Int) -> Array((D, Int)) = {
       id: "domain/c85-opus-b5-row7-fold-step",
       group: "domain",
       src: `module C85OpusB5R7
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 1..=10
@@ -7502,7 +7143,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c85-astra-reset-rec-spread",
       group: "domain",
       src: `module C85AstraResetSpread
-level L1
 realm shared
 pub domain D = Int in 0..=10
 fn reset(r: { x: D }) -> { x: Int } = { { ..r, x: 99 } }
@@ -7519,7 +7159,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c85-astra-rc-spread-arr-get-div0",
       group: "domain",
       src: `module C85AstraRcSpread
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -7540,7 +7179,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c85-astra-id-if-map-div0",
       group: "domain",
       src: `module C85AstraIdIfMap
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -7560,7 +7198,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c85-astra-opaque-rec-map-ok7",
       group: "domain",
       src: `module C85AstraOpRecMap
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -7583,7 +7220,6 @@ pub export fn main(n: Int) -> Int = {
       id: "array/c86-astra-b-push-b-len",
       group: "array",
       src: `module C86BPushBLen
-level L1
 realm shared
 import Core.Array
 pub export fn main(n: Int) -> Int = {
@@ -7599,7 +7235,6 @@ pub export fn main(n: Int) -> Int = {
       id: "array/c86-astra-let-put-b-push",
       group: "array",
       src: `module C86LetPutBPush
-level L1
 realm shared
 import Core.Array
 pub export fn main(n: Int) -> Int = {
@@ -7618,7 +7253,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c86-astra-let-put-b-push-oob",
       group: "domain",
       src: `module C86LetPutOob
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -7640,7 +7274,6 @@ pub export fn main(n: Int) -> Int = {
       id: "array/c86-astra-pipe-b-push-call",
       group: "array",
       src: `module C86PipeBPush
-level L1
 realm shared
 import Core.Array
 pub export fn main(n: Int) -> Int = {
@@ -7656,7 +7289,6 @@ pub export fn main(n: Int) -> Int = {
       id: "array/c86-astra-contains-direct",
       group: "array",
       src: `module C86ContainsDir
-level L1
 realm shared
 import Core.Array
 pub export fn main(n: Int) -> Bool = Array.contains([n], n)
@@ -7669,7 +7301,6 @@ pub export fn main(n: Int) -> Bool = Array.contains([n], n)
       id: "array/c86-astra-contains-first-class",
       group: "array",
       src: `module C86ContainsFC
-level L1
 realm shared
 import Core.Array
 pub export fn main(n: Int) -> Bool = {
@@ -7685,7 +7316,6 @@ pub export fn main(n: Int) -> Bool = {
       id: "domain/c86-opus-r1-id-fold",
       group: "domain",
       src: `module C86OpusR1
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -7704,7 +7334,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c86-opus-r2-match-pipe-fold",
       group: "domain",
       src: `module C86OpusR2
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -7726,7 +7355,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c86-opus-r4-k-push-if-spread",
       group: "domain",
       src: `module C86OpusR4
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -7745,7 +7373,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c86-opus-r5-catch-spread",
       group: "domain",
       src: `module C86OpusR5
-level L1
 realm shared
 pub domain D = Int in 0..=10
 pub error E = | Boom
@@ -7765,7 +7392,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c86-astra-eq-id-arr",
       group: "domain",
       src: `module C86EqIdArr
-level L1
 realm shared
 pub domain D = Int in 0..=10
 fn id(v: a) -> a = v
@@ -7782,7 +7408,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c86-astra-eq-arr",
       group: "domain",
       src: `module C86EqArr
-level L1
 realm shared
 pub domain D = Int in 0..=10
 pub export fn main(n: Int) -> Int = {
@@ -7798,7 +7423,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c86-neon-c5-fc-arr-push-oob",
       group: "domain",
       src: `module C86NeonC5Push
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -7818,7 +7442,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c86-astra-mixed-dom-opaque-rec",
       group: "domain",
       src: `module C86MixDomOp
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -7840,7 +7463,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c86-opus-gap1-two-field-rec",
       group: "domain",
       src: `module C86OpusGap1
-level L1
 realm shared
 pub domain D = Int in 0..=10
 pub export fn main(n: Int) -> Int = {
@@ -7861,7 +7483,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c87-neon-d3-contains-dir-val",
       group: "domain",
       src: `module C87D3ContDirV
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -7879,7 +7500,6 @@ pub export fn main(n: Int) -> Bool = {
       id: "domain/c87-neon-d3-contains-dir-arr",
       group: "domain",
       src: `module C87D3ContDirA
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -7897,7 +7517,6 @@ pub export fn main(n: Int) -> Bool = {
       id: "domain/c87-neon-d3-contains-pipe-val",
       group: "domain",
       src: `module C87D3ContPipeV
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -7915,7 +7534,6 @@ pub export fn main(n: Int) -> Bool = {
       id: "domain/c87-neon-d3-contains-pipe-arr",
       group: "domain",
       src: `module C87D3ContPipeA
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -7933,7 +7551,6 @@ pub export fn main(n: Int) -> Bool = {
       id: "domain/c87-neon-d3-fc-contains",
       group: "domain",
       src: `module C87D3FcCont
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -7952,7 +7569,6 @@ pub export fn main(n: Int) -> Bool = {
       id: "domain/c87-neon-d3-fc-len",
       group: "domain",
       src: `module C87D3FcLen
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -7971,7 +7587,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c87-neon-d3-fc-get",
       group: "domain",
       src: `module C87D3FcGet
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -7990,7 +7605,6 @@ pub export fn main(n: Int) -> D = {
       id: "domain/c87-neon-d3-fc-slice",
       group: "domain",
       src: `module C87D3FcSlice
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -8009,7 +7623,6 @@ pub export fn main(n: Int) -> Array(D) = {
       id: "domain/c87-neon-d3-fc-set",
       group: "domain",
       src: `module C87D3FcSet
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -8028,7 +7641,6 @@ pub export fn main(n: Int) -> Array(D) = {
       id: "domain/c87-neon-d3-fc-all",
       group: "domain",
       src: `module C87D3FcAll
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -8047,7 +7659,6 @@ pub export fn main(n: Int) -> Bool = {
       id: "numerics/c87-opus-b1-int32-eq-if",
       group: "numerics",
       src: `module C87OpusB1I32
-level L1
 realm shared
 pub export fn main(n: Int) -> Int = {
   let x: Int32 = 1
@@ -8062,7 +7673,6 @@ pub export fn main(n: Int) -> Int = {
       id: "numerics/c87-opus-b1-bigint-eq-if",
       group: "numerics",
       src: `module C87OpusB1Big
-level L1
 realm shared
 pub export fn main(n: Int) -> Int = {
   let x: BigInt = 1
@@ -8077,7 +7687,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c87-opus-b3-pipe-k-push-oob",
       group: "domain",
       src: `module C87OpusB3Pipe
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -8097,7 +7706,6 @@ pub export fn main(n: Int) -> Int = {
       id: "patterns/c87-opus-b5-if-n-s",
       group: "patterns",
       src: `module C87OpusB5Join
-level L1
 realm shared
 pub type O(a) = | S(a) | N
 pub export fn main(n: Int) -> Int = {
@@ -8116,7 +7724,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c87-astra-p0-4-eq-lhs-spread",
       group: "domain",
       src: `module C87AstraP0_4
-level L1
 realm shared
 pub domain D = Int in 0..=10
 pub export fn main(n: Int) -> Int = {
@@ -8133,7 +7740,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c87-astra-p1-4-eq-opaque-pipe-fold",
       group: "domain",
       src: `module C87AstraP1_4
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -8154,7 +7760,6 @@ pub export fn main(n: Int) -> Int = {
       id: "numerics/c88-neon-e3a-pipe-decbig-mul-int",
       group: "numerics",
       src: `module C88E3aMulInt
-level L1
 realm shared
 import Core.Decimal
 pub export fn main(n: Int) -> DecimalBig(2) = {
@@ -8171,7 +7776,6 @@ pub export fn main(n: Int) -> DecimalBig(2) = {
       id: "numerics/c88-neon-e3a-pipe-decbig-mul",
       group: "numerics",
       src: `module C88E3aMul
-level L1
 realm shared
 import Core.Decimal
 pub export fn main(n: Int) -> DecimalBig(2) = {
@@ -8188,7 +7792,6 @@ pub export fn main(n: Int) -> DecimalBig(2) = {
       id: "numerics/c88-neon-e3a-pipe-decbig-div",
       group: "numerics",
       src: `module C88E3aDiv
-level L1
 realm shared
 import Core.Decimal
 pub export fn main(n: Int) -> DecimalBig(2) = {
@@ -8205,7 +7808,6 @@ pub export fn main(n: Int) -> DecimalBig(2) = {
       id: "text/c88-s4-fc-text-utf16-len",
       group: "text",
       src: `module C88TxtUtf16
-level L1
 realm shared
 import Core.Text
 pub export fn main(n: Int) -> Int = {
@@ -8221,7 +7823,6 @@ pub export fn main(n: Int) -> Int = {
       id: "text/c88-s4-fc-core-text-utf8-byte-len",
       group: "text",
       src: `module C88TxtUtf8
-level L1
 realm shared
 import Core.Text
 pub export fn main(n: Int) -> Int = {
@@ -8237,7 +7838,6 @@ pub export fn main(n: Int) -> Int = {
       id: "text/c88-s4-fc-text-scalar-count",
       group: "text",
       src: `module C88TxtScalar
-level L1
 realm shared
 import Core.Text
 pub export fn main(n: Int) -> Int = {
@@ -8253,7 +7853,6 @@ pub export fn main(n: Int) -> Int = {
       id: "text/c88-s4-fc-text-compare-scalar",
       group: "text",
       src: `module C88TxtCmpS
-level L1
 realm shared
 import Core.Text
 pub export fn main(n: Int) -> Int = {
@@ -8269,7 +7868,6 @@ pub export fn main(n: Int) -> Int = {
       id: "text/c88-s4-fc-core-text-compare-utf16",
       group: "text",
       src: `module C88TxtCmpU
-level L1
 realm shared
 import Core.Text
 pub export fn main(n: Int) -> Int = {
@@ -8285,7 +7883,6 @@ pub export fn main(n: Int) -> Int = {
       id: "numerics/c88-s4-fc-int-div-rem-euclid",
       group: "numerics",
       src: `module C88IntEuclid
-level L1
 realm shared
 import Core.Int
 pub export fn main(n: Int) -> Int = {
@@ -8302,7 +7899,6 @@ pub export fn main(n: Int) -> Int = {
       id: "numerics/c88-s4-fc-f64-total-cmp",
       group: "numerics",
       src: `module C88F64Cmp
-level L1
 realm shared
 import Core.Float64
 pub export fn main(n: Int) -> Int = {
@@ -8318,7 +7914,6 @@ pub export fn main(n: Int) -> Int = {
       id: "numerics/c88-s4-core-consts-int-i32-arr",
       group: "numerics",
       src: `module C88CoreConsts
-level L1
 realm shared
 import Core.Int
 import Core.Int32
@@ -8339,7 +7934,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c88-opus-b3-contains-tup-qq",
       group: "domain",
       src: `module C88OpusB3Tup
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -8357,7 +7951,6 @@ pub export fn main(n: Int) -> Bool = {
       id: "domain/c88-opus-b3-contains-rec-qq",
       group: "domain",
       src: `module C88OpusB3Rec
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -8375,7 +7968,6 @@ pub export fn main(n: Int) -> Bool = {
       id: "domain/c88-opus-b3-contains-fold-ok",
       group: "domain",
       src: `module C88OpusB3Fold
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -8392,7 +7984,6 @@ pub export fn main(n: Int) -> Bool = {
       id: "domain/c88-opus-b3-contains-tup-div0",
       group: "domain",
       src: `module C88OpusB3Div0
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -8410,7 +8001,6 @@ pub export fn main(n: Int) -> Bool = {
       id: "domain/c88-opus-b4-eq-fold-oob",
       group: "domain",
       src: `module C88OpusB4Eq
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -8428,7 +8018,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c88-opus-b4-arr-get-fold-oob",
       group: "domain",
       src: `module C88OpusB4Get
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -8447,7 +8036,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c88-astra-p0-1-nested-arr-len",
       group: "domain",
       src: `module C88AstraP0_1
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -8466,7 +8054,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c88-astra-p0-2-paren-contains",
       group: "domain",
       src: `module C88AstraP0_2P
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -8483,7 +8070,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c88-astra-p0-2-spread-contains",
       group: "domain",
       src: `module C88AstraP0_2S
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -8501,7 +8087,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c88-astra-p0-4-tryprop-eq",
       group: "domain",
       src: `module C88AstraP0_4T
-level L1
 realm shared
 pub domain D = Int in 0..=10
 pub error E = | Bad
@@ -8520,7 +8105,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c88-astra-p1-2-pipe-fold-op-eq",
       group: "domain",
       src: `module C88AstraP1_2
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -8541,7 +8125,6 @@ pub export fn main(n: Int) -> Bool = {
       id: "domain/c89-neon-f3-fold-partial-narrow-eq",
       group: "domain",
       src: `module C89NeonF3
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -8560,13 +8143,11 @@ pub export fn main(n: Int) -> Int = {
       group: "multimod",
       files: {
         "src/Array.tt": `module Array
-level L1
 realm shared
 pub fn map(xs: Int, y: Int) -> Int = xs + y
 pub fn fold(xs: Int, init: Int) -> Int = xs + init
 `,
         "src/Main.tt": `module Main
-level L1
 realm shared
 import Array
 pub export fn main(n: Int) -> Int = Array.map(xs: n, y: 4) + Array.fold(xs: n, init: 5)
@@ -8580,7 +8161,6 @@ pub export fn main(n: Int) -> Int = Array.map(xs: n, y: 4) + Array.fold(xs: n, i
       id: "contracts/c89-neon-f6-req-div-euclid-big",
       group: "contracts",
       src: `module C89NeonF6Big
-level L1
 realm shared
 import Core.Int
 pub export fn main(n: Int) -> Int
@@ -8595,7 +8175,6 @@ pub export fn main(n: Int) -> Int
       id: "contracts/c89-neon-f6-req-fc-div-euclid",
       group: "contracts",
       src: `module C89NeonF6Fc
-level L1
 realm shared
 import Core.Int
 pub export fn main(n: Int) -> Int
@@ -8613,7 +8192,6 @@ pub export fn main(n: Int) -> Int
       id: "contracts/c89-neon-f6-req-euclid-neg-signs",
       group: "contracts",
       src: `module C89NeonF6Neg
-level L1
 realm shared
 import Core.Int
 pub export fn main(n: Int) -> Int
@@ -8633,7 +8211,6 @@ pub export fn main(n: Int) -> Int
       id: "contracts/c89-neon-f6-req-div-euclid-zero",
       group: "contracts",
       src: `module C89NeonF6Zero
-level L1
 realm shared
 import Core.Int
 pub export fn main(n: Int) -> Int
@@ -8649,7 +8226,6 @@ pub export fn main(n: Int) -> Int
       id: "contracts/c89-neon-f6-req-rem-euclid-big",
       group: "contracts",
       src: `module C89NeonF6RemBig
-level L1
 realm shared
 import Core.Int
 pub export fn main(n: Int) -> Int
@@ -8665,7 +8241,6 @@ pub export fn main(n: Int) -> Int
       id: "domain/c89-neon-f4-paren-contains-q-qq",
       group: "domain",
       src: `module C89NeonF4QQ
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -8683,7 +8258,6 @@ pub export fn main(n: Int) -> Bool = {
       id: "domain/c89-neon-f4-paren-contains-tup-div0",
       group: "domain",
       src: `module C89NeonF4Div0
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -8702,12 +8276,10 @@ pub export fn main(n: Int) -> Bool = {
       group: "multimod",
       files: {
         "src/Array.tt": `module Array
-level L1
 realm shared
 pub fn contains(xs: Array(Int), x: Int) -> Int = 97
 `,
         "src/Main.tt": `module Main
-level L1
 realm shared
 import Array
 pub export fn main(n: Int) -> Int = [n] |> Array.contains(x: n)
@@ -8722,13 +8294,11 @@ pub export fn main(n: Int) -> Int = [n] |> Array.contains(x: n)
       group: "multimod",
       files: {
         "src/Array.tt": `module Array
-level L1
 realm shared
 pub fn fold(xs: Array(Int), init: Int, step: fn(Int, Int) -> Int) -> Int = 99
 pub fn prefix_sum_by(xs: Array(Int), init: Int, f: fn(Int) -> Int) -> Int = 88
 `,
         "src/Main.tt": `module Main
-level L1
 realm shared
 import Array
 pub export fn main(n: Int) -> Int = Array.fold(xs: [n], init: 0, step: fn(a: Int, i: Int) => a + i) * 100 + Array.prefix_sum_by(xs: [n], init: 0, f: fn(i: Int) => i)
@@ -8742,7 +8312,6 @@ pub export fn main(n: Int) -> Int = Array.fold(xs: [n], init: 0, step: fn(a: Int
       id: "domain/c89-astra-p0-3-paren-spread-contains",
       group: "domain",
       src: `module C89AstraP0_3
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -8760,7 +8329,6 @@ pub export fn main(n: Int) -> Int = {
       id: "contracts/c89-astra-p0-5-req-let-euclid",
       group: "contracts",
       src: `module C89AstraP0_5
-level L1
 realm shared
 import Core.Int
 pub export fn main(n: Int) -> Int
@@ -8779,7 +8347,6 @@ pub export fn main(n: Int) -> Int
       id: "domain/c89-astra-p0-4-contains-1-pos-dir",
       group: "domain",
       src: `module C89P04Dir
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -8797,7 +8364,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c89-astra-p0-4-contains-1-pos-paren",
       group: "domain",
       src: `module C89P04Par
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -8815,7 +8381,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c89-astra-p0-4-contains-1-pos-pipe",
       group: "domain",
       src: `module C89P04Pip
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -8833,7 +8398,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c89-astra-p0-4-contains-pos-1-dir",
       group: "domain",
       src: `module C89P04Rev
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -8851,7 +8415,6 @@ pub export fn main(n: Int) -> Int = {
       id: "contracts/c89-rev-req-paren-contains-spread-qq",
       group: "contracts",
       src: `module C89RevReqSpreadQQ
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -8872,7 +8435,6 @@ pub export fn main(n: Int) -> Int = f(n: n)
       id: "contracts/c89-rev-req-paren-contains-spread-12",
       group: "contracts",
       src: `module C89RevReqSpread12
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -8893,18 +8455,20 @@ pub export fn main(n: Int) -> Int = f(n: n)
       id: "contracts/c89-rev-ens-paren-contains-spread-qq",
       group: "contracts",
       src: `module C89RevEnsSpreadQQ
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
 fn f(n: Int) -> Int
-  ensures {
+= 7
+pub export fn main(n: Int) -> Int = f(n: n)
+
+summary rule "f" for f {
+  {
     let q = D.from_int(n)
     let r = { x: q }
     (Array.contains)([{ ..r, x: q + q }], { ..r, x: q + q })
   }
-= 7
-pub export fn main(n: Int) -> Int = f(n: n)
+}
 `,
       fn: "C89RevEnsSpreadQQ.main",
       args: [vInt(6)],
@@ -8914,7 +8478,6 @@ pub export fn main(n: Int) -> Int = f(n: n)
       id: "contracts/c89-rev-req-paren-contains-q-qq",
       group: "contracts",
       src: `module C89RevReqQQ
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -8934,7 +8497,6 @@ pub export fn main(n: Int) -> Int = f(n: n)
       id: "contracts/c89-rev-req-paren-contains-tup-div0",
       group: "contracts",
       src: `module C89RevReqTupDiv0
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -8954,7 +8516,6 @@ pub export fn main(n: Int) -> Int = f(n: n)
       id: "array/c90-astra-p0-1-builder-len-closed",
       group: "array",
       src: `module C90P01BLen
-level L1
 realm shared
 import Core.Array
 pub export fn main(n: Int) -> Int = {
@@ -8974,7 +8535,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c90-astra-p0-3-mixed-spread-rt",
       group: "domain",
       src: `module C90P03MixRt
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -8992,7 +8552,6 @@ pub export fn main(n: Int) -> Int = {
       id: "contracts/c90-astra-p0-3-mixed-spread-req",
       group: "contracts",
       src: `module C90P03MixReq
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -9013,7 +8572,6 @@ pub export fn main(n: Int) -> Int = f(n: n)
       id: "domain/c90-astra-p0-3-par-tup-mixed",
       group: "domain",
       src: `module C90P03TupMix
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -9030,7 +8588,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c90-astra-p0-3-par-rec-mixed",
       group: "domain",
       src: `module C90P03RecMix
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -9047,7 +8604,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c90-astra-p0-4-rec-par",
       group: "domain",
       src: `module C90P04RecPar
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -9065,7 +8621,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c90-astra-p0-4-id-dir",
       group: "domain",
       src: `module C90P04IdDir
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -9084,7 +8639,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c90-astra-p0-4-id-par",
       group: "domain",
       src: `module C90P04IdPar
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -9103,7 +8657,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c90-astra-p0-4-id-pipe",
       group: "domain",
       src: `module C90P04IdPipe
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -9122,7 +8675,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c90-astra-p0-4-if-pos",
       group: "domain",
       src: `module C90P04IfPos
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -9140,7 +8692,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c90-astra-p0-4-if-neg",
       group: "domain",
       src: `module C90P04IfNeg
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -9158,7 +8709,6 @@ pub export fn main(n: Int) -> Int = {
       id: "contracts/c90-astra-p0-4-req",
       group: "contracts",
       src: `module C90P04Req
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -9179,7 +8729,6 @@ pub export fn main(n: Int) -> Int = f(n: n)
       id: "contracts/c90-astra-p0-4-req-rev",
       group: "contracts",
       src: `module C90P04ReqRev
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -9200,7 +8749,6 @@ pub export fn main(n: Int) -> Int = f(n: n)
       id: "domain/c90-astra-p0-5-pipe-fold",
       group: "domain",
       src: `module C90P05PipeFold
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -9217,7 +8765,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c90-astra-p0-5-dir-fold",
       group: "domain",
       src: `module C90P05DirFold
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -9234,7 +8781,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c90-astra-p0-5-adt-fold",
       group: "domain",
       src: `module C90P05AdtFold
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -9252,7 +8798,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c90-astra-p0-5-struct-fold",
       group: "domain",
       src: `module C90P05StructFold
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -9270,7 +8815,6 @@ pub export fn main(n: Int) -> Int = {
       id: "numerics/c90-decimal-big-256-mul",
       group: "numerics",
       src: `module C90DecBig256
-level L1
 realm shared
 import Core.Decimal
 pub export fn main(n: Int) -> Int = {
@@ -9288,7 +8832,6 @@ pub export fn main(n: Int) -> Int = {
       id: "numerics/c90-decimal-big-300-mul",
       group: "numerics",
       src: `module C90DecBig300
-level L1
 realm shared
 import Core.Decimal
 pub export fn main(n: Int) -> Int = {
@@ -9306,7 +8849,6 @@ pub export fn main(n: Int) -> Int = {
       id: "contracts/c90-ob1-inv-contains-ok",
       group: "contracts",
       src: `module C90Ob1InvOk
-level L1
 realm shared
 import Core.Array
 pub opaque type Ev = Int
@@ -9324,7 +8866,6 @@ pub export fn main(n: Int) -> Int = {
       id: "contracts/c90-ob1-inv-contains-bad",
       group: "contracts",
       src: `module C90Ob1InvBad
-level L1
 realm shared
 import Core.Array
 pub opaque type Ev = Int
@@ -9342,7 +8883,6 @@ pub export fn main(n: Int) -> Int = {
       id: "contracts/c90-ob1-inv-not-contains-arr",
       group: "contracts",
       src: `module C90Ob1InvArr
-level L1
 realm shared
 import Core.Array
 pub opaque type Ev = Array(Int)
@@ -9360,7 +8900,6 @@ pub export fn main(n: Int) -> Int = {
       id: "contracts/c90-ob1-req-contains-ok",
       group: "contracts",
       src: `module C90Ob1ReqOk
-level L1
 realm shared
 import Core.Array
 pub export fn main(n: Int) -> Int
@@ -9375,7 +8914,6 @@ pub export fn main(n: Int) -> Int
       id: "contracts/c90-ob1-req-contains-xs-mul",
       group: "contracts",
       src: `module C90Ob1ReqMul
-level L1
 realm shared
 import Core.Array
 pub export fn main(n: Int) -> Int
@@ -9393,7 +8931,6 @@ pub export fn main(n: Int) -> Int
       id: "contracts/c90-t2d-ob-dir",
       group: "contracts",
       src: `module C90T2dDir
-level L1
 realm shared
 import Core.Array
 pub opaque type OB = Bool
@@ -9413,7 +8950,6 @@ pub export fn main(n: Int) -> Int = f(n: n)
       id: "contracts/c90-t2e-ob-rev",
       group: "contracts",
       src: `module C90T2eRev
-level L1
 realm shared
 import Core.Array
 pub opaque type OB = Bool
@@ -9433,7 +8969,6 @@ pub export fn main(n: Int) -> Int = f(n: n)
       id: "contracts/c90-t2e-ob-par",
       group: "contracts",
       src: `module C90T2ePar
-level L1
 realm shared
 import Core.Array
 pub opaque type OB = Bool
@@ -9453,7 +8988,6 @@ pub export fn main(n: Int) -> Int = f(n: n)
       id: "contracts/c90-t2d-ob-not",
       group: "contracts",
       src: `module C90T2dNot
-level L1
 realm shared
 import Core.Array
 pub opaque type OB = Bool
@@ -9473,17 +9007,19 @@ pub export fn main(n: Int) -> Int = f(n: n)
       id: "contracts/c90-t2d-ob-ens",
       group: "contracts",
       src: `module C90T2dEns
-level L1
 realm shared
 import Core.Array
 pub opaque type OB = Bool
 fn f(n: Int) -> Int
-  ensures {
+= 7
+pub export fn main(n: Int) -> Int = f(n: n)
+
+summary rule "f" for f {
+  {
     let b: OB = true
     Array.contains([true], b)
   }
-= 7
-pub export fn main(n: Int) -> Int = f(n: n)
+}
 `,
       fn: "C90T2dEns.main",
       args: [vInt(6)],
@@ -9493,7 +9029,6 @@ pub export fn main(n: Int) -> Int = f(n: n)
       id: "domain/c90-ob2-mk-p-par",
       group: "domain",
       src: `module C90Ob2MkP
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -9512,7 +9047,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c90-ob2-match-p-par",
       group: "domain",
       src: `module C90Ob2MatchP
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -9530,7 +9064,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c90-neon-b3-rec-fold",
       group: "domain",
       src: `module C90B3RecFold
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -9547,7 +9080,6 @@ pub export fn main(n: Int) -> Int = {
       id: "contracts/c90-neon-b3-rec-fold-req",
       group: "contracts",
       src: `module C90B3RecFoldReq
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -9570,7 +9102,6 @@ pub export fn main(n: Int) -> Int = f(n: n)
       id: "contracts/c91-astra-p0-2-req-not-id-p",
       group: "contracts",
       src: `module C91P02NotIdP
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -9592,7 +9123,6 @@ pub export fn main(n: Int) -> Int = h(n: n)
       id: "contracts/c91-astra-p0-2-req-pos-id-p",
       group: "contracts",
       src: `module C91P02PosIdP
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -9614,7 +9144,6 @@ pub export fn main(n: Int) -> Int = h(n: n)
       id: "contracts/c91-astra-p0-2-req-not-id-ob",
       group: "contracts",
       src: `module C91P02NotIdOB
-level L1
 realm shared
 import Core.Array
 pub opaque type OB = Bool
@@ -9636,7 +9165,6 @@ pub export fn main(n: Int) -> Int = h(n: n)
       id: "domain/c91-astra-p0-3-body-pipe-id",
       group: "domain",
       src: `module C91P03BodyPipeId
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -9655,7 +9183,6 @@ pub export fn main(n: Int) -> Int = {
       id: "contracts/c91-astra-p0-3-req-pipe-id",
       group: "contracts",
       src: `module C91P03ReqPipeId
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -9677,7 +9204,6 @@ pub export fn main(n: Int) -> Int = h(n: n)
       id: "domain/c91-astra-p0-3-body-first",
       group: "domain",
       src: `module C91P03BodyFirst
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -9696,7 +9222,6 @@ pub export fn main(n: Int) -> Int = {
       id: "contracts/c91-astra-p0-3-req-first",
       group: "contracts",
       src: `module C91P03ReqFirst
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -9718,7 +9243,6 @@ pub export fn main(n: Int) -> Int = h(n: n)
       id: "domain/c91-astra-p0-3-body-rec-if",
       group: "domain",
       src: `module C91P03BodyRecIf
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -9736,7 +9260,6 @@ pub export fn main(n: Int) -> Int = {
       id: "contracts/c91-astra-p0-3-req-rec-if",
       group: "contracts",
       src: `module C91P03ReqRecIf
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -9757,7 +9280,6 @@ pub export fn main(n: Int) -> Int = h(n: n)
       id: "contracts/c91-astra-p0-4-rec-sc-xy-false",
       group: "contracts",
       src: `module C91P04ScXY
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -9778,7 +9300,6 @@ pub export fn main(n: Int) -> Int = h(n: n)
       id: "contracts/c91-astra-p0-4-rec-sc-ax-trap",
       group: "contracts",
       src: `module C91P04ScAX
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -9799,7 +9320,6 @@ pub export fn main(n: Int) -> Int = h(n: n)
       id: "contracts/c91-astra-p0-4-rec-sc-2nd-elem",
       group: "contracts",
       src: `module C91P04Sc2nd
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -9820,7 +9340,6 @@ pub export fn main(n: Int) -> Int = h(n: n)
       id: "domain/c91-astra-p0-5-paren-push-d-u",
       group: "domain",
       src: `module C91P05PushDU
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -9837,7 +9356,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c91-astra-p0-5-paren-push-u-d",
       group: "domain",
       src: `module C91P05PushUD
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -9854,7 +9372,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c91-astra-p0-5-paren-set-d-u",
       group: "domain",
       src: `module C91P05SetDU
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -9871,7 +9388,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c91-astra-p0-5-paren-set-u-d",
       group: "domain",
       src: `module C91P05SetUD
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -9888,7 +9404,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c91-astra-p0-5-paren-cat-u-d",
       group: "domain",
       src: `module C91P05CatUD
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -9905,7 +9420,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c91-astra-p0-5-paren-push-tup-du-ud",
       group: "domain",
       src: `module C91P05PushTupDU
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -9922,7 +9436,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c91-astra-p0-6-pipe-fold-tup",
       group: "domain",
       src: `module C91P06Tup
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -9939,7 +9452,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c91-astra-p0-6-pipe-fold-rec",
       group: "domain",
       src: `module C91P06Rec
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -9956,7 +9468,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c91-astra-p0-6-pipe-fold-nested",
       group: "domain",
       src: `module C91P06Nested
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -9973,7 +9484,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c91-astra-p0-6-pipe-fold-gen-struct",
       group: "domain",
       src: `module C91P06Struct
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -9991,7 +9501,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c91-astra-p0-6-pipe-fold-gen-adt",
       group: "domain",
       src: `module C91P06GenAdt
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -10009,7 +9518,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c91-astra-p0-6-pipe-fold-concrete-adt",
       group: "domain",
       src: `module C91P06ConcAdt
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -10028,7 +9536,6 @@ pub export fn main(n: Int) -> Int = {
       id: "numerics/c91-neon-b1-dec-mul-256",
       group: "numerics",
       src: `module C91B1Dec256
-level L1
 realm shared
 import Core.Decimal
 pub export fn main() -> Int = {
@@ -10047,7 +9554,6 @@ pub export fn main() -> Int = {
       id: "numerics/c91-neon-b1-dec-mul-19",
       group: "numerics",
       src: `module C91B1Dec19
-level L1
 realm shared
 import Core.Decimal
 pub export fn main() -> Int = {
@@ -10066,7 +9572,6 @@ pub export fn main() -> Int = {
       id: "domain/c91-ob1-try-cond",
       group: "domain",
       src: `module C91Ob1TryCond
-level L1
 realm shared
 import Core.Array
 pub error E = | Boom
@@ -10087,7 +9592,6 @@ pub export fn main(n: Int) -> Int = try { inner(n: n)? } catch { Boom => 99 }
       id: "domain/c91-ob1-try-arr-arg",
       group: "domain",
       src: `module C91Ob1TryArr
-level L1
 realm shared
 import Core.Array
 pub error E = | Boom
@@ -10108,7 +9612,6 @@ pub export fn main(n: Int) -> Int = try { inner(n: n)? } catch { Boom => 99 }
       id: "domain/c91-ob1-try-leaf",
       group: "domain",
       src: `module C91Ob1TryLeaf
-level L1
 realm shared
 import Core.Array
 pub error E = | Boom
@@ -10129,7 +9632,6 @@ pub export fn main(n: Int) -> Int = try { inner(n: n)? } catch { Boom => 99 }
       id: "domain/c91-ob1-try-rec-field",
       group: "domain",
       src: `module C91Ob1TryRec
-level L1
 realm shared
 import Core.Array
 pub error E = | Boom
@@ -10150,7 +9652,6 @@ pub export fn main(n: Int) -> Int = try { inner(n: n)? } catch { Boom => 99 }
       id: "domain/c91-ob1-try-negated",
       group: "domain",
       src: `module C91Ob1TryNeg
-level L1
 realm shared
 import Core.Array
 pub error E = | Boom
@@ -10171,7 +9672,6 @@ pub export fn main(n: Int) -> Int = try { inner(n: n)? } catch { Boom => 99 }
       id: "domain/c91-ob2-branch-dom-trap",
       group: "domain",
       src: `module C91Ob2DomTrap
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -10191,7 +9691,6 @@ pub export fn main(n: Int) -> Int = {
       id: "contracts/c91-b3-wrap32-fwd",
       group: "contracts",
       src: `module C91B3W32Fwd
-level L1
 realm shared
 import Core.Array
 pub opaque type OW = WrapInt32
@@ -10213,7 +9712,6 @@ pub export fn main(n: Int) -> Int = h()
       id: "contracts/c91-b3-wrap32-rev",
       group: "contracts",
       src: `module C91B3W32Rev
-level L1
 realm shared
 import Core.Array
 pub opaque type OW = WrapInt32
@@ -10234,7 +9732,6 @@ pub export fn main(n: Int) -> Int = h()
       id: "domain/c91-ob4-block-stmts",
       group: "domain",
       src: `module C91Ob4Block
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -10255,7 +9752,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c91-ob4-rec-spread",
       group: "domain",
       src: `module C91Ob4Spread
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -10273,7 +9769,6 @@ pub export fn main(n: Int) -> Int = {
       id: "contracts/c91-b3-rev-req-id-p",
       group: "contracts",
       src: `module C91B3RevIdP
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -10295,7 +9790,6 @@ pub export fn main(n: Int) -> Int = h(n: n)
       id: "contracts/c91-b3-rev-req-if-ob",
       group: "contracts",
       src: `module C91B3RevIfOB
-level L1
 realm shared
 import Core.Array
 pub opaque type OB = Bool
@@ -10316,7 +9810,6 @@ pub export fn main(n: Int) -> Int = h(n: n)
       id: "contracts/c91-b3-rev-req-if-p",
       group: "contracts",
       src: `module C91B3RevIfP
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -10337,7 +9830,6 @@ pub export fn main(n: Int) -> Int = h(n: n)
       id: "contracts/c91-b3-rev-req-match-p",
       group: "contracts",
       src: `module C91B3RevMatchP
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -10358,7 +9850,6 @@ pub export fn main(n: Int) -> Int = h(n: n)
       id: "contracts/c91-b4-fold-inv-contains",
       group: "contracts",
       src: `module C91B4FoldInv
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -10375,7 +9866,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c91-b4-pipe-fold-scalar",
       group: "domain",
       src: `module C91B4Scalar
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -10392,7 +9882,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c91-b4-pipe-fold-rec",
       group: "domain",
       src: `module C91B4Rec
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -10409,7 +9898,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c91-b4-pipe-fold-gp",
       group: "domain",
       src: `module C91B4GP
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -10427,7 +9915,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c91-b4-eq-rhs-call-leak",
       group: "domain",
       src: `module C91B4Leak
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -10445,7 +9932,6 @@ pub export fn main(n: Int) -> Int = if 0 == helper(n: n) { 1 } else { 2 }
       id: "domain/c91-b4-eq-rhs-call-lhs",
       group: "domain",
       src: `module C91B4LeakLhs
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -10463,7 +9949,6 @@ pub export fn main(n: Int) -> Int = if 0 == helper(n: n) { 1 } else { 2 }
       id: "domain/c91-b4-arr-get-pipe-fold",
       group: "domain",
       src: `module C91B4ArrGetPipe
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -10481,7 +9966,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c91-fuzz-p249-contains-block-try",
       group: "domain",
       src: `module Fuzz.P249
-level L3
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -10509,7 +9993,6 @@ pub export fn main(n: Int) -> Int uses {} = {
       id: "contracts/c91-rev-req-decbig-mul-div",
       group: "contracts",
       src: `module C91RevReqDecBig
-level L1
 realm shared
 import Core.Decimal
 pub export fn main(n: Int) -> Int
@@ -10530,7 +10013,6 @@ pub export fn main(n: Int) -> Int
       id: "domain/c92-ob1-op-arr-int-bare",
       group: "domain",
       src: `module C92Ob1Bare
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -10545,7 +10027,6 @@ pub export fn main(n: Int) -> Int = if has(ps: [1, 2, 6], n: n) { 1 } else { 7 }
       id: "domain/c92-ob1-op-arr-int-par",
       group: "domain",
       src: `module C92Ob1Par
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -10560,7 +10041,6 @@ pub export fn main(n: Int) -> Int = if has(ps: [1, 2, 6], n: n) { 1 } else { 7 }
       id: "domain/c92-ob1-op-arr-int-pipe",
       group: "domain",
       src: `module C92Ob1Pipe
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -10575,7 +10055,6 @@ pub export fn main(n: Int) -> Int = if has(ps: [1, 2, 6], n: n) { 1 } else { 7 }
       id: "domain/c92-ob1-op-arr-int-inv",
       group: "domain",
       src: `module C92Ob1Inv
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -10591,7 +10070,6 @@ pub export fn main(n: Int) -> Int = if has(ps: [1, 2, 6], n: 0 - n) { 1 } else {
       id: "domain/c92-ob1-op-arr-bool",
       group: "domain",
       src: `module C92Ob1Bool
-level L1
 realm shared
 import Core.Array
 pub opaque type OB = Bool
@@ -10606,7 +10084,6 @@ pub export fn main(n: Int) -> Int = if has(ps: [true], b: true) { 1 } else { 7 }
       id: "domain/c92-ob1-op-arr-text",
       group: "domain",
       src: `module C92Ob1Text
-level L1
 realm shared
 import Core.Array
 pub opaque type OT = Text
@@ -10621,7 +10098,6 @@ pub export fn main(n: Int) -> Int = if has(ps: ["hi"], t: "hi") { 1 } else { 7 }
       id: "domain/c92-ob1-pick-true-n-p",
       group: "domain",
       src: `module C92Ob1Pick
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -10640,7 +10116,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c92-ob2-eq-rhs-closure",
       group: "domain",
       src: `module C92Ob2Clos
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -10661,7 +10136,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c92-ob2-eq-rhs-block",
       group: "domain",
       src: `module C92Ob2Blk
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -10681,7 +10155,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c92-ob2-eq-rhs-if-cond",
       group: "domain",
       src: `module C92Ob2IfC
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -10698,7 +10171,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c92-ob3-lhs-pipe-fold-tup",
       group: "domain",
       src: `module C92Ob3LhsTup
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -10715,7 +10187,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c92-ob3-lhs-pipe-fold-arr",
       group: "domain",
       src: `module C92Ob3LhsArr
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -10732,7 +10203,6 @@ pub export fn main(n: Int) -> Int = {
       id: "contracts/c92-ob3-rhs-dir-fold-inv",
       group: "contracts",
       src: `module C92Ob3RhsInv
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -10749,7 +10219,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c92-ob3-rhs-dir-fold-s",
       group: "domain",
       src: `module C92Ob3RhsS
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -10766,7 +10235,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c92-ob3-contains-pipe-s",
       group: "domain",
       src: `module C92Ob3CtPipeS
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -10783,7 +10251,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c92-ob4-push-eager-try",
       group: "domain",
       src: `module C92Ob4PushTry
-level L1
 realm shared
 import Core.Array
 pub error E = | Boom
@@ -10802,7 +10269,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c92-ob4-push-eager-div0",
       group: "domain",
       src: `module C92Ob4PushDiv0
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -10819,7 +10285,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c92-ob4-set-eager-div0",
       group: "domain",
       src: `module C92Ob4SetDiv0
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -10836,7 +10301,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c92-ob4-concat-eager-div0",
       group: "domain",
       src: `module C92Ob4CatDiv0
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -10853,7 +10317,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c92-ob4-let-arr-d-set",
       group: "domain",
       src: `module C92Ob4LetSet
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -10871,7 +10334,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c92-i5-try-catch-needle",
       group: "domain",
       src: `module C92I5TryCatch
-level L1
 realm shared
 import Core.Array
 pub error E = | Boom
@@ -10891,12 +10353,10 @@ pub export fn main(n: Int) -> Int = {
       group: "multimod",
       files: {
         "src/Foo.tt": `module Foo
-level L1
 realm shared
 pub let f: fn(Int, Int) -> Int = fn(a, b) => a * 10 + b
 `,
         "src/Probe.tt": `module Probe
-level L1
 realm shared
 import Foo
 pub export fn main(n: Int) -> Int = n |> Foo.f(2)
@@ -10911,7 +10371,6 @@ pub export fn main(n: Int) -> Int = n |> Foo.f(2)
       id: "contracts/c92-p06-req-dec53-div",
       group: "contracts",
       src: `module C92P06Dec53Div
-level L1
 realm shared
 import Core.Decimal
 pub export fn main(n: Int) -> Int
@@ -10930,7 +10389,6 @@ pub export fn main(n: Int) -> Int
       id: "contracts/c92-p06-req-dec53-div-pipe",
       group: "contracts",
       src: `module C92P06Dec53DivP
-level L1
 realm shared
 import Core.Decimal
 pub export fn main(n: Int) -> Int
@@ -10949,7 +10407,6 @@ pub export fn main(n: Int) -> Int
       id: "domain/c92-p05-lhs-tup-wrap",
       group: "domain",
       src: `module C92P05TupWrap
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -10966,7 +10423,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c92-p05-lhs-rec-wrap",
       group: "domain",
       src: `module C92P05RecWrap
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -10983,7 +10439,6 @@ pub export fn main(n: Int) -> Int = {
       id: "contracts/c92-p05-lhs-rec-inv",
       group: "contracts",
       src: `module C92P05RecInv
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -11002,7 +10457,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c92-p04-id-rec-body",
       group: "domain",
       src: `module C92P04IdRecB
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -11022,7 +10476,6 @@ pub export fn main(n: Int) -> Int = {
       id: "contracts/c92-p04-id-rec-req",
       group: "contracts",
       src: `module C92P04IdRecR
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -11044,7 +10497,6 @@ pub export fn main(n: Int) -> Int
       id: "contracts/c92-p04-id-rec-rev-req",
       group: "contracts",
       src: `module C92P04IdRecRev
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -11066,7 +10518,6 @@ pub export fn main(n: Int) -> Int
       id: "contracts/c92-p04-id-rec-sc-ok",
       group: "contracts",
       src: `module C92P04IdRecSc
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -11088,7 +10539,6 @@ pub export fn main(n: Int) -> Int
       id: "domain/c92-p02-set-eq-body",
       group: "domain",
       src: `module C92P02SetB
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -11107,7 +10557,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c92-p02-push-eq-body",
       group: "domain",
       src: `module C92P02PushB
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -11126,7 +10575,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c92-p02-get-add-body",
       group: "domain",
       src: `module C92P02GetAdd
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -11145,7 +10593,6 @@ pub export fn main(n: Int) -> Int = {
       id: "contracts/c92-p02-set-eq-req",
       group: "contracts",
       src: `module C92P02SetR
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -11166,7 +10613,6 @@ pub export fn main(n: Int) -> Int
       id: "contracts/c92-p02-push-eq-req",
       group: "contracts",
       src: `module C92P02PushR
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -11187,7 +10633,6 @@ pub export fn main(n: Int) -> Int
       id: "contracts/c92-p02-set-ob-req",
       group: "contracts",
       src: `module C92P02SetOb
-level L1
 realm shared
 import Core.Array
 pub opaque type OB = Bool
@@ -11208,7 +10653,6 @@ pub export fn main(n: Int) -> Int
       id: "contracts/c92-nb1-fold-inv-dec-div",
       group: "contracts",
       src: `module C92Nb1FoldDiv
-level L1
 realm shared
 import Core.Array
 import Core.Decimal
@@ -11226,7 +10670,6 @@ pub export fn main(n: Int) -> Int = {
       id: "contracts/c92-nb1-req-dec-div-calls",
       group: "contracts",
       src: `module C92Nb1ReqDiv
-level L1
 realm shared
 import Core.Decimal
 fn big_d() -> Decimal53(2) = 1000000000000.00d
@@ -11243,7 +10686,6 @@ pub export fn main(n: Int) -> Int
       id: "domain/c92-nb2-wrap-rec-body",
       group: "domain",
       src: `module C92Nb2WrapRec
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -11260,7 +10702,6 @@ pub export fn main(n: Int) -> Int = if Array.contains([{ v: 1 }], wrap_rec(x: mk
       id: "contracts/c92-nb2-wrap-rec-req",
       group: "contracts",
       src: `module C92Nb2WrapRecR
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -11279,7 +10720,6 @@ pub export fn main(n: Int) -> Int
       id: "domain/c92-nb2-wrap-tup-body",
       group: "domain",
       src: `module C92Nb2WrapTup
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -11296,7 +10736,6 @@ pub export fn main(n: Int) -> Int = if Array.contains([(1, 0)], wrap_tup(x: mk_p
       id: "contracts/c92-nb2-wrap-tup-req",
       group: "contracts",
       src: `module C92Nb2WrapTupR
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -11315,7 +10754,6 @@ pub export fn main(n: Int) -> Int
       id: "domain/c92-nb2-dir-tup-lit-body",
       group: "domain",
       src: `module C92Nb2DirTup
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -11331,7 +10769,6 @@ pub export fn main(n: Int) -> Int = if (Array.contains)([(1, 2)], (mk_p(n: 1), 2
       id: "contracts/c92-nb2-id-wrap-rec-req",
       group: "contracts",
       src: `module C92Nb2IdWrapRec
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -11351,7 +10788,6 @@ pub export fn main(n: Int) -> Int
       id: "contracts/c92-nb2-id-wrap-tup-req",
       group: "contracts",
       src: `module C92Nb2IdWrapTup
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -11371,7 +10807,6 @@ pub export fn main(n: Int) -> Int
       id: "contracts/c92-nb3-eq-blk-fold-inv",
       group: "contracts",
       src: `module C92Nb3BlkFold
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -11391,7 +10826,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c92-nb4-mk-set",
       group: "domain",
       src: `module C92Nb4MkSet
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -11408,7 +10842,6 @@ pub export fn main(n: Int) -> Array(D) = {
       id: "domain/c92-nb4-mk-slc",
       group: "domain",
       src: `module C92Nb4MkSlc
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -11425,7 +10858,6 @@ pub export fn main(n: Int) -> Array(D) = {
       id: "domain/c92-nb4-mk5-push-empty",
       group: "domain",
       src: `module C92Nb4Mk5
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -11442,7 +10874,6 @@ pub export fn main(n: Int) -> Array(D) = {
       id: "array/c92-nb4-mk1-i32-push",
       group: "array",
       src: `module C92Nb4Mk1
-level L1
 realm shared
 import Core.Array
 pub export fn main(n: Int) -> Array(Int32) = (Array.push)([1], 2)
@@ -11455,7 +10886,6 @@ pub export fn main(n: Int) -> Array(Int32) = (Array.push)([1], 2)
       id: "array/c92-nb4-mk2-i32-set",
       group: "array",
       src: `module C92Nb4Mk2
-level L1
 realm shared
 import Core.Array
 pub export fn main(n: Int) -> Array(Int32) = (Array.set)([1], 0, 2)
@@ -11468,7 +10898,6 @@ pub export fn main(n: Int) -> Array(Int32) = (Array.set)([1], 0, 2)
       id: "array/c92-nb4-mk3-i32-concat",
       group: "array",
       src: `module C92Nb4Mk3
-level L1
 realm shared
 import Core.Array
 pub export fn main(n: Int) -> Array(Int32) = (Array.concat)([1], [2])
@@ -11481,7 +10910,6 @@ pub export fn main(n: Int) -> Array(Int32) = (Array.concat)([1], [2])
       id: "array/c92-nb4-mk4-i32-slice",
       group: "array",
       src: `module C92Nb4Mk4
-level L1
 realm shared
 import Core.Array
 pub export fn main(n: Int) -> Array(Int32) = (Array.slice)([1], 0, 1)
@@ -11495,13 +10923,11 @@ pub export fn main(n: Int) -> Array(Int32) = (Array.slice)([1], 0, 1)
       group: "multimod",
       files: {
         "src/Array.tt": `module Array
-level L1
 realm shared
 pub let len: fn(Array(Int)) -> Int = fn(xs) => 999
 pub let foo: fn(Int) -> Int = fn(x) => x + 1
 `,
         "src/Probe.tt": `module Probe
-level L1
 realm shared
 import Core.Array
 import Array
@@ -11517,13 +10943,11 @@ pub export fn main(n: Int) -> Int = [1, 2] |> Array.len
       group: "multimod",
       files: {
         "src/Array.tt": `module Array
-level L1
 realm shared
 pub let len: fn(Array(Int)) -> Int = fn(xs) => 999
 pub let foo: fn(Int) -> Int = fn(x) => x + 1
 `,
         "src/Probe.tt": `module Probe
-level L1
 realm shared
 import Core.Array
 import Array
@@ -11539,13 +10963,11 @@ pub export fn main(n: Int) -> Int = [1, 2] |> Array.len()
       group: "multimod",
       files: {
         "src/Array.tt": `module Array
-level L1
 realm shared
 pub let len: fn(Array(Int)) -> Int = fn(xs) => 999
 pub let foo: fn(Int) -> Int = fn(x) => x + 1
 `,
         "src/Probe.tt": `module Probe
-level L1
 realm shared
 import Core.Array
 import Array
@@ -11561,13 +10983,11 @@ pub export fn main(n: Int) -> Int = n |> Array.foo()
       group: "multimod",
       files: {
         "src/Array.tt": `module Array
-level L1
 realm shared
 pub let len: fn(Array(Int)) -> Int = fn(xs) => 999
 pub let foo: fn(Int) -> Int = fn(x) => x + 1
 `,
         "src/Probe.tt": `module Probe
-level L1
 realm shared
 import Core.Array
 import Array
@@ -11583,7 +11003,6 @@ pub export fn main(n: Int) -> Int = n |> Array.foo
       id: "domain/c92r2-o1-pick-false-body",
       group: "domain",
       src: `module C92R2PickFB
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -11602,7 +11021,6 @@ pub export fn main(n: Int) -> Bool = {
       id: "domain/c92r2-o1-pick-true-body",
       group: "domain",
       src: `module C92R2PickTB
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -11621,7 +11039,6 @@ pub export fn main(n: Int) -> Bool = {
       id: "contracts/c92r2-o1-pick-false-req",
       group: "contracts",
       src: `module C92R2PickFR
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -11642,7 +11059,6 @@ pub export fn main(n: Int) -> Int
       id: "contracts/c92r2-o1-pick-true-req",
       group: "contracts",
       src: `module C92R2PickTR
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -11663,7 +11079,6 @@ pub export fn main(n: Int) -> Int
       id: "domain/c92r2-o2-eq-match-scrut",
       group: "domain",
       src: `module C92R2MatchS
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -11680,7 +11095,6 @@ pub export fn main(n: Int) -> Int = {
       id: "contracts/c92r2-o2-eq-match-inv",
       group: "contracts",
       src: `module C92R2MatchInv
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -11697,7 +11111,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c92r2-o2-eq-tup-elem",
       group: "domain",
       src: `module C92R2TupEl
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -11714,7 +11127,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c92r2-o2-eq-bin-left",
       group: "domain",
       src: `module C92R2BinL
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -11731,7 +11143,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c92r2-p02-set-eq-var",
       group: "domain",
       src: `module C92R2SetV
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -11750,7 +11161,6 @@ pub export fn main(n: Int) -> Bool = {
       id: "domain/c92r2-p02-push-eq-var",
       group: "domain",
       src: `module C92R2PushV
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -11769,7 +11179,6 @@ pub export fn main(n: Int) -> Bool = {
       id: "contracts/c92r2-p02-set-eq-var-req",
       group: "contracts",
       src: `module C92R2SetVR
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -11790,7 +11199,6 @@ pub export fn main(n: Int) -> Int
       id: "contracts/c92r2-p02-push-eq-var-req",
       group: "contracts",
       src: `module C92R2PushVR
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -11811,7 +11219,6 @@ pub export fn main(n: Int) -> Int
       id: "domain/c92r2-p02-set-contains-var",
       group: "domain",
       src: `module C92R2SetCtV
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -11830,7 +11237,6 @@ pub export fn main(n: Int) -> Bool = {
       id: "domain/c92r2-p02-get-add-var",
       group: "domain",
       src: `module C92R2GetAddV
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -11849,7 +11255,6 @@ pub export fn main(n: Int) -> Int = {
       id: "contracts/c92r3-tc404040-psum-inv",
       group: "contracts",
       src: `module C92R3PsumInv
-level L1
 realm shared
 import Core.Array
 pub domain InvoiceUsd = Decimal53(2) in 0.00d..=10_000_000_000_000.00d
@@ -11871,7 +11276,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c93-ob1-eq-rhs-tup-fold",
       group: "domain",
       src: `module C93Ob1Tup
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -11888,7 +11292,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c93-ob1-eq-rhs-id-fold",
       group: "domain",
       src: `module C93Ob1Id
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -11906,7 +11309,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c93-ob1-eq-rhs-arr-fold",
       group: "domain",
       src: `module C93Ob1Arr
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -11923,7 +11325,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c93-ob1-eq-rhs-rec-fold",
       group: "domain",
       src: `module C93Ob1Rec
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -11940,7 +11341,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c93-ob1-eq-rhs-var-fold",
       group: "domain",
       src: `module C93Ob1Var
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -11958,7 +11358,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c93-ob1-eq-rhs-add-fold",
       group: "domain",
       src: `module C93Ob1Add
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -11975,7 +11374,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c93-ob1-eq-rhs-proj-fold",
       group: "domain",
       src: `module C93Ob1Proj
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -11992,7 +11390,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c93-ob1-eq-rhs-sub-fold",
       group: "domain",
       src: `module C93Ob1Sub
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -12009,7 +11406,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c93-ob2-contains-len-fold",
       group: "domain",
       src: `module C93Ob2Len
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -12026,7 +11422,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c93-ob2-contains-eq-fold",
       group: "domain",
       src: `module C93Ob2Eq
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -12043,7 +11438,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c93-ob2-contains-match-fold",
       group: "domain",
       src: `module C93Ob2Match
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -12060,7 +11454,6 @@ pub export fn main(n: Int) -> Int = {
       id: "contracts/c93-s-scalar-inv-fold-rhs",
       group: "contracts",
       src: `module C93SInvRhs
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -12077,7 +11470,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c93-s-push-eq-push-self",
       group: "domain",
       src: `module C93SPush2
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -12095,7 +11487,6 @@ pub export fn main(n: Int) -> Bool = {
       id: "domain/c93-s-set-eq-set-self",
       group: "domain",
       src: `module C93SSet2
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -12113,7 +11504,6 @@ pub export fn main(n: Int) -> Bool = {
       id: "contracts/c93-s-req-id-p-eq-p",
       group: "contracts",
       src: `module C93SIdEq
-level L1
 realm shared
 pub opaque type Pos = Int
   invariant self > 0
@@ -12133,7 +11523,6 @@ pub export fn main(n: Int) -> Int
       id: "domain/c93-s-contains-pick-false-inv",
       group: "domain",
       src: `module C93SPickFInv
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -12152,7 +11541,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c93-s-contains-pick-true-inv",
       group: "domain",
       src: `module C93SPickTInv
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -12171,7 +11559,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c93-s-push-id-p-eq",
       group: "domain",
       src: `module C93SPushId
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -12190,7 +11577,6 @@ pub export fn main(n: Int) -> Bool = {
       id: "contracts/c93-s-wrap-adt-req",
       group: "contracts",
       src: `module C93SWrapSReq
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -12212,7 +11598,6 @@ pub export fn main(n: Int) -> Int
       id: "domain/c93-s-wrap-adt-body",
       group: "domain",
       src: `module C93SWrapSB
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -12234,13 +11619,11 @@ pub export fn main(n: Int) -> Bool = {
       group: "multimod",
       files: {
         "src/Foo.tt": `module Foo
-level L1
 realm shared
 pub error E = | Boom
 pub let f: fn(Int) -> Int fails E = fn(x) => fail Boom
 `,
         "src/Probe.tt": `module Probe
-level L1
 realm shared
 import Foo
 pub export fn main(n: Int) -> Int = try {
@@ -12257,7 +11640,6 @@ pub export fn main(n: Int) -> Int = try {
       id: "domain/c93b-p01-push-single-eval",
       group: "domain",
       src: `module C93BP01PushOnce
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -12283,7 +11665,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c93b-p01-set-single-eval",
       group: "domain",
       src: `module C93BP01SetOnce
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -12309,7 +11690,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c93b-p03-contains-var-p",
       group: "domain",
       src: `module C93BP03CtAP
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -12328,7 +11708,6 @@ pub export fn main(n: Int) -> Bool = {
       id: "domain/c93b-p03-contains-var-raw",
       group: "domain",
       src: `module C93BP03CtARaw
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -12347,7 +11726,6 @@ pub export fn main(n: Int) -> Bool = {
       id: "domain/c93b-p03-contains-inline-p",
       group: "domain",
       src: `module C93BP03CtInlP
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -12365,7 +11743,6 @@ pub export fn main(n: Int) -> Bool = {
       id: "domain/c93b-p03-contains-inline-raw",
       group: "domain",
       src: `module C93BP03CtInlRaw
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -12383,7 +11760,6 @@ pub export fn main(n: Int) -> Bool = {
       id: "domain/c93b-p03-chain-push-eq",
       group: "domain",
       src: `module C93BP03ChainEq
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -12403,7 +11779,6 @@ pub export fn main(n: Int) -> Bool = {
       id: "domain/c93b-p03-get-eq",
       group: "domain",
       src: `module C93BP03GetEq
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -12422,7 +11797,6 @@ pub export fn main(n: Int) -> Bool = {
       id: "domain/c93b-p03-id-arr-eq",
       group: "domain",
       src: `module C93BP03IdAEq
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -12442,7 +11816,6 @@ pub export fn main(n: Int) -> Bool = {
       id: "contracts/c93b-p03-rev-push-req",
       group: "contracts",
       src: `module C93BP03RevPush
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -12462,7 +11835,6 @@ pub export fn main(n: Int) -> Int
       id: "domain/c93b-p04-variant-q-dbv",
       group: "domain",
       src: `module C93BP04VQDbv
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -12480,7 +11852,6 @@ pub export fn main(n: Int) -> Bool = {
       id: "domain/c93b-p04-id-arr-id-p",
       group: "domain",
       src: `module C93BP04IdArrIdP
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -12499,7 +11870,6 @@ pub export fn main(n: Int) -> Bool = {
       id: "domain/c93b-p04-id-tup-id-p",
       group: "domain",
       src: `module C93BP04IdTupIdP
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -12518,7 +11888,6 @@ pub export fn main(n: Int) -> Bool = {
       id: "domain/c93b-nb6-contains-pick-dbv",
       group: "domain",
       src: `module C93BNb6PickDbv
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -12536,7 +11905,6 @@ pub export fn main(n: Int) -> Bool = {
       id: "contracts/c93b-p08-req-id-neg",
       group: "contracts",
       src: `module C93BP08ReqIdNeg
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -12557,7 +11925,6 @@ pub export fn main(n: Int) -> Int
       id: "domain/c93b-p08-first-neg-inv",
       group: "domain",
       src: `module C93BP08FirstNeg
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -12576,7 +11943,6 @@ pub export fn main(n: Int) -> Bool = {
       id: "domain/c93b-nb5-pipe-first",
       group: "domain",
       src: `module C93BNb5PipeFirst
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -12595,7 +11961,6 @@ pub export fn main(n: Int) -> Bool = {
       id: "domain/c93b-nb5-pipe-pick",
       group: "domain",
       src: `module C93BNb5PipePick
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -12614,7 +11979,6 @@ pub export fn main(n: Int) -> Bool = {
       id: "domain/c93b-p05-id-pick-true",
       group: "domain",
       src: `module C93BP05IdPickT
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -12634,7 +11998,6 @@ pub export fn main(n: Int) -> Bool = {
       id: "domain/c93b-p05-wrap-rec-pick-false",
       group: "domain",
       src: `module C93BP05WrapRecPickF
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -12654,7 +12017,6 @@ pub export fn main(n: Int) -> Bool = {
       id: "domain/c93b-p05-wrap-rec-pick-true",
       group: "domain",
       src: `module C93BP05WrapRecPickT
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -12674,7 +12036,6 @@ pub export fn main(n: Int) -> Bool = {
       id: "domain/c93b-p05-wrap-tup-pick-false",
       group: "domain",
       src: `module C93BP05WrapTupPickF
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -12694,7 +12055,6 @@ pub export fn main(n: Int) -> Bool = {
       id: "domain/c93b-p05-wrap-arr-pick-false",
       group: "domain",
       src: `module C93BP05WrapArrPickF
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -12714,7 +12074,6 @@ pub export fn main(n: Int) -> Bool = {
       id: "domain/c93b-p05-id-rec-pick-false",
       group: "domain",
       src: `module C93BP05IdRecPickF
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -12734,7 +12093,6 @@ pub export fn main(n: Int) -> Bool = {
       id: "domain/c93b-p05-try-catch-opaque",
       group: "domain",
       src: `module C93BP05TryOp
-level L1
 realm shared
 import Core.Array
 pub error E = | Boom
@@ -12753,7 +12111,6 @@ pub export fn main(n: Int) -> Bool = {
       id: "domain/c93b-nb4-slice-nonlit-1",
       group: "domain",
       src: `module C93BNb4Slice1
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -12771,7 +12128,6 @@ pub export fn main(n: Int) -> Array(D) = {
       id: "domain/c93b-nb4-slice-nonlit-99",
       group: "domain",
       src: `module C93BNb4Slice99
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -12789,7 +12145,6 @@ pub export fn main(n: Int) -> Array(D) = {
       id: "domain/c93b-p06-mixed-lhs-fold",
       group: "domain",
       src: `module C93BP06MixLhs
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -12809,7 +12164,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c94-b1-div-first-eq",
       group: "domain",
       src: `module C94B1DivFirst
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -12830,7 +12184,6 @@ pub export fn main(n: Int) -> Bool = {
       id: "domain/c94-b1-first2-fail",
       group: "domain",
       src: `module C94B1First2Fail
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -12852,7 +12205,6 @@ pub export fn main(n: Int) -> Bool fails { E } = {
       id: "domain/c94-b1-req-drop",
       group: "domain",
       src: `module C94B1ReqDrop
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -12874,7 +12226,6 @@ pub export fn main(n: Int) -> Bool = {
       id: "domain/c94-b1-sibling-eff",
       group: "domain",
       src: `module C94B1SibEff
-level L1
 realm shared
 import Core.Array
 import Core.ArrayBuilder
@@ -12898,7 +12249,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c94-b1-pipe-div",
       group: "domain",
       src: `module C94B1PipeDiv
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -12919,7 +12269,6 @@ pub export fn main(n: Int) -> Bool = {
       id: "domain/c94-b1-contains-div",
       group: "domain",
       src: `module C94B1ContDiv
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -12940,7 +12289,6 @@ pub export fn main(n: Int) -> Bool = {
       id: "domain/c94-b1-id-a-eq-false",
       group: "domain",
       src: `module C94B1IdAEq
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -12960,7 +12308,6 @@ pub export fn main(n: Int) -> Bool = {
       id: "domain/c94-b2-let-id-push-1x",
       group: "domain",
       src: `module C94B2IdPush
-level L1
 realm shared
 import Core.Array
 import Core.ArrayBuilder
@@ -12983,7 +12330,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c94-b2-let-pipe-id-1x",
       group: "domain",
       src: `module C94B2PipeId
-level L1
 realm shared
 import Core.Array
 import Core.ArrayBuilder
@@ -13006,7 +12352,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c94-b2-let-first2-1x",
       group: "domain",
       src: `module C94B2First2
-level L1
 realm shared
 import Core.Array
 import Core.ArrayBuilder
@@ -13032,7 +12377,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c94-b2-let-id-set-1x",
       group: "domain",
       src: `module C94B2IdSet
-level L1
 realm shared
 import Core.Array
 import Core.ArrayBuilder
@@ -13057,7 +12401,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c94-b3-ct-first2-try",
       group: "domain",
       src: `module C94B3First2Try
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -13082,7 +12425,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c94-b3-ct-id-blk-try",
       group: "domain",
       src: `module C94B3IdBlkTry
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -13108,7 +12450,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c94-b3-ct-id-if-try",
       group: "domain",
       src: `module C94B3IdIfTry
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -13134,7 +12475,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c94-b3-ct-wrap-first2",
       group: "domain",
       src: `module C94B3WrapFirst2
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -13160,7 +12500,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c94-b3-ct-pipe-pick",
       group: "domain",
       src: `module C94B3PipePick
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -13185,7 +12524,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c94-b4-get-oob-before-q",
       group: "domain",
       src: `module C94B4GetOob
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -13205,7 +12543,6 @@ pub export fn main(n: Int) -> Bool fails { E } = {
       id: "domain/c94-b5-qq-first2-fold",
       group: "domain",
       src: `module C94B5QqFirst2
-level L1
 realm shared
 import Core.Array
 pub domain Q = Int in 0..=10
@@ -13223,7 +12560,6 @@ pub export fn main(n: Int) -> Bool = {
       id: "domain/c94-b5-q-arr-get-fold",
       group: "domain",
       src: `module C94B5QArrGet
-level L1
 realm shared
 import Core.Array
 pub domain Q = Int in 0..=10
@@ -13240,7 +12576,6 @@ pub export fn main(n: Int) -> Bool = {
       id: "domain/c94-b5-lit-arr-get-fold-trap",
       group: "domain",
       src: `module C94B5LitArrGet
-level L1
 realm shared
 import Core.Array
 pub domain Q = Int in 0..=10
@@ -13257,7 +12592,6 @@ pub export fn main(n: Int) -> Bool = {
       id: "errors/c94-neon-c93-b1-pipe-local-fail",
       group: "errors",
       src: `module C94NeonB1Fail
-level L1
 realm shared
 pub error E = | Boom
 pub export fn main(n: Int) -> Int = try {
@@ -13276,7 +12610,6 @@ pub export fn main(n: Int) -> Int = try {
       id: "errors/c94-neon-c93-b1-pipe-local-add",
       group: "errors",
       src: `module C94NeonB1Add
-level L1
 realm shared
 pub error E = | Boom
 pub export fn main(n: Int) -> Int = try {
@@ -13294,7 +12627,6 @@ pub export fn main(n: Int) -> Int = try {
       id: "contracts/c94-neon-c93-b2-req-helper",
       group: "contracts",
       src: `module C94NeonB2Req
-level L1
 realm shared
 pub error E = | Boom
 fn boom(n: Int) -> Int fails { E } = { if n < 0 { fail E.Boom } else { n } }
@@ -13316,7 +12648,6 @@ pub export fn main(n: Int) -> Int
       id: "domain/c94-neon-c93-b3-contains-fold-inv",
       group: "domain",
       src: `module C94NeonB3FoldInv
-level L1
 realm shared
 import Core.Array
 pub domain Q = Int in 0..=10
@@ -13333,7 +12664,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c94-neon-c93-b4-f-dom-fold",
       group: "domain",
       src: `module C94NeonB4FDom
-level L1
 realm shared
 import Core.Array
 pub domain Q = Int in 0..=10
@@ -13351,7 +12681,6 @@ pub export fn main(n: Int) -> Bool = {
       id: "domain/c94-neon-c93-b4-wrap-tup-fold",
       group: "domain",
       src: `module C94NeonB4WrapTup
-level L1
 realm shared
 import Core.Array
 pub domain Q = Int in 0..=10
@@ -13369,7 +12698,6 @@ pub export fn main(n: Int) -> Bool = {
       id: "domain/c94-neon-c93-b5-pipe-order",
       group: "domain",
       src: `module C94NeonB5PipeOrd
-level L1
 realm shared
 import Core.Array
 import Core.ArrayBuilder
@@ -13394,7 +12722,6 @@ pub export fn main(n: Int) -> Int = {
       id: "errors/c94-rev-itry-contains-first2",
       group: "errors",
       src: `module C94RevItryFirst2
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -13419,7 +12746,6 @@ pub export fn main(n: Int) -> Int = {
       id: "contracts/c94-rev-itry-contains-req-helper",
       group: "contracts",
       src: `module C94RevItryReq
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -13447,7 +12773,6 @@ pub export fn main(n: Int) -> Int
       id: "contracts/c94-rev-itry-contains-wrap-rec-match",
       group: "contracts",
       src: `module C94RevItryWrapMatch
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -13476,7 +12801,6 @@ pub export fn main(n: Int) -> Int
       id: "contracts/c94-rev-rec-lit-match-itry-req-ok",
       group: "contracts",
       src: `module C94RevRecLitMatchItry
-level L1
 realm shared
 pub domain Q = Int in 0..=10
 pub error E = | Boom
@@ -13502,7 +12826,6 @@ pub export fn main(n: Int) -> Int
       id: "contracts/c94-rev-struct-lit-match-itry-req-ok",
       group: "contracts",
       src: `module C94RevStructLitMatchItry
-level L1
 realm shared
 pub domain Q = Int in 0..=10
 pub error E = | Boom
@@ -13532,7 +12855,6 @@ pub export fn main(n: Int) -> Int
       id: "domain/c95-p01-pipe-arr-get-fold-dbv",
       group: "domain",
       src: `module C95P01PipeGet
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -13549,7 +12871,6 @@ pub export fn main(n: Int) -> Bool = {
       id: "domain/c95-p01-paren-arr-get-fold-dbv",
       group: "domain",
       src: `module C95P01ParenGet
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -13566,7 +12887,6 @@ pub export fn main(n: Int) -> Bool = {
       id: "domain/c95-p02-first-x-y-fold-ok",
       group: "domain",
       src: `module C95P02First
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -13584,7 +12904,6 @@ pub export fn main(n: Int) -> Bool = {
       id: "domain/c95-p02-fst-x-y-fold-dbv",
       group: "domain",
       src: `module C95P02Fst
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -13602,7 +12921,6 @@ pub export fn main(n: Int) -> Bool = {
       id: "domain/c95-p02-pipe-id-fold-dbv",
       group: "domain",
       src: `module C95P02PipeId
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -13620,7 +12938,6 @@ pub export fn main(n: Int) -> Bool = {
       id: "domain/c95-p02-paren-contains-fold-dbv",
       group: "domain",
       src: `module C95P02ParCont
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -13637,7 +12954,6 @@ pub export fn main(n: Int) -> Bool = {
       id: "domain/c95-p05-contains-id-direct-fold-dbv",
       group: "domain",
       src: `module C95P05ContIdG
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -13655,7 +12971,6 @@ pub export fn main(n: Int) -> Bool = {
       id: "domain/c95-p05-contains-arr-get-pipe-fold-ok",
       group: "domain",
       src: `module C95P05ContGetF
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -13672,7 +12987,6 @@ pub export fn main(n: Int) -> Bool = {
       id: "contracts/c95-p03-struct-spread-try-req",
       group: "contracts",
       src: `module C95P03SpreadTry
-level L1
 realm shared
 pub error E = | Boom
 pub struct R { x: Int }
@@ -13693,7 +13007,6 @@ pub export fn main(n: Int) -> Int
       id: "contracts/c95-p03-struct-spread-imp-req",
       group: "contracts",
       src: `module C95P03SpreadImp
-level L1
 realm shared
 pub error E = | Boom
 pub struct R { x: Int }
@@ -13714,7 +13027,6 @@ pub export fn main(n: Int) -> Int
       id: "errors/c95-p04-fold-cb-block-try-ok",
       group: "errors",
       src: `module C95P04FoldCbTry
-level L1
 realm shared
 import Core.Array
 pub error E = | Boom
@@ -13734,7 +13046,6 @@ pub export fn main(n: Int) -> Int = try {
       id: "domain/c95-p06-set-div0-before-bad",
       group: "domain",
       src: `module C95P06SetOrder
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -13758,7 +13069,6 @@ pub export fn main(n: Int) -> Int = {
       id: "contracts/c95-p06-stop-op-mut-req-trap",
       group: "contracts",
       src: `module C95P06StopOpMut
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -13787,7 +13097,6 @@ pub export fn main(n: Int) -> Int
       id: "contracts/c95-neon-b3-1-fail-skip",
       group: "contracts",
       src: `module C95NeonB31FailSkip
-level L1
 realm shared
 pub error E = | Boom
 fn cf(n: Int) -> Int fails { E } = {
@@ -13807,7 +13116,6 @@ pub export fn main(n: Int) -> Int
       id: "contracts/c95-opus-b1-struct-req-trap",
       group: "contracts",
       src: `module C95OpusB1Struct
-level L1
 realm shared
 pub domain D = Int in 0..=10
 pub error E = | Boom
@@ -13831,7 +13139,6 @@ pub export fn main(n: Int) -> Int
       id: "contracts/c95-opus-b1-rec-req-ok",
       group: "contracts",
       src: `module C95OpusB1Rec
-level L1
 realm shared
 pub domain D = Int in 0..=10
 pub error E = | Boom
@@ -13854,7 +13161,6 @@ pub export fn main(n: Int) -> Int
       id: "contracts/c95-opus-b1-tup-req-ok",
       group: "contracts",
       src: `module C95OpusB1Tup
-level L1
 realm shared
 pub domain D = Int in 0..=10
 pub error E = | Boom
@@ -13877,7 +13183,6 @@ pub export fn main(n: Int) -> Int
       id: "contracts/c95-opus-b1-adt-req-ok",
       group: "contracts",
       src: `module C95OpusB1Adt
-level L1
 realm shared
 pub domain D = Int in 0..=10
 pub error E = | Boom
@@ -13901,7 +13206,6 @@ pub export fn main(n: Int) -> Int
       id: "contracts/c95-neon-b3-3-paren-contains-req-ok",
       group: "contracts",
       src: `module C95NeonB33ParenCont
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -13926,7 +13230,6 @@ pub export fn main(n: Int) -> Int
       id: "errors/c95-neon-b1-fold-dom-arr-fail",
       group: "errors",
       src: `module C95NeonB1FoldArr
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -13946,7 +13249,6 @@ pub export fn main(n: Int) -> D fails { E } = {
       id: "errors/c95-neon-b1-fold-dom-try-catch",
       group: "errors",
       src: `module C95NeonB1FoldTry
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -13969,7 +13271,6 @@ pub export fn main(n: Int) -> Int = {
       id: "errors/c95-neon-b2-closure-tup-call",
       group: "errors",
       src: `module C95NeonB2ClosTup
-level L1
 realm shared
 pub domain D = Int in 0..=10
 pub error E = | Boom
@@ -13987,7 +13288,6 @@ pub export fn main(n: Int) -> Int = {
       id: "errors/c95-neon-b2-closure-tup-pipe",
       group: "errors",
       src: `module C95NeonB2ClosPipe
-level L1
 realm shared
 pub domain D = Int in 0..=10
 pub error E = | Boom
@@ -14005,7 +13305,6 @@ pub export fn main(n: Int) -> Int = {
       id: "contracts/c95-neon-b2-named-may-tup-req",
       group: "contracts",
       src: `module C95NeonB2MayTup
-level L1
 realm shared
 pub domain D = Int in 0..=10
 pub error E = | Boom
@@ -14024,7 +13323,6 @@ pub export fn main(n: Int) -> Int
       id: "errors/c95-neon-b4-1-contains-first-f",
       group: "errors",
       src: `module C95NeonB41FirstF
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -14046,7 +13344,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c95-neon-b4-3-let-set-div0",
       group: "domain",
       src: `module C95NeonB43SetDiv0
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int
@@ -14070,7 +13367,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c95-opus-b2-contains-tup-fold-dbv",
       group: "domain",
       src: `module C95OpusB2TupFold
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -14087,7 +13383,6 @@ pub export fn main(n: Int) -> Bool = {
       id: "domain/c95-opus-b3-wrap-hd-fold-inv-dbv",
       group: "domain",
       src: `module C95OpusB3WrapHd
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -14107,7 +13402,6 @@ pub export fn main(n: Int) -> Bool = {
       id: "contracts/c96-opus-b1-closure-struct-req-trap",
       group: "contracts",
       src: `module C96OpusB1StructTrap
-level L1
 realm shared
 error E = | Boom
 pub struct P { a: Int, b: Int }
@@ -14129,7 +13423,6 @@ pub export fn main(n: Int) -> Int requires valid(n: n) = n
       id: "contracts/c96-opus-b1-closure-struct-field-req-ok",
       group: "contracts",
       src: `module C96OpusB1StructFieldOk
-level L1
 realm shared
 error E = | Boom
 pub struct P { a: Int, b: Int }
@@ -14147,7 +13440,6 @@ pub export fn main(n: Int) -> Int requires price(n: n) == 0 = n
       id: "contracts/c96-opus-b1-closure-record-req-ok",
       group: "contracts",
       src: `module C96OpusB1RecordOk
-level L1
 realm shared
 error E = | Boom
 fn may(n: Int) -> Int fails E = if n < 0 { fail Boom } else { n }
@@ -14164,7 +13456,6 @@ pub export fn main(n: Int) -> Int requires price(n: n) == 0 = n
       id: "contracts/c96-opus-b1-closure-tuple-req-ok",
       group: "contracts",
       src: `module C96OpusB1TupleOk
-level L1
 realm shared
 error E = | Boom
 fn may(n: Int) -> Int fails E = if n < 0 { fail Boom } else { n }
@@ -14181,7 +13472,6 @@ pub export fn main(n: Int) -> Int requires price(n: n) == 0 = n
       id: "contracts/c96-opus-b1-closure-adt-sv-req-ok",
       group: "contracts",
       src: `module C96OpusB1AdtSvOk
-level L1
 realm shared
 error E = | Boom
 pub type Box =
@@ -14208,7 +13498,6 @@ pub export fn main(n: Int) -> Int requires price(n: n) == 0 = n
       id: "contracts/c96-opus-b1-closure-adt-pv-req-ok",
       group: "contracts",
       src: `module C96OpusB1AdtPvOk
-level L1
 realm shared
 error E = | Boom
 pub type Box =
@@ -14236,7 +13525,6 @@ pub export fn main(n: Int) -> Int requires price(n: n) == 0 = n
       id: "errors/c96-p03-contains-op-direct-div0-before-boom",
       group: "errors",
       src: `module C96P03Direct
-level L1
 realm shared
 import Core.Array
 error E = | Boom
@@ -14256,7 +13544,6 @@ pub export fn main(n: Int) -> Int = try {
       id: "errors/c96-p03-contains-op-paren-div0-before-boom",
       group: "errors",
       src: `module C96P03Paren
-level L1
 realm shared
 import Core.Array
 error E = | Boom
@@ -14276,7 +13563,6 @@ pub export fn main(n: Int) -> Int = try {
       id: "errors/c96-p03-contains-op-pipe-div0-before-boom",
       group: "errors",
       src: `module C96P03Pipe
-level L1
 realm shared
 import Core.Array
 error E = | Boom
@@ -14296,7 +13582,6 @@ pub export fn main(n: Int) -> Int = try {
       id: "errors/c96-p03-contains-op-implicit-try-div0-before-boom",
       group: "errors",
       src: `module C96P03Imp
-level L1
 realm shared
 import Core.Array
 error E = | Boom
@@ -14317,7 +13602,6 @@ pub export fn main(n: Int) -> Int = try {
       id: "domain/c96-ssot-01-q-eq-T-sub-q",
       group: "domain",
       src: `module C96Ssot01
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -14334,7 +13618,6 @@ pub export fn main(n: Int) -> Bool = {
       id: "domain/c96-ssot-03-first-q-F-eq-q",
       group: "domain",
       src: `module C96Ssot03
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -14351,7 +13634,6 @@ pub export fn main(n: Int) -> Bool = {
       id: "domain/c96-ssot-07-contains-q-fst-q-F",
       group: "domain",
       src: `module C96Ssot07
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -14369,7 +13651,6 @@ pub export fn main(n: Int) -> Bool = {
       id: "domain/c96-ssot-08-contains-q-F-pipe-id",
       group: "domain",
       src: `module C96Ssot08
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -14387,7 +13668,6 @@ pub export fn main(n: Int) -> Bool = {
       id: "domain/c96-ssot-09-contains-arr-F-q",
       group: "domain",
       src: `module C96Ssot09
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -14404,7 +13684,6 @@ pub export fn main(n: Int) -> Bool = {
       id: "domain/c96-ssot-10-arr-q-eq-map-F",
       group: "domain",
       src: `module C96Ssot10
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -14421,7 +13700,6 @@ pub export fn main(n: Int) -> Bool = {
       id: "domain/c96-ssot-11-arr-q-eq-set-F",
       group: "domain",
       src: `module C96Ssot11
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -14437,7 +13715,6 @@ pub export fn main(n: Int) -> Bool = {
       id: "domain/c96-ssot-12-arr-q-eq-push-F",
       group: "domain",
       src: `module C96Ssot12
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -14453,7 +13730,6 @@ pub export fn main(n: Int) -> Bool = {
       id: "domain/c96-ssot-13-arr-q-eq-concat-F",
       group: "domain",
       src: `module C96Ssot13
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -14469,7 +13745,6 @@ pub export fn main(n: Int) -> Bool = {
       id: "domain/c96-ssot-14-contains-q-pipe-second-F",
       group: "domain",
       src: `module C96Ssot14
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -14486,7 +13761,6 @@ pub export fn main(n: Int) -> Bool = {
       id: "domain/c96-ssot-16-paren-contains-q-id-F",
       group: "domain",
       src: `module C96Ssot16
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -14503,7 +13777,6 @@ pub export fn main(n: Int) -> Bool = {
       id: "domain/c96-ssot-17-contains-q-second-F-q",
       group: "domain",
       src: `module C96Ssot17
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -14522,7 +13795,6 @@ pub export fn main(n: Int) -> Bool = {
       id: "errors/c96-neon-b2-lam-fail-let",
       group: "errors",
       src: `module C96NB2LamLet
-level L1
 realm shared
 error E = | Boom
 pub export fn main(n: Int) -> Int = {
@@ -14540,7 +13812,6 @@ pub export fn main(n: Int) -> Int = {
       id: "errors/c96-neon-b2-lam-fail-compound",
       group: "errors",
       src: `module C96NB2LamCmp
-level L1
 realm shared
 error E = | Boom
 pub struct R { x: Int }
@@ -14566,7 +13837,6 @@ pub export fn main(n: Int) -> Int = {
       id: "contracts/c96-neon-b2-lam-contract-spread",
       group: "contracts",
       src: `module C96NB2LamCSp
-level L1
 realm shared
 error E = | Boom
 pub struct R { x: Int }
@@ -14584,7 +13854,6 @@ pub export fn main(n: Int) -> Int requires h(n: n) == 99 = 1
       id: "contracts/c96-neon-b2-lam-contract-struct",
       group: "contracts",
       src: `module C96NB2LamCSt
-level L1
 realm shared
 error E = | Boom
 pub domain D = Int in 0..=10
@@ -14604,7 +13873,6 @@ pub export fn main(n: Int) -> Int requires h(n: n) == 99 = 1
       id: "errors/c96-neon-b2-trymap-direct-fail",
       group: "errors",
       src: `module C96NB2TmDir
-level L1
 realm shared
 import Core.Array
 error E = | Boom
@@ -14632,7 +13900,6 @@ pub export fn main(n: Int) -> Int = {
       id: "errors/c96-neon-b2-trymap-pipe-fail",
       group: "errors",
       src: `module C96NB2TmPipe
-level L1
 realm shared
 import Core.Array
 error E = | Boom
@@ -14653,7 +13920,6 @@ pub export fn main(n: Int) -> Int = try {
       id: "errors/c96-rev-trymap-implicit-try-direct-pipe",
       group: "errors",
       src: `module C96RevTmImp
-level L1
 realm shared
 import Core.Array
 error E = | Boom
@@ -14685,7 +13951,6 @@ pub export fn main(n: Int) -> Int = {
       id: "contracts/c96-rev-trymap-implicit-try-req",
       group: "contracts",
       src: `module C96RevTmImpReq
-level L1
 realm shared
 import Core.Array
 error E = | Boom
@@ -14709,7 +13974,6 @@ pub export fn main(n: Int) -> Int requires h(n: n) == 99 = 1
       id: "domain/c97-b2-fold-elem-d-direct",
       group: "domain",
       src: `module C97B2FoldElemDDir
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -14728,7 +13992,6 @@ pub export fn main(n: Int) -> Bool = {
       id: "domain/c97-b2-fold-elem-d-pipe",
       group: "domain",
       src: `module C97B2FoldElemDPipe
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -14747,7 +14010,6 @@ pub export fn main(n: Int) -> Bool = {
       id: "domain/c97-b2-fold-elem-d-let-stmt",
       group: "domain",
       src: `module C97B2FoldElemDLet
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -14767,7 +14029,6 @@ pub export fn main(n: Int) -> Bool = {
       id: "domain/c97-b2-fold-elem-tup-dd-direct",
       group: "domain",
       src: `module C97B2FoldElemTupDir
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -14784,7 +14045,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c97-b2-fold-elem-tup-dd-pipe",
       group: "domain",
       src: `module C97B2FoldElemTupPipe
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -14801,7 +14061,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c97-b2-fold-elem-arr-d",
       group: "domain",
       src: `module C97B2FoldElemArr
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -14818,7 +14077,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c97-b2-fold-elem-rec-d",
       group: "domain",
       src: `module C97B2FoldElemRec
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -14835,7 +14093,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c97-b2-fold-elem-struct-d",
       group: "domain",
       src: `module C97B2FoldElemStruct
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -14853,7 +14110,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c97-b2-fold-elem-adt-d",
       group: "domain",
       src: `module C97B2FoldElemAdt
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -14871,7 +14127,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c97-b2-map-elem-arr-d-direct",
       group: "domain",
       src: `module C97B2MapElemArrDir
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -14888,7 +14143,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c97-b2-map-elem-arr-d-pipe",
       group: "domain",
       src: `module C97B2MapElemArrPipe
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -14905,7 +14159,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c97-b2-all-elem-d-pipe",
       group: "domain",
       src: `module C97B2AllElemDPipe
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -14922,7 +14175,6 @@ pub export fn main(n: Int) -> Bool = {
       id: "domain/c97-b2-countby-elem-d-pipe",
       group: "domain",
       src: `module C97B2CntElemDPipe
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -14939,7 +14191,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c97-b2-trymap-elem-d",
       group: "domain",
       src: `module C97B2TryMapElemD
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -14959,7 +14210,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c97-b3-map-ret-d-eq",
       group: "domain",
       src: `module C97B3MapRetEq
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -14976,7 +14226,6 @@ pub export fn main(n: Int) -> Bool = {
       id: "domain/c97-p03-fold-ret-d-direct",
       group: "domain",
       src: `module C97P03FoldRetDir
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -14994,7 +14243,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c97-p03-fold-ret-d-pipe",
       group: "domain",
       src: `module C97P03FoldRetPipe
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -15012,7 +14260,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c97-nb2-fold-ret-pos-direct",
       group: "domain",
       src: `module C97NB2FoldRetPosDir
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int invariant self > 0
@@ -15029,7 +14276,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c97-nb2-fold-ret-pos-pipe",
       group: "domain",
       src: `module C97NB2FoldRetPosPipe
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int invariant self > 0
@@ -15047,7 +14293,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c97-c96b1-blk-fold-nonempty-direct",
       group: "domain",
       src: `module C97B1BlkNonEmptyDir
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -15067,7 +14312,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c97-c96b1-blk-fold-empty-direct",
       group: "domain",
       src: `module C97B1BlkEmptyDir
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -15088,7 +14332,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c97-c96b1c-blk-fold-inv-direct",
       group: "domain",
       src: `module C97B1BlkInvDir
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -15108,7 +14351,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c97-c96b1c-blk-fold-inv-pipe",
       group: "domain",
       src: `module C97B1BlkInvPipe
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -15129,7 +14371,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c98-opus-b1-smalld-ret-d-let-direct",
       group: "domain",
       src: `module C98OpusB1LetDir
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -15150,7 +14391,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c98-opus-b1-smalld-ret-d-pipe",
       group: "domain",
       src: `module C98OpusB1Pipe
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -15171,7 +14411,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c98-opus-b1-smalld-ret-d-expr-inv",
       group: "domain",
       src: `module C98OpusB1ExprInv
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -15193,7 +14432,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c98-opus-b1-even-ret-pos",
       group: "domain",
       src: `module C98OpusB1EvenPos
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -15215,7 +14453,6 @@ pub export fn main(n: Int) -> Int = {
       id: "errors/c98-neon-b1-blk-fold-boom-direct",
       group: "errors",
       src: `module C98NB1BoomDir
-level L1
 realm shared
 import Core.Array
 error E = | Boom
@@ -15241,7 +14478,6 @@ pub export fn main(n: Int) -> Int = {
       id: "errors/c98-neon-b1-blk-fold-boom-pipe-inv",
       group: "errors",
       src: `module C98NB1BoomPipeInv
-level L1
 realm shared
 import Core.Array
 error E = | Boom
@@ -15267,7 +14503,6 @@ pub export fn main(n: Int) -> Int = {
       id: "errors/c98-neon-b1-blk-fold-div0-direct",
       group: "errors",
       src: `module C98NB1Div0Dir
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -15290,7 +14525,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c98-rev-smalld-pre-d-post-empty-let",
       group: "domain",
       src: `module C98RevM11
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -15315,7 +14549,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c98-rev-smalld-pre-d-post-empty-pipe",
       group: "domain",
       src: `module C98RevX5
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -15340,7 +14573,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c98-rev-smalld-pre-d-post-inv-before-loop",
       group: "domain",
       src: `module C98RevM19
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -15362,7 +14594,6 @@ pub export fn main(n: Int) -> Int = {
       id: "array/c99-p03-fold-closure-tuple-direct",
       group: "array",
       src: `module C99P03TupDir
-level L1
 realm shared
 import Core.Array
 pub export fn main(n: Int) -> Int = {
@@ -15377,7 +14608,6 @@ pub export fn main(n: Int) -> Int = {
       id: "array/c99-p03-fold-closure-fn-pipe",
       group: "array",
       src: `module C99P03FnPipe
-level L1
 realm shared
 import Core.Array
 pub export fn main(n: Int) -> Int = {
@@ -15393,7 +14623,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c99-b2-wider-p0-d-vs-small-init",
       group: "domain",
       src: `module C99B2WiderP0Init
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -15414,7 +14643,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c99-b2-wider-d-ret-d-vs-small",
       group: "domain",
       src: `module C99B2WiderRetSmall
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -15437,7 +14665,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c99-b2-wider-int-vs-pos",
       group: "domain",
       src: `module C99B2WiderIntPos
-level L1
 realm shared
 import Core.Array
 pub opaque type Pos = Int invariant self > 0
@@ -15458,7 +14685,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c99-b2-even-ret-smalld",
       group: "domain",
       src: `module C99B2EvenRetSmallD
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -15482,7 +14708,6 @@ pub export fn main(n: Int) -> Int = {
       id: "errors/c99-c98b1-tup-init-boom-direct",
       group: "errors",
       src: `module C99NB1TupBoomDir
-level L1
 realm shared
 import Core.Array
 error E = | Boom
@@ -15508,7 +14733,6 @@ pub export fn main(n: Int) -> Int = {
       id: "errors/c99-c98b1-tup-init-div0-direct",
       group: "errors",
       src: `module C99NB1TupDiv0Dir
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -15531,7 +14755,6 @@ pub export fn main(n: Int) -> Int = {
       id: "errors/c99-c98b1-rec-init-boom-pipe",
       group: "errors",
       src: `module C99NB1RecBoomPipe
-level L1
 realm shared
 import Core.Array
 error E = | Boom
@@ -15558,7 +14781,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c100-fast-add-even-int-direct",
       group: "domain",
       src: `module C100EvenDir
-level L1
 realm shared
 import Core.Array
 pub opaque type Even = Int invariant self % 2 == 0
@@ -15576,7 +14798,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c100-fast-add-even-int-pipe",
       group: "domain",
       src: `module C100EvenPipe
-level L1
 realm shared
 import Core.Array
 pub opaque type Even = Int invariant self % 2 == 0
@@ -15594,7 +14815,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c100-fast-add-even-int-tail-ret",
       group: "domain",
       src: `module C100EvenTail
-level L1
 realm shared
 import Core.Array
 pub opaque type Even = Int invariant self % 2 == 0
@@ -15612,7 +14832,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c100-fast-add-even-dec53",
       group: "domain",
       src: `module C100EvenDec
-level L1
 realm shared
 import Core.Array
 import Core.Decimal
@@ -15631,7 +14850,6 @@ pub export fn main(n: Int) -> Int = {
       id: "contracts/c100-double-discard-inv-direct-pipe-nested",
       group: "contracts",
       src: `module C100DiscardInv
-level L1
 realm shared
 import Core.Array
 pub export fn main(n: Int) -> Int = {
@@ -15649,7 +14867,6 @@ pub export fn main(n: Int) -> Int = {
       id: "contracts/c100-double-discard-inv-expr-pos",
       group: "contracts",
       src: `module C100DiscardExpr
-level L1
 realm shared
 import Core.Array
 pub export fn main(n: Int) -> Int = (Array.fold([1, 2], init: n, invariant (_, _) => true, step: fn(acc, i) => acc + i)) + 1
@@ -15662,7 +14879,6 @@ pub export fn main(n: Int) -> Int = (Array.fold([1, 2], init: n, invariant (_, _
       id: "patterns/c101-user-adt-ok-down",
       group: "patterns",
       src: `module C101UserAdtOk
-level L1
 realm shared
 pub type Health = | Ok | Down
 fn code(h: Health) -> Int = match h {
@@ -15678,7 +14894,6 @@ pub export fn main(n: Int) -> Int = code(h: if n > 0 { Health.Ok } else { Health
       id: "patterns/c101-user-adt-ok-payload",
       group: "patterns",
       src: `module C101UserResOk
-level L1
 realm shared
 pub type Res = | Ok(Int) | Err(Int)
 pub export fn main(n: Int) -> Int = {
@@ -15696,7 +14911,6 @@ pub export fn main(n: Int) -> Int = {
       id: "errors/c101-user-error-ok-nullary",
       group: "errors",
       src: `module C101ErrOk
-level L1
 realm shared
 pub error E = | Boom | Ok
 fn boom() -> Int fails E = fail E.Ok
@@ -15712,7 +14926,6 @@ pub export fn main(n: Int) -> Int = try { boom() } catch {
       id: "errors/c101-user-error-ok-payload",
       group: "errors",
       src: `module C101ErrOkPay
-level L1
 realm shared
 pub error E = | Boom | Ok(Int) | Fail(Int)
 fn boom(n: Int) -> Int fails E = if n > 0 { fail E.Ok(42) } else { fail E.Fail(9) }
@@ -15729,17 +14942,19 @@ pub export fn main(n: Int) -> Int = try { boom(n: n) } catch {
       id: "contracts/c101-ensures-outcome-fail-ok",
       group: "contracts",
       src: `module C101EnsFailOk
-level L1
 realm shared
 pub error E = | Boom | Ok
 fn boom() -> Int fails E
-  ensures match outcome {
+= fail E.Ok
+pub export fn main(n: Int) -> Int = try { boom() } catch { Boom => 1, Ok => 2, }
+
+summary rule "boom" for boom {
+  match outcome {
     Ok(_) => true,
     Fail(Ok) => false,
     Fail(_) => true,
   }
-= fail E.Ok
-pub export fn main(n: Int) -> Int = try { boom() } catch { Boom => 1, Ok => 2, }
+}
 `,
       fn: "C101EnsFailOk.main",
       args: [vInt(1)],
@@ -15749,7 +14964,6 @@ pub export fn main(n: Int) -> Int = try { boom() } catch { Boom => 1, Ok => 2, }
       id: "patterns/c101-user-adt-ceil-floor",
       group: "patterns",
       src: `module C101UserCeilFloor
-level L1
 realm shared
 pub type Mode = | Ceil | Floor
 fn val(m: Mode) -> Int = match m {
@@ -15766,7 +14980,6 @@ pub export fn main(n: Int) -> Int = val(m: if n > 0 { Mode.Ceil } else { Mode.Fl
       id: "patterns/c101-record-bigint-lit",
       group: "patterns",
       src: `module C101RecBig
-level L1
 realm shared
 pub export fn main(n: Int) -> Int = {
   let x: BigInt = if n > 0 { 1 } else { 2 }
@@ -15784,7 +14997,6 @@ pub export fn main(n: Int) -> Int = {
       id: "patterns/c101-record-decbig-lit",
       group: "patterns",
       src: `module C101RecDecBig
-level L1
 realm shared
 import Core.Decimal
 pub export fn main(n: Int) -> Int = {
@@ -15803,7 +15015,6 @@ pub export fn main(n: Int) -> Int = {
       id: "patterns/c101-gen-struct-bigint-decbig",
       group: "patterns",
       src: `module C101GenStructNum
-level L1
 realm shared
 import Core.Decimal
 pub struct Box(a) { x: a }
@@ -15829,20 +15040,22 @@ pub export fn main(n: Int) -> Int = {
       id: "contracts/c101-ensures-outcome-ok-dec53-lit",
       group: "contracts",
       src: `module C101EnsDec53
-level L1
 realm shared
 import Core.Decimal
 pub error E = | A
 fn f() -> Decimal53(2) fails E
-  ensures match outcome {
-    Ok(1.00d) => false,
-    Ok(_) => true,
-    Fail(E.A) => true,
-  }
 = 1.00d
 pub export fn main(n: Int) -> Int = {
   let _r = try { f() } catch { A => 0.00d, }
   n
+}
+
+summary rule "f" for f {
+  match outcome {
+    Ok(1.00d) => false,
+    Ok(_) => true,
+    Fail(E.A) => true,
+  }
 }
 `,
       fn: "C101EnsDec53.main",
@@ -15853,20 +15066,22 @@ pub export fn main(n: Int) -> Int = {
       id: "contracts/c101-ensures-outcome-ok-decbig-lit",
       group: "contracts",
       src: `module C101EnsDecBig
-level L1
 realm shared
 import Core.Decimal
 pub error E = | A
 fn f() -> DecimalBig(2) fails E
-  ensures match outcome {
-    Ok(1.25d) => false,
-    Ok(_) => true,
-    Fail(E.A) => true,
-  }
 = 1.25d
 pub export fn main(n: Int) -> Int = {
   let _r = try { f() } catch { A => 0.00d, }
   n
+}
+
+summary rule "f" for f {
+  match outcome {
+    Ok(1.25d) => false,
+    Ok(_) => true,
+    Fail(E.A) => true,
+  }
 }
 `,
       fn: "C101EnsDecBig.main",
@@ -15878,7 +15093,6 @@ pub export fn main(n: Int) -> Int = {
       id: "contracts/c101-fold-inv-div0-direct",
       group: "contracts",
       src: `module C101InvDivDir
-level L1
 realm shared
 import Core.Array
 pub export fn main(n: Int) -> Int = Array.fold([1, 2], init: n, invariant (i, _a) => 1 / (i - i) == 0, step: fn(a, x) => a + x)
@@ -15891,7 +15105,6 @@ pub export fn main(n: Int) -> Int = Array.fold([1, 2], init: n, invariant (i, _a
       id: "contracts/c101-fold-inv-div0-pipe",
       group: "contracts",
       src: `module C101InvDivPipe
-level L1
 realm shared
 import Core.Array
 pub export fn main(n: Int) -> Int = [1, 2] |> Array.fold(init: n, invariant (i, _a) => 1 / (i - i) == 0, step: fn(a, x) => a + x)
@@ -15904,7 +15117,6 @@ pub export fn main(n: Int) -> Int = [1, 2] |> Array.fold(init: n, invariant (i, 
       id: "contracts/c101-fold-inv-oob-direct",
       group: "contracts",
       src: `module C101InvOobDir
-level L1
 realm shared
 import Core.Array
 pub export fn main(n: Int) -> Int = {
@@ -15920,7 +15132,6 @@ pub export fn main(n: Int) -> Int = {
       id: "contracts/c101-fold-inv-oob-pipe",
       group: "contracts",
       src: `module C101InvOobPipe
-level L1
 realm shared
 import Core.Array
 pub export fn main(n: Int) -> Int = {
@@ -15937,7 +15148,6 @@ pub export fn main(n: Int) -> Int = {
       id: "patterns/c102-rounding-mode-match-unq",
       group: "patterns",
       src: `module C102RMUnq
-level L1
 realm shared
 import Core.Decimal
 fn code(m: RoundingMode) -> Int = match m {
@@ -15955,7 +15165,6 @@ pub export fn main(n: Int) -> Int = code(m: HalfEven) * 1000 + code(m: Floor) * 
       id: "patterns/c102-rounding-mode-match-qual-core",
       group: "patterns",
       src: `module C102RMCore
-level L1
 realm shared
 import Core.Decimal
 fn code(m: RoundingMode) -> Int = match m {
@@ -15973,7 +15182,6 @@ pub export fn main(n: Int) -> Int = code(m: Ceil) * 10 + code(m: Trunc)
       id: "contracts/c102-rounding-mode-requires-trap",
       group: "contracts",
       src: `module C102RMReq
-level L1
 realm shared
 import Core.Decimal
 fn check(m: RoundingMode) -> Int
@@ -15993,17 +15201,19 @@ pub export fn main(n: Int) -> Int = check(m: Ceil)
       id: "contracts/c102-ensures-outcome-qual-ok-trap",
       group: "contracts",
       src: `module C102OutQualEns
-level L1
 realm shared
 pub error E = | Boom
 fn f(n: Int) -> Int fails E
-  ensures match outcome {
+= n
+pub export fn main(n: Int) -> Int = try { f(n: n) } catch { Boom => 0, }
+
+summary rule "f" for f {
+  match outcome {
     Outcome.Ok(6) => false,
     Ok(_) => true,
     Core.Outcome.Fail(_) => true,
   }
-= n
-pub export fn main(n: Int) -> Int = try { f(n: n) } catch { Boom => 0, }
+}
 `,
       fn: "C102OutQualEns.main",
       args: [vInt(6)],
@@ -16013,17 +15223,19 @@ pub export fn main(n: Int) -> Int = try { f(n: n) } catch { Boom => 0, }
       id: "contracts/c102-ensures-outcome-core-fail-trap",
       group: "contracts",
       src: `module C102OutCoreFailEns
-level L1
 realm shared
 pub error E = | Boom | Other
 fn f() -> Int fails E
-  ensures match outcome {
+= fail E.Boom
+pub export fn main(n: Int) -> Int = try { f() } catch { Boom => 9, Other => 1, }
+
+summary rule "f" for f {
+  match outcome {
     Outcome.Ok(_) => true,
     Core.Outcome.Fail(E.Boom) => false,
     Outcome.Fail(_) => true,
   }
-= fail E.Boom
-pub export fn main(n: Int) -> Int = try { f() } catch { Boom => 9, Other => 1, }
+}
 `,
       fn: "C102OutCoreFailEns.main",
       args: [vInt(0)],
@@ -16034,7 +15246,6 @@ pub export fn main(n: Int) -> Int = try { f() } catch { Boom => 9, Other => 1, }
       id: "patterns/c102-wrap32-pat-exec",
       group: "patterns",
       src: `module C102W32Exec
-level L1
 realm shared
 pub export fn main(n: Int) -> Int = {
   let x: WrapInt32 = -1
@@ -16051,7 +15262,6 @@ pub export fn main(n: Int) -> Int = {
       id: "contracts/c102-wrap32-pat-requires-trap",
       group: "contracts",
       src: `module C102W32Req
-level L1
 realm shared
 fn g(x: WrapInt32) -> Int
   requires match x {
@@ -16070,7 +15280,6 @@ pub export fn main(n: Int) -> Int = g(x: -1)
       id: "patterns/c102-leading-zero-int-pat",
       group: "patterns",
       src: `module C102LeadZero
-level L1
 realm shared
 pub export fn main(n: Int) -> Int = match n {
   01 => 100 + 01,
@@ -16086,7 +15295,6 @@ pub export fn main(n: Int) -> Int = match n {
       id: "domain/c96-neon-b3-fold-order-fail-direct-inv",
       group: "domain",
       src: `module C96NB3FODirInv
-level L1
 realm shared
 import Core.Array
 error E = | Boom
@@ -16111,7 +15319,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c96-neon-b3-fold-order-fail-direct",
       group: "domain",
       src: `module C96NB3FODir
-level L1
 realm shared
 import Core.Array
 error E = | Boom
@@ -16136,7 +15343,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c96-neon-b3-fold-order-fail-pipe-inv",
       group: "domain",
       src: `module C96NB3FOPipeInv
-level L1
 realm shared
 import Core.Array
 error E = | Boom
@@ -16161,7 +15367,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c96-neon-b3-fold-order-fail-pipe",
       group: "domain",
       src: `module C96NB3FOPipe
-level L1
 realm shared
 import Core.Array
 error E = | Boom
@@ -16186,7 +15391,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c96-neon-b3-fold-order-div0-direct",
       group: "domain",
       src: `module C96NB3DivDir
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -16205,7 +15409,6 @@ pub export fn main(n: Int) -> Int = {
       id: "domain/c96-neon-b3-fold-order-div0-pipe",
       group: "domain",
       src: `module C96NB3DivPipe
-level L1
 realm shared
 import Core.Array
 pub domain D = Int in 0..=10
@@ -16235,10 +15438,10 @@ function evalOracle(tc: EvalCase): EvalResult {
   try {
     let outcome;
     if (tc.files) {
-      const prog = typecheckProgram(Object.values(tc.files).map((s) => parseModule(s)));
+      const prog = typecheckProgram(Object.values(tc.files).map((s) => parseModule(oracleInput(s))));
       outcome = runProgramFn(prog, modName, fnName, tc.args, opts);
     } else {
-      const checked = typecheckModule(parseModule(tc.src!));
+      const checked = typecheckModule(parseModule(oracleInput(tc.src!)));
       outcome = runModuleFn(checked, fnName, tc.args, opts);
     }
     if (outcome.ok) return { status: "ok", value: toTagged(outcome.value) };

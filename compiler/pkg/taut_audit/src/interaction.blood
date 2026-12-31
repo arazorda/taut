@@ -6,12 +6,11 @@ namespace taut_audit
 // Traces statically:
 //   View(UiMsg) -> Machine (`on_ui` / `on_server`) -> app (`perform` / `load` / `subscriptions`)
 //     -> remote fn (HTTP method, path, auth, idempotent) -> server handler
-//     -> L3 Proved / Assumed callees + state field write/read bitmasks & updated screen regions.
+//     -> Unchecked / Assumed callees + state field write/read bitmasks & updated screen regions.
 
 pub struct CalleeTrustTrace {
     pub qualified: str,
-    pub level: str,
-    pub trust_tier: str, // "L3 Proved" | "L2 Tested" | "L1 Checked" | "L0 Unverified" | "Assumed"
+    pub trust_tier: str, // Structural analysis cannot establish proof.
     pub reason: str,
 }
 
@@ -60,7 +59,7 @@ pub struct InteractionEntry {
     pub ui_msg: str,
     pub trigger_expr: str,
     pub handler: str,
-    pub handler_l3_target: str,
+    pub handler_target: str,
     pub next_state: str,
     pub state_writes: Vec<str>,
     pub write_mask: u64,
@@ -108,7 +107,7 @@ pub struct InteractionReport {
 }
 
 // ---------------------------------------------------------------------------
-// Cross-module resolution helpers (shared with `separated_diff.blood`)
+// Cross-module resolution helpers (shared with `filmstrip.blood`)
 // ---------------------------------------------------------------------------
 
 pub fn ix_last_dot_pos(s: view str) -> u64 {
@@ -836,13 +835,13 @@ fn ix_block_delegated_transition_call(ast: taut_syntax.Ast, stmts: taut_syntax.S
 }
 
 @inline(never)
-fn ix_handler_l3_target(asts: [taut_syntax.Ast], fn_mi: u64, fn_di: u64) -> str {
+fn ix_handler_target(asts: [taut_syntax.Ast], fn_mi: u64, fn_di: u64) -> str {
     let ast = asts[fn_mi]
     match ast.decls[fn_di] {
         taut_syntax.TopDecl.Fn(fd) => {
             let mname = ast.path_str(ast.header.name)
             let fname = ast.idents[fd.name.to_u64()].name
-            if ast.header.level == taut_syntax.AssuranceLevel.L3 && (ix_fn_transitively_assumed(asts, fn_mi, fn_di, 0u32) is Option.None) {
+            if fd.ens_clauses.len > 0u32 && (ix_fn_transitively_assumed(asts, fn_mi, fn_di, 0u32) is Option.None) {
                 return "${mname}.${fname}"
             }
             if fd.body != taut_syntax.NO_ID {
@@ -859,7 +858,7 @@ fn ix_handler_l3_target(asts: [taut_syntax.Ast], fn_mi: u64, fn_di: u64) -> str 
                                 let full = vw_callee_full_path(ast, callee)
                                 match ix_resolve_fn(asts, fn_mi, full) {
                                     Option.Some((t_mi, t_di)) => {
-                                        if asts[t_mi].header.level == taut_syntax.AssuranceLevel.L3 && (ix_fn_transitively_assumed(asts, t_mi, t_di, 0u32) is Option.None) {
+                                        if (ix_fn_transitively_assumed(asts, t_mi, t_di, 0u32) is Option.None) {
                                             match asts[t_mi].decls[t_di] {
                                                 taut_syntax.TopDecl.Fn(tfd) => {
                                                     let tm = asts[t_mi].path_str(asts[t_mi].header.name)
@@ -1334,7 +1333,7 @@ fn ix_collect_server_callees(
         let k = "${mname}.assume"
         if !str_slice_contains(seen.view_of(), k) {
             seen.push(k.clone())
-            out.push(CalleeTrustTrace { qualified: k, level: ast.header.level.as_str(), trust_tier: "Assumed", reason: "assume expr" })
+            out.push(CalleeTrustTrace { qualified: k, trust_tier: "Assumed", reason: "assume expr" })
         }
     }
     let direct: Vec<str> = Vec.new()
@@ -1346,7 +1345,7 @@ fn ix_collect_server_callees(
             Option.Some(rsn) => {
                 if !str_slice_contains(seen.view_of(), c) {
                     seen.push(c.clone())
-                    out.push(CalleeTrustTrace { qualified: c.clone(), level: "Assumed", trust_tier: "Assumed", reason: rsn })
+                    out.push(CalleeTrustTrace { qualified: c.clone(), trust_tier: "Assumed", reason: rsn })
                 }
             }
             Option.None => {
@@ -1360,26 +1359,16 @@ fn ix_collect_server_callees(
                         let qual = "${cm}.${cn}"
                         if !str_slice_contains(seen.view_of(), qual) {
                             seen.push(qual.clone())
-                            let lvl = asts[c_mi].header.level
-                            let lvl_s = lvl.as_str()
                             let assumed_opt = ix_fn_transitively_assumed(asts, c_mi, c_di, 0u32)
                             let tier: str = match assumed_opt {
                                 Option.Some(_) => "Assumed",
-                                Option.None => {
-                                    if lvl == taut_syntax.AssuranceLevel.L3 { "L3 Proved" }
-                                    else if lvl == taut_syntax.AssuranceLevel.L2 { "L2 Tested" }
-                                    else if lvl == taut_syntax.AssuranceLevel.L1 { "L1 Checked" }
-                                    else { "L0 Unverified" }
-                                }
+                                Option.None => "Unchecked",
                             }
                             let rsn: str = match assumed_opt {
                                 Option.Some(r) => r,
-                                Option.None => if lvl == taut_syntax.AssuranceLevel.L3 { "pure L3" } else { lvl_s.clone() },
+                                Option.None => "No proof evidence loaded",
                             }
-                            let is_l3_proved = tier == "L3 Proved"
-                            out.push(CalleeTrustTrace { qualified: qual, level: lvl_s, trust_tier: tier, reason: rsn })
-                            // Recurse into non-L3 wrappers (L3 Proved callees are verified boundaries)
-                            if !is_l3_proved {
+                            out.push(CalleeTrustTrace { qualified: qual, trust_tier: tier, reason: rsn })
                                 match asts[c_mi].decls[c_di] {
                                     taut_syntax.TopDecl.Fn(cfd) => {
                                         if cfd.body != taut_syntax.NO_ID {
@@ -1388,13 +1377,12 @@ fn ix_collect_server_callees(
                                     }
                                     _ => {}
                                 }
-                            }
                         }
                     }
                     Option.None => {
                         if !ix_is_domain_or_builtin_method(c) && !str_slice_contains(seen.view_of(), c) {
                             seen.push(c.clone())
-                            out.push(CalleeTrustTrace { qualified: c.clone(), level: "Assumed", trust_tier: "Assumed", reason: "external/unresolved" })
+                            out.push(CalleeTrustTrace { qualified: c.clone(), trust_tier: "Assumed", reason: "external/unresolved" })
                         }
                     }
                 }
@@ -1497,7 +1485,7 @@ fn ix_trace_expr_remotes(
             Option.Some(rsn) => {
                 if !str_slice_contains(seen_fns.view_of(), "assumed:${c}") {
                     seen_fns.push("assumed:${c}")
-                    assumed.push(CalleeTrustTrace { qualified: c.clone(), level: "Assumed", trust_tier: "Assumed", reason: rsn })
+                    assumed.push(CalleeTrustTrace { qualified: c.clone(), trust_tier: "Assumed", reason: rsn })
                 }
             }
             Option.None => {
@@ -2021,9 +2009,9 @@ pub fn analyze_project_interactions(asts: [taut_syntax.Ast], root_path: view str
         let perf_opt: Option<(u64, u64)> = match matched_app { Option.Some(ai2) => app_perform_fn[ai2], Option.None => Option.None }
         let mach_qual: str = match matched_mach { Option.Some(mki) => machines[mki].qualified.clone(), Option.None => "" }
         let handler_qual: str = match matched_mach { Option.Some(mki) => machines[mki].on_ui_fn.clone(), Option.None => "" }
-        let handler_l3_qual: str = match matched_mach {
+        let handler_target: str = match matched_mach {
             Option.Some(mki) => match mach_ui_fn_opt[mki] {
-                Option.Some((f_mi, f_di)) => ix_handler_l3_target(asts, f_mi, f_di),
+                Option.Some((f_mi, f_di)) => ix_handler_target(asts, f_mi, f_di),
                 Option.None => "",
             },
             Option.None => "",
@@ -2078,7 +2066,7 @@ pub fn analyze_project_interactions(asts: [taut_syntax.Ast], root_path: view str
                 ui_msg: ctl.msg_ctor.clone(),
                 trigger_expr: ctl.trigger_expr.clone(),
                 handler: handler_qual.clone(),
-                handler_l3_target: handler_l3_qual.clone(),
+                handler_target: handler_target.clone(),
                 next_state: tr.next_state,
                 state_writes: tr.state_writes,
                 write_mask: tr.write_mask,
@@ -2152,12 +2140,11 @@ pub fn format_interactions_human(rep: InteractionReport) -> str {
             if it.handler.len() > 0u64 {
                 out.push_str(" (")
                 out.push_str(it.handler)
-                if it.handler_l3_target.len() > 0u64 {
-                    if it.handler_l3_target != it.handler {
+                if it.handler_target.len() > 0u64 {
+                    if it.handler_target != it.handler {
                         out.push_str(" -> ")
-                        out.push_str(it.handler_l3_target)
+                        out.push_str(it.handler_target)
                     }
-                    out.push_str(" [L3 Proved]")
                 }
                 out.push_byte(41u8)
             }
@@ -2285,8 +2272,6 @@ fn push_remote_trace_json(mut out: std.bytes.Bytes, rm: RemoteCallTrace) {
         let c = rm.callees[i]
         out.push_str("{\"qualified\":")
         push_json_str(mut out, c.qualified)
-        out.push_str(",\"level\":")
-        push_json_str(mut out, c.level)
         out.push_str(",\"trust_tier\":")
         push_json_str(mut out, c.trust_tier)
         out.push_str(",\"reason\":")
@@ -2466,9 +2451,9 @@ pub fn format_interactions_json(rep: InteractionReport) -> str {
         push_json_str(mut out, it.trigger_expr)
         out.push_str(",\"handler\":")
         push_json_str(mut out, it.handler)
-        if it.handler_l3_target.len() > 0u64 {
-            out.push_str(",\"handler_l3_target\":")
-            push_json_str(mut out, it.handler_l3_target)
+        if it.handler_target.len() > 0u64 {
+            out.push_str(",\"handler_target\":")
+            push_json_str(mut out, it.handler_target)
         }
         out.push_str(",\"next_state\":")
         push_json_str(mut out, it.next_state)

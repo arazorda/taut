@@ -182,7 +182,6 @@ async function main(): Promise<void> {
       proj,
       "src/P/Api.tt",
       `module P.Api
-level L1
 realm shared
 
 pub struct Cron {
@@ -319,7 +318,6 @@ pub remote fn collision() -> Rep
       proj,
       "src/P/Server.tt",
       `module P.Server
-level L1
 realm server
 
 import P.Api
@@ -428,7 +426,6 @@ pub remote fn collision(c: P.Api.Cron) -> P.Api.Rep
       proj,
       "src/P/Cli.tt",
       `module P.Cli
-level L1
 realm client
 
 import Core.Array

@@ -159,7 +159,7 @@ function checkRecipe() {
 async function main() {
   try {
     for (const mod of ["Std.Clipboard", "Std.Router", "Std.Storage"]) {
-      const wrong = build(["check", "--stdin", "--json"], "module Bad\nlevel L1\nrealm server\nimport " + mod + "\n");
+      const wrong = build(["check", "--stdin", "--json"], "module Bad\nrealm server\nimport " + mod + "\n");
       assert.equal(wrong.status, 1, mod + wrong.stdout);
       assert.match(wrong.stdout, /Realm/);
     }

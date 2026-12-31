@@ -8,6 +8,7 @@
  *   node compiler/tests/diff_phase6a.ts --bin <path-to-tautc>
  */
 
+import { lockContracts, stdOverlay } from "./rulesV1.ts";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
@@ -25,6 +26,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(__dirname, "../..");
+const STD_DIR = resolve(REPO_ROOT, "std");
 const STD_MANIFEST = resolve(REPO_ROOT, "std/manifest.json");
 
 function parseBin(): string {
@@ -92,7 +94,6 @@ async function main(): Promise<void> {
         proj,
         "src/App/Orders.tt",
         `module App.Orders
-level L1
 realm shared
 import Core.Text
 
@@ -373,52 +374,52 @@ pub export fn get_db_config_schema_dot() -> ConfigSchema(DbConfig) = DbConfig.co
       const negCases: Array<[string, string, string]> = [
         [
           "Secret in <Type>.schema",
-          `module Neg.S1\nlevel L1\nrealm shared\npub struct Cfg { api_key: Secret(Text) }\npub fn bad() -> Schema(Cfg) = Cfg.schema\n`,
+          `module Neg.S1\nrealm shared\npub struct Cfg { api_key: Secret(Text) }\npub fn bad() -> Schema(Cfg) = Cfg.schema\n`,
           "SecretInSchema",
         ],
         [
           "StaticText.schema",
-          `module Neg.S2\nlevel L1\nrealm shared\npub fn bad() -> Int = { let _ = StaticText.schema\n 0 }\n`,
+          `module Neg.S2\nrealm shared\npub fn bad() -> Int = { let _ = StaticText.schema\n 0 }\n`,
           "SchemaForbiddenType",
         ],
         [
           "Url.schema",
-          `module Neg.S3\nlevel L1\nrealm shared\npub fn bad() -> Int = { let _ = Url.schema\n 0 }\n`,
+          `module Neg.S3\nrealm shared\npub fn bad() -> Int = { let _ = Url.schema\n 0 }\n`,
           "SchemaForbiddenType",
         ],
         [
           "ClassList.schema",
-          `module Neg.S4\nlevel L1\nrealm shared\npub fn bad() -> Int = { let _ = ClassList.schema\n 0 }\n`,
+          `module Neg.S4\nrealm shared\npub fn bad() -> Int = { let _ = ClassList.schema\n 0 }\n`,
           "SchemaForbiddenType",
         ],
         [
           "Html.schema",
-          `module Neg.S5\nlevel L1\nrealm shared\npub fn bad() -> Int = { let _ = Html.schema\n 0 }\n`,
+          `module Neg.S5\nrealm shared\npub fn bad() -> Int = { let _ = Html.schema\n 0 }\n`,
           "SchemaForbiddenType",
         ],
         [
           "ShellArg.schema",
-          `module Neg.S6\nlevel L1\nrealm shared\npub fn bad() -> Int = { let _ = ShellArg.schema\n 0 }\n`,
+          `module Neg.S6\nrealm shared\npub fn bad() -> Int = { let _ = ShellArg.schema\n 0 }\n`,
           "SchemaForbiddenType",
         ],
         [
           "un-derived opaque .schema",
-          `module Neg.S7\nlevel L1\nrealm shared\npub opaque type PrivateTok = Text\npub fn bad() -> Schema(PrivateTok) = PrivateTok.schema\n`,
+          `module Neg.S7\nrealm shared\npub opaque type PrivateTok = Text\npub fn bad() -> Schema(PrivateTok) = PrivateTok.schema\n`,
           "SchemaForbiddenType",
         ],
         [
           "ConfigSchema(StaticText)",
-          `module Neg.S8\nlevel L1\nrealm shared\npub fn bad() -> ConfigSchema(StaticText) = ConfigSchema(StaticText)\n`,
+          `module Neg.S8\nrealm shared\npub fn bad() -> ConfigSchema(StaticText) = ConfigSchema(StaticText)\n`,
           "SchemaForbiddenType",
         ],
         [
           "ConfigSchema passed to Json.decode_string",
-          `module Neg.S9\nlevel L1\nrealm shared\npub struct Cfg { api_key: Secret(Text) }\npub fn bad(raw: Text) -> Cfg = Json.decode_string(ConfigSchema(Cfg), raw)\n`,
+          `module Neg.S9\nrealm shared\npub struct Cfg { api_key: Secret(Text) }\npub fn bad(raw: Text) -> Cfg = Json.decode_string(ConfigSchema(Cfg), raw)\n`,
           "InvalidSchema",
         ],
         [
           "ConfigSchema passed to Array.schema",
-          `module Neg.S10\nlevel L1\nrealm shared\npub struct Cfg { api_key: Secret(Text) }\npub fn bad() -> Int = { let _ = Array.schema(ConfigSchema(Cfg))\n 0 }\n`,
+          `module Neg.S10\nrealm shared\npub struct Cfg { api_key: Secret(Text) }\npub fn bad() -> Int = { let _ = Array.schema(ConfigSchema(Cfg))\n 0 }\n`,
           "SchemaForbiddenType",
         ],
       ];
@@ -444,11 +445,8 @@ pub export fn get_db_config_schema_dot() -> ConfigSchema(DbConfig) = DbConfig.co
     {
       const proj = mkTmp("taut_p6a_reach_");
       const out = join(proj, "dist");
-      writeProjFile(
-        proj,
-        "src/Std/MiniStd.tt",
-        `module Std.MiniStd
-level L1
+      const std = stdOverlay(mkTmp("taut_p6a_std_"), STD_DIR, {
+        "Std/MiniStd.tt": `module Std.MiniStd
 realm shared
 
 pub let used_const: Int = 7
@@ -458,12 +456,11 @@ pub fn used_helper(x: Int) -> Int = x + 1
 pub fn req_helper(x: Int) -> Bool = x >= 0
 pub fn dead_helper(x: Int) -> Int = x * 12345
 `,
-      );
+      });
       writeProjFile(
         proj,
         "src/App/Main.tt",
         `module App.Main
-level L1
 realm shared
 import Std.MiniStd
 
@@ -475,7 +472,7 @@ pub export fn run(x: Int) -> Int
 `,
       );
 
-      const b = runCmd(bin, ["build", "--js", "--no-cache", proj, "--out", out]);
+      const b = runCmd(bin, ["build", "--js", "--no-cache", ...std, proj, "--out", out]);
       check(b.status === 0, `§3 reachability build failed:\n${b.stdout}\n${b.stderr}`);
 
       const stdInternal = readFileSync(join(out, "_internal/Std.MiniStd.mjs"), "utf8");
@@ -504,14 +501,16 @@ pub export fn run(x: Int) -> Int
       const baseProj = mkTmp("taut_p6a_lock_base_");
       const curProj = mkTmp("taut_p6a_lock_cur_");
       const modSrc = `module App.Math
-level L3
 realm shared
 
 pub export fn inc(x: Int) -> Int
   requires x >= 0
   requires x < 100
-  ensures match outcome { Ok(r) => r == x + 1, Fail(_) => false }
 = x + 1
+
+summary rule "inc" for inc {
+  result == x + 1
+}
 `;
       writeProjFile(baseProj, "src/App/Math.tt", modSrc);
       writeProjFile(curProj, "src/App/Math.tt", modSrc);
@@ -532,22 +531,22 @@ pub export fn inc(x: Int) -> Int
       const lkChk = runCmd(bin, ["lock", "--check", "--json", baseProj]);
       check(lkChk.status === 0, `§4 tautc lock --check failed: ${lkChk.stdout}\n${lkChk.stderr}`);
 
-      // Copy lockfile to curProj -> audit --diff AUTO-APPROVED
+      // Copy lockfile to curProj -> audit --diff PolicyUnchanged
       cpSync(lockPath, join(curProj, "taut.contracts.lock"));
-      const diffSame = runCmd(bin, ["audit", "--diff", baseProj, "--z3", "--json", curProj]);
+      const diffSame = runCmd(bin, ["audit", "--diff", baseProj, "--json", curProj]);
       check(diffSame.status === 0, `§4 audit --diff identical std_sha256 must pass: ${diffSame.stdout}\n${diffSame.stderr}`);
       const diffSameJson = JSON.parse(diffSame.stdout.trim()) as { verdict: string };
-      check(diffSameJson.verdict === "AUTO-APPROVED", `§4 expected AUTO-APPROVED, got ${diffSame.stdout}`);
+      check(diffSameJson.verdict === "PolicyUnchanged", `§4 expected PolicyUnchanged, got ${diffSame.stdout}`);
 
       // Tamper base lockfile's `std_sha256` -> audit --diff MUST BLOCK with TrustIncreased!
       const oldLockRaw = readFileSync(lockPath, "utf8");
       const tampered = oldLockRaw.replace(expectedStdSha, "0".repeat(64));
       writeFileSync(lockPath, tampered, "utf8");
-      const diffChanged = runCmd(bin, ["audit", "--diff", baseProj, "--z3", "--json", curProj]);
+      const diffChanged = runCmd(bin, ["audit", "--diff", baseProj, "--json", curProj]);
       check(diffChanged.status !== 0, `§4 audit --diff with changed std_sha256 must exit non-zero: ${diffChanged.stdout}`);
       check(
-        diffChanged.stdout.includes("BLOCKED") && diffChanged.stdout.includes("TrustIncreased"),
-        `§4 audit --diff must report BLOCKED + TrustIncreased on std_sha256 change: ${diffChanged.stdout}`,
+        diffChanged.stdout.includes("ReviewRequired") && diffChanged.stdout.includes("TrustIncreased"),
+        `§4 audit --diff must report ReviewRequired + TrustIncreased on std_sha256 change: ${diffChanged.stdout}`,
       );
 
       console.log(`  [§4] std_sha256 lockfile pinning (tautc lock + audit --diff TrustIncreased, ${engine}): OK`);
@@ -564,7 +563,6 @@ pub export fn inc(x: Int) -> Int
         proj,
         "src/App/Intr.tt",
         `module App.Intr
-level L3
 realm shared
 import Core.Text
 import Core.Int
@@ -576,23 +574,24 @@ pub export fn check_ops(s: Text, a: Int, b: Int, xs: Array(Int)) -> Int
   requires a >= -1000
   requires a <= 1000
   requires Array.len(xs) >= 1
-  ensures match outcome {
-    Ok(r) => if Text.is_empty(s) { r == Int.div_euclid(lhs: a, rhs: b) } else { r == Array.len(xs) },
-    Fail(_) => false,
-  }
 = {
   let q = Int.div_euclid(lhs: a, rhs: b)
   let ys = Array.set(xs, 0, value: q)
   let n = Array.len(ys)
   if Text.is_empty(s) { q } else { n }
 }
+
+summary rule "check ops" for check_ops {
+  if Text.is_empty(s) { result == Int.div_euclid(lhs: a, rhs: b) } else { result == Array.len(xs) }
+}
 `,
       );
 
       // 5a. L3 verification preserves bare-Proved (KernelAxiom) status!
+      lockContracts(bin, proj);
       const vr = runCmd(bin, ["verify", "--ci", "--json", proj]);
       check(vr.status === 0, `§5a verify --ci failed: ${vr.stdout}\n${vr.stderr}`);
-      const vj = JSON.parse(vr.stdout.trim()) as {
+      const vj = JSON.parse(vr.stdout.trim()).report as {
         allProved: boolean;
         modules: Array<{ functions: Array<{ name: string; status: string }> }>;
       };
@@ -625,7 +624,6 @@ pub export fn check_ops(s: Text, a: Int, b: Int, xs: Array(Int)) -> Int
         cProj,
         "src/App/CSet.tt",
         `module App.CSet
-level L1
 realm shared
 import Core.Array
 

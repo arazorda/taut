@@ -1,5 +1,5 @@
 -- Taut Standard Library — Std.Outbox (RFC-0002 Stage 3 / Phase 7A)
--- Pure `level L3`, `realm shared` Z3-proved transactional outbox state machine,
+-- Pure `realm shared` transactional outbox state machine,
 -- relay policy, retry/DLQ poison isolation, lease expiry, and consumer
 -- deduplication core.
 --
@@ -8,7 +8,6 @@
 -- `trace_ctx: Option(Text)` column for W3C `SpanLink` correlation across async
 -- relay boundaries.
 module Std.Outbox
-level L3
 realm shared
 
 import Core.Option
@@ -76,29 +75,16 @@ pub type DedupDecision =
 
 -- Default production relay configuration: 30 s lease, 5 retries, batch 32,
 -- 100 ms base backoff capped at 30 s.
-@complete
 pub fn default_config() -> OutboxConfig
-  ensures match outcome {
-    Ok(c) => c.lease_duration_ms == 30000 && c.max_retries == 5 && c.batch_size == 32 && c.base_backoff_ms == 100 && c.max_backoff_ms == 30000,
-    Fail(_) => false,
-  }
 = OutboxConfig { lease_duration_ms: 30000, max_retries: 5, batch_size: 32, base_backoff_ms: 100, max_backoff_ms: 30000 }
 
 -- Constructs a validated unique outbox event identity.
-@complete
 pub fn make_key(
   tenant: Text,
   op_key: Text,
   event_type: Text,
   event_seq: Int,
 ) -> Core.Option.Option(OutboxKey)
-  ensures match outcome {
-    Ok(opt) => match opt {
-      Core.Option.Option.Some(k) => !Text.is_empty(tenant) && !Text.is_empty(op_key) && !Text.is_empty(event_type) && event_seq >= 0 && k.tenant == tenant && k.op_key == op_key && k.event_type == event_type && k.event_seq == event_seq,
-      Core.Option.Option.None => Text.is_empty(tenant) || Text.is_empty(op_key) || Text.is_empty(event_type) || event_seq < 0,
-    },
-    Fail(_) => false,
-  }
 = if Text.is_empty(tenant) || Text.is_empty(op_key) || Text.is_empty(event_type) || event_seq < 0 {
   Core.Option.Option.None
 } else {
@@ -106,31 +92,16 @@ pub fn make_key(
 }
 
 -- Monotonic sequence allocator for multi-event transactions.
-@complete
 pub fn next_event_seq(
   current_seq: Int,
 ) -> Int
   requires current_seq >= 0 && current_seq < 1_000_000_000
-  ensures match outcome {
-    Ok(n) => n == current_seq + 1 && n > current_seq && n >= 1,
-    Fail(_) => false,
-  }
 = current_seq + 1
 
 -- Maps `OutboxStatus` to its canonical integer code (`0..=3`).
-@complete
 pub fn status_code(
   _ status: OutboxStatus,
 ) -> Int
-  ensures match outcome {
-    Ok(c) => match status {
-      OutboxStatus.Pending => c == 0,
-      OutboxStatus.Leased => c == 1,
-      OutboxStatus.Acked => c == 2,
-      OutboxStatus.DeadLettered => c == 3,
-    },
-    Fail(_) => false,
-  }
 = match status {
   OutboxStatus.Pending => 0,
   OutboxStatus.Leased => 1,
@@ -139,20 +110,9 @@ pub fn status_code(
 }
 
 -- Maps canonical integer code back to `OutboxStatus`.
-@complete
 pub fn status_from_code(
   _ code: Int,
 ) -> Core.Option.Option(OutboxStatus)
-  ensures match outcome {
-    Ok(opt) => match opt {
-      Core.Option.Option.Some(OutboxStatus.Pending) => code == 0,
-      Core.Option.Option.Some(OutboxStatus.Leased) => code == 1,
-      Core.Option.Option.Some(OutboxStatus.Acked) => code == 2,
-      Core.Option.Option.Some(OutboxStatus.DeadLettered) => code == 3,
-      Core.Option.Option.None => code < 0 || code > 3,
-    },
-    Fail(_) => false,
-  }
 = if code == 0 {
   Core.Option.Option.Some(OutboxStatus.Pending)
 } else if code == 1 {
@@ -166,22 +126,12 @@ pub fn status_from_code(
 }
 
 -- True iff a `Leased` row's lease has expired at `now_ms`.
-@complete
 pub fn is_lease_expired(
   status: OutboxStatus,
   lease_until_ms: Int,
   now_ms: Int,
 ) -> Bool
   requires lease_until_ms >= 0 && now_ms >= 0
-  ensures match outcome {
-    Ok(expired) => match status {
-      OutboxStatus.Leased => expired == (lease_until_ms <= now_ms),
-      OutboxStatus.Pending => expired == false,
-      OutboxStatus.Acked => expired == false,
-      OutboxStatus.DeadLettered => expired == false,
-    },
-    Fail(_) => false,
-  }
 = match status {
   OutboxStatus.Leased => lease_until_ms <= now_ms,
   OutboxStatus.Pending => false,
@@ -193,7 +143,6 @@ pub fn is_lease_expired(
 -- `Acked` and `DeadLettered` rows are NEVER re-claimed.
 -- `Pending` rows are claimable once `available_at_ms <= now_ms`.
 -- `Leased` rows are re-claimable ONLY after `lease_until_ms <= now_ms` (crash recovery).
-@complete
 pub fn decide_claim(
   status: OutboxStatus,
   lease_until_ms: Int,
@@ -202,23 +151,6 @@ pub fn decide_claim(
   cfg: OutboxConfig,
 ) -> ClaimDecision
   requires lease_until_ms >= 0 && available_at_ms >= 0 && now_ms >= 0 && now_ms <= 4_000_000_000_000
-  ensures match outcome {
-    Ok(d) => match status {
-      OutboxStatus.Pending => if available_at_ms <= now_ms {
-        d == ClaimDecision.Claimable { next_lease_until_ms: now_ms + cfg.lease_duration_ms }
-      } else {
-        d == ClaimDecision.NotClaimable
-      },
-      OutboxStatus.Leased => if lease_until_ms <= now_ms {
-        d == ClaimDecision.Claimable { next_lease_until_ms: now_ms + cfg.lease_duration_ms }
-      } else {
-        d == ClaimDecision.NotClaimable
-      },
-      OutboxStatus.Acked => d == ClaimDecision.NotClaimable,
-      OutboxStatus.DeadLettered => d == ClaimDecision.NotClaimable,
-    },
-    Fail(_) => false,
-  }
 = match status {
   OutboxStatus.Pending => if available_at_ms <= now_ms {
     ClaimDecision.Claimable { next_lease_until_ms: now_ms + cfg.lease_duration_ms }
@@ -235,31 +167,19 @@ pub fn decide_claim(
 }
 
 -- Decides whether an `ack` from `caller_worker` at `now_ms` is valid.
--- Rejects stale/expired leases and mismatched worker ownership.
-@complete
+-- Each successful claim advances the token even when the worker ID is reused.
 pub fn decide_ack(
   status: OutboxStatus,
   owner_worker: Text,
   caller_worker: Text,
+  current_token: Int,
+  claim_token: Int,
   lease_until_ms: Int,
   now_ms: Int,
 ) -> AckDecision
   requires lease_until_ms >= 0 && now_ms >= 0
-  ensures match outcome {
-    Ok(d) => match status {
-      OutboxStatus.Leased => if owner_worker == caller_worker && lease_until_ms > now_ms {
-        d == AckDecision.AckAccepted
-      } else {
-        d == AckDecision.AckRejectedStaleLease
-      },
-      OutboxStatus.Pending => d == AckDecision.AckRejectedWrongStatus,
-      OutboxStatus.Acked => d == AckDecision.AckRejectedWrongStatus,
-      OutboxStatus.DeadLettered => d == AckDecision.AckRejectedWrongStatus,
-    },
-    Fail(_) => false,
-  }
 = match status {
-  OutboxStatus.Leased => if owner_worker == caller_worker && lease_until_ms > now_ms {
+  OutboxStatus.Leased => if owner_worker == caller_worker && claim_token > 0 && claim_token == current_token && lease_until_ms > now_ms {
     AckDecision.AckAccepted
   } else {
     AckDecision.AckRejectedStaleLease
@@ -270,37 +190,11 @@ pub fn decide_ack(
 }
 
 -- Bounded exponential backoff delay for retry attempt `next_attempts`.
-@complete
 pub fn compute_backoff_ms(
   cfg: OutboxConfig,
   next_attempts: Int,
 ) -> Int
   requires next_attempts >= 1 && next_attempts <= 20
-  ensures match outcome {
-    Ok(ms) => {
-      let factor = if next_attempts <= 1 {
-        1
-      } else if next_attempts == 2 {
-        2
-      } else if next_attempts == 3 {
-        4
-      } else if next_attempts == 4 {
-        8
-      } else if next_attempts == 5 {
-        16
-      } else {
-        32
-      }
-      let raw = cfg.base_backoff_ms * factor
-      let expected = if raw > cfg.max_backoff_ms {
-        cfg.max_backoff_ms
-      } else {
-        raw
-      }
-      ms == expected && cfg.base_backoff_ms <= ms && ms <= cfg.max_backoff_ms
-    },
-    Fail(_) => false,
-  }
 = {
   let factor = if next_attempts <= 1 {
     1
@@ -333,23 +227,6 @@ pub fn decide_failure(
   now_ms: Int,
 ) -> FailureDecision
   requires attempts >= 0 && attempts <= 20 && 1 <= max_retries && max_retries <= 20 && now_ms >= 0 && now_ms <= 4_000_000_000_000
-  ensures match outcome {
-    Ok(d) => match status {
-      OutboxStatus.Leased => if attempts + 1 >= max_retries {
-        d == FailureDecision.MoveToDlq { final_attempts: attempts + 1 }
-      } else {
-        match d {
-          FailureDecision.ScheduleRetry { next_attempts, available_at_ms } => next_attempts == attempts + 1 && next_attempts < max_retries && available_at_ms >= now_ms + cfg.base_backoff_ms && available_at_ms <= now_ms + cfg.max_backoff_ms,
-          FailureDecision.MoveToDlq { .. } => false,
-          FailureDecision.FailureIgnored => false,
-        }
-      },
-      OutboxStatus.Pending => d == FailureDecision.FailureIgnored,
-      OutboxStatus.Acked => d == FailureDecision.FailureIgnored,
-      OutboxStatus.DeadLettered => d == FailureDecision.FailureIgnored,
-    },
-    Fail(_) => false,
-  }
 = match status {
   OutboxStatus.Leased => {
     let next_att = attempts + 1
@@ -367,18 +244,9 @@ pub fn decide_failure(
 
 -- Consumer deduplication gate: guarantees at-most-once side-effect execution
 -- even when a relay crashes after delivery and before `ack`.
-@complete
 pub fn decide_consumer_dedup(
   already_recorded: Bool,
 ) -> DedupDecision
-  ensures match outcome {
-    Ok(d) => if already_recorded {
-      d == DedupDecision.AlreadyProcessed
-    } else {
-      d == DedupDecision.ProcessOnce
-    },
-    Fail(_) => false,
-  }
 = if already_recorded {
   DedupDecision.AlreadyProcessed
 } else {
@@ -387,20 +255,75 @@ pub fn decide_consumer_dedup(
 
 -- Validates an optional nullable `trace_ctx` (`SpanLink` correlation header).
 -- `None` is valid; `Some(s)` must be non-empty and within `max_len` bytes.
-@complete
 pub fn is_valid_trace_ctx(
   trace_ctx: Core.Option.Option(Text),
   byte_len: Int,
 ) -> Bool
   requires byte_len >= 0
-  ensures match outcome {
-    Ok(ok) => match trace_ctx {
-      Core.Option.Option.None => ok == true,
-      Core.Option.Option.Some(s) => ok == (!Text.is_empty(s) && byte_len >= 1 && byte_len <= 256),
-    },
-    Fail(_) => false,
-  }
 = match trace_ctx {
   Core.Option.Option.None => true,
   Core.Option.Option.Some(s) => !Text.is_empty(s) && byte_len >= 1 && byte_len <= 256,
+}
+
+summary rule "make key" for make_key {
+  match result {
+      Core.Option.Option.Some(k) => !Text.is_empty(tenant) && !Text.is_empty(op_key) && !Text.is_empty(event_type) && event_seq >= 0 && k.tenant == tenant && k.op_key == op_key && k.event_type == event_type && k.event_seq == event_seq,
+      Core.Option.Option.None => Text.is_empty(tenant) || Text.is_empty(op_key) || Text.is_empty(event_type) || event_seq < 0,
+    }
+}
+
+summary rule "next event seq" for next_event_seq {
+  result > current_seq
+}
+
+summary rule "status from code" for status_from_code {
+  match result {
+      Core.Option.Option.Some(OutboxStatus.Pending) => code == 0,
+      Core.Option.Option.Some(OutboxStatus.Leased) => code == 1,
+      Core.Option.Option.Some(OutboxStatus.Acked) => code == 2,
+      Core.Option.Option.Some(OutboxStatus.DeadLettered) => code == 3,
+      Core.Option.Option.None => code < 0 || code > 3,
+    }
+}
+
+summary rule "compute backoff ms" for compute_backoff_ms {
+  {
+      let factor = if next_attempts <= 1 {
+        1
+      } else if next_attempts == 2 {
+        2
+      } else if next_attempts == 3 {
+        4
+      } else if next_attempts == 4 {
+        8
+      } else if next_attempts == 5 {
+        16
+      } else {
+        32
+      }
+      let raw = cfg.base_backoff_ms * factor
+      let expected = if raw > cfg.max_backoff_ms {
+        cfg.max_backoff_ms
+      } else {
+        raw
+      }
+      result == expected && cfg.base_backoff_ms <= result && result <= cfg.max_backoff_ms
+    }
+}
+
+summary rule "decide failure" for decide_failure {
+  match status {
+      OutboxStatus.Leased => if attempts + 1 >= max_retries {
+        result == FailureDecision.MoveToDlq { final_attempts: attempts + 1 }
+      } else {
+        match result {
+          FailureDecision.ScheduleRetry { next_attempts, available_at_ms } => next_attempts == attempts + 1 && next_attempts < max_retries && available_at_ms >= now_ms + cfg.base_backoff_ms && available_at_ms <= now_ms + cfg.max_backoff_ms,
+          FailureDecision.MoveToDlq { .. } => false,
+          FailureDecision.FailureIgnored => false,
+        }
+      },
+      OutboxStatus.Pending => result == FailureDecision.FailureIgnored,
+      OutboxStatus.Acked => result == FailureDecision.FailureIgnored,
+      OutboxStatus.DeadLettered => result == FailureDecision.FailureIgnored,
+    }
 }

@@ -9,7 +9,7 @@
  *       0 unproven, 0 `ProvedModulo`) and `packages/taut-regex/src/Regex/Limits.tt` (100% bare `Proved`).
  *   §2. Genuine consumer Taut project importing BOTH `taut-money` and `taut-regex` via
  *       `taut.toml [dependencies]` passes `tautc check`, `tautc verify --ci --no-cache` on its
- *       L3 consumer module, and compiles + runs end-to-end on Bun & Node.
+ *       proof consumer module, and compiles + runs end-to-end on Bun & Node.
  *   §3. `taut-money` functional & property suite (`Money.Allocate` even/bps/percent/Hamilton
  *       conservation, fairness, deterministic tie-breaking, HalfEven tax, capped discounts;
  *       `Money.Ledger` double-entry balance, zero-delta conservation, overflow checks).
@@ -27,6 +27,7 @@
  *   node compiler/tests/diff_rfc2_money_regex.ts [--bin <path-to-tautc>]
  */
 
+import { lockedModule } from "./rulesV1.ts";
 import { countTestZ3 as countLiveZ3 } from "./helpers/process_leaks.ts";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -260,7 +261,6 @@ interface VerifyJson {
   allProved: boolean;
   modules: Array<{
     module: string;
-    level: string;
     allProved: boolean;
     functions: Array<{
       fnName: string;
@@ -317,10 +317,10 @@ async function main(): Promise<void> {
       check(chkRes.status === 0, `§1 ${name} check failed:\n${chkRes.stdout}\n${chkRes.stderr}`);
     }
 
-    // Verify all 3 L3 modules in `packages/taut-money`
+    // Verify all 3 modules in `packages/taut-money`
     const verMoney = runTautc(bin, stdDir, ["verify", "--ci", "--no-cache", "--json", PKG_MONEY]);
     check(verMoney.status === 0, `§1 taut-money verify --ci failed:\n${verMoney.stdout}\n${verMoney.stderr}`);
-    const repMoney = JSON.parse(verMoney.stdout.trim()) as VerifyJson;
+    const repMoney = JSON.parse(verMoney.stdout.trim()).report as VerifyJson;
     const sumMoney = summarizeVerify(repMoney);
     check(repMoney.allProved === true, `§1 taut-money allProved must be true`);
     check(sumMoney.unproven === 0, `§1 taut-money unproven must be 0, got ${sumMoney.unproven}`);
@@ -341,18 +341,23 @@ async function main(): Promise<void> {
       const idxStart = origAlloc.indexOf(marker);
       check(idxStart >= 0, "§1 mutant: could not locate allocate_weighted in Allocate.tt");
       const eqIdx = origAlloc.indexOf("\n= {", idxStart);
-      const nextFnIdx = origAlloc.indexOf("\n-- Pure L3 bare-`Proved` HalfEven tax", eqIdx);
+      const nextFnIdx = origAlloc.indexOf("\n}\n", eqIdx) + 2;
       check(eqIdx > idxStart && nextFnIdx > eqIdx, "§1 mutant: could not locate allocate_weighted body");
       const mutated = `${origAlloc.slice(0, eqIdx)}\n= []\n${origAlloc.slice(nextFnIdx)}`;
+      writeFiles(mutDir, {
+        "taut.toml": readFileSync(join(PKG_MONEY, "taut.toml"), "utf8"),
+        "src/Money/Allocate.tt": origAlloc,
+      });
+      check(runTautc(bin, stdDir, ["lock", "--contracts", mutDir]).status === 0, "§1 lock original allocation");
       writeFileSync(join(mutDir, "src/Money/Allocate.tt"), mutated, "utf8");
       const verMut = runTautc(bin, stdDir, [
         "verify",
         "--ci",
         "--no-cache",
         "--json",
-        join(mutDir, "src/Money/Allocate.tt"),
+        mutDir,
       ]);
-      const repMut = JSON.parse(verMut.stdout.trim()) as VerifyJson;
+      const repMut = JSON.parse(verMut.stdout.trim()).report as VerifyJson;
       const allocMut = repMut.modules[0]?.functions.find((f) => f.fnName === "allocate_weighted");
       check(
         verMut.status !== 0 && repMut.allProved === false && allocMut?.status !== "Proved",
@@ -360,16 +365,17 @@ async function main(): Promise<void> {
       );
     }
 
-    // Verify L3 `Regex.Limits` in `packages/taut-regex`
+    // Verify `Regex.Limits` in `packages/taut-regex`
+    const limitsDir = lockedModule(bin, readFileSync(join(PKG_REGEX, "src/Regex/Limits.tt"), "utf8"), join(rootTmp, "limits"), stdDir);
     const verRegexLim = runTautc(bin, stdDir, [
       "verify",
       "--ci",
       "--no-cache",
       "--json",
-      join(PKG_REGEX, "src/Regex/Limits.tt"),
+      limitsDir,
     ]);
     check(verRegexLim.status === 0, `§1 Regex.Limits verify --ci failed:\n${verRegexLim.stdout}\n${verRegexLim.stderr}`);
-    const repRegexLim = JSON.parse(verRegexLim.stdout.trim()) as VerifyJson;
+    const repRegexLim = JSON.parse(verRegexLim.stdout.trim()).report as VerifyJson;
     const sumRegexLim = summarizeVerify(repRegexLim);
     check(repRegexLim.allProved === true, `§1 Regex.Limits allProved must be true`);
     check(sumRegexLim.unproven === 0 && sumRegexLim.provedModulo === 0, `§1 Regex.Limits must be 100% bare Proved`);
@@ -383,28 +389,27 @@ async function main(): Promise<void> {
   // §2. Genuine Consumer Project Importing BOTH Packages via `taut.toml [dependencies]`
   // ===========================================================================
   {
-    const consumerL3Dir = join(rootTmp, "consumer_l3");
+    const proofDir = join(rootTmp, "consumer_proof");
     const consumerAppDir = join(rootTmp, "consumer_app");
     const consumerJsOut = join(rootTmp, "consumer_js");
-    mkdirSync(consumerL3Dir, { recursive: true });
+    mkdirSync(proofDir, { recursive: true });
     mkdirSync(consumerAppDir, { recursive: true });
 
-    const relMoneyL3 = relative(consumerL3Dir, PKG_MONEY).split("\\").join("/");
+    const relMoneyProof = relative(proofDir, PKG_MONEY).split("\\").join("/");
     const relMoneyApp = relative(consumerAppDir, PKG_MONEY).split("\\").join("/");
     const relRegexApp = relative(consumerAppDir, PKG_REGEX).split("\\").join("/");
 
-    // L3 consumer verified via `tautc verify --ci --no-cache` importing `taut-money`
-    writeFiles(consumerL3Dir, {
+    // proof consumer verified via `tautc verify --ci --no-cache` importing `taut-money`
+    writeFiles(proofDir, {
       "taut.toml": `[package]
-name = "billing_consumer_l3"
+name = "billing_consumer_proof"
 version = "0.1.0"
 edition = "2026"
 
 [dependencies]
-taut-money = { path = "${relMoneyL3}", version = "0.1.0" }
+taut-money = { path = "${relMoneyProof}", version = "0.1.0" }
 `,
       "src/App/Billing.tt": `module App.Billing
-level L3
 realm shared
 
 import Core.Array
@@ -417,10 +422,6 @@ pub export fn split_invoice_3way(
 ) -> Array(Int)
   uses {}
   requires 0 <= total_cents && total_cents <= 100_000_000_000
-  ensures match outcome {
-    Ok(parts) => Array.len(parts) == 3 && parts[0] + parts[1] + parts[2] == total_cents,
-    Fail(_) => false,
-  }
 = Money.Allocate.split_bps_3(total: total_cents, bps0: 5_000, bps1: 3_000, bps2: 2_000)
 
 pub export fn build_and_check_transfer(
@@ -429,22 +430,33 @@ pub export fn build_and_check_transfer(
 ) -> Bool
   uses {}
   requires !Text.is_empty(entry_id) && 0 <= amount && amount <= 100_000_000_000
-  ensures match outcome {
-    Ok(balanced) => balanced == true,
-    Fail(_) => false,
-  }
 = {
   let e = Money.Ledger.make_transfer_entry(entry_id: entry_id, from_account: "cash", to_account: "escrow", amount: amount)
   Money.Ledger.is_balanced(e)
 }
+
+summary rule "split invoice 3way" for split_invoice_3way {
+  Array.len(result) == 3 && result[0] + result[1] + result[2] == total_cents
+}
+
+summary rule "build and check transfer" for build_and_check_transfer {
+  result == true
+}
 `,
     });
 
-    const verCons = runTautc(bin, stdDir, ["verify", "--ci", "--no-cache", "--json", consumerL3Dir]);
-    check(verCons.status === 0, `§2 consumer L3 verify --ci failed:\n${verCons.stdout}\n${verCons.stderr}`);
-    const repCons = JSON.parse(verCons.stdout.trim()) as VerifyJson;
+    for (const mode of ["--deps", "--contracts"]) {
+      const lock = runTautc(bin, stdDir, ["lock", mode, proofDir]);
+      check(lock.status === 0, `§2 lock ${mode} failed: ${lock.stderr}`);
+    }
+    const verCons = runTautc(bin, stdDir, ["verify", "--ci", "--no-cache", "--json", proofDir]);
+    check(verCons.status === 0, `§2 proof consumer verify --ci failed:\n${verCons.stdout}\n${verCons.stderr}`);
+    const repCons = JSON.parse(verCons.stdout.trim()).report as VerifyJson;
     const sumCons = summarizeVerify(repCons);
-    check(repCons.allProved === true && sumCons.unproven === 0, `§2 consumer L3 must be allProved`);
+    // The unused dependency module Money.Kernel is outside this proof.
+    const billing = repCons.modules.find((m) => m.module === "App.Billing");
+    check(billing?.allProved === true && billing.functions.length === 2 && sumCons.unproven === 0,
+      "§2 both consumer functions and every checked dependency must be proved");
 
     // Full consumer project importing BOTH `taut-money` and `taut-regex`
     writeFiles(consumerAppDir, {
@@ -458,7 +470,6 @@ taut-money = { path = "${relMoneyApp}", version = "0.1.0" }
 taut-regex = { path = "${relRegexApp}", version = "0.1.0" }
 `,
       "src/App/Checkout.tt": `module App.Checkout
-level L1
 realm shared
 
 import Core.Option
@@ -523,7 +534,7 @@ pub export fn extract_and_transfer(
       unwrapOk<boolean>(appMod.extract_and_transfer("No tx id here", 2500), "§2 extract_and_transfer miss") === false,
       "§2 extract_and_transfer miss must be false",
     );
-    console.log(`  [§2] Multi-package [dependencies] consumer: L3 verify (${sumCons.fns} fns, ${sumCons.vcs} VCs) + E2E OK`);
+    console.log(`  [§2] Multi-package [dependencies] consumer: verify (${sumCons.fns} fns, ${sumCons.vcs} VCs) + E2E OK`);
   }
 
   // ===========================================================================
@@ -537,32 +548,14 @@ pub export fn extract_and_transfer(
     const Alloc = await import(pathToFileURL(join(moneyJsOut, "Money.Allocate.mjs")).href + `?t=${Date.now()}`);
     const Ledger = await import(pathToFileURL(join(moneyJsOut, "Money.Ledger.mjs")).href + `?t=${Date.now()}`);
 
-    // 3a. `split_even` property tests: conservation, non-negativity, fairness (max-min <= 1), determinism
-    const evenTotals = [0, 1, 2, 7, 10, 99, 100, 101, 999, 1234567, 100_000_000_000];
-    const evenParts = [1, 2, 3, 4, 7, 13, 37];
-    for (const total of evenTotals) {
-      for (const parts of evenParts) {
-        const res = unwrapOk<number[]>(Alloc.split_even(total, parts), `§3 split_even(${total},${parts})`);
-        check(res.length === parts, `§3 split_even len mismatch`);
-        let sum = 0;
-        let mn = Infinity;
-        let mx = -Infinity;
-        for (const v of res) {
-          sum += v;
-          if (v < mn) mn = v;
-          if (v > mx) mx = v;
-        }
-        check(sum === total, `§3 split_even conservation failed for (${total},${parts}): sum=${sum}`);
-        check(mn >= 0, `§3 split_even non-negative failed`);
-        check(mx - mn <= 1, `§3 split_even fairness failed: max=${mx}, min=${mn}`);
-        const rem = total % parts;
-        const base = Math.floor(total / parts);
-        for (let i = 0; i < parts; i++) {
-          const expected = i < rem ? base + 1 : base;
-          check(res[i] === expected, `§3 split_even determinism failed at i=${i} for (${total},${parts})`);
-        }
-      }
+    // The public rule proves the distribution for all inputs. Exercise
+    // the emitted JS facade, including its largest legal array and amount.
+    for (const [total, parts, expected] of [[0, 1, [0]], [2, 3, [1, 1, 0]], [11, 3, [4, 4, 3]]] as const) {
+      const shares = unwrapOk<number[]>(Alloc.split_even(total, parts), "split even");
+      check(JSON.stringify(shares) === JSON.stringify(expected), `§3 split_even(${total}, ${parts})`);
     }
+    const largest = unwrapOk<number[]>(Alloc.split_even(100_000_000_000, 10_000), "maximum split");
+    check(largest.length === 10_000 && largest.every(x => x === 10_000_000), "§3 maximum split");
 
     // 3b. Fixed-denominator weighted splits (`split_bps_2`, `split_bps_3`, `split_percent_2`)
     check(JSON.stringify(unwrapOk(Alloc.split_bps_2(1, 5000, 5000), "bps2 tie")) === "[1,0]", "§3 bps2 tie -> [1,0]");
@@ -673,13 +666,14 @@ pub export fn extract_and_transfer(
     check(bldC.status === 0, `§4 taut-money build --native failed:\n${bldC.stdout}\n${bldC.stderr}`);
     const { san: moneySan } = compileC99(moneyCOut, "money");
 
+    const kernelDir = lockedModule(bin, readFileSync(join(PKG_MONEY, "src/Money/Kernel.tt"), "utf8"), join(rootTmp, "kernel"), stdDir);
     const bldWasm = runTautc(bin, stdDir, [
       "build",
       "--wasm",
       "--verified",
       "--opt",
       "--no-cache",
-      join(PKG_MONEY, "src/Money/Kernel.tt"),
+      kernelDir,
       "--out",
       moneyWasmOut,
       "--json",
@@ -687,7 +681,7 @@ pub export fn extract_and_transfer(
     check(bldWasm.status === 0, `§4 Money.Kernel build --wasm --verified --opt failed:\n${bldWasm.stdout}\n${bldWasm.stderr}`);
     const wMeta = JSON.parse(bldWasm.stdout.trim());
     check(wMeta.ok === true && wMeta.backend === "wasm" && wMeta.wasm_bytes > 100, `§4 bad wasm meta: ${bldWasm.stdout}`);
-    check(wMeta.erased_fns.length === 8, `§4 expected 8 erased bare-Proved fns in wasm, got ${wMeta.erased_fns.length}`);
+    check(!readFileSync(join(moneyWasmOut, "Money.Kernel.wasm.c"), "utf8").includes("erased"), "§4 rule evidence must not erase executable guards");
 
     // Verify freestanding wasm32 C99 compiles cleanly with clang -Werror
     const clangWasm = spawnSync(
@@ -780,7 +774,7 @@ pub export fn extract_and_transfer(
     assertNoRcLeak(cTx, "§4 c99 make_transfer_entry");
     check(cTx.out.ok === true && cTx.out.value.postings.length === 2, "§4 c99 make_transfer_entry ok");
 
-    console.log(`  [§4] taut-money 3-way JS / C99(-Werror+ASan+0-leak) / Wasm (${wMeta.wasm_bytes} B, 8 erased) parity: OK`);
+    console.log(`  [§4] taut-money 3-way JS / C99(-Werror+ASan+0-leak) / Wasm (${wMeta.wasm_bytes} B) parity: OK`);
   }
 
   // ===========================================================================
@@ -861,6 +855,11 @@ pub export fn extract_and_transfer(
       { pat: "^$", input: "a", expectedMatch: false, expectedSpan: null },
       // Unicode scalars
       { pat: "caf[eé]+", input: "le caféé!", expectedMatch: true, expectedSpan: { start: 3, end: 8, text: "caféé" } },
+      { pat: "[😀a]+", input: "🙂😀a", expectedMatch: true, expectedSpan: { start: 1, end: 3, text: "😀a" } },
+      // 511 consuming states plus the accept state. Exercise class
+      // expansion and range offsets right up to the state budget.
+      { pat: "[\\w\\s]{64}".repeat(7) + "[a-z]{63}", input: "a".repeat(511), expectedMatch: true },
+      { pat: "a".repeat(256), input: "a".repeat(256), expectedMatch: true },
       // > 50 NFA states -> exercises general `BitSet512` engine (`61` states)
       { pat: "^a{60}$", input: "a".repeat(60), expectedMatch: true, expectedSpan: { start: 0, end: 60, text: "a".repeat(60) } },
       { pat: "^a{60}$", input: "a".repeat(59), expectedMatch: false, expectedSpan: null },
@@ -893,6 +892,7 @@ pub export fn extract_and_transfer(
     // 5b. Safety Caps & Forbidden Feature Rejection (typed `RegexError`, NEVER traps!)
     const errorVectors: Array<{ pat: string; expectedKind: string }> = [
       { pat: "a".repeat(257), expectedKind: "Regex.Limits.RegexError.PatternTooLong" },
+      { pat: "a{64}".repeat(8), expectedKind: "Regex.Limits.RegexError.TooManyStates" },
       { pat: "(a{30}){20}", expectedKind: "Regex.Limits.RegexError.TooManyStates" },
       { pat: "a{65}", expectedKind: "Regex.Limits.RegexError.RepetitionTooLarge" },
       { pat: "a{1,65}", expectedKind: "Regex.Limits.RegexError.RepetitionTooLarge" },

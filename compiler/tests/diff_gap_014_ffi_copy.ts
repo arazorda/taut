@@ -187,7 +187,6 @@ async function main(): Promise<void> {
       customDep,
       "src/CustomFfi/Bridge.tt",
       `module CustomFfi.Bridge
-level L1
 realm server
 
 foreign npm "../my_shim.mjs" as MyShim
@@ -231,7 +230,6 @@ custom-ffi = { path = "../custom-ffi", version = "0.1.0" }
       appDir,
       "src/App/Main.tt",
       `module App.Main
-level L1
 realm server
 
 import Core.Option
@@ -584,7 +582,6 @@ pub export fn compute_all(x: Int) -> (Int, Int, Bool, Bool, Bool) = {
         missProj,
         "src/Miss.tt",
         `module Miss
-level L1
 realm server
 foreign npm "../nonexistent_shim.mjs" as Ghost
 @pure_foreign
@@ -617,7 +614,6 @@ pub export fn go() -> Int = Ghost.ping()
         travProj,
         "src/Trav.tt",
         `module Trav
-level L1
 realm server
 foreign npm "../../escape_secret.mjs" as Esc
 @pure_foreign
@@ -650,10 +646,10 @@ pub export fn go() -> Int = Esc.steal()
       const colApp = join(colRoot, "app");
       writeProjFile(depA, "taut.toml", `[package]\nname = "dep-a"\nversion = "0.1.0"\n`);
       writeProjFile(depA, "runtime/shared_name.mjs", `export const WHO = "A";\n`);
-      writeProjFile(depA, "src/DepA.tt", `module DepA\nlevel L1\nrealm server\npub fn a() -> Int = 1\n`);
+      writeProjFile(depA, "src/DepA.tt", `module DepA\nrealm server\npub fn a() -> Int = 1\n`);
       writeProjFile(depB, "taut.toml", `[package]\nname = "dep-b"\nversion = "0.1.0"\n`);
       writeProjFile(depB, "runtime/shared_name.mjs", `export const WHO = "B";\n`);
-      writeProjFile(depB, "src/DepB.tt", `module DepB\nlevel L1\nrealm server\npub fn b() -> Int = 2\n`);
+      writeProjFile(depB, "src/DepB.tt", `module DepB\nrealm server\npub fn b() -> Int = 2\n`);
       writeProjFile(
         colApp,
         "taut.toml",
@@ -662,7 +658,7 @@ pub export fn go() -> Int = Esc.steal()
       writeProjFile(
         colApp,
         "src/Main.tt",
-        `module Main\nlevel L1\nrealm server\nimport DepA\nimport DepB\npub export fn sum() -> Int = DepA.a() + DepB.b()\n`,
+        `module Main\nrealm server\nimport DepA\nimport DepB\npub export fn sum() -> Int = DepA.a() + DepB.b()\n`,
       );
       const rCol = runCmd(bin, [
         "--std-dir",

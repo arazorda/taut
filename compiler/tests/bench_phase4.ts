@@ -5,8 +5,8 @@
  * Compares 3 modes against the exact Phase 0C hand-written exact-arithmetic
  * validated JS baselines on BOTH V8 (Node) and JSC (Bun):
  *   1. `default`      — `tautc build --js` (unoptimized baseline)
- *   2. `verified-opt` — `tautc build --js --verified --opt` (bare-`Proved` check erasure
- *                       + `_d53MulHalfEven` + facade fast paths + TCO + struct fast path)
+ *   2. `verified-opt` — `tautc build --js --verified --opt` (reviewed rules, the same runtime
+ *                       guards as `default`, plus pipeline fusion)
  *   3. `hand`         — frozen Phase 0C hand-written exact-arithmetic validated JS baseline
  *
  * Plus Pure `Array` Pipeline Fusion Benchmarks (1,000-element arrays):
@@ -20,6 +20,8 @@
  *   TAUTC_BIN=<path> bun run compiler/tests/bench_phase4.ts [--runtime bun|node]
  */
 
+import { countTestZ3 } from "./helpers/process_leaks.ts";
+import { lockedModule } from "./rulesV1.ts";
 import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -30,7 +32,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 const THIS_FILE = fileURLToPath(import.meta.url);
 const THIS_DIR = dirname(THIS_FILE);
 const REPO_ROOT = resolve(THIS_DIR, "../..");
-const CORES_DIR = resolve(REPO_ROOT, "phase0/0b-verify/cores");
+const CORES_DIR = resolve(REPO_ROOT, "compiler/tests/cores");
 
 const RATIO_GATE = 2.0;
 const STRETCH_TARGET = 1.5;
@@ -121,7 +123,6 @@ pub export fn bench_internal(n: Int, items: Array(LineItem), tax_rate: TaxRate) 
 // so `--opt` certifies fusion cleanly (`/* taut-fused */` markers = 2) and benchmarks
 // the internal pipeline loop directly (unmasked by 22 us of 1,000-object facade ingress).
 const fusionBenchSrc = `module FusionBench
-level L1
 realm shared
 
 import Core.Array
@@ -753,8 +754,8 @@ function compileMode(binPath: string, rootDir: string, mode: string, extraFlags:
   for (const [sub, src] of jobs) {
     const outDir = join(rootDir, mode, sub);
     mkdirSync(outDir, { recursive: true });
-    const proc = spawnSync(binPath, ["build", "--js", ...extraFlags, "--out", outDir, "--stdin"], {
-      input: src,
+    const project = lockedModule(binPath, src, join(rootDir, `${mode}_src`, sub));
+    const proc = spawnSync(binPath, ["build", "--js", ...extraFlags, "--out", outDir, project], {
       encoding: "utf8",
       maxBuffer: 32 * 1024 * 1024,
       timeout: 60_000,
@@ -763,18 +764,6 @@ function compileMode(binPath: string, rootDir: string, mode: string, extraFlags:
       throw new Error(`tautc build --js (${mode}) failed for ${sub}: ${(proc.stderr || proc.stdout).slice(0, 500)}`);
     }
   }
-}
-
-function countZombieZ3(): number {
-  const r = spawnSync("ps", ["-eo", "pid,ppid,comm"], { encoding: "utf8" });
-  if (r.status !== 0) return 0;
-  let count = 0;
-  for (const line of (r.stdout ?? "").split("\n")) {
-    const m = line.trim().match(/^(\d+)\s+(\d+)\s+(.+)$/);
-    if (!m) continue;
-    if (m[3]!.trim() === "z3" && Number(m[2]) === process.pid) count++;
-  }
-  return count;
 }
 
 function spawnWorker(id: string, mode: string, workDir: string): { ns: number; sink: number } {
@@ -979,7 +968,7 @@ async function runParent(binPath: string): Promise<void> {
       );
     }
 
-    const z3Left = countZombieZ3();
+    const z3Left = countTestZ3();
     if (z3Left !== 0) allPass = false;
     console.log(
       `\nPeak Opt/Hand: ${maxOptRatio.toFixed(2)}x (stretch <= ${STRETCH_TARGET.toFixed(2)}x: ${maxOptRatio <= STRETCH_TARGET ? "YES" : "NO"}) | Sink: ${sink} | zombieZ3: ${z3Left} | Gate: ${allPass ? "PASS" : "FAIL"}`,

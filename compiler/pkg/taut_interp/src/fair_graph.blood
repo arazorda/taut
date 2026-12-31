@@ -1,0 +1,243 @@
+namespace taut_interp
+
+// Directed edges are indexed by concrete action instance. A missing
+// successor means disabled, including faults whose budgets were spent.
+struct ScheduleNode {
+    state: ValId,
+    flags: ValId,
+    spent: u64,
+    parent: u32,
+    via: u32,
+    depth: u64,
+    enabled: u64,
+    next: Vec<u32>,
+    incoming: Vec<u32>,
+    pending: bool,
+    goal: bool,
+    terminal: bool,
+}
+
+struct ScheduleGraph {
+    nodes: Vec<ScheduleNode>,
+    seen: std.Map<str, u32>,
+    actions: Vec<str>,
+    weak: u64,
+    strong: u64,
+    faults: u64,
+    work: u64,
+}
+
+fn action_bit(i: u64) -> u64 { 1u64 << i }
+
+fn schedule_budget(mut g: ScheduleGraph) fails { InterpTrap } {
+    g.work = g.work + 1u64
+    if g.work > 4000000u64 { fail search_limit("Fair-cycle search exhausted its work budget") }
+}
+
+fn no_predecessors(n: u64) -> Vec<u32> {
+    let v: Vec<u32> = Vec.with_capacity(n)
+    while v.len() < n { v.push(NO_VAL) }
+    v
+}
+
+// Restrict reachability to the selected induced graph. Record the
+// predecessor tree so a failed obligation can be replayed in order.
+fn schedule_reach(mut g: ScheduleGraph, allowed: [u32], start: u32, reverse: bool) -> Vec<u32> fails { InterpTrap } {
+    let parent = no_predecessors(g.nodes.len())
+    let q: Vec<u32> = Vec.new()
+    if start == NO_VAL {
+        let i = 0u64
+        while i < g.nodes.len() {
+            if allowed[i] != NO_VAL && g.nodes[i].pending {
+                parent[i] = i.to_u32()
+                q.push(i.to_u32())
+            }
+            i = i + 1u64
+        }
+    } else {
+        parent[start.to_u64()] = start
+        q.push(start)
+    }
+    let head = 0u64
+    while head < q.len() {
+        let src = q[head]
+        head = head + 1u64
+        let i = 0u64
+        let n = if reverse { g.nodes[src.to_u64()].incoming.len() } else { g.nodes[src.to_u64()].next.len() }
+        while i < n {
+            schedule_budget(mut g)?
+            let v = if reverse { g.nodes[src.to_u64()].incoming[i] } else { g.nodes[src.to_u64()].next[i] }
+            if v != NO_VAL && allowed[v.to_u64()] != NO_VAL && parent[v.to_u64()] == NO_VAL {
+                parent[v.to_u64()] = src
+                q.push(v)
+            }
+            i = i + 1u64
+        }
+    }
+    parent
+}
+
+fn schedule_edge(g: ScheduleGraph, src: u32, dest: u32) -> u32 fails { InterpTrap } {
+    let i = 0u64
+    while i < g.nodes[src.to_u64()].next.len() {
+        if g.nodes[src.to_u64()].next[i] == dest { return i.to_u32() }
+        i = i + 1u64
+    }
+    fail incomplete("Missing witness edge")
+}
+
+fn schedule_path(g: ScheduleGraph, parents: [u32], dest: u32, mut steps: Vec<u32>) -> u32 fails { InterpTrap } {
+    let rev: Vec<u32> = Vec.new()
+    let v = dest
+    while parents[v.to_u64()] != v {
+        let p = parents[v.to_u64()]
+        if p == NO_VAL || rev.len() > g.nodes.len() { fail incomplete("Invalid witness path") }
+        rev.push(schedule_edge(g, p, v)?)
+        v = p
+    }
+    let i = rev.len()
+    while i > 0u64 { i = i - 1u64; steps.push(rev[i]) }
+    v
+}
+
+fn initial_path(g: ScheduleGraph, dest: u32) -> Vec<u32> {
+    let rev: Vec<u32> = Vec.new()
+    let v = dest
+    while g.nodes[v.to_u64()].parent != NO_VAL {
+        rev.push(g.nodes[v.to_u64()].via)
+        v = g.nodes[v.to_u64()].parent
+    }
+    let steps: Vec<u32> = Vec.new()
+    let i = rev.len()
+    while i > 0u64 { i = i - 1u64; steps.push(rev[i]) }
+    steps
+}
+
+fn trace_schedule(vp: ValPool, g: ScheduleGraph, cursor: u64, prefix: [u32], cycle: [u32]) -> str fails { InterpTrap } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("[{\"prefix\":[")
+    let i = 0u64
+    while i < prefix.len() {
+        if i > 0u64 { out.push_str(",") }
+        push_interp_json_str(mut out, g.actions[prefix[i].to_u64()])
+        i = i + 1u64
+    }
+    out.push_str("],\"cycle\":[")
+    i = 0u64
+    while i < cycle.len() {
+        if i > 0u64 { out.push_str(",") }
+        if cycle[i] == NO_VAL { out.push_str("\"terminal\"") }
+        else { push_interp_json_str(mut out, g.actions[cycle[i].to_u64()]) }
+        i = i + 1u64
+    }
+    out.push_str("],\"snapshot\":")
+    dump_tagged_val(mut out, vp, g.nodes[cursor].state)
+    let start = cursor
+    while g.nodes[start].parent != NO_VAL { start = g.nodes[start].parent.to_u64() }
+    if g.nodes[start].flags.raw != NO_VAL {
+        out.push_str(",\"flags\":")
+        dump_tagged_val(mut out, vp, g.nodes[start].flags)
+    }
+    out.push_str("}]")
+    try { out.into_str()? } catch { _ => fail incomplete("Cannot serialize schedule") }
+}
+
+// A fair closed walk need only visit one disabling state for a weak
+// obligation or execute an internal edge of the obligated instance.
+fn fair_walk(mut g: ScheduleGraph, component: [u32], start: u32, taken: u64) -> Vec<u32> fails { InterpTrap } {
+    let cycle: Vec<u32> = Vec.new()
+    if g.nodes[start.to_u64()].terminal { cycle.push(NO_VAL); return cycle }
+    let pos = start
+    let k = 0u64
+    while k < g.actions.len() {
+        let bit = action_bit(k)
+        let require_edge = (taken & bit) != 0u64 && (((g.weak | g.strong) & bit) != 0u64 || cycle.len() == 0u64)
+        let require_gap = (g.weak & bit) != 0u64 && (taken & bit) == 0u64
+        if require_edge || require_gap {
+            let j = 0u64
+            while j < g.nodes.len() {
+                if component[j] != NO_VAL {
+                    let dst = g.nodes[j].next[k]
+                    if (require_edge && dst != NO_VAL && component[dst.to_u64()] != NO_VAL) || (require_gap && dst == NO_VAL) {
+                        let route = schedule_reach(mut g, component, pos, false)?
+                        let _ = schedule_path(g, route.view_of(), j.to_u32(), mut cycle)?
+                        pos = j.to_u32()
+                        if require_edge { cycle.push(k.to_u32()); pos = dst }
+                        break
+                    }
+                }
+                j = j + 1u64
+            }
+            if j == g.nodes.len() { fail incomplete("Missing fairness witness") }
+        }
+        k = k + 1u64
+    }
+    let back = schedule_reach(mut g, component, pos, false)?
+    let _ = schedule_path(g, back.view_of(), start, mut cycle)?
+    if cycle.len() == 0u64 { fail incomplete("Empty cycle") }
+    cycle
+}
+
+// Search suffixes reachable from P without Q. For a strong action
+// enabled somewhere but absent internally, any fair recurrent subset
+// excludes every enabling state. Recompute SCCs after this deletion.
+// A weak action enabled everywhere with no internal edge rules out the
+// entire SCC. No fairness assumption is applied to safety.
+fn fair_counterexample(vp: ValPool, mut g: ScheduleGraph) -> str fails { InterpTrap } {
+    let allowed = no_predecessors(g.nodes.len())
+    let i = 0u64
+    while i < g.nodes.len() {
+        if !g.nodes[i].goal { allowed[i] = i.to_u32() }
+        i = i + 1u64
+    }
+    let prefix = schedule_reach(mut g, allowed.view_of(), NO_VAL, false)?
+    allowed = prefix.clone()
+    while true {
+        let root = 0u64
+        while root < allowed.len() && allowed[root] == NO_VAL { root = root + 1u64 }
+        if root == allowed.len() { return "" }
+        let component = schedule_reach(mut g, allowed.view_of(), root.to_u32(), false)?
+        let back = schedule_reach(mut g, allowed.view_of(), root.to_u32(), true)?
+        let some = 0u64
+        let every = g.weak
+        let taken = 0u64
+        i = 0u64
+        while i < allowed.len() {
+            if back[i] == NO_VAL { component[i] = NO_VAL }
+            if component[i] != NO_VAL {
+                some = some | g.nodes[i].enabled
+                every = every & g.nodes[i].enabled
+            }
+            i = i + 1u64
+        }
+        i = 0u64
+        while i < allowed.len() {
+            if component[i] != NO_VAL {
+                let k = 0u64
+                while k < g.nodes[i].next.len() {
+                    let dst = g.nodes[i].next[k]
+                    if dst != NO_VAL && component[dst.to_u64()] != NO_VAL { taken = taken | action_bit(k) }
+                    k = k + 1u64
+                }
+            }
+            i = i + 1u64
+        }
+        let remove = (g.strong & some) ^ (g.strong & some & taken)
+        let discard = (every & taken) != every || (taken == 0u64 && !g.nodes[root].terminal)
+        if !discard && remove == 0u64 {
+            let suffix: Vec<u32> = Vec.new()
+            let origin = schedule_path(g, prefix.view_of(), root.to_u32(), mut suffix)?
+            let path = initial_path(g, origin)
+            i = 0u64
+            while i < suffix.len() { path.push(suffix[i]); i = i + 1u64 }
+            let cycle = fair_walk(mut g, component.view_of(), root.to_u32(), taken)?
+            return trace_schedule(vp, g, root, path.view_of(), cycle.view_of())?
+        }
+        i = 0u64
+        while i < allowed.len() {
+            if component[i] != NO_VAL && (discard || (g.nodes[i].enabled & remove) != 0u64) { allowed[i] = NO_VAL }
+            i = i + 1u64
+        }
+    }
+    ""
+}

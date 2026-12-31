@@ -166,7 +166,6 @@ function countChromiumByPid(pid: number): number {
 // 1. Exact spliit-taut Repro Module (`Probe.App`)
 // =============================================================================
 const PROBE_APP_TT = `module Probe.App
-level L1
 realm client
 
 import Core.Int
@@ -252,7 +251,6 @@ pub export app ProbeApp {
 //    sub-view, adjacent/empty text, SVG, and pre-hydration input edits!
 // =============================================================================
 const RICH_APP_TT = `module Rich.App
-level L1
 realm client
 
 import Core.Array
@@ -450,7 +448,6 @@ pub view top_mix(s: RichState) -> View(RichMsg) content { Flow, Phrasing, Intera
 // 3. Adjacent Dynamic Text Roots Module (`Edge.App` — Astra P2-5)
 // =============================================================================
 const EDGE_APP_TT = `module Edge.App
-level L1
 realm client
 
 pub type M = | Click

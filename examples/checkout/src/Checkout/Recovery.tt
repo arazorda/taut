@@ -1,0 +1,203 @@
+module Checkout.Recovery
+realm server
+
+import Checkout.Attempt
+
+-- One order version. Each client retries with its own stable operation
+-- key. The handler has one serial execution slot and two queued jobs.
+pub type Result =
+  | Pending
+  | Paid
+  | Refused
+
+pub type Stage =
+  | Ready
+  | Calling
+  | Saving
+  | Replying
+  | Down
+
+pub type Action =
+  | RetryA
+  | RetryB
+  | Reserve
+  | Accept
+  | Decline
+  | Commit
+  | Deliver
+  | Crash
+  | Restart
+  | Lose
+
+pub struct Row {
+  key: Text,
+  result: Result,
+}
+
+pub struct Ledger {
+  key: Text,
+  result: Result,
+  duplicate: Bool,
+}
+
+pub struct World {
+  left: Result,
+  right: Result,
+  handler: Stage,
+  current: Text,
+  second: Text,
+  third: Text,
+  storage: Row,
+  provider: Ledger,
+}
+
+pub export fn init() -> World
+= World { left: Pending, right: Pending, handler: Ready, current: "Empty", second: "Empty", third: "Empty", storage: Row { key: "Empty", result: Pending }, provider: Ledger { key: "Empty", result: Pending, duplicate: false } }
+
+fn full(
+  s: World,
+) -> Bool
+= s.third != "Empty"
+
+pub export fn done(
+  s: World,
+) -> Bool
+= s.left != Pending && s.right != Pending && s.current == "Empty" && s.handler == Ready
+
+fn enqueue(
+  s: World,
+  k: Text,
+) -> (Bool, World)
+= if full(s: s) || (if k == "A" {
+  s.left
+} else {
+  s.right
+}) != Pending {
+  (false, s)
+} else if s.current == "Empty" {
+  (true, World { ..s, current: k })
+} else if s.second == "Empty" {
+  (true, World { ..s, second: k })
+} else {
+  (true, World { ..s, third: k })
+}
+
+-- Durable host. A reservation for this order survives restart.
+fn reserve(
+  s: World,
+) -> World
+= {
+  let status = match s.storage.result {
+    Pending => "Pending",
+    Paid => "Accepted",
+    Refused => "Refused",
+  }
+  let saved = if s.storage.key == "Empty" {
+    Checkout.Attempt.Reservation.Fresh
+  } else {
+    Checkout.Attempt.Reservation.Saved { key: s.storage.key, status: status }
+  }
+  let choice = Checkout.Attempt.decide(requested: s.current, saved: saved)
+  let stage = if choice.0 == "CallProvider" || choice.0 == "ReconcileExisting" {
+    Calling
+  } else {
+    Replying
+  }
+  World { ..s, storage: Row { key: choice.1, result: s.storage.result }, handler: stage }
+}
+
+-- Provider host. Each key keeps its first outcome.
+fn contact(
+  ledger: Ledger,
+  key: Text,
+  result: Result,
+) -> Ledger
+= if ledger.key == key {
+  ledger
+} else {
+  Ledger { key: key, result: result, duplicate: ledger.duplicate || (ledger.result == Paid && result == Paid) }
+}
+
+fn charge(
+  s: World,
+  result: Result,
+) -> (Bool, World)
+= if s.handler != Calling {
+  (false, s)
+} else {
+  let updated = contact(ledger: s.provider, key: s.storage.key, result: result)
+  (true, World { ..s, provider: updated, handler: Saving })
+}
+
+fn finish(
+  s: World,
+  lost: Bool,
+) -> World
+= World {
+  ..s,
+  current: s.second,
+  second: s.third,
+  third: "Empty",
+  handler: Ready,
+  left: if s.current == "A" && !lost {
+    s.storage.result
+  } else {
+    s.left
+  },
+  right: if s.current == "B" && !lost {
+    s.storage.result
+  } else {
+    s.right
+  },
+}
+
+-- One host interaction per enabled action. The FIFO head owns the
+-- execution slot until delivery or a crash. Restart drops volatile jobs.
+pub export fn step(
+  s: World,
+  a: Action,
+) -> (Bool, World)
+= match a {
+  RetryA => enqueue(s: s, k: "A"),
+  RetryB => enqueue(s: s, k: "B"),
+  Reserve => if s.handler == Ready && s.current != "Empty" {
+    (true, reserve(s: s))
+  } else {
+    (false, s)
+  },
+  Accept => charge(s: s, result: Paid),
+  Decline => charge(s: s, result: Refused),
+  Commit => if s.handler == Saving {
+    (true, World { ..s, storage: Row { key: s.storage.key, result: s.provider.result }, handler: Replying })
+  } else {
+    (false, s)
+  },
+  Deliver => if s.handler == Replying {
+    (true, finish(s: s, lost: false))
+  } else {
+    (false, s)
+  },
+  Lose => if s.handler == Replying {
+    (true, finish(s: s, lost: true))
+  } else {
+    (false, s)
+  },
+  Crash => if s.current != "Empty" && s.handler != Down {
+    (true, World { ..s, handler: Down, current: "Empty", second: "Empty", third: "Empty" })
+  } else {
+    (false, s)
+  },
+  Restart => if s.handler == Down {
+    (true, World { ..s, handler: Ready })
+  } else {
+    (false, s)
+  },
+}
+
+rule "at most one provider charge" for run of step within recovery {
+  always !snapshot.provider.duplicate
+}
+
+rule "a saved attempt settles both clients" for run of step within recovery {
+  snapshot.storage.key != "Empty" leads_to done(s: snapshot)
+}

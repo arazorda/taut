@@ -1,0 +1,85 @@
+-- Design C (Level-Free, Single-Source Runtime-Wired Policy): Otel.Policy
+-- Compare against Design A (Otel.Policy.tt 275 LOC + Otel.Client.tt 113 LOC + disconnected JS runtimes).
+-- Key changes:
+--   1. ZERO `= false` functions (`supports_browser_metrics`, `uses_beforeunload_hook` deleted!).
+--   2. ZERO body-cloning `ensures` (17 functions dropped 170+ lines of duplicated ensures!).
+--   3. `pub export fn` + `ClientConfig.parse` are DIRECTLY imported & called by `otel_client.mjs` and `otel_relay.mjs`
+--      (closing both the `taut.*` regex drift and the `maxBatchSize: 0` infinite-loop runtime bug!).
+--   4. 2 independent security laws + 2 security intent anchors.
+module Otel.Policy
+realm shared
+
+import Core.Text
+
+pub domain BodyLimitBytes = Int in 1..=65536
+pub domain BatchLimit = Int in 1..=64
+pub domain QueueLimit = Int in 16..=4096
+pub domain KeepaliveBytes = Int in 1024..=49152
+pub domain DailyBudget = Int in 0..=1_000_000_000
+
+@derive(Schema)
+pub struct RelayConfig {
+  enabled: Bool,
+  max_body_bytes: BodyLimitBytes,
+  max_batch_items: BatchLimit,
+  max_attrs: BatchLimit,
+  daily_byte_budget: DailyBudget,
+}
+
+@derive(Schema)
+pub struct ClientConfig {
+  service_name: Text.NonEmpty,
+  max_queue_size: QueueLimit,
+  max_batch_size: BatchLimit,
+  max_keepalive_bytes: KeepaliveBytes,
+}
+
+pub type RelayRoute = | IngestTraces | IngestLogs | StatusProbe | Rejected
+pub type IngestGate = | AdmitIngest | DenyDisabled | DenyOrigin | DenyContentEncoding | DenyPayloadTooLarge | DenyBudgetExceeded
+
+pub export fn default_relay_config() -> RelayConfig =
+  RelayConfig { enabled: false, max_body_bytes: 65536, max_batch_items: 64, max_attrs: 64, daily_byte_budget: 50_000_000 }
+
+pub export fn default_client_config(service_name: Text.NonEmpty) -> ClientConfig =
+  ClientConfig { service_name: service_name, max_queue_size: 512, max_batch_size: 64, max_keepalive_bytes: 49152 }
+
+pub export fn classify_route(enabled: Bool, method: Text, path: Text, has_query: Bool) -> RelayRoute =
+  if !enabled || has_query { Rejected }
+  else if method == "POST" && path == "/v1/traces" { IngestTraces }
+  else if method == "POST" && path == "/v1/logs" { IngestLogs }
+  else if method == "GET" && path == "/api/otlp/status" { StatusProbe }
+  else { Rejected }
+
+pub export fn check_ingest_request(
+  cfg: RelayConfig,
+  origin_allowed: Bool,
+  has_content_encoding: Bool,
+  body_bytes: Int in 0..=1_000_000_000,
+  daily_bytes_used: Int in 0..=1_000_000_000,
+) -> IngestGate =
+  if !cfg.enabled { DenyDisabled }
+  else if !origin_allowed { DenyOrigin }
+  else if has_content_encoding { DenyContentEncoding }
+  else if body_bytes > cfg.max_body_bytes { DenyPayloadTooLarge }
+  else if daily_bytes_used > cfg.daily_byte_budget || body_bytes > cfg.daily_byte_budget - daily_bytes_used { DenyBudgetExceeded }
+  else { AdmitIngest }
+
+-- Single source of truth for BOTH client and relay (imported directly by otel_client.mjs & otel_relay.mjs!):
+pub export fn is_client_attr_allowed(key: Text) -> Bool =
+  !Text.is_empty(key) && !Text.starts_with(key, prefix: "taut.") && !Text.contains(key, needle: "op_key") && !Text.contains(key, needle: "install_id")
+
+-- Independent security laws (no body mirroring!):
+law default_relay_is_disabled() =
+  default_relay_config().enabled == false
+
+law admit_implies_all_security_guards(cfg: RelayConfig, orig: Bool, ce: Bool, body: Int in 0..=1_000_000_000, used: Int in 0..=1_000_000_000) =
+  check_ingest_request(cfg: cfg, origin_allowed: orig, has_content_encoding: ce, body_bytes: body, daily_bytes_used: used) == AdmitIngest
+    => (cfg.enabled && orig && !ce && body <= cfg.max_body_bytes && used + body <= cfg.daily_byte_budget)
+
+-- Security intent anchors (catch exact-list vs prefix mistakes!):
+example "all taut.* internal attributes are stripped from browser telemetry" {
+  assert !is_client_attr_allowed(key: "taut.lock_sha256")
+  assert !is_client_attr_allowed(key: "taut.session_token")
+  assert !is_client_attr_allowed(key: "my_op_key_v2")
+  assert is_client_attr_allowed(key: "http.method")
+}

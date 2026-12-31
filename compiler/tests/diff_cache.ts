@@ -13,8 +13,8 @@
  *   5. Public domain-bound edit in `Mod.D` recompiles exact minimal transitive
  *      dependents (`Mod.D`, `Mod.G`, `Mod.H`, `Mod.I`) and matches clean cold build
  *      byte-for-byte across all `.mjs`, `.d.ts`, and `.mjs.map` outputs.
- *   6. Flipping `--runtime-check-specs` invalidates `fp_codegen` and matches clean
- *      cold `--runtime-check-specs` build byte-for-byte.
+ *   6. Flipping `--opt` invalidates `fp_codegen` and matches clean
+ *      cold `--opt` build byte-for-byte.
  *   7. Bit-flipped, truncated, and empty `.tmi` files recover cleanly without crashing
  *      and produce byte-identical outputs.
  *   8. `tautc cache clean <dir>` removes all `.tmi` files so next build is cold.
@@ -44,7 +44,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 const THIS_DIR = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(THIS_DIR, "../..");
-const CORES_DIR = resolve(REPO_ROOT, "phase0/0b-verify/cores");
+const CORES_DIR = resolve(REPO_ROOT, "compiler/tests/cores");
 
 const WARM_NOOP_GATE_MS = 15.0;
 const BODY_EDIT_GATE_MS = 50.0;
@@ -122,10 +122,10 @@ function buildProject(
   projDir: string,
   outDir: string,
   cacheDir: string | null,
-  runtimeCheckSpecs = false,
+  optimize = false,
 ): { meta: BuildCacheJson; wallMs: number } {
   const args = ["build", "--js", "--json", "--out", outDir];
-  if (runtimeCheckSpecs) args.push("--runtime-check-specs");
+  if (optimize) args.push("--opt");
   if (cacheDir !== null) args.push("--cache-dir", cacheDir);
   else args.push("--no-cache");
   args.push(projDir);
@@ -211,34 +211,29 @@ function makeDagFiles(opts: {
 
   return {
     "src/Mod/Base.tt": `${baseExtra}module Mod.Base
-level L3
 realm shared
 
 pub fn base(x: Int) -> Int = { x + 1 }
 `,
     "src/Mod/A.tt": `module Mod.A
-level L3
 realm shared
 import Mod.Base
 
 pub fn compute(x: Int) -> Int = { Mod.Base.base(x: x) + 2 }
 `,
     "src/Mod/B.tt": `module Mod.B
-level L3
 realm shared
 import Mod.Base
 
 pub fn compute(x: Int) -> Int = { Mod.Base.base(x: x) + 3 }
 `,
     "src/Mod/C.tt": `module Mod.C
-level L3
 realm shared
 import Mod.Base
 
 pub fn compute(x: Int) -> Int = { Mod.Base.base(x: x) + 4 }
 `,
     "src/Mod/D.tt": `module Mod.D
-level L3
 realm shared
 import Mod.A
 import Mod.B
@@ -248,7 +243,6 @@ pub domain DVal = Int in 0..=${dMax}
 pub fn compute(x: Int) -> Int = { Mod.A.compute(x: x) + Mod.B.compute(x: x) + ${dDelta} }
 `,
     "src/Mod/E.tt": `module Mod.E
-level L3
 realm shared
 import Mod.A
 import Mod.C
@@ -256,7 +250,6 @@ import Mod.C
 pub fn compute(x: Int) -> Int = { Mod.A.compute(x: x) + Mod.C.compute(x: x) + 20 }
 `,
     "src/Mod/F.tt": `module Mod.F
-level L3
 realm shared
 import Mod.B
 import Mod.C
@@ -264,14 +257,12 @@ import Mod.C
 pub fn compute(x: Int) -> Int = { Mod.B.compute(x: x) + Mod.C.compute(x: x) + 30 }
 `,
     "src/Mod/G.tt": `module Mod.G
-level L3
 realm shared
 import Mod.D
 
 pub fn compute(x: Int) -> Int = { Mod.D.compute(x: x) + 40 }
 `,
     "src/Mod/H.tt": `module Mod.H
-level L3
 realm shared
 import Mod.D
 import Mod.E
@@ -279,7 +270,6 @@ import Mod.E
 pub fn compute(x: Int) -> Int = { Mod.D.compute(x: x) + Mod.E.compute(x: x) + 50 }
 `,
     "src/Mod/I.tt": `module Mod.I
-level L3
 realm shared
 import Mod.F
 import Mod.G
@@ -322,7 +312,7 @@ async function main(): Promise<void> {
   const outDir = join(workDir, "out");
   const cacheDir = join(workDir, "cache");
   const coldOut = join(workDir, "cold");
-  const coldSpecOut = join(workDir, "cold-spec");
+  const coldOptOut = join(workDir, "cold-opt");
   const coresProj = join(workDir, "cores");
   const coresOut = join(workDir, "cores-out");
   const coresCache = join(workDir, "cores-cache");
@@ -365,7 +355,7 @@ async function main(): Promise<void> {
 
     // 3. Comment/whitespace-only edit in leaf Mod.Base -> 0 downstream rebuilds!
     writeFiles(projDir, {
-      "src/Mod/Base.tt": `-- harmless leading comment\n\nmodule Mod.Base\nlevel L3\nrealm shared\n\npub fn base(x: Int) -> Int = {  x + 1  } -- trailing\n`,
+      "src/Mod/Base.tt": `-- harmless leading comment\n\nmodule Mod.Base\nrealm shared\n\npub fn base(x: Int) -> Int = {  x + 1  } -- trailing\n`,
     });
     const ws = buildProject(binPath, projDir, outDir, cacheDir, false);
     const wsRecomp = (ws.meta.recompiled_modules ?? []).sort();
@@ -380,7 +370,6 @@ async function main(): Promise<void> {
     for (const dDelta of deltas) {
       writeFiles(projDir, {
         "src/Mod/D.tt": `module Mod.D
-level L3
 realm shared
 import Mod.A
 import Mod.B
@@ -417,7 +406,6 @@ pub fn compute(x: Int) -> Int = { Mod.A.compute(x: x) + Mod.B.compute(x: x) + ${
     // 5. Public domain-bound edit in Mod.D (0..=100 -> 0..=200) -> exact minimal transitive set + byte-identical to cold!
     writeFiles(projDir, {
       "src/Mod/D.tt": `module Mod.D
-level L3
 realm shared
 import Mod.A
 import Mod.B
@@ -438,12 +426,12 @@ pub fn compute(x: Int) -> Int = { Mod.A.compute(x: x) + Mod.B.compute(x: x) + 77
     buildProject(binPath, projDir, coldOut, null, false);
     assertDirsByteEqual(outDir, coldOut, "domain-bound edit vs clean cold build");
 
-    // 6. Flipping --runtime-check-specs invalidates fp_codegen & matches cold --runtime-check-specs byte-for-byte
-    const specInc = buildProject(binPath, projDir, outDir, cacheDir, true);
-    assertEq(specInc.meta.recompiled_modules?.length, 10, "spec flag flip recompiles all 10 modules");
-    mkdirSync(coldSpecOut, { recursive: true });
-    buildProject(binPath, projDir, coldSpecOut, null, true);
-    assertDirsByteEqual(outDir, coldSpecOut, "--runtime-check-specs incremental vs cold");
+    // 6. Flipping --opt invalidates fp_codegen & matches cold --opt byte-for-byte
+    const optInc = buildProject(binPath, projDir, outDir, cacheDir, true);
+    assertEq(optInc.meta.recompiled_modules?.length, 10, "optimization flag flip recompiles all 10 modules");
+    mkdirSync(coldOptOut, { recursive: true });
+    buildProject(binPath, projDir, coldOptOut, null, true);
+    assertDirsByteEqual(outDir, coldOptOut, "--opt incremental vs cold");
 
     // 7. Corrupt (bit-flip), truncate, and empty .tmi files recover cleanly
     const tmisAfter = listTmiFiles(cacheDir);
@@ -460,7 +448,7 @@ pub fn compute(x: Int) -> Int = { Mod.A.compute(x: x) + Mod.B.compute(x: x) + 77
       (recovered.meta.recompiled_modules?.length ?? 0) >= 3,
       `expected >= 3 recovered modules, got ${JSON.stringify(recovered.meta.recompiled_modules)}`,
     );
-    assertDirsByteEqual(outDir, coldSpecOut, "corruption recovery vs cold");
+    assertDirsByteEqual(outDir, coldOptOut, "corruption recovery vs cold");
 
     // 8. tautc cache clean <dir>
     const cleanProc = runTautc(binPath, ["cache", "clean", cacheDir]);
@@ -532,8 +520,8 @@ pub fn compute(x: Int) -> Int = { Mod.A.compute(x: x) + Mod.B.compute(x: x) + 77
     mkdirSync(delOut, { recursive: true });
     mkdirSync(delCache, { recursive: true });
     writeFiles(delProj, {
-      "src/App/Lib.tt": `module App.Lib\nlevel L3\nrealm shared\npub fn x() -> Int = { 7 }\n`,
-      "src/App/Main.tt": `module App.Main\nlevel L3\nrealm shared\nimport App.Lib\npub export fn f() -> Int uses {} = { App.Lib.x() }\n`,
+      "src/App/Lib.tt": `module App.Lib\nrealm shared\npub fn x() -> Int = { 7 }\n`,
+      "src/App/Main.tt": `module App.Main\nrealm shared\nimport App.Lib\npub export fn f() -> Int uses {} = { App.Lib.x() }\n`,
     });
     buildProject(binPath, delProj, delOut, delCache, false);
     rmSync(join(delProj, "src/App/Lib.tt"), { force: true });
@@ -565,8 +553,8 @@ pub fn compute(x: Int) -> Int = { Mod.A.compute(x: x) + Mod.B.compute(x: x) + 77
     mkdirSync(staleOut, { recursive: true });
     mkdirSync(staleCache, { recursive: true });
     writeFiles(staleProj, {
-      "src/App/Keep.tt": `module App.Keep\nlevel L3\nrealm shared\npub export fn k() -> Int uses {} = { 1 }\n`,
-      "src/App/Drop.tt": `module App.Drop\nlevel L3\nrealm shared\npub export fn d() -> Int uses {} = { 2 }\n`,
+      "src/App/Keep.tt": `module App.Keep\nrealm shared\npub export fn k() -> Int uses {} = { 1 }\n`,
+      "src/App/Drop.tt": `module App.Drop\nrealm shared\npub export fn d() -> Int uses {} = { 2 }\n`,
     });
     buildProject(binPath, staleProj, staleOut, staleCache, false);
     assert(existsSync(join(staleOut, "App.Drop.mjs")), "expected App.Drop.mjs before delete");
@@ -574,24 +562,24 @@ pub fn compute(x: Int) -> Int = { Mod.A.compute(x: x) + Mod.B.compute(x: x) + 77
     buildProject(binPath, staleProj, staleOut, staleCache, false);
     assert(!existsSync(join(staleOut, "App.Drop.mjs")), "stale App.Drop.mjs must be removed after module deletion");
 
-    // 13. `@complete` / fd.attrs edit invalidates cached module cleanly (P1-3)
+    // 13. Summary edit invalidates cached module cleanly (P1-3)
     const attrProj = join(workDir, "attr-proj");
     const attrOut = join(workDir, "attr-out");
     const attrCache = join(workDir, "attr-cache");
     mkdirSync(attrOut, { recursive: true });
     mkdirSync(attrCache, { recursive: true });
     writeFiles(attrProj, {
-      "src/App/Attr.tt": `module App.Attr\nlevel L3\nrealm shared\npub export fn f(x: Int) -> Int uses {} = { x + 1 }\n`,
+      "src/App/Attr.tt": `module App.Attr\nrealm shared\npub export fn f(x: Int) -> Int uses {} = { x + 1 }\n`,
     });
     buildProject(binPath, attrProj, attrOut, attrCache, false);
     writeFiles(attrProj, {
-      "src/App/Attr.tt": `module App.Attr\nlevel L3\nrealm shared\n@complete\npub export fn f(x: Int) -> Int uses {} = { x + 1 }\n`,
+      "src/App/Attr.tt": `module App.Attr\nrealm shared\npub export fn f(x: Int) -> Int uses {} = { x + 1 }\nsummary rule "increment" for f { result == x + 1 }\n`,
     });
     const attrRes = buildProject(binPath, attrProj, attrOut, attrCache, false);
     assertDeepEq(
       attrRes.meta.recompiled_modules,
       ["App.Attr"],
-      "adding @complete attr MUST invalidate App.Attr cache",
+      "adding a summary MUST invalidate App.Attr cache",
     );
 
     // 14. Truncated `_runtime.mjs` is automatically repaired on warm build (Commit 59)
@@ -613,15 +601,15 @@ pub fn compute(x: Int) -> Int = { Mod.A.compute(x: x) + Mod.B.compute(x: x) + 77
     mkdirSync(ilOut, { recursive: true });
     mkdirSync(ilCache, { recursive: true });
     writeFiles(ilProj, {
-      "src/App/Il.tt": `module App.Il\nlevel L3\nrealm shared\npub export fn val() -> Int uses {} = { 1 }\n`,
+      "src/App/Il.tt": `module App.Il\nrealm shared\npub export fn val() -> Int uses {} = { 1 }\n`,
     });
     buildProject(binPath, ilProj, ilOut, ilCache, false);
     writeFiles(ilProj, {
-      "src/App/Il.tt": `module App.Il\nlevel L3\nrealm shared\npub export fn val() -> Int uses {} = { 2 }\n`,
+      "src/App/Il.tt": `module App.Il\nrealm shared\npub export fn val() -> Int uses {} = { 2 }\n`,
     });
     buildProject(binPath, ilProj, ilOut, null, false);
     writeFiles(ilProj, {
-      "src/App/Il.tt": `module App.Il\nlevel L3\nrealm shared\npub export fn val() -> Int uses {} = { 1 }\n`,
+      "src/App/Il.tt": `module App.Il\nrealm shared\npub export fn val() -> Int uses {} = { 1 }\n`,
     });
     buildProject(binPath, ilProj, ilOut, ilCache, false);
     const ilRunDir = join(workDir, `il-run-${seq++}`);
@@ -640,8 +628,8 @@ pub fn compute(x: Int) -> Int = { Mod.A.compute(x: x) + Mod.B.compute(x: x) + 77
     mkdirSync(abOutB, { recursive: true });
     mkdirSync(abCache, { recursive: true });
     writeFiles(abProj, {
-      "src/App/Keep.tt": `module App.Keep\nlevel L3\nrealm shared\npub export fn k() -> Int uses {} = { 1 }\n`,
-      "src/App/Old.tt": `module App.Old\nlevel L3\nrealm shared\npub export fn o() -> Int uses {} = { 2 }\n`,
+      "src/App/Keep.tt": `module App.Keep\nrealm shared\npub export fn k() -> Int uses {} = { 1 }\n`,
+      "src/App/Old.tt": `module App.Old\nrealm shared\npub export fn o() -> Int uses {} = { 2 }\n`,
     });
     buildProject(binPath, abProj, abOutA, abCache, false);
     buildProject(binPath, abProj, abOutB, abCache, false);
@@ -671,7 +659,6 @@ pub fn compute(x: Int) -> Int = { Mod.A.compute(x: x) + Mod.B.compute(x: x) + 77
     mkdirSync(genCache, { recursive: true });
     writeFiles(genProj, {
       "src/App/Gen.tt": `module App.Gen
-level L3
 realm shared
 
 pub opaque type Wrap(a) = a
@@ -706,7 +693,6 @@ pub export fn id_int(n: Int) -> Int uses {} = {
     mkdirSync(fnTyCache, { recursive: true });
     writeFiles(fnTyProj, {
       "src/App/Base.tt": `module App.Base
-level L1
 realm server
 
 pub cap CapA in realm server
@@ -720,7 +706,6 @@ pub fn pad(x: (Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, 
 pub fn use_h(h: fn(Int, Int) -> Int fails E1 uses { CapA }, x: Int) -> Int fails E1 uses { CapA } = { h(x, 1)? }
 `,
       "src/App/Caller.tt": `module App.Caller
-level L1
 realm server
 import App.Base
 
@@ -731,7 +716,6 @@ pub export fn run(x: Int) -> Int uses {} = { x + 1 }
     assertDeepEq(fnCold.meta.recompiled_modules, ["App.Base", "App.Caller"], "FnTy cold build");
     writeFiles(fnTyProj, {
       "src/App/Base.tt": `module App.Base
-level L1
 realm server
 
 pub cap CapA in realm server
@@ -756,13 +740,11 @@ pub fn use_h(h: fn(Int, Int) -> Int fails E1 uses { CapB }, x: Int) -> Int fails
     mkdirSync(capCache, { recursive: true });
     writeFiles(capProj, {
       "src/App/Cap.tt": `module App.Cap
-level L1
 realm server
 
 pub cap Db in realm server | client
 `,
       "src/App/Use.tt": `module App.Use
-level L1
 realm server
 import App.Cap
 
@@ -772,7 +754,6 @@ pub export fn ok() -> Int uses {} = { 1 }
     buildProject(binPath, capProj, capOut, capCache, false);
     writeFiles(capProj, {
       "src/App/Cap.tt": `module App.Cap
-level L1
 realm server
 
 pub cap Db in realm server
@@ -789,14 +770,12 @@ pub cap Db in realm server
     mkdirSync(cmtCache, { recursive: true });
     writeFiles(cmtProj, {
       "src/App/Dep.tt": `module App.Dep
-level L1
 realm shared
 
 pub fn d() -> Int = { 10 }
 `,
       "src/App/Top.tt": `-- leading comment before module
 module App.Top
-level L1
 realm shared
 -- comment before import
 import App.Dep
@@ -807,7 +786,6 @@ pub export fn f() -> Int uses {} = { App.Dep.d() }
     buildProject(binPath, cmtProj, cmtOut, cmtCache, false);
     writeFiles(cmtProj, {
       "src/App/Dep.tt": `module App.Dep
-level L1
 realm shared
 
 pub fn d() -> Int = { 10 }
@@ -826,11 +804,11 @@ pub fn extra() -> Int = { 20 }
     mkdirSync(addClean, { recursive: true });
     mkdirSync(addCache, { recursive: true });
     writeFiles(addProj, {
-      "src/Keep.tt": `module Keep\nlevel L1\nrealm shared\npub export fn value() -> Int uses {} = { 1 }\n`,
+      "src/Keep.tt": `module Keep\nrealm shared\npub export fn value() -> Int uses {} = { 1 }\n`,
     });
     buildProject(binPath, addProj, addOut, addCache, false);
     writeFiles(addProj, {
-      "src/Old.tt": `module Old\nlevel L1\nrealm shared\npub export fn value() -> Int uses {} = { 2 }\n`,
+      "src/Old.tt": `module Old\nrealm shared\npub export fn value() -> Int uses {} = { 2 }\n`,
     });
     buildProject(binPath, addProj, addOut, null, false);
     assert(existsSync(join(addOut, "Old.mjs")), "expected Old.mjs after --no-cache build");
@@ -855,13 +833,13 @@ pub fn extra() -> Int = { 20 }
       mkdirSync(oOut, { recursive: true });
       mkdirSync(oCache, { recursive: true });
       writeFiles(oProj, {
-        "src/Keep.tt": `module Keep\nlevel L1\nrealm shared\npub export fn value() -> Int uses {} = { 1 }\n`,
+        "src/Keep.tt": `module Keep\nrealm shared\npub export fn value() -> Int uses {} = { 1 }\n`,
       });
       if (scenario.includes("map")) {
         buildProject(binPath, oProj, oOut, oCache, false);
       }
       writeFiles(oProj, {
-        "src/Old.tt": `module Old\nlevel L1\nrealm shared\npub export fn value() -> Int uses {} = { 2 }\n`,
+        "src/Old.tt": `module Old\nrealm shared\npub export fn value() -> Int uses {} = { 2 }\n`,
       });
       buildProject(
         binPath,
@@ -900,13 +878,13 @@ pub fn extra() -> Int = { 20 }
         mkdirSync(uOut, { recursive: true });
         mkdirSync(uCache, { recursive: true });
         writeFiles(uProj, {
-          "src/Keep.tt": `module Keep\nlevel L1\nrealm shared\npub export fn n() -> Int uses {} = { 1 }\n`,
+          "src/Keep.tt": `module Keep\nrealm shared\npub export fn n() -> Int uses {} = { 1 }\n`,
         });
         if (scenario !== "cached") {
           buildProject(binPath, uProj, uOut, uCache, false);
         }
         writeFiles(uProj, {
-          "src/Old.tt": `module Old\nlevel L1\nrealm shared\npub export fn n() -> Int uses {} = { 1 }\n`,
+          "src/Old.tt": `module Old\nrealm shared\npub export fn n() -> Int uses {} = { 1 }\n`,
         });
         buildProject(binPath, uProj, uOut, scenario === "cached" ? uCache : null, false);
         const oldJs = join(uOut, "Old.mjs");
@@ -945,13 +923,13 @@ pub fn extra() -> Int = { 20 }
       mkdirSync(mOut, { recursive: true });
       mkdirSync(mCache, { recursive: true });
       writeFiles(mProj, {
-        "src/Keep.tt": `module Keep\nlevel L1\nrealm shared\npub export fn n() -> Int uses {} = { 1 }\n`,
+        "src/Keep.tt": `module Keep\nrealm shared\npub export fn n() -> Int uses {} = { 1 }\n`,
       });
       if (mode === "prune") {
         buildProject(binPath, mProj, mOut, mCache, false);
       }
       writeFiles(mProj, {
-        "src/Old.tt": `module Old\nlevel L1\nrealm shared\npub export fn n() -> Int uses {} = { 1 }\n`,
+        "src/Old.tt": `module Old\nrealm shared\npub export fn n() -> Int uses {} = { 1 }\n`,
       });
       buildProject(binPath, mProj, mOut, mode === "cached" ? mCache : null, false);
       rmSync(join(mProj, "src/Old.tt"), { force: true });
@@ -979,13 +957,13 @@ pub fn extra() -> Int = { 20 }
           mkdirSync(rOut, { recursive: true });
           mkdirSync(rCache, { recursive: true });
           writeFiles(rProj, {
-            "src/Keep.tt": `module Keep\nlevel L1\nrealm shared\npub export fn n() -> Int uses {} = { 1 }\n`,
+            "src/Keep.tt": `module Keep\nrealm shared\npub export fn n() -> Int uses {} = { 1 }\n`,
           });
           if (mode === "prune") {
             buildProject(binPath, rProj, rOut, rCache, false);
           }
           writeFiles(rProj, {
-            "src/Old.tt": `module Old\nlevel L1\nrealm shared\npub export fn n() -> Int uses {} = { 1 }\n`,
+            "src/Old.tt": `module Old\nrealm shared\npub export fn n() -> Int uses {} = { 1 }\n`,
           });
           buildProject(binPath, rProj, rOut, mode === "cached" ? rCache : null, false);
           rmSync(join(rProj, "src/Old.tt"), { force: true });
@@ -1041,7 +1019,7 @@ pub fn extra() -> Int = { 20 }
     mkdirSync(gClean, { recursive: true });
     mkdirSync(gCache, { recursive: true });
     const gMod = (name: string, dep: string | null, add: number) =>
-      `module ${name}\nlevel L1\nrealm shared\n${dep ? `import ${dep}\n` : ""}pub export fn f(x: Int) -> Int uses {} = ${dep ? `${dep}.f(x: x)` : "x"} + ${add}\n`;
+      `module ${name}\nrealm shared\n${dep ? `import ${dep}\n` : ""}pub export fn f(x: Int) -> Int uses {} = ${dep ? `${dep}.f(x: x)` : "x"} + ${add}\n`;
     writeFiles(gProj, {
       "src/ModA.tt": gMod("ModA", null, 1),
       "src/ModB.tt": gMod("ModB", "ModA", 1),
@@ -1054,7 +1032,7 @@ pub fn extra() -> Int = { 20 }
     rmSync(join(gProj, "src/ModA.tt"), { force: true });
     const gRebuilt = buildProject(binPath, gProj, gOut, gCache, false);
     assert(
-      gRebuilt.meta.recompiled_modules.includes("ModB") && gRebuilt.meta.recompiled_modules.includes("ModC"),
+      gRebuilt.meta.recompiled_modules?.includes("ModB") && gRebuilt.meta.recompiled_modules?.includes("ModC"),
       `graph65: expected ModB and ModC recompiled, got ${JSON.stringify(gRebuilt.meta.recompiled_modules)}`,
     );
     assert(!existsSync(join(gOut, "ModA.mjs")), "graph65: ModA.mjs must be pruned");

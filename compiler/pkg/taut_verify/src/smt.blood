@@ -57,6 +57,8 @@ pub struct SmtExpr {
     raw: u32,
 }
 
+pub fn SmtExpr.raw_id(e: SmtExpr) -> u32 { e.raw }
+
 pub enum SmtNode {
     Int { value: taut_base.BigInt },
     BitVec { value: u64, width: u32 },
@@ -69,12 +71,17 @@ pub enum SmtNode {
     Forall { var_start: u32, var_len: u32, body: SmtExpr },
 }
 
+pub struct SmtDatatype {
+    name: str,
+    ctors: Vec<SmtDatatypeCtor>,
+}
+
 pub enum SmtDecl {
     DeclareSort { name: str, arity: u32 },
     DeclareConst { name: str, sort: SmtSortId },
     DeclareFun { name: str, param_sorts: Vec<SmtSortId>, return_sort: SmtSortId },
     DefineFun { name: str, params: Vec<SmtParam>, return_sort: SmtSortId, body: SmtExpr },
-    Datatype { name: str, ctors: Vec<SmtDatatypeCtor> },
+    Datatypes { group: Vec<SmtDatatype> },
 }
 
 pub struct SmtScript {
@@ -164,7 +171,9 @@ pub fn smt_array_sort(mut pool: SmtPool, index: SmtSortId, elem: SmtSortId) -> S
 }
 
 pub fn smt_datatype(name: view str, move ctors: Vec<SmtDatatypeCtor>) -> SmtDecl {
-    SmtDecl.Datatype { name: name.to_owned(), ctors }
+    let group: Vec<SmtDatatype> = Vec.new()
+    group.push(SmtDatatype { name: name.to_owned(), ctors })
+    SmtDecl.Datatypes { group }
 }
 
 pub fn smt_declare_sort(name: view str, arity: u32) -> SmtDecl {
@@ -800,7 +809,80 @@ pub fn serialize_sort(pool: SmtPool, id: SmtSortId) -> str {
     try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "" }
 }
 
+// The arena is a DAG. Count incoming edges once, in dependency order.
+// Never float an expression out of a user/encoder binder. @taut! is
+// reserved for this serializer and cannot occur in a Taut identifier.
+pub const SMT_QUERY_BYTES: u64 = 8388608u64
+pub const SMT_LIMIT_MARK: str = ";taut-construction-limit"
+
+struct TermUses {
+    seen: std.Set<u32>,
+    repeated: std.Set<u32>,
+    order: Vec<SmtExpr>,
+    limited: bool,
+}
+
+priv fn visit_term(pool: SmtPool, e: SmtExpr, mut uses: TermUses, depth: u32) {
+    if uses.limited { return }
+    if depth > 512u32 || uses.order.len() >= 200000u64 { uses.limited = true; return }
+    if uses.seen.contains(e.raw) {
+        uses.repeated.insert(e.raw)
+        return
+    }
+    match pool.nodes[e.raw.to_u64()] {
+        SmtNode.App { arg_start, arg_len, .. } => {
+            if arg_len == 0u32 { return }
+            let i = 0u32
+            while i < arg_len {
+                visit_term(pool, pool.expr_args[(arg_start + i).to_u64()], mut uses, depth + 1u32)
+                i = i + 1u32
+            }
+        },
+        SmtNode.IsCtor { arg, .. } => visit_term(pool, arg, mut uses, depth + 1u32),
+        SmtNode.ConstArray { val, .. } => visit_term(pool, val, mut uses, depth + 1u32),
+        _ => return,
+    }
+    uses.seen.insert(e.raw)
+    uses.order.push(e)
+}
+
 priv fn write_expr(pool: SmtPool, expr: SmtExpr, mut out: std.bytes.Bytes) {
+    if out.len() > SMT_QUERY_BYTES { return }
+    let uses = TermUses { seen: std.Set.new(), repeated: std.Set.new(), order: Vec.new(), limited: false }
+    visit_term(pool, expr, mut uses, 0u32)
+    if uses.limited { out.push_str(SMT_LIMIT_MARK); return }
+    let bound: std.Set<u32> = std.Set.new()
+    let i = 0u64
+    let n = 0u64
+    while i < uses.order.len() {
+        let e = uses.order[i]
+        if uses.repeated.contains(e.raw) {
+            out.push_str("(let ((@taut!")
+            push_u64_dec(mut out, e.raw.to_u64())
+            out.push_byte(32u8)
+            write_term(pool, e, mut out, bound, 0u32, false)
+            out.push_str(")) ")
+            bound.insert(e.raw)
+            n = n + 1u64
+            if out.len() > SMT_QUERY_BYTES { return }
+        }
+        i = i + 1u64
+    }
+    write_term(pool, expr, mut out, bound, 0u32, false)
+    while n > 0u64 { out.push_byte(41u8); n = n - 1u64 }
+}
+
+priv fn write_term(pool: SmtPool, expr: SmtExpr, mut out: std.bytes.Bytes, bound: std.Set<u32>, depth: u32, local: bool) {
+    if out.len() > SMT_QUERY_BYTES { return }
+    if depth > 512u32 {
+        out.push_str(SMT_LIMIT_MARK)
+        return
+    }
+    if !local && bound.contains(expr.raw) {
+        out.push_str("@taut!")
+        push_u64_dec(mut out, expr.raw.to_u64())
+        return
+    }
     match pool.nodes[expr.raw.to_u64()] {
         SmtNode.Int { value } => {
             if taut_base.BigInt.cmp(value, taut_base.BigInt.zero()) < 0i32 {
@@ -829,14 +911,14 @@ priv fn write_expr(pool: SmtPool, expr: SmtExpr, mut out: std.bytes.Bytes) {
             out.push_str("((_ is ")
             out.push_str(ctor)
             out.push_str(") ")
-            write_expr(pool, arg, mut out)
+            write_term(pool, arg, mut out, bound, depth + 1u32, local)
             out.push_byte(41u8)
         },
         SmtNode.ConstArray { arr_sort, val } => {
             out.push_str("((as const ")
             write_sort(pool, arr_sort, mut out)
             out.push_str(") ")
-            write_expr(pool, val, mut out)
+            write_term(pool, val, mut out, bound, depth + 1u32, local)
             out.push_byte(41u8)
         },
         SmtNode.App { op, arg_start, arg_len } => {
@@ -849,7 +931,7 @@ priv fn write_expr(pool: SmtPool, expr: SmtExpr, mut out: std.bytes.Bytes) {
             let i: u32 = 0u32
             while i < arg_len {
                 out.push_byte(32u8)
-                write_expr(pool, pool.expr_args[(arg_start + i).to_u64()], mut out)
+                write_term(pool, pool.expr_args[(arg_start + i).to_u64()], mut out, bound, depth + 1u32, local)
                 i = i + 1u32
             }
             out.push_byte(41u8)
@@ -863,12 +945,12 @@ priv fn write_expr(pool: SmtPool, expr: SmtExpr, mut out: std.bytes.Bytes) {
                 out.push_byte(40u8)
                 out.push_str(b.name)
                 out.push_byte(32u8)
-                write_expr(pool, b.rhs, mut out)
+                write_term(pool, b.rhs, mut out, bound, depth + 1u32, true)
                 out.push_byte(41u8)
                 i = i + 1u32
             }
             out.push_str(") ")
-            write_expr(pool, body, mut out)
+            write_term(pool, body, mut out, bound, depth + 1u32, true)
             out.push_byte(41u8)
         },
         SmtNode.Forall { var_start, var_len, body } => {
@@ -885,7 +967,7 @@ priv fn write_expr(pool: SmtPool, expr: SmtExpr, mut out: std.bytes.Bytes) {
                 i = i + 1u32
             }
             out.push_str(") ")
-            write_expr(pool, body, mut out)
+            write_term(pool, body, mut out, bound, depth + 1u32, true)
             out.push_byte(41u8)
         },
     }
@@ -894,7 +976,13 @@ priv fn write_expr(pool: SmtPool, expr: SmtExpr, mut out: std.bytes.Bytes) {
 pub fn serialize_expr(pool: SmtPool, expr: SmtExpr) -> str {
     let out = std.bytes.Bytes.new()
     write_expr(pool, expr, mut out)
-    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "" }
+    let key = try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "" }
+    // This entry point also supplies equality keys. A truncated key may
+    // only compare equal to the very same arena node.
+    if key.len() > SMT_QUERY_BYTES || key.contains(SMT_LIMIT_MARK) || key.len() == 0u64 {
+        return "@unserialized!${expr.raw}"
+    }
+    key
 }
 
 priv fn write_decl(pool: SmtPool, decl: SmtDecl, mut out: std.bytes.Bytes) {
@@ -947,29 +1035,47 @@ priv fn write_decl(pool: SmtPool, decl: SmtDecl, mut out: std.bytes.Bytes) {
             write_expr(pool, body, mut out)
             out.push_byte(41u8)
         },
-        SmtDecl.Datatype { name, ctors } => {
-            out.push_str("(declare-datatypes ((")
-            out.push_str(name)
-            out.push_str(" 0)) ((")
-            let i: u64 = 0u64
-            while i < ctors.len() {
-                if i > 0u64 { out.push_byte(32u8) }
+        SmtDecl.Datatypes { group } => {
+            out.push_str("(declare-datatypes (")
+            let g: u64 = 0u64
+            while g < group.len() {
+                if g > 0u64 { out.push_byte(32u8) }
                 out.push_byte(40u8)
-                out.push_str(ctors[i].name)
-                let j: u64 = 0u64
-                while j < ctors[i].fields.len() {
-                    out.push_str(" (")
-                    out.push_str(ctors[i].fields[j].name)
-                    out.push_byte(32u8)
-                    write_sort(pool, ctors[i].fields[j].sort, mut out)
-                    out.push_byte(41u8)
-                    j = j + 1u64
-                }
-                out.push_byte(41u8)
-                i = i + 1u64
+                out.push_str(group[g].name)
+                out.push_str(" 0)")
+                g = g + 1u64
             }
-            out.push_str(")))")
+            out.push_str(") (")
+            g = 0u64
+            while g < group.len() {
+                if g > 0u64 { out.push_byte(32u8) }
+                out.push_byte(40u8)
+                write_datatype_ctors(pool, group[g].ctors.view_of(), mut out)
+                out.push_byte(41u8)
+                g = g + 1u64
+            }
+            out.push_str("))")
         },
+    }
+}
+
+priv fn write_datatype_ctors(pool: SmtPool, ctors: [SmtDatatypeCtor], mut out: std.bytes.Bytes) {
+    let i: u64 = 0u64
+    while i < ctors.len() {
+        if i > 0u64 { out.push_byte(32u8) }
+        out.push_byte(40u8)
+        out.push_str(ctors[i].name)
+        let j: u64 = 0u64
+        while j < ctors[i].fields.len() {
+            out.push_str(" (")
+            out.push_str(ctors[i].fields[j].name)
+            out.push_byte(32u8)
+            write_sort(pool, ctors[i].fields[j].sort, mut out)
+            out.push_byte(41u8)
+            j = j + 1u64
+        }
+        out.push_byte(41u8)
+        i = i + 1u64
     }
 }
 

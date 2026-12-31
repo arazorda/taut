@@ -8,6 +8,7 @@
  *   node compiler/tests/diff_phase6a_rows.ts --bin <path-to-tautc>
  */
 
+import { auditReview, stdOverlay } from "./rulesV1.ts";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -37,6 +38,8 @@ function check(cond: unknown, msg: string): void {
 function assert(cond: unknown, msg: string): asserts cond {
   if (!cond) throw new Error(`ASSERT FAIL: ${msg}`);
 }
+
+const STD_DIR = resolve(__dirname, "../../std");
 
 function parseBin(): string {
   const args = process.argv.slice(2);
@@ -78,6 +81,22 @@ function typecheckStdin(bin: string, src: string): { ok: boolean; diagnostics: A
   return JSON.parse(r.stdout.trim()) as { ok: boolean; diagnostics: Array<{ code: string; message: string }> };
 }
 
+/** Checks a library-only module by placing it in a copy of the standard library. */
+function typecheckLibrary(bin: string, src: string): ReturnType<typeof typecheckStdin> {
+  const root = mkdtempSync(join(tmpdir(), "taut_p6a_rows_lib_"));
+  try {
+    const name = /^module Std\.(\w+)$/m.exec(src)![1]!;
+    const realm = /^realm (\w+)$/m.exec(src)![1]!;
+    const std = stdOverlay(join(root, "std"), STD_DIR, { [`Std/${name}.tt`]: src });
+    writeProjFile(root, "proj/src/App/Use.tt", `module App.Use\nrealm ${realm}\nimport Std.${name}\n`);
+    const r = runBin(bin, [...std, "check", "--json", join(root, "proj")]);
+    assert(r.stdout.trim().startsWith("{"), `check crashed: ${r.stderr}`);
+    return JSON.parse(r.stdout.trim());
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
 function interpEvalFn(bin: string, projDir: string, modName: string, fnName: string): { ok: boolean; value?: unknown; raw: string } {
   const r = runBin(bin, ["__diff-eval", projDir, "--fn", `${modName}.${fnName}`, "--args", "[]"]);
   if (r.status !== 0) return { ok: false, raw: `${r.stdout}\n${r.stderr}` };
@@ -113,7 +132,6 @@ async function main(): Promise<void> {
       const proj = mkTmp("taut_p6a_rows_spec_");
       const outDir = join(proj, "out");
       const src = `module App.RowSpec
-level L1
 realm server
 
 pub type Opt(a) =
@@ -271,7 +289,6 @@ pub fn caps_fallible_ok() -> Int =
       const proj = mkTmp("taut_p6a_rows_both_");
       const outDir = join(proj, "out");
       const src = `module App.Both
-level L1
 realm server
 
 pub cap Clock in realm server {
@@ -343,7 +360,6 @@ pub fn test_both_pure() -> Int =
       const proj = mkTmp("taut_p6a_rows_fixed_");
       const outDir = join(proj, "out");
       const src = `module App.FixedOuter
-level L1
 realm server
 
 pub cap Clock in realm server {
@@ -407,7 +423,6 @@ pub fn test_store_cb() -> Int =
       const proj = mkTmp("taut_p6a_rows_dynctx_");
       const outDir = join(proj, "out");
       const src = `module App.DynCtx
-level L1
 realm server
 
 pub cap Clock in realm server {
@@ -559,7 +574,6 @@ pub fn test_top_fn_ref() -> Int =
         proj,
         "src/App/AsyncRow.tt",
         `module App.AsyncRow
-level L1
 realm server
 
 pub cap Trace in realm server {
@@ -632,7 +646,6 @@ pub export fn async_both_mixed() -> Int uses { Async } =
       const rDrop1 = typecheckStdin(
         bin,
         `module Neg.Drop1
-level L1
 realm shared
 pub fn bad(x: Int, f: fn(Int) -> Int uses sync e) -> Int = f(x)
 `,
@@ -643,7 +656,6 @@ pub fn bad(x: Int, f: fn(Int) -> Int uses sync e) -> Int = f(x)
       const rDrop2 = typecheckStdin(
         bin,
         `module Neg.Drop2
-level L1
 realm shared
 pub fn bad(x: Int) -> Int uses sync e = x
 `,
@@ -654,7 +666,6 @@ pub fn bad(x: Int) -> Int uses sync e = x
       const rDrop3 = typecheckStdin(
         bin,
         `module Neg.Drop3
-level L1
 realm shared
 pub fn bad(x: Int, f: fn(Int) -> Int fails x) -> Int = x
 `,
@@ -665,7 +676,6 @@ pub fn bad(x: Int, f: fn(Int) -> Int fails x) -> Int = x
       const rSync = typecheckStdin(
         bin,
         `module Neg.SyncRow
-level L1
 realm server
 pub fn apply(x: Int, f: fn(Int) -> Int uses sync e) -> Int uses sync e = f(x)
 pub fn caller() -> Int uses { Async } = apply(x: 1, f: fn(v) => {
@@ -680,7 +690,6 @@ pub fn caller() -> Int uses { Async } = apply(x: 1, f: fn(v) => {
       const rOverlap = typecheckStdin(
         bin,
         `module Neg.Overlap
-level L1
 realm server
 pub error SqlErr = | Busy
 pub fn tx(body: fn() -> Int fails x) -> Int fails { SqlErr, ..x } = body()?
@@ -693,7 +702,6 @@ pub fn caller() -> Int fails SqlErr = tx(body: fn() => fail Busy)?
       const rRetRow = typecheckStdin(
         bin,
         `module Neg.RetRow
-level L1
 realm shared
 pub fn bad(f: fn(Int) -> Int uses e) -> (fn(Int) -> Int uses e) uses e = f
 `,
@@ -704,30 +712,27 @@ pub fn bad(f: fn(Int) -> Int uses e) -> (fn(Int) -> Int uses e) uses e = f
       const rTwoRows = typecheckStdin(
         bin,
         `module Neg.TwoRows
-level L1
 realm shared
 pub fn bad(f: fn(Int) -> Int uses e1, g: fn(Int) -> Int uses e2) -> Int uses e1 = f(1) + g(1)
 `,
       );
       check(!rTwoRows.ok && rTwoRows.diagnostics.some((d) => d.code === "InvalidRowVarPosition"), `§6g >1 row var rejected: ${JSON.stringify(rTwoRows.diagnostics)}`);
 
-      // 6h. @transparent forbidden outside std -> TransparentForbiddenOutsideStd
+      // 6h. @transparent on a private function outside std -> TransparentMustBePublic
       const rTrUser = typecheckStdin(
         bin,
         `module App.UserTr
-level L1
 realm shared
 @transparent
-pub fn id(x: Int) -> Int = x
+fn id(x: Int) -> Int = x
 `,
       );
-      check(!rTrUser.ok && rTrUser.diagnostics.some((d) => d.code === "TransparentForbiddenOutsideStd"), `§6h @transparent in user mod rejected: ${JSON.stringify(rTrUser.diagnostics)}`);
+      check(!rTrUser.ok && rTrUser.diagnostics.some((d) => d.code === "TransparentMustBePublic"), `§6h private @transparent in user mod rejected: ${JSON.stringify(rTrUser.diagnostics)}`);
 
       // 6i. @transparent with `for` loop -> TransparentMustBeLoopFree
-      const rTrLoop = typecheckStdin(
+      const rTrLoop = typecheckLibrary(
         bin,
         `module Std.BadLoop
-level L1
 realm shared
 @transparent
 pub fn sum(xs: Array(Int)) -> Int = {
@@ -741,10 +746,9 @@ pub fn sum(xs: Array(Int)) -> Int = {
       check(!rTrLoop.ok && rTrLoop.diagnostics.some((d) => d.code === "TransparentMustBeLoopFree"), `§6i @transparent with loop rejected: ${JSON.stringify(rTrLoop.diagnostics)}`);
 
       // 6j. @transparent recursive -> TransparentMustBeLoopFree
-      const rTrRec = typecheckStdin(
+      const rTrRec = typecheckLibrary(
         bin,
         `module Std.BadRec
-level L1
 realm shared
 @transparent
 pub fn fact(n: Int) -> Int = if n <= 1 { 1 } else { n * fact(n: n - 1) }
@@ -753,10 +757,9 @@ pub fn fact(n: Int) -> Int = if n <= 1 { 1 } else { n * fact(n: n - 1) }
       check(!rTrRec.ok && rTrRec.diagnostics.some((d) => d.code === "TransparentMustBeLoopFree"), `§6j @transparent recursive rejected: ${JSON.stringify(rTrRec.diagnostics)}`);
 
       // 6k. @transparent with fixed capability `uses { Clock }` -> TransparentMustBeLoopFree
-      const rTrCap = typecheckStdin(
+      const rTrCap = typecheckLibrary(
         bin,
         `module Std.BadCap
-level L1
 realm server
 pub cap Clock in realm server { pub fn now() -> Int }
 @transparent
@@ -766,10 +769,9 @@ pub fn tick() -> Int uses { Clock } = Clock.now()
       check(!rTrCap.ok && rTrCap.diagnostics.some((d) => d.code === "TransparentMustBeLoopFree"), `§6k @transparent non-pure rejected: ${JSON.stringify(rTrCap.diagnostics)}`);
 
       // 6l. @transparent with `assume` -> TransparentMustBeLoopFree
-      const rTrAssume = typecheckStdin(
+      const rTrAssume = typecheckLibrary(
         bin,
         `module Std.BadAssume
-level L1
 realm shared
 @transparent
 pub fn cheat(x: Int) -> Int = {
@@ -786,11 +788,8 @@ pub fn cheat(x: Int) -> Int = {
     // -------------------------------------------------------------------------
     {
       const proj = mkTmp("taut_p6a_rows_verify_");
-      writeProjFile(
-        proj,
-        "src/Std/Opt.tt",
-        `module Std.Opt
-level L1
+      const std = stdOverlay(mkTmp("taut_p6a_rows_std_"), STD_DIR, {
+        "Std/Opt.tt": `module Std.Opt
 realm shared
 
 pub type Opt(a) =
@@ -815,12 +814,11 @@ pub fn apply_plus1(x: Int, f: fn(Int) -> Int uses sync e fails x) -> Int uses sy
 @transparent
 pub fn id_tr(x: Int) -> Int = x
 `,
-      );
+      });
       writeProjFile(
         proj,
         "src/App/UseOpt.tt",
         `module App.UseOpt
-level L3
 realm shared
 import Std.Opt
 
@@ -831,10 +829,6 @@ pub fn inc_opt(o: Opt.Opt(Int)) -> Opt.Opt(Int)
     Opt.Opt.None => true,
     Opt.Opt.Some(x) => x < 1000,
   }
-  ensures match o {
-    Opt.Opt.None => match outcome { Ok(Opt.Opt.None) => true, _ => false },
-    Opt.Opt.Some(x) => match outcome { Ok(Opt.Opt.Some(y)) => y == x + 1, _ => false },
-  }
 = Opt.opt_map(o: o, f: fn(x) => x + 1)
 
 pub fn fallible_opt(o: Opt.Opt(Int)) -> Opt.Opt(Int) fails E
@@ -842,58 +836,84 @@ pub fn fallible_opt(o: Opt.Opt(Int)) -> Opt.Opt(Int) fails E
     Opt.Opt.None => true,
     Opt.Opt.Some(x) => x >= 0 && x < 100,
   }
-  ensures match o {
-    Opt.Opt.None => match outcome { Ok(Opt.Opt.None) => true, _ => false },
-    Opt.Opt.Some(x) => if x == 0 {
-      match outcome { Fail(Zero) => true, _ => false }
-    } else {
-      match outcome { Ok(Opt.Opt.Some(y)) => y == x + 1, _ => false }
-    },
-  }
 = Opt.opt_map(o: o, f: fn(x) => if x == 0 { fail Zero } else { x + 1 })?
 
 pub fn fallible_plus1(x: Int) -> Int fails E
   requires x >= 0 && x < 100
-  ensures if x == 0 {
-    outcome == Fail(Zero)
-  } else {
-    outcome == Ok(x + 2)
-  }
 = Opt.apply_plus1(x: x, f: fn(v) => if v == 0 { fail Zero } else { v + 1 })?
 
 pub fn bad_fallible_plus1(x: Int) -> Int fails E
   requires x >= 0 && x < 100
-  ensures if x == 0 {
-    outcome == Fail(Zero)
-  } else {
-    outcome == Ok(x + 3)
-  }
 = Opt.apply_plus1(x: x, f: fn(v) => if v == 0 { fail Zero } else { v + 1 })?
 
 pub fn safe_ignore(n: Int) -> Int
   requires n != 0
-  ensures match outcome { Ok(r) => r == 2, Fail(_) => false }
 = Opt.ignore_first(unused: 1 / n, f: fn(x) => x + 1)
 
 pub fn bad_ignore(n: Int) -> Int
-  ensures match outcome { Ok(r) => r == 2, Fail(_) => false }
 = Opt.ignore_first(unused: 1 / n, f: fn(x) => x + 1)
 
 pub fn bad_cb_div(o: Opt.Opt(Int)) -> Opt.Opt(Int)
-  ensures true
 = Opt.opt_map(o: o, f: fn(x) => 100 / x)
 
 pub fn disguised_clone(x: Int) -> Int
   requires x < 1000
-  ensures outcome == Ok(x + 1)
 = Opt.id_tr(x: x) + 1
+
+summary rule "inc opt" for inc_opt {
+  match o {
+    Opt.Opt.None => match result { Opt.Opt.None => true, Opt.Opt.Some(_) => false },
+    Opt.Opt.Some(x) => match result { Opt.Opt.Some(y) => y == x + 1, Opt.Opt.None => false },
+  }
+}
+
+summary rule "fallible opt" for fallible_opt {
+  match outcome {
+    Ok(r) => match o {
+      Opt.Opt.None => match r { Opt.Opt.None => true, Opt.Opt.Some(_) => false },
+      Opt.Opt.Some(x) => x != 0 && match r { Opt.Opt.Some(y) => y == x + 1, Opt.Opt.None => false },
+    },
+    Fail(Zero) => match o { Opt.Opt.Some(x) => x == 0, Opt.Opt.None => false },
+  }
+}
+
+summary rule "fallible plus1" for fallible_plus1 {
+  match outcome {
+    Ok(r) => x != 0 && r == x + 2,
+    Fail(Zero) => x == 0,
+  }
+}
+
+summary rule "bad fallible plus1" for bad_fallible_plus1 {
+  match outcome {
+    Ok(r) => x != 0 && r == x + 3,
+    Fail(Zero) => x == 0,
+  }
+}
+
+summary rule "safe ignore" for safe_ignore {
+  result == 2
+}
+
+summary rule "bad ignore" for bad_ignore {
+  result == 2
+}
+
+summary rule "bad cb div" for bad_cb_div {
+  true
+}
+
+summary rule "disguised clone" for disguised_clone {
+  result == x + 1
+}
 `,
       );
 
-      const v = runBin(bin, ["verify", "--json", proj]);
+      const v = runBin(bin, [...std, "verify", "--json", proj]);
       const raw = v.stdout.trim();
       assert(raw.length > 0, `§7 verify returned empty output (stderr=${v.stderr})`);
-      const rep = JSON.parse(raw) as {
+      assert(JSON.parse(raw).report, `§7 verify produced no proof report: ${raw}`);
+      const rep = JSON.parse(raw).report as {
         modules: Array<{
           module: string;
           functions: Array<{ fnName: string; status: string; specMirrorsBody?: { mirrorsBody: boolean } }>;
@@ -922,7 +942,6 @@ pub fn disguised_clone(x: Int) -> Int
       const widenedProj = mkTmp("taut_p6a_rows_lock_wide_");
 
       const baseSrc = `module App.RowLock
-level L1
 realm shared
 
 pub fn pick(
@@ -933,7 +952,6 @@ pub fn pick(
   f(x) + g(x)
 `;
       const movedSrc = `module App.RowLock
-level L1
 realm shared
 
 pub fn pick(
@@ -944,7 +962,6 @@ pub fn pick(
   f(x) + g(x)
 `;
       const widenedSrc = `module App.RowLock
-level L1
 realm shared
 
 pub fn pick(
@@ -969,78 +986,34 @@ pub fn pick(
         const lkChk = runBin(bin, ["lock", "--check", baseProj, "--out", lockPath]);
         check(lkChk.status === 0, `§8 tautc lock --check round-trip failed: ${lkChk.stderr} ${lkChk.stdout}`);
 
-        const dMoved = runBin(bin, ["audit", "--diff", baseProj, "--z3", "--json", movedProj]);
-        const dMovedJson = JSON.parse(dMoved.stdout.trim()) as {
-          verdict?: string;
-          functions?: Array<{ fnName?: string; blockReasons?: string[] }>;
-        };
-        const movedFinding = dMovedJson.functions?.find((f) => f.fnName === "pick");
+        const dMoved = runBin(bin, ["audit", "--diff", baseProj, "--json", movedProj]);
+        const dMovedJson = auditReview(dMoved.stdout);
+        const movedFinding = dMovedJson.kinds("pick");
         check(
-          dMoved.status !== 0 && dMovedJson.verdict === "BLOCKED" && (movedFinding?.blockReasons ?? []).includes("SignatureChanged"),
-          `§8 moving row var e from f to g must Block with SignatureChanged (got ${dMoved.stdout})`,
+          dMoved.status !== 0 && dMovedJson.verdict === "ReviewRequired" && movedFinding.includes("SignatureChanged"),
+          `§8 moving row var e from f to g must need review with SignatureChanged (got ${dMoved.stdout})`,
         );
 
-        const dWide = runBin(bin, ["audit", "--diff", baseProj, "--z3", "--json", widenedProj]);
-        const dWideJson = JSON.parse(dWide.stdout.trim()) as {
-          verdict?: string;
-          functions?: Array<{ fnName?: string; blockReasons?: string[] }>;
-        };
-        const wideFinding = dWideJson.functions?.find((f) => f.fnName === "pick");
+        const dWide = runBin(bin, ["audit", "--diff", baseProj, "--json", widenedProj]);
+        const dWideJson = auditReview(dWide.stdout);
+        const wideFinding = dWideJson.kinds("pick");
         check(
-          dWide.status !== 0 && dWideJson.verdict === "BLOCKED" && (wideFinding?.blockReasons ?? []).includes("UsesWidened"),
-          `§8 widening uses sync e -> uses e must Block with UsesWidened (got ${dWide.stdout})`,
+          dWide.status !== 0 && dWideJson.verdict === "ReviewRequired" && wideFinding.includes("UsesWidened"),
+          `§8 widening uses sync e -> uses e must need review with UsesWidened (got ${dWide.stdout})`,
         );
       }
 
-      // @transparent body hash change -> BLOCKED with TrustIncreased
+      // Library-only modules cannot be declared, and so cannot be locked, inside a project.
       const trBase = mkTmp("taut_p6a_rows_tr_base_");
-      const trMod = mkTmp("taut_p6a_rows_tr_mod_");
-      writeProjFile(
-        trBase,
-        "src/Std/TrLock.tt",
-        `module Std.TrLock
-level L1
-realm shared
-
-@transparent
-pub fn bump(x: Int) -> Int = x + 1
-`,
+      writeProjFile(trBase, "src/Std/TrLock.tt", "module Std.TrLock\nrealm shared\n\n@transparent\npub fn bump(x: Int) -> Int = x + 1\n");
+      const trLk = runBin(bin, ["lock", "--json", trBase]);
+      check(
+        trLk.status !== 0 && trLk.stdout.includes("ReservedStdNamespace") && !existsSync(join(trBase, "taut.contracts.lock")),
+        `§8 a project module in the library namespace must be rejected: ${trLk.stdout}`,
       );
-      writeProjFile(
-        trMod,
-        "src/Std/TrLock.tt",
-        `module Std.TrLock
-level L1
-realm shared
-
-@transparent
-pub fn bump(x: Int) -> Int = x + 2
-`,
-      );
-      const trLockPath = join(trBase, "taut.contracts.lock");
-      const trLk = runBin(bin, ["lock", trBase, "--out", trLockPath]);
-      check(trLk.status === 0, `§8 @transparent lock failed: ${trLk.stderr}`);
-      if (existsSync(trLockPath)) {
-        const trLockTxt = readFileSync(trLockPath, "utf8");
-        check(
-          /"isTransparent"\s*:\s*true/.test(trLockTxt) && trLockTxt.includes("\"transparentBodyHash\""),
-          `§8 lockfile records isTransparent + transparentBodyHash`,
-        );
-        const trDiff = runBin(bin, ["audit", "--diff", trBase, "--z3", "--json", trMod]);
-        const trDiffJson = JSON.parse(trDiff.stdout.trim()) as {
-          verdict?: string;
-          functions?: Array<{ fnName?: string; blockReasons?: string[] }>;
-        };
-        const trFinding = trDiffJson.functions?.find((f) => f.fnName === "bump");
-        check(
-          trDiff.status !== 0 && trDiffJson.verdict === "BLOCKED" && (trFinding?.blockReasons ?? []).includes("TrustIncreased"),
-          `§8 modifying @transparent body must Block with TrustIncreased (got ${trDiff.stdout})`,
-        );
-      }
 
       // Formatter round-trip idempotence on row syntax
       const fmtSample = `module App.RowFmt
-level L1
 realm server
 
 pub error E = | Bad

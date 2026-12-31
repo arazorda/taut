@@ -61,6 +61,10 @@ pub struct Interp {
     pub let_inited: std.Set<u64>,
     pub poly_zero_ids: std.Set<u32>,
     pub step_count: u64,
+    pub rule_active: bool,
+    pub rule_coverage: u64,
+    // `decreases` values of the calls now running: (module, function, value).
+    pub measures: Vec<(u32, u32, ValId)>,
     pub eval_depth: u32,
     pub call_depth: u32,
     pub pending_expect_ty: taut_typecheck.TypeId,
@@ -71,6 +75,7 @@ pub struct Interp {
     pub cap_env: Vec<std.Map<str, ValId>>,
     pub scope_finalizers: Vec<Vec<(u32, bool)>>,
     pub refs: Vec<ValId>,
+    pub task: TaskCursor,
 }
 
 fn Interp.push_env(mut rt: Interp, parent: u32) -> u32 {
@@ -485,6 +490,8 @@ pub fn Interp.new_with_reports(
         let_inited: std.Set.new(),
         poly_zero_ids: std.Set.new(),
         step_count: 0u64,
+        rule_active: false,
+        rule_coverage: 0u64,
         eval_depth: 0u32,
         call_depth: 0u32,
         pending_expect_ty: taut_typecheck.TypeId { raw: taut_typecheck.NO_TYPE },
@@ -494,7 +501,9 @@ pub fn Interp.new_with_reports(
         in_eq_lhs: false,
         cap_env: Vec.new(),
         scope_finalizers: Vec.new(),
+        measures: Vec.new(),
         refs: Vec.new(),
+        task: TaskCursor.empty(),
     }
 }
 
@@ -624,7 +633,7 @@ fn Interp.find_opaque_idx(rt: Interp, mod_idx: u32, name: view str) -> Option<u3
     .None
 }
 
-fn Interp.check_domain_invs(mut rt: Interp, didx: u32, val_id: ValId) fails { InterpTrap } {
+fn Interp.check_domain_invs(mut rt: Interp, didx: u32, val_id: ValId, candidate: bool) fails { InterpTrap } {
     let dom_mod: u32 = rt.domains[didx.to_u64()].mod_idx
     let dom_name: str = rt.domains[didx.to_u64()].name.clone()
     let dom_q: str = rt.domains[didx.to_u64()].qname.clone()
@@ -662,7 +671,7 @@ fn Interp.check_domain_invs(mut rt: Interp, didx: u32, val_id: ValId) fails { In
             rt.in_contract = prev_ic
             rt.cur_mod_idx = prev_mod
             rt.tail_active = prev_tail
-            fail InterpTrap.new(TrapKind.InvariantViolation, "Domain invariant violated for '${dom_name}'")
+            fail InterpTrap.new(if candidate { TrapKind.RejectedInput } else { TrapKind.InvariantViolation }, "Domain invariant violated for '${dom_name}'")
         }
         ii = ii + 1u64
     }
@@ -671,7 +680,7 @@ fn Interp.check_domain_invs(mut rt: Interp, didx: u32, val_id: ValId) fails { In
     rt.tail_active = prev_tail
 }
 
-fn Interp.check_struct_invs(mut rt: Interp, sidx: u32, struct_val: ValId) fails { InterpTrap } {
+fn Interp.check_struct_invs(mut rt: Interp, sidx: u32, struct_val: ValId, candidate: bool) fails { InterpTrap } {
     let smod: u32 = rt.structs[sidx.to_u64()].mod_idx
     let sname: str = rt.structs[sidx.to_u64()].name.clone()
     let invs: Vec<CoreId> = Vec.new()
@@ -702,7 +711,7 @@ fn Interp.check_struct_invs(mut rt: Interp, sidx: u32, struct_val: ValId) fails 
             rt.in_contract = prev_ic
             rt.cur_mod_idx = prev_mod
             rt.tail_active = prev_tail
-            fail InterpTrap.new(TrapKind.InvariantViolation, "Struct invariant violated for '${sname}'")
+            fail InterpTrap.new(if candidate { TrapKind.RejectedInput } else { TrapKind.InvariantViolation }, "Struct invariant violated for '${sname}'")
         }
         ii = ii + 1u64
     }
@@ -711,7 +720,7 @@ fn Interp.check_struct_invs(mut rt: Interp, sidx: u32, struct_val: ValId) fails 
     rt.tail_active = prev_tail
 }
 
-fn Interp.check_opaque_invs(mut rt: Interp, oidx: u32, opaque_val: ValId) fails { InterpTrap } {
+fn Interp.check_opaque_invs(mut rt: Interp, oidx: u32, opaque_val: ValId, candidate: bool) fails { InterpTrap } {
     let omod: u32 = rt.opaques[oidx.to_u64()].mod_idx
     let oname: str = rt.opaques[oidx.to_u64()].name.clone()
     let invs: Vec<CoreId> = Vec.new()
@@ -743,7 +752,7 @@ fn Interp.check_opaque_invs(mut rt: Interp, oidx: u32, opaque_val: ValId) fails 
             rt.in_contract = prev_ic
             rt.cur_mod_idx = prev_mod
             rt.tail_active = prev_tail
-            fail InterpTrap.new(TrapKind.InvariantViolation, "Opaque invariant violated for '${oname}'")
+            fail InterpTrap.new(if candidate { TrapKind.RejectedInput } else { TrapKind.InvariantViolation }, "Opaque invariant violated for '${oname}'")
         }
         ii = ii + 1u64
     }
@@ -752,22 +761,35 @@ fn Interp.check_opaque_invs(mut rt: Interp, oidx: u32, opaque_val: ValId) fails 
     rt.tail_active = prev_tail
 }
 
-fn Interp.validate_val_invs(mut rt: Interp, val_id: ValId, mut visited: std.Set<u32>) fails { InterpTrap } {
+// A false invariant excludes a generated input. A defect while computing
+// the invariant must propagate, including a nested constructor violating
+// its own invariant. Only direct traversal can mark a candidate rejected.
+fn Interp.admit_candidate(mut rt: Interp, id: ValId, mut visited: std.Set<u32>) -> bool fails { InterpTrap } {
+    try { rt.validate_val_invs(id, mut visited, true)? } catch {
+        e => {
+            if e.kind is TrapKind.RejectedInput { return false }
+            fail e
+        }
+    }
+    true
+}
+
+fn Interp.validate_val_invs(mut rt: Interp, val_id: ValId, mut visited: std.Set<u32>, candidate: bool) fails { InterpTrap } {
     if visited.contains(val_id.raw) { return }
     let _ = visited.insert(val_id.raw)
     let v: Value = rt.vp.vals[val_id.raw.to_u64()].clone()
     match v {
         Value.Domain { def_name, inner, .. } => {
-            rt.validate_val_invs(inner, mut visited)?
+            rt.validate_val_invs(inner, mut visited, candidate)?
             match rt.domain_by_qname.get_view(def_name) {
-                .Some(didx_v) => rt.check_domain_invs(didx_v, inner)?,
+                .Some(didx_v) => rt.check_domain_invs(didx_v, inner, candidate)?,
                 .None => {},
             }
         },
         Value.Opaque { def_name, inner, .. } => {
-            rt.validate_val_invs(inner, mut visited)?
+            rt.validate_val_invs(inner, mut visited, candidate)?
             match rt.opaque_by_qname.get_view(def_name) {
-                .Some(oidx_v) => rt.check_opaque_invs(oidx_v, val_id)?,
+                .Some(oidx_v) => rt.check_opaque_invs(oidx_v, val_id, candidate)?,
                 .None => {},
             }
         },
@@ -775,32 +797,32 @@ fn Interp.validate_val_invs(mut rt: Interp, val_id: ValId, mut visited: std.Set<
             let i: u32 = 0u32
             while i < fields.len {
                 let fv: ValId = rt.vp.fields[(fields.start + i).to_u64()].val
-                rt.validate_val_invs(fv, mut visited)?
+                rt.validate_val_invs(fv, mut visited, candidate)?
                 i = i + 1u32
             }
             match rt.struct_by_qname.get_view(def_name) {
-                .Some(sidx_v) => rt.check_struct_invs(sidx_v, val_id)?,
+                .Some(sidx_v) => rt.check_struct_invs(sidx_v, val_id, candidate)?,
                 .None => {},
             }
         },
         Value.Record { fields } => {
             let i: u32 = 0u32
             while i < fields.len {
-                rt.validate_val_invs(rt.vp.fields[(fields.start + i).to_u64()].val, mut visited)?
+                rt.validate_val_invs(rt.vp.fields[(fields.start + i).to_u64()].val, mut visited, candidate)?
                 i = i + 1u32
             }
         },
         Value.Tuple { elems } => {
             let i: u32 = 0u32
             while i < elems.len {
-                rt.validate_val_invs(rt.vp.id_at(elems, i), mut visited)?
+                rt.validate_val_invs(rt.vp.id_at(elems, i), mut visited, candidate)?
                 i = i + 1u32
             }
         },
         Value.Array { elems } => {
             let i: u32 = 0u32
             while i < elems.len {
-                rt.validate_val_invs(rt.vp.id_at(elems, i), mut visited)?
+                rt.validate_val_invs(rt.vp.id_at(elems, i), mut visited, candidate)?
                 i = i + 1u32
             }
         },
@@ -810,14 +832,14 @@ fn Interp.validate_val_invs(mut rt: Interp, val_id: ValId, mut visited: std.Set<
                 VariantPayload.Tuple { args } => {
                     let i: u32 = 0u32
                     while i < args.len {
-                        rt.validate_val_invs(rt.vp.id_at(args, i), mut visited)?
+                        rt.validate_val_invs(rt.vp.id_at(args, i), mut visited, candidate)?
                         i = i + 1u32
                     }
                 },
                 VariantPayload.Record { fields } => {
                     let i: u32 = 0u32
                     while i < fields.len {
-                        rt.validate_val_invs(rt.vp.fields[(fields.start + i).to_u64()].val, mut visited)?
+                        rt.validate_val_invs(rt.vp.fields[(fields.start + i).to_u64()].val, mut visited, candidate)?
                         i = i + 1u32
                     }
                 },
@@ -1045,7 +1067,7 @@ fn Interp.coerce_val_to_ty(mut rt: Interp, val_id: ValId, ty: taut_typecheck.Typ
         Value.Opaque { .. } => true,
         _ => false,
     }
-    if !is_op {
+    if !is_op && !(rt.rule_active && !rt.in_contract) {
         match rt.env.pool.kind(ty) {
             taut_typecheck.TypeKind.Int
             | taut_typecheck.TypeKind.Bool
@@ -1069,12 +1091,22 @@ fn Interp.coerce_val_to_ty_memo(
     mut memo: std.Map<u64, u32>,
 ) -> ValId fails { InterpTrap } {
     if ty.raw == taut_typecheck.NO_TYPE { return val_id }
+    if rt.rule_active && !rt.in_contract && rt.env.pool.kind(ty) is taut_typecheck.TypeKind.Int {
+        match rt.vp.vals[val_id.raw.to_u64()] {
+            Value.MathInt { val } => {
+                let iv = try { val.to_i64_checked()? } catch { _ => fail InterpTrap.new(TrapKind.IntOverflow, "Int overflow at call") }
+                if iv < -9007199254740991i64 || iv > 9007199254740991i64 { fail InterpTrap.new(TrapKind.IntOverflow, "Int overflow at call") }
+                return rt.vp.mk_int(iv)
+            },
+            _ => {},
+        }
+    }
     let tk = rt.env.pool.kind(ty)
-    // Unwrap `Value.Opaque` whenever the target type is not itself an `Opaque` or `TypeVar`
+    // Unwrap `Value.Opaque` whenever the target type is not itself an `Ref`, `Opaque` or `TypeVar`
     // (matches Phase 0A `interpreter.ts:4977`), so local `let` unwraps work uniformly while
     // generic `id(x: p)` preserves opaque identity.
     let val_id: ValId = match tk {
-        taut_typecheck.TypeKind.Opaque { .. } | taut_typecheck.TypeKind.TypeVar { .. } => val_id,
+        taut_typecheck.TypeKind.Ref { .. } | taut_typecheck.TypeKind.Opaque { .. } | taut_typecheck.TypeKind.TypeVar { .. } => val_id,
         _ => {
             let cur: ValId = val_id
             while true {
@@ -1105,13 +1137,13 @@ fn Interp.coerce_val_to_ty_memo(
                     }
                     let inner = unwrap_domain(rt.vp, val_id)
                     if rt.in_contract {
-                        rt.check_domain_invs(di_loop.to_u32(), inner)?
+                        rt.check_domain_invs(di_loop.to_u32(), inner, false)?
                         let res = if already_wrapped { val_id } else { rt.vp.mk_domain(qn, def.raw, inner) }
                         memo.insert(mk, res.raw)
                         return res
                     }
                     let coerced_inner = rt.coerce_val_to_ty_memo(inner, bty, mut memo)?
-                    rt.check_domain_invs(di_loop.to_u32(), coerced_inner)?
+                    rt.check_domain_invs(di_loop.to_u32(), coerced_inner, false)?
                     let res = if already_wrapped && coerced_inner.raw == inner.raw { val_id } else { rt.vp.mk_domain(qn, def.raw, coerced_inner) }
                     memo.insert(mk, res.raw)
                     return res
@@ -1150,7 +1182,7 @@ fn Interp.coerce_val_to_ty_memo(
                                 }
                                 let opv2 = rt.vp.mk_opaque(qn, def.raw, new_inner)
                                 match rt.opaque_by_qname.get_view(qn) {
-                                    .Some(ridx_v) => rt.check_opaque_invs(ridx_v, opv2)?,
+                                    .Some(ridx_v) => rt.check_opaque_invs(ridx_v, opv2, false)?,
                                     .None => {},
                                 }
                                 memo.insert(mk, opv2.raw)
@@ -1162,7 +1194,7 @@ fn Interp.coerce_val_to_ty_memo(
                     let inner = rt.coerce_val_to_ty_memo(val_id, base_ty, mut memo)?
                     let opv = rt.vp.mk_opaque(qn, def.raw, inner)
                     match rt.opaque_by_qname.get_view(qn) {
-                        .Some(ridx_v) => rt.check_opaque_invs(ridx_v, opv)?,
+                        .Some(ridx_v) => rt.check_opaque_invs(ridx_v, opv, false)?,
                         .None => {},
                     }
                     memo.insert(mk, opv.raw)
@@ -1405,7 +1437,7 @@ fn Interp.coerce_val_to_ty_memo(
                     if changed {
                         let sv = rt.vp.mk_struct(sdef_name, sdef_id, names.view_of(), vals.view_of())
                         match sidx_opt {
-                            .Some(sidx) => rt.check_struct_invs(sidx, sv)?,
+                            .Some(sidx) => rt.check_struct_invs(sidx, sv, false)?,
                             .None => {},
                         }
                         res = sv
@@ -1629,7 +1661,7 @@ pub fn Interp.eval_entry(
     let visited: std.Set<u32> = std.Set.new()
     let ai: u64 = 0u64
     while ai < args.len() {
-        rt.validate_val_invs(args[ai], mut visited)?
+        rt.validate_val_invs(args[ai], mut visited, false)?
         ai = ai + 1u64
     }
     let sig = rt.call_fn(mod_idx, fn_idx, args)?
@@ -1650,16 +1682,88 @@ fn Interp.call_fn(
         fail InterpTrap.new(TrapKind.StackOverflow, "StackOverflow: maximum call depth exceeded")
     }
     rt.call_depth = rt.call_depth + 1u32
+    // An executable rule uses mathematical operators, but a call back into
+    // the application has the same checked representation as normal entry.
+    let entering = rt.rule_active && rt.in_contract && !rt.modules[mod_idx.to_u64()].fns[fn_idx.to_u64()].is_spec
+    if entering { rt.in_contract = false }
     let res: EvalSig = try {
         rt.call_fn_inner(mod_idx, fn_idx, args)?
     } catch {
         e => {
             rt.call_depth = rt.call_depth - 1u32
+            if entering { rt.in_contract = true }
             fail e
         }
     }
     rt.call_depth = rt.call_depth - 1u32
+    if entering {
+        rt.in_contract = true
+        let memo: std.Map<u32, u32> = std.Map.new()
+        if res.kind == 0u8 { res.val = to_contract_val(mut rt.vp, res.val, mut memo) }
+        if res.kind == 1u8 { res.err = to_contract_val(mut rt.vp, res.err, mut memo) }
+    }
     res
+}
+
+// While a rule runs, compare the `decreases` value of a call with the value of
+// the same function's nearest running call. A value that is negative or not
+// smaller shows that the recursion is not well founded. Only integer measures
+// and tuples of them are compared.
+fn Interp.enter_measure(mut rt: Interp, mod_idx: u32, fn_idx: u32, frame: u32, replace: bool) fails { InterpTrap } {
+    let expr = rt.modules[mod_idx.to_u64()].fns[fn_idx.to_u64()].measure
+    let scope = rt.push_env(NO_VAL)
+    let memo: std.Map<u32, u32> = std.Map.new()
+    let names = rt.envs[frame.to_u64()].names.clone()
+    let i = 0u64
+    while i < names.len() {
+        let v = to_contract_val(mut rt.vp, rt.envs[frame.to_u64()].vals[i], mut memo)
+        rt.bind(scope, names[i], v)
+        i = i + 1u64
+    }
+    let contract = rt.in_contract
+    rt.in_contract = true
+    rt.cur_mod_idx = mod_idx
+    rt.tail_active = false
+    let sig = rt.eval_expr(expr, scope, false)?
+    rt.in_contract = contract
+    if sig.kind != 0u8 { fail InterpTrap.new(TrapKind.Internal, "`decreases` value failed") }
+    let next = sig.val
+    let k = rt.measures.len()
+    while k > 0u64 {
+        k = k - 1u64
+        let (m, f, prev) = rt.measures[k]
+        if m == mod_idx && f == fn_idx {
+            if ordered_measure(rt.vp, prev) && ordered_measure(rt.vp, next)
+                && (val_cmp(rt.vp, next, prev)? >= 0i32 || negative_measure(rt.vp, prev)) {
+                fail InterpTrap.new(TrapKind.PreconditionFailed, "`decreases` value did not decrease in ${rt.modules[mod_idx.to_u64()].fns[fn_idx.to_u64()].name}")
+            }
+            break
+        }
+    }
+    if replace { let _ = try { rt.measures.pop()? } catch { _ => (0u32, 0u32, V_UNIT) } }
+    rt.measures.push((mod_idx, fn_idx, next))
+}
+
+fn ordered_measure(vp: ValPool, v: ValId) -> bool {
+    match vp.vals[v.raw.to_u64()] {
+        Value.MathInt { .. } => true,
+        Value.Tuple { elems } => {
+            let i = 0u32
+            while i < elems.len {
+                if !(vp.vals[vp.id_pool[(elems.start + i).to_u64()].to_u64()] is Value.MathInt { .. }) { return false }
+                i = i + 1u32
+            }
+            elems.len > 0u32
+        },
+        _ => false,
+    }
+}
+
+fn negative_measure(vp: ValPool, v: ValId) -> bool {
+    match vp.vals[v.raw.to_u64()] {
+        Value.MathInt { val } => val.neg,
+        _ => false,
+    }
 }
 
 fn Interp.call_fn_inner(
@@ -1700,12 +1804,17 @@ fn Interp.call_fn_inner(
     }
 
     let check_req: bool = (rt.check_contracts || rt.in_contract) && reqs.len() > 0u64
-    let check_ens: bool = !rt.in_contract && rt.check_contracts && enss.len() > 0u64
+    // A rule summary observes its own subject invocation. Checking it at
+    // every nested call would change other claims and disable tail calls.
+    let observe_later = rt.rule_active && rt.modules[mod_idx.to_u64()].fns[fn_idx.to_u64()].has_rule_summary
+    let check_ens: bool = !observe_later && !rt.in_contract && rt.check_contracts && enss.len() > 0u64
     let can_tco: bool = !check_ens && !is_spec
     let cur_args: Vec<ValId> = Vec.with_capacity(args.len())
     let arg_ci: u64 = 0u64
     while arg_ci < args.len() { cur_args.push(args[arg_ci]); arg_ci = arg_ci + 1u64 }
 
+    let measured = rt.rule_active && rt.modules[mod_idx.to_u64()].fns[fn_idx.to_u64()].measure.raw != NO_CORE
+    let bounced = false
     while true {
         // Fresh env frame per tail-call iteration so closures captured on earlier
         // iterations retain their exact bindings (`Extra.tt:9`, `Loop.tt:13`).
@@ -1763,6 +1872,10 @@ fn Interp.call_fn_inner(
             rt.in_contract = pic
         }
 
+        if measured {
+            rt.enter_measure(mod_idx, fn_idx, frame_env, bounced)?
+            bounced = true
+        }
         rt.cur_mod_idx = mod_idx
         rt.cur_fn_idx = fn_idx
         rt.tail_active = can_tco
@@ -1778,6 +1891,7 @@ fn Interp.call_fn_inner(
             continue
         }
 
+        if measured { let _ = try { rt.measures.pop()? } catch { _ => (0u32, 0u32, V_UNIT) } }
         let final_sig: EvalSig = if sig.kind == 0u8 {
             sig_ok(rt.coerce_val_to_ty(sig.val, ret_ty)?)
         } else {
@@ -3585,6 +3699,20 @@ fn Interp.eval_hof(
             if is_dec {
                 return sig_ok(rt.vp.mk_math_dec(acc_d, dec_scale))
             } else if limit == 0u32 {
+                // There is no first element from which to infer the scale.
+                // Use the checked sum type, including a piped outer call.
+                let ty = exp_ty
+                if ty.raw == taut_typecheck.NO_TYPE && call_expr_id.raw.to_u64() < rt.modules[rt.cur_mod_idx.to_u64()].expr_tys.len() {
+                    ty = rt.modules[rt.cur_mod_idx.to_u64()].expr_tys[call_expr_id.raw.to_u64()]
+                }
+                if ty.raw == taut_typecheck.NO_TYPE { ty = rt.vp.closures[cl_idx.to_u64()].ret_ty }
+                if ty.raw != taut_typecheck.NO_TYPE {
+                    match rt.env.pool.kind(ty) {
+                        taut_typecheck.TypeKind.Decimal53 { scale } => return sig_ok(rt.vp.mk_math_dec(taut_base.BigInt.zero(), scale.to_u32())),
+                        taut_typecheck.TypeKind.DecimalBig { scale } => return sig_ok(rt.vp.mk_math_dec(taut_base.BigInt.zero(), scale)),
+                        _ => {},
+                    }
+                }
                 let zv: ValId = rt.vp.mk_math_int(taut_base.BigInt.zero())
                 let _ = rt.poly_zero_ids.insert(zv.raw)
                 return sig_ok(zv)
@@ -4401,7 +4529,7 @@ fn Interp.eval_struct_lit_arm(mut rt: Interp, expr_id: CoreId, exp_ty: taut_type
                 fi = fi + 1u32
             }
             let sv = rt.vp.mk_struct(sdef_name, sdef_id, names.view_of(), vals.view_of())
-            rt.check_struct_invs(sidx, sv)?
+            rt.check_struct_invs(sidx, sv, false)?
             sig_ok(sv)
         },
         .None => {
@@ -4775,7 +4903,7 @@ fn Interp.eval_pipe_arm(mut rt: Interp, left: CoreId, right: CoreId, env_id: u32
                                 let bty: taut_typecheck.TypeId = rt.domains[didx.to_u64()].base_ty
                                 let raw_inner = unwrap_domain(rt.vp, ls.val)
                                 let inner = if rt.in_contract { raw_inner } else { rt.coerce_val_to_ty(raw_inner, bty)? }
-                                rt.check_domain_invs(didx, inner)?
+                                rt.check_domain_invs(didx, inner, false)?
                                 return sig_ok(rt.vp.mk_domain(dq, ddef, inner))
                             },
                             .None => {},
@@ -5092,7 +5220,7 @@ fn Interp.adjust_opaque_typevar_boundary(
                             let qn: str = "${mname}.${o_env.name}"
                             let opv = rt.vp.mk_opaque(qn, rdef.raw, val_id)
                             match rt.opaque_by_qname.get_view(qn) {
-                                .Some(ridx_v) => rt.check_opaque_invs(ridx_v, opv)?,
+                                .Some(ridx_v) => rt.check_opaque_invs(ridx_v, opv, false)?,
                                 .None => {},
                             }
                             return opv
@@ -5161,6 +5289,10 @@ fn Interp.eval_expr(
     env_id: u32,
     is_tail: bool,
 ) -> EvalSig fails { InterpTrap } {
+    if rt.rule_active {
+        rt.step_count = rt.step_count + 1u64
+        if rt.step_count > 100000u64 { fail InterpTrap.new(TrapKind.StackOverflow, "Rule evaluation step limit") }
+    }
     // Unwrap zero-statement `Block { stmts: [], tail }` wrappers in O(1) stack space
     // (cuts ~2-4 native frames and 2 eval_depth units per recursive function call).
     let cur_eid: CoreId = expr_id
@@ -5871,7 +6003,10 @@ fn Interp.eval_expr_inner(
         CoreExpr.Call { callee, args, .. } => {
             rt.eval_call_core(callee, args, env_id, false, V_UNIT, CoreId { raw: NO_CORE }, is_tail, expr_id, exp_ty, cur_gh)?
         },
-        CoreExpr.Await { target } => rt.eval_expr(target, env_id, is_tail)?,
+        CoreExpr.Await { target } => {
+            if rt.rule_active { return scheduled_await(mut rt, target, env_id)? }
+            rt.eval_expr(target, env_id, is_tail)?
+        },
         CoreExpr.CoerceDomain { inner, target_def } => {
             let s = rt.eval_expr(inner, env_id, false)?
             if s.kind != 0u8 { return s }
@@ -5880,7 +6015,7 @@ fn Interp.eval_expr_inner(
                 if rt.domains[i].def_id == target_def.raw {
                     let dq: str = rt.domains[i].qname.clone()
                     let uv = unwrap_domain(rt.vp, s.val)
-                    rt.check_domain_invs(i.to_u32(), uv)?
+                    rt.check_domain_invs(i.to_u32(), uv, false)?
                     return sig_ok(rt.vp.mk_domain(dq, target_def.raw, uv))
                 }
                 i = i + 1u64
@@ -5895,7 +6030,7 @@ fn Interp.eval_expr_inner(
                 if rt.opaques[i].def_id == target_def.raw {
                     let oq: str = rt.opaques[i].qname.clone()
                     let opv = rt.vp.mk_opaque(oq, target_def.raw, s.val)
-                    rt.check_opaque_invs(i.to_u32(), opv)?
+                    rt.check_opaque_invs(i.to_u32(), opv, false)?
                     return sig_ok(opv)
                 }
                 i = i + 1u64
@@ -7646,6 +7781,13 @@ fn Interp.eval_call_ns_field_arm(
             match ns_opt {
                 .Some(ns_raw) => {
                     let ns: view str = if ns_raw.starts_with("Core.") { ns_raw[5u64..ns_raw.len()] } else { ns_raw }
+                    if rt.task.active {
+                        if ns == "Ref" {
+                            if field == "new" { fail incomplete("Unmodeled extra shared state") }
+                            if !rt.task.callback { fail incomplete("Shared access outside a scheduled callback") }
+                        }
+                        if ns == "Scope" || ns == "Task" { fail incomplete("Unmodeled task operation") }
+                    }
                     // Phase 6A v3.4: Ref.new / Ref.get / Ref.set in sync scoped layers
                     if ns == "Ref" && (field == "new" || field == "get" || field == "set") && !has_lhs {
                         let empty_n_r: Vec<str> = Vec.new()
@@ -7766,7 +7908,7 @@ fn Interp.eval_call_ns_field_arm(
                                 if aborted { return Option.Some(ab_sig)}
                                 let raw_inner = unwrap_domain(rt.vp, vals[0u64])
                                 let inner = if rt.in_contract { raw_inner } else { rt.coerce_val_to_ty(raw_inner, bty)? }
-                                rt.check_domain_invs(didx, inner)?
+                                rt.check_domain_invs(didx, inner, false)?
                                 return Option.Some(sig_ok(rt.vp.mk_domain(dq, ddef, inner)))
                             },
                             .None => {},
@@ -7838,7 +7980,7 @@ fn Interp.eval_call_ns_field_arm(
                     if is_hof_builtin(ns, field) {
                         return Option.Some(rt.eval_hof(ns, field, args_r, env_id, has_lhs, lhs_val, call_expr_id, exp_ty, cur_gh)?)
                     }
-                    // Builtin module call (`Int.*`, `Int32.*`, `Decimal.*`, `Text.*`, `Array.*`, `ArrayBuilder.*`, `Float64.*`, `Secret.*`, L1 sinks/trust)
+                    // Builtin module call (`Int.*`, `Int32.*`, `Decimal.*`, `Text.*`, `Array.*`, `ArrayBuilder.*`, `Float64.*`, `Secret.*`, sinks/trust)
                     if ns == "Int" || ns == "Int32" || ns == "WrapInt32" || ns == "Decimal" || ns == "Decimal53" || ns == "DecimalBig" || ns == "Text" || ns == "Array" || ns == "ArrayBuilder" || ns == "Float64" || ns == "FiniteFloat" || ns == "Secret" || ns == "Sql" || ns == "Html" || ns == "Shell" || ns == "Url" || ns == "ClassList" || ns == "Debug" || ns == "Json" {
                         let b_pns: Vec<str> = Vec.new()
                         let b_pts: Vec<taut_typecheck.TypeId> = Vec.new()
@@ -8335,6 +8477,17 @@ fn Interp.eval_call_var_arm(
     call_eff_ty: taut_typecheck.TypeId,
     callee: CoreId,
 ) -> Option<EvalSig> fails { InterpTrap } {
+            if rt.rule_active && name.starts_with("capture:") {
+                let propagation = name == "capture:propagate"
+                let bit = if propagation { 0u64 } else { try { std.num.parse_u64(name[8u64..name.len()])? } catch { _ => fail InterpTrap.new(TrapKind.Internal, "Invalid capture site") } }
+                let target = rt.modules[rt.cur_mod_idx.to_u64()].args[args_r.start.to_u64()].value
+                let value = rt.eval_expr(target, env_id, false)?
+                let ok = value.kind == 0u8
+                let payload: [ValId; 1] = [if ok { value.val } else { value.err }]
+                if !propagation { rt.rule_coverage = rt.rule_coverage | ((if ok { 1u64 } else { 2u64 }) << bit) }
+                let tag = if ok { "Ok" } else { "Fail" }
+                return Option.Some(sig_ok(rt.vp.mk_variant_tuple("Core.Outcome", 0u32, tag, payload)))
+            }
             // Local closure variable shadows module fn/ctor.
             match rt.lookup_local(env_id, name) {
                 .Some(fv) => {
@@ -8358,7 +8511,14 @@ fn Interp.eval_call_var_arm(
                     // Ghost `use_lemma(...)` is a runtime no-op returning `()` (SPEC.md §4.2):
                     // do not evaluate ghost lemma arguments or body at runtime.
                     if name == "use_lemma" {
+                        if rt.rule_active && rt.in_contract && args_r.len == 1u32 {
+                            let arg = rt.modules[rt.cur_mod_idx.to_u64()].args[args_r.start.to_u64()].value
+                            check_rule_instance(mut rt, arg, env_id)?
+                        }
                         return Option.Some(sig_ok(V_UNIT))
+                    }
+                    if rt.task.active && (name == "with_layer" || name == "with_scoped_layer" || name == "with_scope") {
+                        fail incomplete("Unmodeled task scope")
                     }
                     if ((name == "with_layer" && (args_r.len == 2u32 || args_r.len == 3u32)) || (name == "with_scoped_layer" && args_r.len == 2u32)) && !has_lhs {
                         let is_auto_sc: bool = name == "with_scoped_layer"

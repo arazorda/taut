@@ -7,7 +7,6 @@
 --   - Automatic finite `Std.Durable` machine transition counters
 --   - Public ingress tracing defaulting to `Std.Server.RemoteParentPolicy.LinkOnly`
 module WorkshopOtel.App
-level L1
 realm server
 
 import Core.Array
@@ -45,6 +44,27 @@ pub struct VoteFlowSummary {
 pub error WorkshopVoteError =
   | SqlFailed
   | PollClosed
+  | InvalidCount
+
+let max_count = 9_007_199_254_740_991
+
+fn vote_total(
+  _ row: PollRow,
+) -> Int
+  fails WorkshopVoteError
+= {
+  if row.taut_votes < 0 || row.z3_votes < 0 || row.otel_votes < 0 || row.revision < 0 {
+    fail WorkshopVoteError.InvalidCount
+  }
+  if row.taut_votes > max_count - row.z3_votes {
+    fail WorkshopVoteError.InvalidCount
+  }
+  let subtotal = row.taut_votes + row.z3_votes
+  if subtotal > max_count - row.otel_votes {
+    fail WorkshopVoteError.InvalidCount
+  }
+  subtotal + row.otel_votes
+}
 
 fn choice_from_code(
   code: Int,
@@ -102,6 +122,10 @@ fn biz_cast_vote(
       if current.phase != "open" {
         fail WorkshopVoteError.PollClosed
       }
+      -- Reserve room for both increments before updating the row.
+      if vote_total(current)? == max_count || current.revision == max_count {
+        fail WorkshopVoteError.InvalidCount
+      }
       let next_taut = match choice {
         WorkshopOtel.Policy.VoteChoice.TautContracts => current.taut_votes + 1,
         WorkshopOtel.Policy.VoteChoice.EffectRows | WorkshopOtel.Policy.VoteChoice.ZeroDepOtel => current.taut_votes,
@@ -125,6 +149,7 @@ fn biz_cast_vote(
       Std.Sql.one(q: Std.Sql.read(sql: "SELECT id, phase, taut_votes, z3_votes, otel_votes, revision FROM polls WHERE id = ?", params: [Std.Sql.SqlParam.Text(poll_id)]), row: PollRow.schema)?
     } catch {
       WorkshopVoteError.PollClosed => fail WorkshopVoteError.PollClosed,
+      WorkshopVoteError.InvalidCount => fail WorkshopVoteError.InvalidCount,
       WorkshopVoteError.SqlFailed => fail WorkshopVoteError.SqlFailed,
       Std.Sql.SqlError.ReadOnlyViolation(_) | Std.Sql.SqlError.SyntaxError(_) | Std.Sql.SqlError.ConstraintViolation(_) | Std.Sql.SqlError.Decode(_) | Std.Sql.SqlError.NotFound | Std.Sql.SqlError.MultipleRows(_) | Std.Sql.SqlError.TransactionError(_) | Std.Sql.SqlError.MigrationTampered(_, _) | Std.Sql.SqlError.MigrationMissing(_, _) | Std.Sql.SqlError.MigrationError(_) | Std.Sql.SqlError.DriverError(_) => fail WorkshopVoteError.SqlFailed,
     },
@@ -165,7 +190,7 @@ fn run_vote_flow_inner(
   let _ = biz_cast_vote(poll_id: "poll-1", choice: choice, zero_guard: 0)?
   let row = biz_get_poll(poll_id: "poll-1")?
   let snap = Std.Metrics.snapshot()
-  VoteFlowSummary { poll_id: row.id, taut_votes: row.taut_votes, z3_votes: row.z3_votes, otel_votes: row.otel_votes, total_votes: row.taut_votes + row.z3_votes + row.otel_votes, revision: row.revision, debug_enabled: dbg_on, info_enabled: inf_on, metrics_snapshot: snap }
+  VoteFlowSummary { poll_id: row.id, taut_votes: row.taut_votes, z3_votes: row.z3_votes, otel_votes: row.otel_votes, total_votes: vote_total(row)?, revision: row.revision, debug_enabled: dbg_on, info_enabled: inf_on, metrics_snapshot: snap }
 }
 
 -- ---------------------------------------------------------------------------

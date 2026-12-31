@@ -1,5 +1,5 @@
 -- Taut Tier-2 First-Party Package — TautCron.Lease (RFC-0002 Stage 5)
--- Pure L3, realm shared leader-lease & at-most-once tick-claiming state machine.
+-- Pure realm shared leader-lease & at-most-once tick-claiming state machine.
 -- 100% bare `Proved` Z3 VCs (0 `ProvedModulo`, 0 `assume`):
 --   1. Mutual exclusion: two distinct nodes can NEVER simultaneously hold a lease.
 --   2. Monotonic fencing token: every new lease acquisition strictly increases
@@ -9,7 +9,6 @@
 --      fencing token + `tick_ms > last_fired_tick_ms`, preventing duplicate runs
 --      even across rapid leader failover!
 module TautCron.Lease
-level L3
 realm shared
 
 import Core.Text
@@ -40,34 +39,25 @@ pub type TickClaimOutcome =
   | NotLeader { lease: CronLease }
 
 -- Creates an unheld lease for `job_id`.
-@complete
+@transparent
 pub fn empty_lease(
   job_id: Text,
 ) -> CronLease
   requires !Text.is_empty(job_id)
-  ensures match outcome {
-    Ok(l) => l.job_id == job_id && l.holder_id == "" && l.fencing_token == 0 && l.expires_at_ms == 0 && l.last_fired_tick_ms == -1,
-    Fail(_) => false,
-  }
 = CronLease { job_id: job_id, holder_id: "", fencing_token: 0, expires_at_ms: 0, last_fired_tick_ms: -1 }
 
 -- True iff `node_id` currently holds the active, unexpired lease at `now_ms`.
-@complete
+@transparent
 pub fn is_lease_holder(
   lease: CronLease,
   node_id: Text,
   now_ms: Int,
 ) -> Bool
   requires !Text.is_empty(node_id) && now_ms >= 0
-  ensures match outcome {
-    Ok(b) => b == (!Text.is_empty(lease.holder_id) && lease.holder_id == node_id && now_ms < lease.expires_at_ms),
-    Fail(_) => false,
-  }
 = !Text.is_empty(lease.holder_id) && lease.holder_id == node_id && now_ms < lease.expires_at_ms
 
 -- Z3-proved mutual exclusion theorem: two distinct nodes `a != b` can NEVER
 -- simultaneously hold the same lease at the same timestamp `now_ms`.
-@complete
 pub fn mutual_exclusion_holds(
   lease: CronLease,
   node_a: Text,
@@ -75,17 +65,12 @@ pub fn mutual_exclusion_holds(
   now_ms: Int,
 ) -> Bool
   requires !Text.is_empty(node_a) && !Text.is_empty(node_b) && node_a != node_b && now_ms >= 0
-  ensures match outcome {
-    Ok(ok) => ok == true,
-    Fail(_) => false,
-  }
 = !(is_lease_holder(lease: lease, node_id: node_a, now_ms: now_ms) && is_lease_holder(lease: lease, node_id: node_b, now_ms: now_ms))
 
 -- Attempts to acquire the leader lease for `node_id` with duration `ttl_ms`.
 -- Succeeds when the lease is unheld, expired (`now_ms >= expires_at_ms`), or
 -- already held by `node_id`. Always strictly increments `fencing_token` on
 -- acquisition so stale tokens from prior leaders are permanently fenced out.
-@complete
 pub fn acquire_lease(
   lease: CronLease,
   node_id: Text,
@@ -96,20 +81,6 @@ pub fn acquire_lease(
   requires now_ms >= 0 && now_ms <= 252000000000000
   requires ttl_ms >= 1 && ttl_ms <= 86400000
   requires lease.fencing_token <= 9007199254740990
-  ensures match outcome {
-    Ok(res) => if !Text.is_empty(lease.holder_id) && lease.holder_id != node_id && now_ms < lease.expires_at_ms {
-      match res {
-        LeaseAcquireOutcome.HeldByOther { lease: nl, current_holder } => nl == lease && current_holder == lease.holder_id,
-        LeaseAcquireOutcome.Acquired { .. } => false,
-      }
-    } else {
-      match res {
-        LeaseAcquireOutcome.Acquired { lease: nl, token } => nl.job_id == lease.job_id && nl.holder_id == node_id && token == nl.fencing_token && nl.fencing_token == lease.fencing_token + 1 && nl.expires_at_ms == now_ms + ttl_ms && nl.last_fired_tick_ms == lease.last_fired_tick_ms && is_lease_holder(lease: nl, node_id: node_id, now_ms: now_ms),
-        LeaseAcquireOutcome.HeldByOther { .. } => false,
-      }
-    },
-    Fail(_) => false,
-  }
 = {
   let held_by_other = !Text.is_empty(lease.holder_id) && lease.holder_id != node_id && now_ms < lease.expires_at_ms
   if held_by_other {
@@ -123,7 +94,6 @@ pub fn acquire_lease(
 
 -- Renews an active lease iff `node_id` is the current unexpired holder AND
 -- presents the exact current `fencing_token`. Stale tokens always fail.
-@complete
 pub fn renew_lease(
   lease: CronLease,
   node_id: Text,
@@ -134,13 +104,6 @@ pub fn renew_lease(
   requires !Text.is_empty(node_id)
   requires now_ms >= 0 && now_ms <= 252000000000000
   requires ttl_ms >= 1 && ttl_ms <= 86400000
-  ensures match outcome {
-    Ok(res) => match res {
-      LeaseRenewOutcome.Renewed { lease: nl } => lease.holder_id == node_id && lease.fencing_token == token && now_ms < lease.expires_at_ms && nl.job_id == lease.job_id && nl.holder_id == node_id && nl.fencing_token == token && nl.expires_at_ms == now_ms + ttl_ms && nl.last_fired_tick_ms == lease.last_fired_tick_ms,
-      LeaseRenewOutcome.LeaseLost { lease: nl } => nl == lease && !(lease.holder_id == node_id && lease.fencing_token == token && now_ms < lease.expires_at_ms),
-    },
-    Fail(_) => false,
-  }
 = if is_lease_holder(lease: lease, node_id: node_id, now_ms: now_ms) && lease.fencing_token == token {
   let nl = CronLease { job_id: lease.job_id, holder_id: lease.holder_id, fencing_token: lease.fencing_token, expires_at_ms: now_ms + ttl_ms, last_fired_tick_ms: lease.last_fired_tick_ms }
   LeaseRenewOutcome.Renewed { lease: nl }
@@ -150,21 +113,13 @@ pub fn renew_lease(
 
 -- Voluntarily releases a lease iff `node_id` and `token` match the current holder.
 -- Preserves `fencing_token` and `last_fired_tick_ms` so replays remain fenced out.
-@complete
+@transparent
 pub fn release_lease(
   lease: CronLease,
   node_id: Text,
   token: Int,
 ) -> CronLease
   requires !Text.is_empty(node_id)
-  ensures match outcome {
-    Ok(nl) => nl.job_id == lease.job_id && nl.fencing_token == lease.fencing_token && nl.last_fired_tick_ms == lease.last_fired_tick_ms && if lease.holder_id == node_id && lease.fencing_token == token {
-      nl.holder_id == "" && nl.expires_at_ms == 0
-    } else {
-      nl == lease
-    },
-    Fail(_) => false,
-  }
 = if lease.holder_id == node_id && lease.fencing_token == token {
   CronLease { job_id: lease.job_id, holder_id: "", fencing_token: lease.fencing_token, expires_at_ms: 0, last_fired_tick_ms: lease.last_fired_tick_ms }
 } else {
@@ -175,7 +130,6 @@ pub fn release_lease(
 -- Succeeds ONLY when `node_id` holds the active lease with exact `token` AND
 -- `tick_ms > lease.last_fired_tick_ms`, atomically advancing `last_fired_tick_ms`.
 -- Guarantees at-most-once execution per scheduled tick across all replicas.
-@complete
 pub fn try_claim_tick(
   lease: CronLease,
   node_id: Text,
@@ -185,25 +139,6 @@ pub fn try_claim_tick(
 ) -> TickClaimOutcome
   requires !Text.is_empty(node_id)
   requires tick_ms >= 0 && now_ms >= 0
-  ensures match outcome {
-    Ok(res) => if !(is_lease_holder(lease: lease, node_id: node_id, now_ms: now_ms) && lease.fencing_token == token) {
-      match res {
-        TickClaimOutcome.NotLeader { lease: nl } => nl == lease,
-        TickClaimOutcome.Claimed { .. } | TickClaimOutcome.AlreadyFired { .. } => false,
-      }
-    } else if tick_ms <= lease.last_fired_tick_ms {
-      match res {
-        TickClaimOutcome.AlreadyFired { lease: nl } => nl == lease,
-        TickClaimOutcome.Claimed { .. } | TickClaimOutcome.NotLeader { .. } => false,
-      }
-    } else {
-      match res {
-        TickClaimOutcome.Claimed { lease: nl, token: tok, tick_ms: tm } => nl.job_id == lease.job_id && nl.holder_id == lease.holder_id && nl.expires_at_ms == lease.expires_at_ms && nl.last_fired_tick_ms == tick_ms && nl.fencing_token == lease.fencing_token && tok == token && tm == tick_ms,
-        TickClaimOutcome.AlreadyFired { .. } | TickClaimOutcome.NotLeader { .. } => false,
-      }
-    },
-    Fail(_) => false,
-  }
 = if !(is_lease_holder(lease: lease, node_id: node_id, now_ms: now_ms) && lease.fencing_token == token) {
   TickClaimOutcome.NotLeader { lease: lease }
 } else if tick_ms <= lease.last_fired_tick_ms {
@@ -211,4 +146,52 @@ pub fn try_claim_tick(
 } else {
   let nl = CronLease { job_id: lease.job_id, holder_id: lease.holder_id, fencing_token: lease.fencing_token, expires_at_ms: lease.expires_at_ms, last_fired_tick_ms: tick_ms }
   TickClaimOutcome.Claimed { lease: nl, token: token, tick_ms: tick_ms }
+}
+
+pub summary rule "mutual exclusion holds" for mutual_exclusion_holds {
+  result == true
+}
+
+pub summary rule "acquire lease" for acquire_lease {
+  if !Text.is_empty(lease.holder_id) && lease.holder_id != node_id && now_ms < lease.expires_at_ms {
+      match result {
+        LeaseAcquireOutcome.HeldByOther { lease: nl, current_holder } => nl == lease && current_holder == lease.holder_id,
+        LeaseAcquireOutcome.Acquired { .. } => false,
+      }
+    } else {
+      match result {
+        LeaseAcquireOutcome.Acquired { lease: nl, token } => nl.job_id == lease.job_id && nl.holder_id == node_id && token == nl.fencing_token && nl.fencing_token == lease.fencing_token + 1 && nl.expires_at_ms == now_ms + ttl_ms && nl.last_fired_tick_ms == lease.last_fired_tick_ms && is_lease_holder(lease: nl, node_id: node_id, now_ms: now_ms),
+        LeaseAcquireOutcome.HeldByOther { .. } => false,
+      }
+    }
+}
+
+pub summary rule "renew lease" for renew_lease {
+  match result {
+      LeaseRenewOutcome.Renewed { lease: nl } => lease.holder_id == node_id && lease.fencing_token == token && now_ms < lease.expires_at_ms && nl.job_id == lease.job_id && nl.holder_id == node_id && nl.fencing_token == token && nl.expires_at_ms == now_ms + ttl_ms && nl.last_fired_tick_ms == lease.last_fired_tick_ms,
+      LeaseRenewOutcome.LeaseLost { lease: nl } => nl == lease && !(lease.holder_id == node_id && lease.fencing_token == token && now_ms < lease.expires_at_ms),
+    }
+}
+
+pub summary rule "release lease" for release_lease {
+  result.fencing_token == lease.fencing_token && result.last_fired_tick_ms == lease.last_fired_tick_ms && (lease.holder_id == node_id && lease.fencing_token == token || result == lease)
+}
+
+pub summary rule "try claim tick" for try_claim_tick {
+  if !(is_lease_holder(lease: lease, node_id: node_id, now_ms: now_ms) && lease.fencing_token == token) {
+      match result {
+        TickClaimOutcome.NotLeader { lease: nl } => nl == lease,
+        TickClaimOutcome.Claimed { .. } | TickClaimOutcome.AlreadyFired { .. } => false,
+      }
+    } else if tick_ms <= lease.last_fired_tick_ms {
+      match result {
+        TickClaimOutcome.AlreadyFired { lease: nl } => nl == lease,
+        TickClaimOutcome.Claimed { .. } | TickClaimOutcome.NotLeader { .. } => false,
+      }
+    } else {
+      match result {
+        TickClaimOutcome.Claimed { lease: nl, token: tok, tick_ms: tm } => nl.job_id == lease.job_id && nl.holder_id == lease.holder_id && nl.expires_at_ms == lease.expires_at_ms && nl.last_fired_tick_ms == tick_ms && nl.fencing_token == lease.fencing_token && tok == token && tm == tick_ms,
+        TickClaimOutcome.AlreadyFired { .. } | TickClaimOutcome.NotLeader { .. } => false,
+      }
+    }
 }

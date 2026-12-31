@@ -1,0 +1,69 @@
+namespace taut_driver
+
+// Keep replay arguments separate. Project paths are data, including
+// whitespace and shell metacharacters. Editor buffers have no disk replay.
+fn rule_replay(cmd: view str, target: view str, preview: bool, ci: bool, limit: u64) -> str {
+    let options = if preview { ",\"--rules-preview\"" } else if ci { ",\"--ci\"" } else { "" }
+    let bound = if cmd == "verify" && limit != 0u64 { ",\"--rlimit\",\"${limit}\"" } else { "" }
+    let path = init_json_escape(target)
+    "[\"tautc\",\"${cmd}\",\"--json\",\"--no-cache\"${options}${bound},\"${path}\"]"
+}
+
+fn evidence_span(file: view str, sp: taut_syntax.NodeSpan) -> str {
+    "{\"file\":\"${file}\",\"line\":${sp.line},\"column\":${sp.col},\"endLine\":${sp.end_line},\"endColumn\":${sp.end_col}}"
+}
+
+fn evidence_premises(names: [str]) -> str {
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < names.len() {
+        if i > 0u64 { out.push_str(",") }
+        taut_audit.push_json_str(mut out, names[i])
+        i = i + 1u64
+    }
+    try { out.into_str()? } catch { _ => "" }
+}
+
+// Both renderers consume the same verdict. Formatting has no effect on
+// which claims pass or which cache entries are retained.
+fn report_rule(mut observations: std.bytes.Bytes, rule: view taut_syntax.RuleDecl, run: view taut_interp.RuleRun,
+    module_name: view str, location: view str, status: view str, requirement: view str,
+    selected: view str, fingerprint: view str, premise_json: view str, replay_argv: view str,
+    json: bool, verify: bool, skip: bool, passed: bool, restates: bool) needs { std.sys.Host } fails { std.sys.IoError } {
+    let temporal = rule.run.root.len() > 0u64
+    let universal = !temporal && !rule.closed && !rule.sampled
+    let label = init_json_escape(rule.label)
+    let detail = init_json_escape(run.detail)
+    let sp = rule.span
+    let replay = if status == "Refuted" { replay_argv.to_owned() } else { "null" }
+    if !json {
+        std.sys.Stdio.write_out("  ${status} ${module_name}:${rule.span.line} rule: ${label} (required ${requirement}, admitted ${run.admitted}, rejected ${run.rejected})\n")?
+        if replay != "null" { std.sys.Stdio.write_out("    ${location}:${sp.line}:${sp.col} replay argv ${replay}\n")? }
+        if selected.len() > 0u64 { std.sys.Stdio.write_out("    profile ${selected}\n")? }
+        if !passed || skip || temporal { std.sys.Stdio.write_out("    ${detail}${shown_inputs(run.inputs)}\n")? }
+        if restates { std.sys.Stdio.write_out("    note: this repeats the body of ${rule.subject}. Delete it, or state a property the body does not spell out\n")? }
+        return
+    }
+    let source = init_json_escape(rule.origin)
+    if observations.len() > 0u64 { observations.push_str(",") }
+    let profile = if selected.len() > 0u64 { "\"profile\":${selected}," } else { "" }
+    let span = evidence_span(location, sp)
+    let method = if skip { "cached" }
+        else if temporal && (!verify || rule.sampled) { "bounded" }
+        else if temporal && selected.len() > 0u64 { "profile" }
+        else if temporal { "machine" }
+        else if rule.closed { "evaluation" }
+        else if verify && universal { "solver" }
+        else { "samples" }
+    let failure = if status == "Refuted" {
+        let observed = if run.trap.len() > 0u64 { init_json_escape(run.trap) }
+            else if run.detail == "Nonterminal deadlock" { "deadlock" }
+            else if rule.run.kind == "leads_to" { "fair cycle without progress" } else { "false" }
+        let value = if observed == "false" { "false" } else { "\"${observed}\"" }
+        "\"expected\":true,\"observed\":${value},\"replayArgv\":${replay},"
+    } else { "" }
+    let graph = if temporal {
+        "\"states\":${run.states},\"steps\":${run.steps},\"completed\":${run.completed},"
+    } else { "" }
+    observations.push_str("{${profile}${graph}${failure}\"span\":${span},\"method\":\"${method}\",\"dependencyHash\":\"${fingerprint}\",\"premises\":[${premise_json}],\"module\":\"${module_name}\",\"label\":\"${label}\",\"from\":\"${source}\",\"line\":${rule.span.line},\"required\":\"${requirement}\",\"status\":\"${status}\",\"cached\":${skip},\"restatesBody\":${restates},\"admitted\":${run.admitted},\"rejected\":${run.rejected},\"exhausted\":${run.exhausted},\"inputs\":${run.inputs},\"detail\":\"${detail}\"}")
+}

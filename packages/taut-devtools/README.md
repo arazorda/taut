@@ -15,11 +15,11 @@ TAUTC_BIN=/path/to/tautc bun packages/taut-devtools/mcp_server.mjs
 ```
 
 Exposed MCP tools (`tools/list` / `tools/call`):
-- `taut_audit_interactions` — runs `tautc audit --interactions --json <project>` and returns the structured Action-to-Outcome decision table (`control -> UiMsg -> Machine -> Cmd -> HTTP Route -> [L3 Proved]/[Assumed]`).
+- `taut_audit_interactions` — runs `tautc audit --interactions --json <project>` and returns the structured Action-to-Outcome decision table (`control -> UiMsg -> Machine -> Cmd -> HTTP Route -> [Proved]/[Assumed]`).
 - `taut_audit_filmstrip` — runs `tautc audit --filmstrip --json <project>` and returns all reachable state variants with SPEC §4.2 witnesses, permitted controls/UiMsgs, emitted commands, disabled controls, and hidden controls.
 - `taut_query_cost` — runs `tautc query <target> --cost --json <project>` and returns per-module/runtime raw & gzipped byte breakdown (`react_bytes: 0`) and SSR/DOM region classifications.
 - `taut_verify_summary` — runs `tautc verify --ci --json <project>` and returns proof verdicts, function counts, and Z3 VC counts.
-- `taut_audit_diff` — runs `tautc audit --diff <base> --separated --filmstrip --json <head>` and returns the conservative verdict plus `Changed`, `Established Unchanged`, `Still Requires Review`, and before/after filmstrip diff.
+- `taut_audit_diff` compares source policies, wire compatibility and checked behavior with `tautc audit --diff <base> --json <head>`.
 
 ### 2. Zero-React Trace & Interaction Inspector (`trace_inspector.mjs`)
 

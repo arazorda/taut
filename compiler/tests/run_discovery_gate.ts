@@ -429,7 +429,6 @@ function main(): void {
           join(snipDir, "src/Snip/Idioms.tt"),
           [
             "module Snip.Idioms",
-            "level L1",
             "realm shared",
             "import Core.Array",
             "import Core.Text",
@@ -457,6 +456,8 @@ function main(): void {
       const chkR = runCmd(symTautc, ["check", fsProj], { cwd: emptyCwd, env: isoEnv });
       check(chkR.status === 0, `§3d fullstack check failed: ${chkR.stderr}\n${chkR.stdout}`);
 
+      const lockR = runCmd(symTautc, ["lock", fsProj], { cwd: emptyCwd, env: isoEnv });
+      check(lockR.status === 0, `§3d fullstack lock failed: ${lockR.stderr}\n${lockR.stdout}`);
       const verR = runCmd(symTautc, ["verify", "--ci", fsProj], { cwd: emptyCwd, env: isoEnv });
       check(verR.status === 0, `§3d fullstack verify --ci failed: ${verR.stderr}\n${verR.stdout}`);
 

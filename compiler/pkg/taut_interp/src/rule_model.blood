@@ -1,0 +1,175 @@
+namespace taut_interp
+
+// Solver values are hints. Decode only complete, well-typed ground values.
+// Unsupported terms fall back to generation. Invariants, guards and the
+// original predicate are still executed before accepting any observation.
+pub struct RuleModel {
+    pub terms: Vec<str>,
+    pub bindings: std.Map<str, str>,
+}
+
+pub fn RuleModel.empty() -> RuleModel {
+    RuleModel { terms: Vec.new(), bindings: std.Map.new() }
+}
+
+struct GroundTerm {
+    text: str,
+    pos: u64,
+}
+
+fn GroundTerm.skip(mut t: GroundTerm) {
+    while t.pos < t.text.len() && t.text.byte(t.pos) == 32u8 { t.pos = t.pos + 1u64 }
+}
+
+fn GroundTerm.take(mut t: GroundTerm, c: u8) -> bool {
+    t.skip()
+    if t.pos == t.text.len() || t.text.byte(t.pos) != c { return false }
+    t.pos = t.pos + 1u64
+    true
+}
+
+fn GroundTerm.atom(mut t: GroundTerm) -> str fails { InterpTrap } {
+    t.skip()
+    let start = t.pos
+    while t.pos < t.text.len() {
+        let c = t.text.byte(t.pos)
+        if c == 32u8 || c == 40u8 || c == 41u8 { break }
+        t.pos = t.pos + 1u64
+    }
+    if start == t.pos { fail incomplete("Expected model atom") }
+    t.text[start..t.pos]
+}
+
+fn GroundTerm.number(mut t: GroundTerm) -> i64 fails { InterpTrap } {
+    let negative = t.take(40u8)
+    if negative && t.atom()? != "-" { fail incomplete("Unsupported integer term") }
+    let raw = t.atom()?
+    let n = try { std.num.parse_i64(raw)? } catch { _ => fail incomplete("Invalid model integer") }
+    if n < -9007199254740991i64 || n > 9007199254740991i64 { fail incomplete("Model exceeds program range") }
+    if !negative { return n }
+    if !t.take(41u8) { fail incomplete("Incomplete negative integer") }
+    -n
+}
+
+// Value of a text length function at one solver atom. Models print these as
+// a chain of `(ite (= x!0 atom) n rest)` or as a plain number.
+fn model_length(bindings: view std.Map<str, str>, name: view str, atom: view str) -> Option<i64> fails { InterpTrap } {
+    let body = match bindings.get_view_str(":fn:${name}") { .Some(v) => v.to_owned(), .None => return .None }
+    let t = GroundTerm { text: body, pos: 0u64 }
+    let depth = 0u64
+    while t.take(40u8) {
+        if t.atom()? != "ite" || !t.take(40u8) || t.atom()? != "=" { return .None }
+        let a = t.atom()?.clone()
+        let b = t.atom()?.clone()
+        if !t.take(41u8) { return .None }
+        let n = t.number()?
+        if a == atom || b == atom { return .Some(n) }
+        depth = depth + 1u64
+        if depth > 256u64 { return .None }
+    }
+    .Some(t.number()?)
+}
+
+// Text is opaque to the solver apart from its lengths. Build a text of the
+// chosen scalar and UTF-16 lengths, starting with the atom number so that
+// different atoms stay different where the length allows it.
+fn model_text(bindings: view std.Map<str, str>, atom: view str) -> str fails { InterpTrap } {
+    let tag = "v${atom[14u64..atom.len()]}"
+    let units = match model_length(bindings, "taut_text_utf16_len", atom)? { .Some(n) => n, .None => return tag }
+    let scalars = match model_length(bindings, "taut_text_len", atom)? { .Some(n) => n, .None => units }
+    if scalars < 0i64 || units < scalars || units > scalars * 2i64 || units > 65536i64 {
+        fail incomplete("Model text length cannot be replayed")
+    }
+    let wide = units - scalars
+    let narrow = (scalars - wide).to_u64()
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < narrow {
+        out.push_byte(if i < tag.len() { tag.byte(i) } else { 120u8 })
+        i = i + 1u64
+    }
+    let w = 0i64
+    while w < wide { out.push_str("𝄞"); w = w + 1i64 }
+    try { std.bytes.Bytes.into_str(move out)? } catch { _ => fail incomplete("Invalid model text") }
+}
+
+fn decode_ground(mut rt: Interp, mut t: GroundTerm, ty: taut_typecheck.TypeId,
+    bindings: view std.Map<str, str>, depth: u32) -> ValId fails { InterpTrap } {
+    if depth > 32u32 { fail incomplete("Model nesting limit") }
+    match rt.env.pool.kind(ty) {
+        taut_typecheck.TypeKind.Bool => {
+            let raw = t.atom()?
+            if raw != "true" && raw != "false" { fail incomplete("Invalid model Bool") }
+            rt.vp.mk_bool(raw == "true")
+        },
+        taut_typecheck.TypeKind.Int => rt.vp.mk_int(t.number()?),
+        taut_typecheck.TypeKind.Int32 => {
+            let n = t.number()?
+            if n < -2147483648i64 || n > 2147483647i64 { fail incomplete("Invalid model Int32") }
+            rt.vp.mk_int32(n)
+        },
+        taut_typecheck.TypeKind.WrapInt32 => {
+            let n = t.number()?
+            if n < -2147483648i64 || n > 2147483647i64 { fail incomplete("Invalid model WrapInt32") }
+            rt.vp.mk_wrap32(n.to_i32())
+        },
+        taut_typecheck.TypeKind.Decimal53 { scale } => rt.vp.mk_dec53(t.number()?, scale.to_u32()),
+        taut_typecheck.TypeKind.Text => {
+            let raw = t.atom()?
+            if !raw.starts_with("Taut_Text!val!") { fail incomplete("Unsupported text model") }
+            let text = match bindings.get_view_str(":literal:${raw}") {
+                .Some(v) => v.to_owned(),
+                .None => model_text(bindings, raw)?,
+            }
+            rt.vp.mk_text(text)
+        },
+        taut_typecheck.TypeKind.Domain { def, .. } => {
+            let i = 0u64
+            while i < rt.domains.len() && rt.domains[i].def_id != def.raw { i = i + 1u64 }
+            if i == rt.domains.len() { fail incomplete("Unknown model domain") }
+            let base = rt.domains[i].base_ty
+            let inner = decode_ground(mut rt, mut t, base, bindings, depth + 1u32)?
+            check_domain_bounds(rt.vp, rt.domains[i], inner)?
+            rt.vp.mk_domain(rt.domains[i].qname, def.raw, inner)
+        },
+        taut_typecheck.TypeKind.Opaque { def, args } => {
+            let i = 0u64
+            while i < rt.opaques.len() && rt.opaques[i].def_id != def.raw { i = i + 1u64 }
+            if i == rt.opaques.len() || args.len != 0u32 { fail incomplete("Unsupported opaque model") }
+            let base = rt.opaques[i].base_ty
+            let inner = decode_ground(mut rt, mut t, base, bindings, depth + 1u32)?
+            rt.vp.mk_opaque(rt.opaques[i].qname, def.raw, inner)
+        },
+        taut_typecheck.TypeKind.Struct { def, args } => {
+            if args.len != 0u32 || !t.take(40u8) || !t.atom()?.starts_with("mk_S_") {
+                fail incomplete("Unsupported model record")
+            }
+            let idx = match rt.find_struct_by_def(def.raw) {
+                .Some(v) => v.to_u64(), .None => fail incomplete("Unknown model record"),
+            }
+            let values: Vec<ValId> = Vec.new()
+            let i = 0u64
+            while i < rt.structs[idx].field_types.len() {
+                let field = rt.structs[idx].field_types[i]
+                values.push(decode_ground(mut rt, mut t, field, bindings, depth + 1u32)?)
+                i = i + 1u64
+            }
+            if !t.take(41u8) { fail incomplete("Incomplete model record") }
+            rt.vp.mk_struct(rt.structs[idx].qname, def.raw, rt.structs[idx].field_names.view_of(), values.view_of())
+        },
+        _ => fail incomplete("Unsupported model type"),
+    }
+}
+
+fn decode_model_args(mut rt: Interp, model: RuleModel, types: [taut_typecheck.TypeId]) -> Vec<ValId> fails { InterpTrap } {
+    let args: Vec<ValId> = Vec.new()
+    let i = 0u64
+    while i < types.len() {
+        let term = GroundTerm { text: model.terms[i].clone(), pos: 0u64 }
+        args.push(decode_ground(mut rt, mut term, types[i], model.bindings, 0u32)?)
+        term.skip()
+        if term.pos != term.text.len() { fail incomplete("Trailing model terms") }
+        i = i + 1u64
+    }
+    args
+}

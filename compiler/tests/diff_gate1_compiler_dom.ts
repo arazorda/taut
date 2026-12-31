@@ -517,7 +517,6 @@ async function main(): Promise<void> {
       writeFiles(dir, {
         "taut.toml": `[package]\nname = "g1_static"\nversion = "0.1.0"\n`,
         "src/Hero.tt": `module Hero
-level L1
 realm shared
 
 pub view hero_view(title: Text) -> View(Never) content { Flow, Phrasing, Sectioning } = {
@@ -566,7 +565,6 @@ pub view hero_view(title: Text) -> View(Never) content { Flow, Phrasing, Section
       const dir = mkTmp("taut_g1_full_");
       const outDir = join(dir, "out");
       const fullSrc = `module Shop.Widget
-level L1
 realm client
 
 import Core.Decimal
@@ -951,7 +949,6 @@ pub export widget ShopWidget {
       // 7a. Invalid tag without hyphen rejected
       const badNoHyphen = checkProject(bin, {
         "src/Neg.tt": `module Neg
-level L1
 realm client
 
 pub foreign element "dialog" as BadDialog {
@@ -964,7 +961,6 @@ pub foreign element "dialog" as BadDialog {
       // 7b. Banned <script> and <iframe> rejected
       const badScript = checkProject(bin, {
         "src/Neg.tt": `module Neg
-level L1
 realm client
 
 pub foreign element "script" as BadScript {
@@ -976,7 +972,6 @@ pub foreign element "script" as BadScript {
 
       const badIframe = checkProject(bin, {
         "src/Neg.tt": `module Neg
-level L1
 realm client
 
 pub foreign element "iframe" as BadIframe {
@@ -989,7 +984,6 @@ pub foreign element "iframe" as BadIframe {
       // 7c. Secret in foreign element prop/attr/event rejected
       const badSecEl = checkProject(bin, {
         "src/Neg.tt": `module Neg
-level L1
 realm client
 
 pub foreign element "x-auth" as XAuth {
@@ -1002,7 +996,6 @@ pub foreign element "x-auth" as XAuth {
       // 7d. Secret or View in foreign surface snapshot rejected
       const badSecSurf = checkProject(bin, {
         "src/Neg.tt": `module Neg
-level L1
 realm client
 
 pub struct BadSnap {
@@ -1023,7 +1016,6 @@ pub foreign surface BadCanvas {
       // 7e. Forged ServerMsg in foreign element event handler rejected!
       const forgedElEvt = checkProject(bin, {
         "src/Neg.tt": `module Neg
-level L1
 realm client
 
 pub type UiMsg =
@@ -1048,7 +1040,6 @@ pub view bad_v(s: Int) -> View(UiMsg) content { Flow } = {
       // 7f. Forged ServerMsg in foreign surface msg rejected!
       const forgedSurfMsg = checkProject(bin, {
         "src/Neg.tt": `module Neg
-level L1
 realm client
 
 pub struct Snap {
@@ -1078,7 +1069,6 @@ pub view bad_v(s: Int) -> View(UiMsg) content { Flow } = {
       // 7g. Invalid widget tag without hyphen / uppercase rejected
       const badWidgetTag = checkProject(bin, {
         "src/Neg.tt": `module Neg
-level L1
 realm client
 
 pub type S =
@@ -1132,7 +1122,6 @@ pub export widget BadWidget {
     {
       const baseDir = mkTmp("taut_g1_audit_base_");
       const baseSrc = `module Audit.Interop
-level L1
 realm client
 
 pub struct Flags {
@@ -1263,15 +1252,14 @@ pub export widget InteropWidget {
       const diffWTag = runBin(bin, ["audit", "--diff", baseDir, "--json", wTagDir]);
       const diffWTagJ = JSON.parse(diffWTag.stdout.trim());
       check(
-        Array.isArray(diffWTagJ.diff) &&
-          diffWTagJ.diff.some((d: any) => d.kind === "ExposureChanged" && d.symbol === "InteropWidget") &&
-          diffWTagJ.diff.some((d: any) => d.kind === "WireIncompatible" && d.symbol === "InteropWidget"),
+        diffWTagJ.findings.some((d: any) => d.kind === "ExposureChanged" && d.symbol === "InteropWidget") &&
+          diffWTagJ.findings.some((d: any) => d.kind === "WireIncompatible" && d.symbol === "InteropWidget"),
         `audit --diff must report ExposureChanged + WireIncompatible on widget tag change: ${diffWTag.stdout}`,
       );
       const lockDriftWTag = runBin(bin, ["lock", "--check", wTagDir]);
       check(lockDriftWTag.status !== 0, `tautc lock --check must block on widget tag drift: ${lockDriftWTag.stdout}`);
-      const semWTag = runBin(bin, ["audit", "--diff", baseDir, "--z3", "--json", wTagDir]);
-      check(semWTag.status !== 0 && semWTag.stdout.includes("ExposureChanged") && semWTag.stdout.includes("WireIncompatible"), `audit --diff --z3 must block widget tag change with ExposureChanged + WireIncompatible: ${semWTag.stdout}`);
+      const semWTag = runBin(bin, ["audit", "--diff", baseDir, "--json", wTagDir]);
+      check(semWTag.status !== 0 && semWTag.stdout.includes("ExposureChanged") && semWTag.stdout.includes("WireIncompatible"), `audit --diff must block widget tag change with ExposureChanged + WireIncompatible: ${semWTag.stdout}`);
 
       // 8e. `audit --diff` blocks with TrustIncreased when foreign element boundary changes!
       const feDir = mkTmp("taut_g1_fe_diff_");
@@ -1283,14 +1271,13 @@ pub export widget InteropWidget {
       const diffFe = runBin(bin, ["audit", "--diff", baseDir, "--json", feDir]);
       const diffFeJ = JSON.parse(diffFe.stdout.trim());
       check(
-        Array.isArray(diffFeJ.diff) &&
-          diffFeJ.diff.some((d: any) => d.kind === "TrustIncreased" && d.symbol === "SlDialog"),
+        diffFeJ.findings.some((d: any) => d.kind === "TrustIncreased" && d.symbol === "SlDialog"),
         `audit --diff must report TrustIncreased on foreign element change: ${diffFe.stdout}`,
       );
       const lockDriftFe = runBin(bin, ["lock", "--check", feDir]);
       check(lockDriftFe.status !== 0, `tautc lock --check must block on foreign element drift: ${lockDriftFe.stdout}`);
-      const semFe = runBin(bin, ["audit", "--diff", baseDir, "--z3", "--json", feDir]);
-      check(semFe.status !== 0 && semFe.stdout.includes("TrustIncreased"), `audit --diff --z3 must block foreign element change with TrustIncreased: ${semFe.stdout}`);
+      const semFe = runBin(bin, ["audit", "--diff", baseDir, "--json", feDir]);
+      check(semFe.status !== 0 && semFe.stdout.includes("TrustIncreased"), `audit --diff must block foreign element change with TrustIncreased: ${semFe.stdout}`);
     }
 
     // =========================================================================
@@ -1302,7 +1289,6 @@ pub export widget InteropWidget {
       writeFiles(pureDir, {
         "taut.toml": `[package]\nname = "g1_pure"\nversion = "0.1.0"\n`,
         "src/Pure.tt": `module Pure
-level L3
 realm shared
 
 pub export fn inc(x: Int) -> Int = x + 1

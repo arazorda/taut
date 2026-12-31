@@ -1,0 +1,101 @@
+module Shop.Hold
+level L3
+realm shared
+
+import Core.Array
+
+pub domain SeatId = Int in 1..=100_000
+pub struct Flags { seat: SeatId, charge_unanswered: Bool }
+pub type State = | Holding(SeatId) | Charging(SeatId) | Unknown(SeatId) | Confirmed(SeatId) | Failed(SeatId) | Released(SeatId)
+pub type UiMsg = | Buy | Check | Cancel
+pub type Answer = | Charged | Rejected | Timeout | Expired
+pub struct ServerMsg { seat: SeatId, answer: Answer }
+pub type Cmd = | Charge(SeatId) | Query(SeatId) | Release(SeatId)
+
+pub export fn init(flags: Flags) -> (State, Array(Cmd))
+  ensures match outcome {
+    Ok((s, cmds)) => Array.len(cmds) == 0 && s == (if flags.charge_unanswered { State.Unknown(flags.seat) } else { State.Holding(flags.seat) }),
+    Fail(_) => false,
+  }
+= if flags.charge_unanswered { (State.Unknown(flags.seat), []) } else { (State.Holding(flags.seat), []) }
+
+pub export fn on_ui(state: State, msg: UiMsg) -> (State, Array(Cmd))
+  ensures match outcome {
+    Ok((s, cmds)) => match (state, msg) {
+      (State.Holding(id), UiMsg.Buy) => s == State.Charging(id) && Array.len(cmds) == 1 && Array.get(cmds, 0) == Cmd.Charge(id),
+      (State.Holding(id), UiMsg.Cancel) => s == State.Released(id) && Array.len(cmds) == 1 && Array.get(cmds, 0) == Cmd.Release(id),
+      (State.Unknown(id), UiMsg.Check) => s == State.Charging(id) && Array.len(cmds) == 1 && Array.get(cmds, 0) == Cmd.Query(id),
+      (State.Holding(_), UiMsg.Check)
+      | (State.Charging(_), UiMsg.Buy) | (State.Charging(_), UiMsg.Check) | (State.Charging(_), UiMsg.Cancel)
+      | (State.Unknown(_), UiMsg.Buy) | (State.Unknown(_), UiMsg.Cancel)
+      | (State.Confirmed(_), UiMsg.Buy) | (State.Confirmed(_), UiMsg.Check) | (State.Confirmed(_), UiMsg.Cancel)
+      | (State.Failed(_), UiMsg.Buy) | (State.Failed(_), UiMsg.Check) | (State.Failed(_), UiMsg.Cancel)
+      | (State.Released(_), UiMsg.Buy) | (State.Released(_), UiMsg.Check) | (State.Released(_), UiMsg.Cancel) => s == state && Array.len(cmds) == 0,
+    },
+    Fail(_) => false,
+  }
+= match (state, msg) {
+  (State.Holding(id), UiMsg.Buy) => (State.Charging(id), [Cmd.Charge(id)]),
+  (State.Holding(id), UiMsg.Cancel) => (State.Released(id), [Cmd.Release(id)]),
+  (State.Unknown(id), UiMsg.Check) => (State.Charging(id), [Cmd.Query(id)]),
+  (State.Holding(_), UiMsg.Check)
+  | (State.Charging(_), UiMsg.Buy) | (State.Charging(_), UiMsg.Check) | (State.Charging(_), UiMsg.Cancel)
+  | (State.Unknown(_), UiMsg.Buy) | (State.Unknown(_), UiMsg.Cancel)
+  | (State.Confirmed(_), UiMsg.Buy) | (State.Confirmed(_), UiMsg.Check) | (State.Confirmed(_), UiMsg.Cancel)
+  | (State.Failed(_), UiMsg.Buy) | (State.Failed(_), UiMsg.Check) | (State.Failed(_), UiMsg.Cancel)
+  | (State.Released(_), UiMsg.Buy) | (State.Released(_), UiMsg.Check) | (State.Released(_), UiMsg.Cancel) => (state, []),
+}
+
+fn next(_ state: State, msg: ServerMsg) -> State = match state {
+  State.Holding(id) => if msg.seat != id { state } else { match msg.answer {
+    Answer.Expired => State.Released(id),
+    Answer.Charged | Answer.Rejected | Answer.Timeout => state,
+  } },
+  State.Charging(id) => if msg.seat != id { state } else { match msg.answer {
+    Answer.Charged => State.Confirmed(id),
+    Answer.Rejected => State.Failed(id),
+    Answer.Timeout => State.Unknown(id),
+    Answer.Expired => state,
+  } },
+  State.Unknown(id) => if msg.seat != id { state } else { match msg.answer {
+    Answer.Charged => State.Confirmed(id),
+    Answer.Rejected => State.Failed(id),
+    Answer.Timeout | Answer.Expired => state,
+  } },
+  State.Confirmed(_) | State.Failed(_) | State.Released(_) => state,
+}
+
+pub export fn on_server(state: State, msg: ServerMsg) -> (State, Array(Cmd))
+  ensures match outcome {
+    Ok((s, cmds)) => Array.len(cmds) == 0 && match state {
+      State.Holding(id) => s == (if msg.seat == id && msg.answer == Answer.Expired { State.Released(id) } else { state }),
+      State.Charging(id) => s == (if msg.seat != id { state } else { match msg.answer {
+        Answer.Charged => State.Confirmed(id),
+        Answer.Rejected => State.Failed(id),
+        Answer.Timeout => State.Unknown(id),
+        Answer.Expired => state,
+      } }),
+      State.Unknown(id) => s == (if msg.seat != id { state } else { match msg.answer {
+        Answer.Charged => State.Confirmed(id),
+        Answer.Rejected => State.Failed(id),
+        Answer.Timeout => state,
+        Answer.Expired => state,
+      } }),
+      State.Confirmed(_) | State.Failed(_) | State.Released(_) => s == state,
+    },
+    Fail(_) => false,
+  }
+= (next(state, msg: msg), [])
+
+pub export machine Hold {
+  state: State, ui_msg: UiMsg, server_msg: ServerMsg, cmd: Cmd,
+  init: State.Holding(1), on_ui: on_ui, on_server: on_server,
+}
+
+test "a timed-out charge is queried, never charged again" = {
+  let (s1, _) = on_ui(state: State.Holding(7), msg: UiMsg.Buy)
+  let (s2, _) = on_server(state: s1, msg: ServerMsg { seat: 7, answer: Answer.Timeout })
+  let (s3, c3) = on_ui(state: s2, msg: UiMsg.Buy)
+  let (s4, c4) = on_ui(state: s3, msg: UiMsg.Check)
+  s3 == State.Unknown(7) && c3 == [] && s4 == State.Charging(7) && c4 == [Cmd.Query(7)]
+}

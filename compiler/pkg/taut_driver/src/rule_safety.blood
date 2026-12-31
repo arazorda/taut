@@ -1,0 +1,272 @@
+namespace taut_driver
+
+// A checked call can remain conditional only for optional safety. All
+// local obligations, including entry preconditions, must have passed.
+// No declared proof, summary, or static safety selection can use this.
+fn checked_crossing(f: view taut_verify.FnVerifyReport, env: view taut_typecheck.TypeEnv, imports: view DependencySnapshot) -> bool {
+    if !(f.status is taut_verify.EvidenceStatus.ProvedModulo) || f.assumed_deps.len() > 0u64
+        || f.modular_spec_gaps.len() > 0u64 || f.unverified_deps.len() == 0u64 { return false }
+    let i = 0u64
+    while i < f.vcs.len() {
+        if !f.vcs[i].passed { return false }
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < f.unverified_deps.len() {
+        let found = false
+        let j = 0u64
+        while j < env.fns.len() {
+            let callee = env.fns[j]
+            let m = env.modules[callee.mod_idx.to_u64()]
+            if imports.includes(m.path) && f.unverified_deps[i] == "${m.name}.${callee.name}" {
+                found = true
+                break
+            }
+            j = j + 1u64
+        }
+        if !found { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+// Intrinsics whose arguments (including map callbacks) are already
+// checked by VC generation, but whose result is opaque to the solver.
+// Keep the generated checks. This does not supply a premise to a proof.
+fn checked_intrinsic_gap(gap: view str) -> bool {
+    gap == "unmodeled op: Array.map" || gap == "unmodeled op: Int.parse"
+        || gap == "unmodeled op: Decimal.parse" || gap == "unmodeled op: Text.split"
+        || gap == "unmodeled op: Text.split_once" || gap == "unmodeled op: Text.join"
+        || gap == "unmodeled op: Text.contains" || gap == "unmodeled op: Text.starts_with"
+        || gap == "unmodeled op: Text.repeat" || gap == "unmodeled op: Text.has_whitespace"
+        || gap == "unmodeled op: Text.to_lower_ascii" || gap == "unmodeled op: Text.from_scalars"
+        || gap == "unmodeled op: Text.scalar_count" || gap == "unmodeled op: Text.utf8_byte_len"
+        || gap == "unmodeled call: Debug.show" || gap == "unmodeled call: Decimal.to_text"
+        || gap == "unmodeled call: Array.slice" || gap == "unmodeled call: Array.zip" || gap == "unmodeled call: Json.decode_string"
+        || gap == "unmodeled call: Ref.get" || gap == "unmodeled call: Ref.set"
+        || gap == "unmodeled call: Int.to_text" || gap == "unmodeled: field_missing_schema"
+        || gap == "unmodeled: map_unmodelled_Map.schema" || gap == "unmodeled: set_unmodelled_Set.schema"
+}
+
+fn guarded_operation(kind: taut_verify.VcKind) -> bool {
+    match kind {
+        taut_verify.VcKind.IntOverflow | taut_verify.VcKind.DivByZero
+        | taut_verify.VcKind.ArrayBounds | taut_verify.VcKind.ArrayMaxLen => true,
+        _ => false,
+    }
+}
+
+// A handler discharges its effect row at the call boundary. Its body
+// still runs with a layer and needs execution evidence for that layer.
+fn scoped_effect(m: view taut_interp.CoreModule, body: taut_interp.CoreId) -> bool {
+    if body.raw.to_u64() >= m.exprs.len() { return false }
+    match m.exprs[body.raw.to_u64()] {
+        taut_interp.CoreExpr.Call { callee, .. } => match m.exprs[callee.raw.to_u64()] {
+            taut_interp.CoreExpr.Var { name } => name == "with_layer" || name == "with_scoped_layer",
+            taut_interp.CoreExpr.Path { segs } => segs.len() == 1u64 && (segs[0u64] == "with_layer" || segs[0u64] == "with_scoped_layer"),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn has_runtime_guard(f: view taut_verify.FnVerifyReport, env: view taut_typecheck.TypeEnv, mi: u64) -> bool {
+    if !f.inhabitation.passed || (!f.vacuity.passed && !(f.vacuity.z3_status is taut_verify.Z3SatStatus.Unknown)) || !f.ok_reachable.passed { return false }
+    let idx = match env.modules[mi].name_to_idx.get_view_str(f.fn_name) {
+        .Some(v) => v, .None => return false,
+    }
+    let info = env.fns[idx.to_u64()]
+    if info.has_assume || info.has_ensures || info.is_spec || info.is_foreign || info.is_remote
+        || (info.in_recursive_scc && info.decreases_expr == taut_syntax.NO_ID) { return false }
+    if !(f.status is taut_verify.EvidenceStatus.Refuted) && !(f.status is taut_verify.EvidenceStatus.Unknown)
+        && !(f.status is taut_verify.EvidenceStatus.ProvedModulo) { return false }
+    let k = 0u64
+    while k < f.modular_spec_gaps.len() {
+        if !checked_intrinsic_gap(f.modular_spec_gaps[k]) { return false }
+        k = k + 1u64
+    }
+    // Local dependencies are checked in their own right by the project
+    // walk. A bare conditional verdict is never itself a runtime guard.
+    let failed = f.modular_spec_gaps.len() > 0u64
+        || (f.status is taut_verify.EvidenceStatus.ProvedModulo && (f.assumed_deps.len() > 0u64 || f.unverified_deps.len() > 0u64))
+    let i: u64 = 0u64
+    while i < f.vcs.len() {
+        if !f.vcs[i].passed {
+            if f.vcs[i].error_message.len() > 0u64 || f.vcs[i].description.starts_with("type ") { return false }
+            if !guarded_operation(f.vcs[i].kind) { return false }
+            failed = true
+        }
+        i = i + 1u64
+    }
+    failed
+}
+
+fn shown_inputs(inputs: view str) -> str { if inputs == "[]" { "" } else { " ${inputs}" } }
+
+/// Say what an undecided obligation needs. Raw solver text stays out of the
+/// headline because it names encoding internals, not Taut source.
+fn undecided_detail(f: view taut_verify.FnVerifyReport) -> str {
+    let i = 0u64
+    while i < f.vcs.len() {
+        if f.vcs[i].error_message.len() > 0u64 {
+            let line = try { f.vcs[i].error_message.split_once("\n")?.before } catch { std.NotFound => f.vcs[i].error_message.clone() }
+            return "Verifier encoding failed for '${f.vcs[i].description}': ${line}"
+        }
+        i = i + 1u64
+    }
+    if f.modular_spec_gaps.len() > 0u64 {
+        let gap = f.modular_spec_gaps[0u64]
+        let more = if f.modular_spec_gaps.len() > 1u64 { " (and ${f.modular_spec_gaps.len() - 1u64} more)" } else { "" }
+        return "Outside the solver model: ${gap}${more}"
+    }
+    i = 0u64
+    while i < f.vcs.len() {
+        if !f.vcs[i].passed { return "Not established: ${f.vcs[i].description}" }
+        i = i + 1u64
+    }
+    if !f.inhabitation.passed { return f.inhabitation.message.clone() }
+    if !f.vacuity.passed { return if f.vacuity.message == "vacuity unknown" { "No satisfiable input found within the solver limit" } else { f.vacuity.message.clone() } }
+    if !f.ok_reachable.passed { return f.ok_reachable.message.clone() }
+    ""
+}
+
+fn check_module_safety(mut rt: taut_interp.Interp, mut proof: taut_verify.ProjectVerifyReport,
+    mi: u64, rules: [Vec<taut_syntax.RuleDecl>], m: view TautManifest, imports: view DependencySnapshot,
+    deps: view taut_verify.ProofDependencies, pass_keys: view std.Map<str, str>, replay_argv: view str,
+    mut safety: std.bytes.Bytes, json: bool, strict: bool) -> (bool, str) needs { std.sys.Host } fails { std.sys.IoError } {
+    let ok = true
+    // Much of the library takes callbacks or calls the host, which no solver
+    // decides. There, only a reproduced defect is a failure.
+    let library = rt.env.modules[mi].is_std
+    let module_name = rt.env.modules[mi].name.clone()
+    let location = init_json_escape(rt.env.modules[mi].path)
+    let j: u64 = 0u64
+    if mi >= proof.modules.len() { return (false, "Missing module proof") }
+    if !proof.modules[mi].all_proved && proof.modules[mi].functions.len() == 0u64 { ok = false }
+    while j < proof.modules[mi].functions.len() {
+        let f = proof.modules[mi].functions[j]
+        let name = f.fn_name.clone()
+        if !name.starts_with("rule: ") {
+            let qualified = "${module_name}.${name}"
+            let helper = match rt.modules[mi].find_fn(name) {
+                .Some(idx) => rt.modules[mi].fns[idx.to_u64()].is_spec || rt.modules[mi].fns[idx.to_u64()].is_proof,
+                .None => false,
+            }
+            let status = if !helper && f.status is taut_verify.EvidenceStatus.Proved { "ProvedSafe" } else { taut_verify.EvidenceStatus.as_str(f.status) }
+            let required = strict
+            let k: u64 = 0u64
+            while k < m.require_safe.len() {
+                if m.require_safe[k] == qualified { required = true }
+                k = k + 1u64
+            }
+            let inputs = "[]"
+            let reproduced = false
+            let detail = if f.status is taut_verify.EvidenceStatus.Proved { "" } else { undecided_detail(f) }
+            let has_summary = false
+            let si = 0u64
+            while si < rules[mi].len() {
+                if rules[mi][si].subject == name { has_summary = true }
+                si = si + 1u64
+            }
+            // A joint body/summary failure can be a false predicate
+            // alone. Report its replay under the declaration below.
+            if has_summary && f.status is taut_verify.EvidenceStatus.Refuted { status = "Unchecked" }
+            let guarded = !has_summary && !helper && has_runtime_guard(f, rt.env, mi)
+            let effectful = match rt.modules[mi].find_fn(name) {
+                .Some(idx) => {
+                    let body = rt.modules[mi].fns[idx.to_u64()]
+                    !body.has_ensures && !body.has_assume && (body.uses_names.len() > 0u64 || scoped_effect(rt.modules[mi], body.body))
+                },
+                .None => false,
+            }
+            let only_operations = true
+            let vi = 0u64
+            while vi < f.vcs.len() {
+                if !f.vcs[vi].passed && (!guarded_operation(f.vcs[vi].kind) || f.vcs[vi].description.starts_with("type ")) {
+                    only_operations = false
+                    break
+                }
+                vi = vi + 1u64
+            }
+            if effectful && !required && !helper && !has_summary && only_operations
+                && (f.status is taut_verify.EvidenceStatus.Unknown || f.status is taut_verify.EvidenceStatus.Refuted
+                    || f.status is taut_verify.EvidenceStatus.ProvedModulo) {
+                status = "Unchecked"
+                detail = if f.status is taut_verify.EvidenceStatus.Refuted {
+                    "Unreplayed solver candidate in an effectful body. Run evidence is scoped to its profile"
+                } else { "Effects are outside pure safety. Run evidence is scoped to its profile" }
+            } else if !has_summary && f.status is taut_verify.EvidenceStatus.Refuted {
+                let fi = match rt.modules[mi].find_fn(name) {
+                    .Some(v) => v,
+                    .None => return (false, "Missing executable safety target"),
+                }
+                let model = proof_candidate(rt, mi, fi, f)
+                let fn_info = rt.modules[mi].fns[fi.to_u64()]
+                if fn_info.is_spec || fn_info.is_proof || fn_info.uses_names.len() != 0u64 {
+                    if !library { ok = false }
+                    status = "Unknown"
+                    detail = "No executable safety replay"
+                    proof.modules[mi].functions[j].status = taut_verify.EvidenceStatus.Unknown
+                } else {
+                    let replay = taut_interp.execute_rule(mut rt, mi.to_u32(), fi, qualified,
+                        taut_interp.RulePlan { seed: m.sample_seed, admitted: 64u64, attempts: 64u64 },
+                        false, 0u64, model)
+                    if replay.status == "Refuted" {
+                        reproduced = true
+                        inputs = replay.inputs.clone()
+                        detail = replay.trap.clone()
+                        if guarded && detail != "IntOverflow" && detail != "Int32Overflow" && detail != "DecimalOverflow"
+                            && detail != "DivByZero" && detail != "ArrayBounds" && detail != "ArrayLengthOverflow" {
+                            ok = false
+                        } else if guarded { status = "RuntimeGuarded" }
+                    } else {
+                        detail = "No concrete replay"
+                        status = if guarded { "RuntimeGuarded" } else { "Unknown" }
+                        proof.modules[mi].functions[j].status = taut_verify.EvidenceStatus.Unknown
+                    }
+                    if required || !guarded && (reproduced || !library) { ok = false }
+                }
+            } else if guarded && f.status is taut_verify.EvidenceStatus.Unknown {
+                status = "RuntimeGuarded"
+                detail = if detail.len() > 0u64 { "${detail}. Runtime checks retained" } else { "Runtime checks retained" }
+                if required { ok = false }
+            } else if !required && !helper && !has_summary && checked_crossing(f, rt.env, imports) {
+                detail = "Conditional on checked dependency calls. Runtime checks retained"
+            } else if guarded && !required && f.status is taut_verify.EvidenceStatus.ProvedModulo {
+                detail = "Conditional call or intrinsic. Runtime checks retained"
+            } else if !(f.status is taut_verify.EvidenceStatus.Proved) && !library { ok = false }
+            let replay = if reproduced { replay_argv.to_owned() } else { "null" }
+            let span = "null"
+            let position = location.clone()
+            match rt.env.modules[mi].name_to_idx.get_view_str(name) {
+                .Some(idx) => {
+                    let sp = rt.env.fns[idx.to_u64()].span
+                    span = evidence_span(location, sp)
+                    position = "${location}:${sp.line}:${sp.col}"
+                },
+                .None => {},
+            }
+            if json {
+                if safety.len() > 0u64 { safety.push_str(",") }
+                let q = init_json_escape(qualified)
+                let escaped_detail = init_json_escape(detail)
+                let digest = match pass_keys.get_view_str("/safety/${qualified}") {
+                    .Some(v) => v.to_owned(), .None => "",
+                }
+                let names = deps.premises(rt.env, rules, mi, j)
+                let premises = evidence_premises(names.view_of())
+                let method = if reproduced { "replay" } else if status == "Unchecked" { "unchecked" } else { "solver" }
+                let failure = if reproduced {
+                    "\"expected\":\"no defect\",\"observed\":\"${escaped_detail}\",\"replayArgv\":${replay},"
+                } else { "" }
+                safety.push_str("{${failure}\"function\":\"${q}\",\"span\":${span},\"method\":\"${method}\",\"dependencyHash\":\"${digest}\",\"premises\":[${premises}],\"required\":${required},\"status\":\"${status}\",\"inputs\":${inputs},\"detail\":\"${escaped_detail}\"}")
+            } else {
+                std.sys.Stdio.write_out("  ${status} ${qualified}\n")?
+                if detail.len() > 0u64 { std.sys.Stdio.write_out("    ${detail}${shown_inputs(inputs)}\n")? }
+                if replay != "null" { std.sys.Stdio.write_out("    ${position} replay argv ${replay}\n")? }
+            }
+        }
+        j = j + 1u64
+    }
+    (ok, "")
+}

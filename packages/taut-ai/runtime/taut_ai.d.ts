@@ -144,7 +144,7 @@ export interface ProviderRequestConfig {
   timeoutMs?: number;
   apiKey?: string;
   exposeApiKey?: () => string;
-  fetchImpl?: typeof fetch;
+  fetchImpl?: (...args: Parameters<typeof fetch>) => ReturnType<typeof fetch>;
   pricing?: ModelPricingRate | Record<string, ModelPricingRate>;
   useDefaultPricing?: boolean;
   requirePricing?: boolean;

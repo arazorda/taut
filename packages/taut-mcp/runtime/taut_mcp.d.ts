@@ -171,7 +171,7 @@ export interface McpClient {
 
 export function createMcpHttpClient(options?: {
   url?: string;
-  fetchImpl?: typeof fetch;
+  fetchImpl?: (...args: Parameters<typeof fetch>) => ReturnType<typeof fetch>;
   headers?: Record<string, string>;
   caps?: McpIngressCaps;
 }): McpClient & { ping(): Promise<McpRpcOutcome> };

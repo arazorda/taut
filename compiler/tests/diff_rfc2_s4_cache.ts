@@ -183,7 +183,7 @@ async function main(): Promise<void> {
 
       const ttSrc = readFileSync(cacheTt, "utf8");
       check(ttSrc.includes("module Std.Cache"), "§0 Std/Cache.tt must declare module Std.Cache");
-      check(ttSrc.includes("level L1"), "§0 Std/Cache.tt must declare level L1");
+
       check(ttSrc.includes("realm shared"), "§0 Std/Cache.tt must declare realm shared");
 
       // Pure module emits 0 B of `_taut_cache.mjs`
@@ -193,7 +193,6 @@ async function main(): Promise<void> {
         pureProj,
         "src/App/Pure.tt",
         `module App.Pure
-level L3
 realm shared
 pub export fn inc(x: Int) -> Int
   requires x >= -1000 && x <= 1000
@@ -212,7 +211,6 @@ pub export fn inc(x: Int) -> Int
         clientProj,
         "src/App/ClientUse.tt",
         `module App.ClientUse
-level L1
 realm client
 import Std.Cache
 pub fn lookup() -> Int fails Std.Cache.CacheError uses { Async } = {
@@ -263,7 +261,6 @@ pub fn lookup() -> Int fails Std.Cache.CacheError uses { Async } = {
       runNeg(
         "cache_escape_sync",
         `module App.Neg
-level L1
 realm server
 import Std.Cache
 pub fn leak() -> Std.Cache.Cache(StaticText, Int, StaticText) fails Std.Cache.CacheError uses { Async } = {
@@ -282,7 +279,6 @@ pub fn leak() -> Std.Cache.Cache(StaticText, Int, StaticText) fails Std.Cache.Ca
       runNeg(
         "cache_escape_async",
         `module App.Neg
-level L1
 realm server
 import Std.Cache
 pub fn leak() -> Std.Cache.Cache(StaticText, Int, StaticText) fails Std.Cache.CacheError uses { Async } = {
@@ -304,7 +300,6 @@ pub fn leak() -> Std.Cache.Cache(StaticText, Int, StaticText) fails Std.Cache.Ca
       runNeg(
         "cache_escape_ref",
         `module App.Neg
-level L1
 realm server
 import Core.Option
 import Std.Cache
@@ -326,7 +321,6 @@ pub fn leak() -> Unit fails Std.Cache.CacheError uses { Async } = {
       runNeg(
         "cache_escape_outer_spawn",
         `module App.Neg
-level L1
 realm server
 import Std.Cache
 pub fn leak() -> Unit fails Std.Cache.CacheError uses { Async } = {
@@ -352,7 +346,6 @@ pub fn leak() -> Unit fails Std.Cache.CacheError uses { Async } = {
       runNeg(
         "cache_escape_option_wrap",
         `module App.Neg
-level L1
 realm server
 import Core.Option
 import Std.Cache
@@ -374,7 +367,6 @@ pub fn leak() -> Core.Option.Option(Std.Cache.Cache(StaticText, Int, StaticText)
       runNeg(
         "cache_missing_loader_cap",
         `module App.Neg
-level L1
 realm server
 import Std.Cache
 pub cap Backend in realm server {
@@ -407,7 +399,6 @@ pub fn bad_make() -> Unit fails Std.Cache.CacheError uses { Async } = {
       proj,
       "src/App/CacheHarness.tt",
       `module App.CacheHarness
-level L1
 realm server
 
 import Core.Array

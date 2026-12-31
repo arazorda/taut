@@ -1,0 +1,108 @@
+namespace taut_driver
+
+fn DependencySnapshot.includes(imports: DependencySnapshot, path: view str) -> bool {
+    let i = 0u64
+    while i < imports.paths.len() {
+        if imports.paths[i] == path { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+fn rule_sources(imports: view DependencySnapshot, paths: view Vec<str>, sources: view Vec<str>,
+    snap: view Option<taut_core.StdSnapshot>) -> (Vec<str>, Vec<str>, Vec<(str, str)>) {
+    let all_paths = imports.paths.clone()
+    let all_sources = imports.sources.clone()
+    let i = 0u64
+    while i < paths.len() {
+        all_paths.push(paths[i].clone())
+        all_sources.push(sources[i].clone())
+        i = i + 1u64
+    }
+    augment_with_reachable_std(all_paths, all_sources, snap)
+}
+
+fn rule_scenarios(target: view str, m: view TautManifest, loaded: view LoadedTtInputs,
+    imports: view DependencySnapshot, snap: view Option<taut_core.StdSnapshot>, asts: [taut_syntax.Ast],
+    json: bool) -> (bool, str) needs { std.sys.Host } fails { std.sys.IoError } {
+    let tests = false
+    let sims = false
+    let i = 0u64
+    while i < asts.len() {
+        let j = 0u64
+        while j < asts[i].decls.len() {
+            match asts[i].decls[j] {
+                taut_syntax.TopDecl.Test(_) => tests = true,
+                taut_syntax.TopDecl.Simulate(_) => sims = true,
+                _ => {},
+            }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    if !tests && !sims { return (true, "null") }
+    // Reuse the exact verified snapshot for both the JS scenario runner
+    // and the release. The runner projects only executable declarations.
+    let paths = imports.paths.clone()
+    let sources = imports.sources.clone()
+    i = 0u64
+    while i < loaded.contents.len() {
+        let text = try { executable_source(loaded.contents[i], loaded.contents.view_of())? }
+            catch { _ => return (false, "null") }
+        sources.push(text)
+        paths.push(loaded.rel_paths[i].clone())
+        i = i + 1u64
+    }
+    let (all_paths, all_sources, _) = augment_with_reachable_std(paths, sources, snap)
+    let opts = taut_audit.SimTestOptions.default()
+    opts.runtime = m.runtime.clone()
+    opts.seed = m.schedule_seed
+    let results = std.bytes.Bytes.new()
+    let ok = true
+    if tests && sims { results.push_str("{\"tests\":") }
+    if tests {
+        let res = run_project_tests_with_std(target, paths, sources, all_paths, all_sources, "", false, opts, snap)?
+        if !json { std.sys.Stdio.write_out("  Scenarios passed ${res.passed}/${res.total}\n")? }
+        ok = res.ok
+        results.push_str(taut_audit.dump_test_suite_json(res))
+    }
+    if tests && sims { results.push_str(",\"simulations\":") }
+    if sims {
+        opts.enabled = true
+        let res = run_project_tests_with_std(target, paths, sources, all_paths, all_sources, "", false, opts, snap)?
+        if !json { std.sys.Stdio.write_out("  Simulations passed ${res.passed}/${res.total}\n")? }
+        ok = ok && res.ok
+        results.push_str(taut_audit.dump_test_suite_json(res))
+    }
+    if tests && sims { results.push_str("}") }
+    let result = try { results.into_str()? } catch { _ => return (false, "null") }
+    if !ok && !json { std.sys.Stdio.write_out("${result}\n")? }
+    (ok, result)
+}
+
+// Check every reachable package before its dependents. A package's
+// own policy is independent of which public relations its callers use.
+fn verify_rule_dependencies(roots: [ResolvedDepRoot], inputs: [LoadedTtInputs], json: bool, limit: u64,
+    snap: view Option<taut_core.StdSnapshot>) -> bool needs { std.sys.Host } fails { std.sys.IoError } {
+    let i = 0u64
+    while i < roots.len() {
+        let d = roots[i]
+        let result = load_manifest_if_present(d.root_dir)?
+        let m = result.manifest
+        if !result.ok || m.src_dir != d.src_dir {
+            let _ = rule_error(json, false, "Verified rules builds require a rules-v1 policy for dependency ${d.name}")?
+            return false
+        }
+        if !enforce_pkg_lockfile_for_cmd("build", d.root_dir, m, false, false, json)? { return false }
+        let graph = resolve_manifest_dependencies(d.root_dir, m)?
+        if !graph.ok {
+            let _ = rule_error(json, false, graph.err_msg)?
+            return false
+        }
+        let imports = project_dependencies(graph.deps.view_of(), roots[0u64..i], inputs[0u64..i])
+        if run_rule_inputs("verify", d.root_dir, m, taut_syntax.RuleMode.Rules, json, true, limit, "null", "", "",
+            inputs[i], imports, true, snap, .None)? != 0u8 { return false }
+        i = i + 1u64
+    }
+    true
+}

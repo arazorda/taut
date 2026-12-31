@@ -211,7 +211,6 @@ async function runSuite(): Promise<void> {
 
     const appSrc = [
       "module App",
-      "level L3",
       "realm shared",
       "import Core.Array",
       "import Std.Ui.Storage",
@@ -228,7 +227,6 @@ async function runSuite(): Promise<void> {
 
     const cmpSrc = [
       "module Cmp",
-      "level L3",
       "realm shared",
       "import Core.Array",
       "import Std.Ui.Storage",
@@ -276,7 +274,7 @@ async function runSuite(): Promise<void> {
       // =======================================================================
       const cArr = await lsp.request("textDocument/completion", {
         textDocument: { uri: cmpUri },
-        position: { line: 6, character: 16 },
+        position: { line: 5, character: 16 },
       });
       const arrItems: any[] = cArr.result?.items ?? [];
       const arrMap = arrItems.find((x) => x.label === "map");
@@ -302,7 +300,7 @@ async function runSuite(): Promise<void> {
 
       const cCoreArr = await lsp.request("textDocument/completion", {
         textDocument: { uri: cmpUri },
-        position: { line: 7, character: 21 },
+        position: { line: 6, character: 21 },
       });
       const coreArrFindIdx = (cCoreArr.result?.items ?? []).find((x: any) => x.label === "find_index");
       check(
@@ -314,7 +312,7 @@ async function runSuite(): Promise<void> {
 
       const cStdUi = await lsp.request("textDocument/completion", {
         textDocument: { uri: cmpUri },
-        position: { line: 8, character: 17 },
+        position: { line: 7, character: 17 },
       });
       const uiItems: any[] = cStdUi.result?.items ?? [];
       const uiStorage = uiItems.find((x) => x.label === "Storage");
@@ -330,7 +328,7 @@ async function runSuite(): Promise<void> {
 
       const cStdStorage = await lsp.request("textDocument/completion", {
         textDocument: { uri: cmpUri },
-        position: { line: 9, character: 25 },
+        position: { line: 8, character: 25 },
       });
       const stMig = (cStdStorage.result?.items ?? []).find((x: any) => x.label === "migrate_check");
       check(
@@ -342,7 +340,7 @@ async function runSuite(): Promise<void> {
 
       const cShortStorage = await lsp.request("textDocument/completion", {
         textDocument: { uri: cmpUri },
-        position: { line: 10, character: 18 },
+        position: { line: 9, character: 18 },
       });
       const shortMig = (cShortStorage.result?.items ?? []).find((x: any) => x.label === "migrate_check");
       check(
@@ -356,7 +354,7 @@ async function runSuite(): Promise<void> {
       // =======================================================================
       const hovArr = await lsp.request("textDocument/hover", {
         textDocument: { uri: appUri },
-        position: { line: 7, character: 17 },
+        position: { line: 6, character: 17 },
       });
       const hovArrVal = String(hovArr.result?.contents?.value ?? "");
       check(
@@ -371,7 +369,7 @@ async function runSuite(): Promise<void> {
 
       const hovStd = await lsp.request("textDocument/hover", {
         textDocument: { uri: appUri },
-        position: { line: 8, character: 20 },
+        position: { line: 7, character: 20 },
       });
       const hovStdVal = String(hovStd.result?.contents?.value ?? "");
       check(
@@ -386,19 +384,19 @@ async function runSuite(): Promise<void> {
 
       const hovMod = await lsp.request("textDocument/hover", {
         textDocument: { uri: appUri },
-        position: { line: 4, character: 16 },
+        position: { line: 3, character: 16 },
       });
       const hovModVal = String(hovMod.result?.contents?.value ?? "");
       check(
         hovModVal.includes("module Std.Ui.Storage") &&
           hovModVal.includes("Realm: `shared`") &&
-          hovModVal.includes("L3"),
+          !/\bL[0-3]\b/.test(hovModVal),
         `§3 stdlib module hover incomplete:\n${hovModVal}`,
       );
 
       const hovPkg = await lsp.request("textDocument/hover", {
         textDocument: { uri: appUri },
-        position: { line: 9, character: 18 },
+        position: { line: 8, character: 18 },
       });
       const hovPkgVal = String(hovPkg.result?.contents?.value ?? "");
       check(
@@ -415,7 +413,7 @@ async function runSuite(): Promise<void> {
       // =======================================================================
       const defImp = await lsp.request("textDocument/definition", {
         textDocument: { uri: appUri },
-        position: { line: 4, character: 16 },
+        position: { line: 3, character: 16 },
       });
       check(
         typeof defImp.result?.uri === "string" &&
@@ -426,7 +424,7 @@ async function runSuite(): Promise<void> {
 
       const defStdSym = await lsp.request("textDocument/definition", {
         textDocument: { uri: appUri },
-        position: { line: 8, character: 20 },
+        position: { line: 7, character: 20 },
       });
       check(
         typeof defStdSym.result?.uri === "string" &&
@@ -438,7 +436,7 @@ async function runSuite(): Promise<void> {
 
       const defArr = await lsp.request("textDocument/definition", {
         textDocument: { uri: appUri },
-        position: { line: 7, character: 17 },
+        position: { line: 6, character: 17 },
       });
       check(
         typeof defArr.result?.uri === "string" &&
@@ -450,7 +448,7 @@ async function runSuite(): Promise<void> {
 
       const defPkg = await lsp.request("textDocument/definition", {
         textDocument: { uri: appUri },
-        position: { line: 9, character: 18 },
+        position: { line: 8, character: 18 },
       });
       check(
         typeof defPkg.result?.uri === "string" &&

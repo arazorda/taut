@@ -1,6 +1,6 @@
 /**
  * Taut Phase 6A Wave 2A — Intrinsic Registry, Externalized Sidecar Runtime,
- * CLI `--std-dir`/`--allow-unpinned-std`, FP#7 Partitioning & C99 Refusals Suite
+ * CLI `--std-dir`/`--allow-unpinned-std`, Proof Cache Isolation & C99 Refusals Suite
  * (`diff_phase6a_sidecar.ts`)
  *
  * Runs cleanly under BOTH Bun (JSC) and Node (V8):
@@ -21,7 +21,7 @@
  *   5. `--allow-unpinned-std` accepted locally (proving custom sidecar runtime bytes flow from the
  *      verified in-memory `StdSnapshot` into emitted JS) and HARD-REJECTED under `--ci` for
  *      `verify --ci`, `build --verified --ci`, and `audit --ci`.
- *   6. `std_sha256` & `unpinned-<sha256>` FP#7 cache partitioning in `tautc verify` driven directly
+ *   6. Proof cache isolation between standard libraries in `tautc verify`, driven directly
  *      from `StdSnapshot`.
  *   7. Registry-driven C99 named `UnsupportedTargetFeature` refusals from `intrinsics.blood` across
  *      unsupported intrinsics (zero generic `"Unsupported or unresolved call target"` messages).
@@ -34,7 +34,6 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
-  readdirSync,
   readFileSync,
   rmSync,
   symlinkSync,
@@ -287,7 +286,6 @@ function main(): void {
       const filePath = join(lspProj, "src/Comp.tt");
       const src = [
         "module Comp",
-        "level L1",
         "realm shared",
         "pub fn a() -> Int = Array.",
         "pub fn b() -> Int = Core.Array.",
@@ -310,13 +308,13 @@ function main(): void {
           method: "textDocument/didOpen",
           params: { textDocument: { uri: fileUri, languageId: "taut", version: 1, text: src } },
         }),
-        lspFrame({ jsonrpc: "2.0", id: 10, method: "textDocument/completion", params: { textDocument: { uri: fileUri }, position: { line: 3, character: 26 } } }),
-        lspFrame({ jsonrpc: "2.0", id: 11, method: "textDocument/completion", params: { textDocument: { uri: fileUri }, position: { line: 4, character: 31 } } }),
-        lspFrame({ jsonrpc: "2.0", id: 12, method: "textDocument/completion", params: { textDocument: { uri: fileUri }, position: { line: 5, character: 25 } } }),
-        lspFrame({ jsonrpc: "2.0", id: 13, method: "textDocument/completion", params: { textDocument: { uri: fileUri }, position: { line: 6, character: 24 } } }),
-        lspFrame({ jsonrpc: "2.0", id: 14, method: "textDocument/completion", params: { textDocument: { uri: fileUri }, position: { line: 7, character: 26 } } }),
-        lspFrame({ jsonrpc: "2.0", id: 15, method: "textDocument/completion", params: { textDocument: { uri: fileUri }, position: { line: 8, character: 25 } } }),
-        lspFrame({ jsonrpc: "2.0", id: 16, method: "textDocument/completion", params: { textDocument: { uri: fileUri }, position: { line: 9, character: 27 } } }),
+        lspFrame({ jsonrpc: "2.0", id: 10, method: "textDocument/completion", params: { textDocument: { uri: fileUri }, position: { line: 2, character: 26 } } }),
+        lspFrame({ jsonrpc: "2.0", id: 11, method: "textDocument/completion", params: { textDocument: { uri: fileUri }, position: { line: 3, character: 31 } } }),
+        lspFrame({ jsonrpc: "2.0", id: 12, method: "textDocument/completion", params: { textDocument: { uri: fileUri }, position: { line: 4, character: 25 } } }),
+        lspFrame({ jsonrpc: "2.0", id: 13, method: "textDocument/completion", params: { textDocument: { uri: fileUri }, position: { line: 5, character: 24 } } }),
+        lspFrame({ jsonrpc: "2.0", id: 14, method: "textDocument/completion", params: { textDocument: { uri: fileUri }, position: { line: 6, character: 26 } } }),
+        lspFrame({ jsonrpc: "2.0", id: 15, method: "textDocument/completion", params: { textDocument: { uri: fileUri }, position: { line: 7, character: 25 } } }),
+        lspFrame({ jsonrpc: "2.0", id: 16, method: "textDocument/completion", params: { textDocument: { uri: fileUri }, position: { line: 8, character: 27 } } }),
         lspFrame({ jsonrpc: "2.0", id: 99, method: "shutdown", params: null }),
         lspFrame({ jsonrpc: "2.0", method: "exit", params: null }),
       ].join("");
@@ -386,7 +384,7 @@ function main(): void {
     {
       const copyStd = mkTmp("taut_p6a_std_copy_");
       cpSync(STD_DIR, copyStd, { recursive: true });
-      writeFileSync(join(copyStd, "Core/Text.tt"), "module Core.Text\nlevel L3\nrealm shared\n-- tampered\n", "utf8");
+      writeFileSync(join(copyStd, "Core/Text.tt"), "module Core.Text\nrealm shared\n-- tampered\n", "utf8");
       const tamperTt = runCmd(process.execPath, [BUILD_MANIFEST_SCRIPT, "--dir", copyStd, "--check"]);
       check(tamperTt.status !== 0, `§3 build_manifest --check must reject tampered Core/Text.tt`);
 
@@ -416,13 +414,11 @@ function main(): void {
         proj,
         "src/App/Demo.tt",
         `module App.Demo
-level L3
 realm shared
 
 pub export fn inc(x: Int) -> Int
   requires x >= 0
   requires x < 100
-  ensures match outcome { Ok(r) => r == x + 1, Fail(_) => false }
 = x + 1
 
 pub fn async_demo() -> Int uses { Async } = {
@@ -432,6 +428,10 @@ pub fn async_demo() -> Int uses { Async } = {
     t.await
   }).await
 }
+
+summary rule "inc" for inc {
+  result == x + 1
+}
 `,
       );
 
@@ -440,8 +440,9 @@ pub fn async_demo() -> Int uses { Async } = {
       const b1 = runCmd(bin, ["build", "--js", "--std-dir", stdCopy, proj, "--out", out1]);
       check(b1.status === 0, `§4a build --js --std-dir failed: ${b1.stdout}\n${b1.stderr}`);
       check(
-        readFileSync(join(out1, "_runtime.mjs")).equals(readFileSync(join(STD_DIR, "runtime/_taut_runtime.mjs"))),
-        `§4a emitted _runtime.mjs must match std/runtime/_taut_runtime.mjs byte-for-byte`,
+        readFileSync(join(out1, "_runtime.mjs"), "utf8") ===
+          readFileSync(join(STD_DIR, "runtime/_taut_runtime.mjs"), "utf8").replace("runtime-check-specs=false", "runtime-check-specs=true"),
+        `§4a emitted _runtime.mjs must match std/runtime/_taut_runtime.mjs byte-for-byte below its mode line`,
       );
       check(
         readFileSync(join(out1, "_taut_async.mjs")).equals(readFileSync(join(STD_DIR, "runtime/_taut_async.mjs"))),
@@ -506,7 +507,7 @@ pub fn async_demo() -> Int uses { Async } = {
       writeFileSync(join(stdCopy, "Core/Text.tt"), origTextTt, "utf8");
 
       // 4f. Unhashed `.tt` dropped in sidecar -> StdlibIntegrityError
-      writeFileSync(join(stdCopy, "Core/Evil.tt"), "module Core.Evil\nlevel L3\nrealm shared\n", "utf8");
+      writeFileSync(join(stdCopy, "Core/Evil.tt"), "module Core.Evil\nrealm shared\n", "utf8");
       const rUnhashed = runCmd(bin, ["check", "--std-dir", stdCopy, proj]);
       check(
         rUnhashed.status !== 0 && `${rUnhashed.stdout}\n${rUnhashed.stderr}`.includes("StdlibIntegrityError"),
@@ -517,7 +518,7 @@ pub fn async_demo() -> Int uses { Async } = {
     }
 
     // -------------------------------------------------------------------------
-    // §5 & §6. `--allow-unpinned-std` (local OK, `--ci` hard-reject) & FP#7 std_sha256 partitioning
+    // §5 & §6. `--allow-unpinned-std` (local OK, `--ci` hard-reject) & proofs bound to the standard library
     // -------------------------------------------------------------------------
     {
       const pinnedStd = mkTmp("taut_p6a_pinned_std_");
@@ -539,14 +540,16 @@ pub fn async_demo() -> Int uses { Async } = {
         proj,
         "src/App/Math.tt",
         `module App.Math
-level L3
 realm shared
 
 pub export fn add1(x: Int) -> Int
   requires x >= 0
   requires x < 100
-  ensures match outcome { Ok(r) => r == x + 1, Fail(_) => false }
 = x + 1
+
+summary rule "add1" for add1 {
+  result == x + 1
+}
 `,
       );
 
@@ -589,38 +592,38 @@ pub export fn add1(x: Int) -> Int
         );
       }
 
-      // 6. `std_sha256` & `unpinned-<sha256>` FP#7 cache partitioning in `tautc verify`
-      const cacheDir = join(proj, "fp7-cache");
-      const vPinCold = runCmd(bin, ["verify", "--cache-dir", cacheDir, "--std-dir", pinnedStd, "--json", proj]);
-      check(vPinCold.status === 0, `§6 pinned cold verify failed: ${vPinCold.stdout}\n${vPinCold.stderr}`);
-      const jPinCold = JSON.parse(vPinCold.stdout.trim()) as { allProved: boolean; cache_hits: number; cache_misses: number };
-      check(jPinCold.allProved && jPinCold.cache_hits === 0 && jPinCold.cache_misses === 1, `§6 pinned cold expected 0/1: ${vPinCold.stdout}`);
-      check(existsSync(join(cacheDir, "fp7", actualManifestSha)), `§6 pinned partition dir fp7/${actualManifestSha} must exist`);
-
-      const vPinWarm = runCmd(bin, ["verify", "--cache-dir", cacheDir, "--std-dir", pinnedStd, "--json", proj]);
-      check(vPinWarm.status === 0, `§6 pinned warm verify failed: ${vPinWarm.stdout}\n${vPinWarm.stderr}`);
-      const jPinWarm = JSON.parse(vPinWarm.stdout.trim()) as { allProved: boolean; cache_hits: number; cache_misses: number };
-      check(jPinWarm.allProved && jPinWarm.cache_hits === 1 && jPinWarm.cache_misses === 0, `§6 pinned warm expected 1/0: ${vPinWarm.stdout}`);
-
-      // Switching to unpinned sidecar on the SAME cacheDir MUST isolate into `unpinned-<sha256>` namespace!
-      const vUnpinCold = runCmd(bin, ["verify", "--cache-dir", cacheDir, "--std-dir", unpinnedStd, "--allow-unpinned-std", "--json", proj]);
-      check(vUnpinCold.status === 0, `§6 unpinned cold verify failed: ${vUnpinCold.stdout}\n${vUnpinCold.stderr}`);
-      const jUnpinCold = JSON.parse(vUnpinCold.stdout.trim()) as { allProved: boolean; cache_hits: number; cache_misses: number };
-      check(jUnpinCold.allProved && jUnpinCold.cache_hits === 0 && jUnpinCold.cache_misses === 1, `§6 unpinned cold expected 0/1: ${vUnpinCold.stdout}`);
-
-      const fp7Partitions = readdirSync(join(cacheDir, "fp7")).sort();
-      check(fp7Partitions.length === 2, `§6 expected 2 isolated fp7 partitions (pinned vs unpinned), got: ${JSON.stringify(fp7Partitions)}`);
-
-      // Second unpinned run hits cache
-      const vUnpinWarm = runCmd(bin, ["verify", "--cache-dir", cacheDir, "--std-dir", unpinnedStd, "--allow-unpinned-std", "--json", proj]);
-      const jUnpinWarm = JSON.parse(vUnpinWarm.stdout.trim()) as { allProved: boolean; cache_hits: number; cache_misses: number };
-      check(jUnpinWarm.allProved && jUnpinWarm.cache_hits === 1 && jUnpinWarm.cache_misses === 0, `§6 unpinned warm expected 1/0: ${vUnpinWarm.stdout}`);
-
-      // Switching back to pinned sidecar STILL hits pinned cache (zero cross-poisoning)
-      const vPinStillWarm = runCmd(bin, ["verify", "--cache-dir", cacheDir, "--std-dir", pinnedStd, "--json", proj]);
-      const jPinStillWarm = JSON.parse(vPinStillWarm.stdout.trim()) as { allProved: boolean; cache_hits: number; cache_misses: number };
-      check(jPinStillWarm.allProved && jPinStillWarm.cache_hits === 1 && jPinStillWarm.cache_misses === 0, `§6 pinned still warm expected 1/0: ${vPinStillWarm.stdout}`);
-      console.log(`  [§5-§6] --allow-unpinned-std (local OK / --ci rejected) & FP#7 std_sha256 partitioning (${engine}): OK`);
+      // 6. Cached proofs are bound to the exact standard library.
+      const cacheDir = join(proj, "proof-cache");
+      const verifyWith = (stdArgs: string[], label: string) => {
+        const r = runCmd(bin, ["verify", "--cache-dir", cacheDir, ...stdArgs, "--json", proj]);
+        check(r.status === 0, `§6 ${label} verify failed: ${r.stdout}\n${r.stderr}`);
+        const j = JSON.parse(r.stdout.trim()) as {
+          semantics: { std: string }; cache_hits: number; cache_misses: number; report: { allProved: boolean };
+        };
+        check(j.report.allProved, `§6 ${label} must prove everything: ${r.stdout}`);
+        return j;
+      };
+      const pinned = ["--std-dir", pinnedStd];
+      const unpinned = ["--std-dir", unpinnedStd, "--allow-unpinned-std"];
+      const expectCold = (args: string[], label: string) => {
+        const j = verifyWith(args, label);
+        check(j.cache_hits === 0 && j.cache_misses > 0, `§6 ${label} expected only misses: ${j.cache_hits}/${j.cache_misses}`);
+        return j;
+      };
+      const expectWarm = (args: string[], label: string, cold: { cache_misses: number }) => {
+        const j = verifyWith(args, label);
+        // Only discharged queries are stored. Satisfiable reachability queries always run again.
+        check(j.cache_hits > j.cache_misses && j.cache_hits + j.cache_misses === cold.cache_misses, `§6 ${label} expected mostly hits out of ${cold.cache_misses}: ${j.cache_hits}/${j.cache_misses}`);
+      };
+      const pinCold = expectCold(pinned, "pinned cold");
+      check(pinCold.semantics.std === actualManifestSha, `§6 report must name std ${actualManifestSha}, got ${pinCold.semantics.std}`);
+      expectWarm(pinned, "pinned warm", pinCold);
+      // The other library must not reuse any of these results.
+      const unpinCold = expectCold(unpinned, "unpinned cold");
+      check(unpinCold.semantics.std !== pinCold.semantics.std, "§6 the two libraries must have different identities");
+      expectWarm(unpinned, "unpinned warm", unpinCold);
+      expectWarm(pinned, "pinned still warm", pinCold);
+      console.log(`  [§5-§6] --allow-unpinned-std (local OK / --ci rejected) & proofs bound to the standard library (${engine}): OK`);
     }
 
     // -------------------------------------------------------------------------
@@ -628,19 +631,19 @@ pub export fn add1(x: Int) -> Int
     // -------------------------------------------------------------------------
     {
       const c99Cases: Array<[string, string, string]> = [
-        ["Float64.total_cmp", `module T.C\nlevel L1\nimport Core.Float64\npub fn f(a: Float64, b: Float64) -> Int = Float64.total_cmp(lhs: a, rhs: b)\n`, "Float64.total_cmp"],
-        ["Array.build", `module T.C\nlevel L1\nimport Core.Array\nimport Core.ArrayBuilder\npub fn f() -> Array(Int) = Array.build(fn(b: ArrayBuilder(Int)) => b.push(1))\n`, "Array.build"],
-        ["Assert.that", `module T.C\nlevel L1\npub fn f(x: Int) -> Unit = Assert.that(x > 0, "pos")\n`, "Assert.that"],
-        ["Schedule.retry", `module T.C\nlevel L1\npub fn f() -> Int = Schedule.retry(2, fn() => 1)\n`, "Schedule.retry"],
-        ["Url.parse_literal", `module T.C\nlevel L1\npub fn f() -> Int = { let _ = Url.parse_literal("https://example.com")\n 1 }\n`, "Url.parse_literal"],
-        ["ClassList.of", `module T.C\nlevel L1\npub fn f() -> Int = { let _ = ClassList.of("btn")\n 1 }\n`, "ClassList.of"],
-        ["Debug.show", `module T.C\nlevel L1\npub fn f() -> Text = Debug.show(1)\n`, "Debug.show"],
-        ["Sql.query", `module T.C\nlevel L1\npub fn f() -> StaticText = Sql.query("SELECT 1")\n`, "Sql.query"],
-        ["Html.trusted", `module T.C\nlevel L1\npub fn f() -> StaticText = Html.trusted("<p>ok</p>")\n`, "Html.trusted"],
-        ["Shell.arg", `module T.C\nlevel L1\npub fn f() -> StaticText = Shell.arg("--ok")\n`, "Shell.arg"],
-        ["Json.decode_string", `module T.C\nlevel L1\npub fn f(s: Schema(Int, Text, Text), r: Text) -> Int = Json.decode_string(s, r)\n`, "Json.decode_string"],
-        ["Decimal.decimal_string_schema", `module T.C\nlevel L1\npub fn f() -> Schema(Decimal53(2), Text, Text) = Decimal.decimal_string_schema(2)\n`, "Decimal.decimal_string_schema"],
-        ["with_layer", `module T.C\nlevel L1\npub cap C\npub layer L provides { C } = { C: 1, }\npub fn f() -> Int = with_layer(L, fn() => 1)\n`, "with_layer"],
+        ["Float64.total_cmp", `module T.C\nimport Core.Float64\npub fn f(a: Float64, b: Float64) -> Int = Float64.total_cmp(lhs: a, rhs: b)\n`, "Float64.total_cmp"],
+        ["Array.build", `module T.C\nimport Core.Array\nimport Core.ArrayBuilder\npub fn f() -> Array(Int) = Array.build(fn(b: ArrayBuilder(Int)) => b.push(1))\n`, "Array.build"],
+        ["Assert.that", `module T.C\npub fn f(x: Int) -> Unit = Assert.that(x > 0, "pos")\n`, "Assert.that"],
+        ["Schedule.retry", `module T.C\npub fn f() -> Int = Schedule.retry(2, fn() => 1)\n`, "Schedule.retry"],
+        ["Url.parse_literal", `module T.C\npub fn f() -> Int = { let _ = Url.parse_literal("https://example.com")\n 1 }\n`, "Url.parse_literal"],
+        ["ClassList.of", `module T.C\npub fn f() -> Int = { let _ = ClassList.of("btn")\n 1 }\n`, "ClassList.of"],
+        ["Debug.show", `module T.C\npub fn f() -> Text = Debug.show(1)\n`, "Debug.show"],
+        ["Sql.query", `module T.C\npub fn f() -> StaticText = Sql.query("SELECT 1")\n`, "Sql.query"],
+        ["Html.trusted", `module T.C\npub fn f() -> StaticText = Html.trusted("<p>ok</p>")\n`, "Html.trusted"],
+        ["Shell.arg", `module T.C\npub fn f() -> StaticText = Shell.arg("--ok")\n`, "Shell.arg"],
+        ["Json.decode_string", `module T.C\npub fn f(s: Schema(Int, Text, Text), r: Text) -> Int = Json.decode_string(s, r)\n`, "Json.decode_string"],
+        ["Decimal.decimal_string_schema", `module T.C\npub fn f() -> Schema(Decimal53(2), Text, Text) = Decimal.decimal_string_schema(2)\n`, "Decimal.decimal_string_schema"],
+        ["with_layer", `module T.C\npub cap C\npub layer L provides { C } = { C: 1, }\npub fn f() -> Int = with_layer(L, fn() => 1)\n`, "with_layer"],
       ];
 
       for (const [label, src, wantName] of c99Cases) {
@@ -667,7 +670,7 @@ pub export fn add1(x: Int) -> Int
       // Pure project: 0 B of _taut_services.mjs, _taut_stream.mjs, _taut_sql.mjs emitted
       const pureProj = mkTmp("taut_p6a_paygo_pure_");
       const pureOut = join(pureProj, "out");
-      writeProjFile(pureProj, "src/App/Pure.tt", "module App.Pure\nlevel L3\nrealm shared\npub export fn inc(x: Int) -> Int = x + 1\n");
+      writeProjFile(pureProj, "src/App/Pure.tt", "module App.Pure\nrealm shared\npub export fn inc(x: Int) -> Int = x + 1\n");
       const bp = runCmd(bin, ["--std-dir", STD_DIR, "build", "--js", "--no-cache", pureProj, "--out", pureOut]);
       check(bp.status === 0, `§8 pure build failed: ${bp.stderr}`);
       check(!existsSync(join(pureOut, "_taut_services.mjs")), "§8 pure build must NOT copy _taut_services.mjs");
@@ -681,7 +684,6 @@ pub export fn add1(x: Int) -> Int
         sqlProj,
         "src/App/SqlUse.tt",
         `module App.SqlUse
-level L1
 realm server
 foreign npm "../_taut_sql.mjs" as SqlRt
 @pure_foreign

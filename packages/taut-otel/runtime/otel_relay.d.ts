@@ -24,7 +24,7 @@ export interface OtlpRelayOptions {
   /** Extracts trusted client bucket key (e.g. peer socket IP). */
   key?: (req: Request) => string;
   /** Injectable Fetch implementation for testing. */
-  fetch?: typeof globalThis.fetch;
+  fetch?: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
   /** Injectable wall-clock ms provider for testing. */
   now?: () => number;
 }

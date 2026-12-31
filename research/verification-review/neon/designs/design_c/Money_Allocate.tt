@@ -1,0 +1,80 @@
+-- Design C (Level-Free, Automatic AoRTE + Independent Laws + Intent Examples): Money.Allocate
+-- Compare against Design A (packages/taut-money/src/Money/Allocate.tt: 1,285 LOC, 497 VCs,
+-- shadow `allocated_sum` hiding `-999` bug, dead runtime `_chk` folds, 6 emitted proof_fn lemmas).
+-- Here: 0 `level`, 0 `@complete`, 0 shadow ghost structs, 0 dead runtime folds, 0 body-mirroring `ensures`.
+module Money.Allocate
+realm shared
+
+import Core.Array
+import Core.Decimal
+
+pub domain Cents = Decimal53(2) in 0.00d..=10_000_000_000.00d
+pub domain MinorUnits = Int in 0..=100_000_000_000
+pub domain PositiveParts = Int in 1..=10_000
+pub domain Bps = Int in 0..=10_000
+pub domain Rate = Decimal53(4) in 0.0000d..=1.0000d
+pub domain Weight = Int in 1..=10_000
+
+pub struct BpsPair { a: Bps, b: Bps }
+  invariant self.a + self.b == 10_000
+
+pub opaque type NonEmptyWeights = Array(Weight)
+  invariant 1 <= Array.len(self) && Array.len(self) <= 1_000
+
+-- Compiler proves overflow/div-by-zero freedom automatically (AoRTE) from domain bounds!
+pub export fn split_even(total: MinorUnits, parts: PositiveParts) -> Array(MinorUnits) = {
+  let base = total / parts
+  let rem = total - base * parts
+  Array.build_indexed(len: parts, fn(i) => if i < rem { base + 1 } else { base })
+}
+
+pub export fn split_bps_2(total: MinorUnits, split: BpsPair) -> (MinorUnits, MinorUnits) = {
+  let n0 = total * split.a
+  let n1 = total * split.b
+  let q0 = n0 / 10_000
+  let r0 = n0 - q0 * 10_000
+  let q1 = n1 / 10_000
+  let r1 = n1 - q1 * 10_000
+  let leftover = total - (q0 + q1)
+  let s0 = if leftover == 1 && r0 >= r1 { q0 + 1 } else { q0 }
+  let s1 = if leftover == 1 && r1 > r0 { q1 + 1 } else { q1 }
+  (s0, s1)
+}
+
+pub export fn tax_half_even(subtotal: Cents, tax_rate: Rate) -> Cents =
+  Cents.from_decimal(Decimal.mul(subtotal, tax_rate, to: 2, round: HalfEven))
+
+pub export fn discount_capped(amount: Cents, discount: Cents, max_discount: Cents) -> Cents = {
+  let capped = if discount <= max_discount { discount } else { max_discount }
+  let applied = if capped <= amount { capped } else { amount }
+  amount - applied
+}
+
+-- Independent, human-readable mathematical laws (NEVER duplicating the implementation!):
+-- Checked by Z3 unbounded where decidable, or BoundedProved(k) + PBT where array-quantified.
+law split_even_conserves_and_fair(total: MinorUnits, parts: PositiveParts) = {
+  let out = split_even(total: total, parts: parts)
+  Array.len(out) == parts
+    && Array.sum(out) == total
+    && Array.max(out) - Array.min(out) <= 1
+}
+
+law split_bps_2_conserves(total: MinorUnits, split: BpsPair) = {
+  let (s0, s1) = split_bps_2(total: total, split: split)
+  s0 + s1 == total
+}
+
+law tax_bounded_by_subtotal(subtotal: Cents, rate: Rate) = {
+  let tax = tax_half_even(subtotal: subtotal, tax_rate: rate)
+  0.00d <= tax && tax <= subtotal
+}
+
+-- Intent anchors (protect against correlated AI tie-breaking / rounding errors):
+example "split_even distributes remainders to earliest slots" {
+  assert split_even(total: 100, parts: 3) == [34, 33, 33]
+}
+
+example "split_bps_2 breaks equal remainder ties in favor of slot 0" {
+  let pair = BpsPair { a: 5000, b: 5000 }
+  assert split_bps_2(total: 1, split: pair) == (1, 0)
+}

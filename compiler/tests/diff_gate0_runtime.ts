@@ -146,7 +146,7 @@ async function runSuite(): Promise<void> {
       ctrlDelayed.start();
       await flushMicrotasks();
       check(
-        ctrlDelayed.started === true && preLoads === 1 && preSubs === 1 && prePerforms === 1,
+        ctrlDelayed.started === true && Number(preLoads) === 1 && Number(preSubs) === 1 && Number(prePerforms) === 1,
         `start() did not kick off initial effects: started=${ctrlDelayed.started} loads=${preLoads} subs=${preSubs} performs=${prePerforms}`,
       );
       ctrlDelayed.dispatch("inc");
@@ -321,7 +321,7 @@ async function runSuite(): Promise<void> {
       check(ctrlRef.getSnapshot().revision === 50 && notifications === 50, "same-ref return must not bump rev or notify");
       ctrlRef.dispatch("sameValueNewRef");
       check(
-        ctrlRef.getSnapshot().revision === 51 && notifications === 51,
+        ctrlRef.getSnapshot().revision === 51 && Number(notifications) === 51,
         "new-ref structurally-equal return must bump rev (proving deepEq is NOT run per dispatch)",
       );
       check(getterHits === 0, `sameValueNewRef touched shared subtree ${getterHits} times`);
@@ -972,7 +972,6 @@ void [ctrl, ck, kl, v, w, bi, dec, s1, s2, wn.lexeme];
         writeFileSync(
           join(proj, "src/Api.tt"),
           `module Api
-level L1
 realm shared
 pub remote fn double_int(n: Int) -> Int uses { Async }
 `,
@@ -981,7 +980,6 @@ pub remote fn double_int(n: Int) -> Int uses { Async }
         writeFileSync(
           join(proj, "src/Srv.tt"),
           `module Srv
-level L1
 realm server
 import Api
 pub remote fn double_int(n: Int) -> Int uses { Async } = n + n

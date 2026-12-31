@@ -16,18 +16,17 @@ import { spawnSync } from "node:child_process";
 import { readdirSync, readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { projectSource } from "./oracleInput.ts";
 import { parseModule } from "../../phase0/0a-kernel/src/parser.ts";
 import { typecheckModule } from "../../phase0/0a-kernel/src/typecheck.ts";
 
 const THIS_DIR = dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = resolve(THIS_DIR, "../..");
-const CORES_DIR = resolve(REPO_ROOT, "phase0/0b-verify/cores");
-const PILOT_D_DIR = resolve(REPO_ROOT, "phase0/0d-audit-pilot/arms/arm_d_taut");
+const CORES_DIR = resolve(THIS_DIR, "cores");
 const PROBES_DIR = resolve(THIS_DIR, "opus_probes");
 
-const DEFAULT_HEADER = "module Test.Mod\nlevel L3\nrealm shared\n";
+const DEFAULT_HEADER = "module Test.Mod\nrealm shared\n";
 const KEYWORDS = new Set(
-  "module level realm import pub fn let if else match type struct error domain opaque where invariant requires ensures fails uses for in try catch fail true false await async export foreign trait and test cap decreases outcome self".split(
+  "module realm import pub fn let if else match type struct error domain opaque where invariant requires ensures fails uses for in try catch fail true false await async export foreign trait and test cap decreases outcome self".split(
     " ",
   ),
 );
@@ -40,7 +39,30 @@ function isPhase1OnlySyntax(src: string): boolean {
 
 function oracleCheck(src: string): string {
   try {
-    typecheckModule(parseModule(src));
+    const mod = parseModule(projectSource(src));
+    typecheckModule(mod);
+    // RFC-0003 adds two obligations to the shared language. Use the parsed
+    // oracle tree to predict the rejection before running the native compiler.
+    if (src.includes("summary rule")) {
+      for (const fn of mod.decls) {
+        if (fn.kind !== "FnDecl" || !fn.ensures.length) continue;
+        let claim = fn.ensures[0]!;
+        while (claim.kind === "ParenExpr" || (claim.kind === "BinaryExpr" && claim.op === "&&")) {
+          claim = claim.kind === "ParenExpr" ? claim.inner : claim.left;
+        }
+        if (claim.kind === "MatchExpr" && claim.scrutinee.kind === "VarExpr" && claim.scrutinee.name === "outcome") {
+          const patterns = claim.arms.flatMap(({ pattern }) => pattern.kind === "OrPat" ? pattern.alternatives : [pattern]);
+          const tags = patterns.map(p => p.kind === "ConstructorPat" ? p.path.segments.at(-1)?.name : null);
+          if (!tags.includes("Ok") || !tags.includes("Fail")) return "ExplicitOutcomeArms";
+        } else if (fn.fails?.errors.length) {
+          return "ExplicitOutcomeArms";
+        }
+        const body = fn.body;
+        if (!fn.decreases && body?.kind === "PipeExpr" && body.right.kind === "VarExpr" && body.right.name === fn.name.name) {
+          return "MissingDecreases";
+        }
+      }
+    }
     return "ACCEPT";
   } catch (e: any) {
     if (e?.name === "TautSyntaxError" || e?.constructor?.name === "TautSyntaxError") {
@@ -54,9 +76,6 @@ function collectSeeds(): string[] {
   const raw: string[] = [];
   for (const name of readdirSync(CORES_DIR).sort()) {
     if (name.endsWith(".tt")) raw.push(readFileSync(resolve(CORES_DIR, name), "utf8"));
-  }
-  for (const name of readdirSync(PILOT_D_DIR).sort()) {
-    if (name.endsWith(".tt")) raw.push(readFileSync(resolve(PILOT_D_DIR, name), "utf8"));
   }
   for (const f of ["a", "b", "c", "d", "e", "f", "h", "k", "m", "r", "n", "z", "y"]) {
     const text = readFileSync(resolve(PROBES_DIR, `${f}.txt`), "utf8");
@@ -124,7 +143,7 @@ function exprSpans(t: string[]): [number, number][] {
   return r;
 }
 
-function runTautc(binPath: string, src: string): ReturnType<typeof spawnSync> {
+function runTautc(binPath: string, src: string) {
   const opts = {
     input: src,
     encoding: "utf8" as const,
@@ -233,6 +252,7 @@ function main(): void {
   let mutated = 0;
   let typechecked = 0;
   let oracleAccept = 0;
+  let ruleDiagnostics = 0;
   let unsound = 0;
   let falserej = 0;
   let crashes = 0;
@@ -259,6 +279,16 @@ function main(): void {
         diagnostics: { code: string; message: string }[];
       };
       td = j.ok ? "ACCEPT" : `${j.diagnostics[0]?.code ?? "?"}: ${j.diagnostics[0]?.message ?? ""}`;
+      if (o === "ExplicitOutcomeArms" || o === "MissingDecreases") {
+        const expected = o === "ExplicitOutcomeArms"
+          ? "ExpectedToken: Fallible summary must match outcome with Ok and Fail arms"
+          : "MissingDecreases: Cyclic recursive function with a summary";
+        if (j.ok || !td.startsWith(expected)) throw new Error(`Expected ${expected}, got ${td}`);
+        ruleDiagnostics++;
+        // Keep the full requested count of common-subset comparisons.
+        typechecked--;
+        continue;
+      }
       const oa = o === "ACCEPT";
       if (oa) oracleAccept++;
       if (oa === j.ok) continue;
@@ -274,26 +304,6 @@ function main(): void {
           /Cannot push closure capturing ArrayBuilder into itself/.test(td) ||
           /Cannot push closure capturing an inner ArrayBuilder into an outer ArrayBuilder/.test(td) ||
           /Scoped ArrayBuilder or closure capturing it cannot escape into an outer-region closure/.test(td)
-        ) {
-          continue;
-        }
-        // Known Phase 2 SPEC §4.2 enforcement where frozen Phase 0A did not check termination
-        // or escaping recursive `Tot` SCC functions in L2/L3 modules. Allow ONLY on L2/L3 modules
-        // when every diagnostic is one of these exact two Phase 2 codes (or a direct `<error>`/`Never`
-        // poison cascade after `RecursiveFnAsValueForbidden`).
-        const isL2OrL3 = /^level\s+L[23]\b/m.test(src);
-        const hasRecValForbidden = j.diagnostics.some((d) => d.code === "RecursiveFnAsValueForbidden");
-        if (
-          isL2OrL3 &&
-          j.diagnostics.length > 0 &&
-          j.diagnostics.every(
-            (d) =>
-              d.code === "MissingDecreases" ||
-              d.code === "RecursiveFnAsValueForbidden" ||
-              (hasRecValForbidden &&
-                ((d.code === "NonCallableType" && d.message.includes("'Never'")) ||
-                  (d.code === "TypeMismatch" && d.message.includes("'<error>'")))),
-          )
         ) {
           continue;
         }
@@ -332,6 +342,7 @@ function main(): void {
         mutated,
         typechecked,
         oracleAccept,
+        ruleDiagnostics,
         unsound,
         falserej,
         crashes,

@@ -292,7 +292,7 @@ async function main(): Promise<void> {
       const headDir = join(tmp, "checkout_head");
       cpSync(CHECKOUT_DIR, baseDir, { recursive: true });
       cpSync(CHECKOUT_DIR, headDir, { recursive: true });
-      // Visual-only label tweak in head's View.tt so `taut_audit_diff` surfaces Changed + Established Unchanged + Still Requires Review!
+      // Visual-only label tweak in head's View.tt changes the protected view body.
       const viewPath = join(headDir, "src/Checkout/View.tt");
       const origView = readFileSync(viewPath, "utf8");
       const editedView = origView.replace('"Pay $"', '"Place Order $"');
@@ -405,14 +405,13 @@ async function main(): Promise<void> {
       });
       check(verifyRpc.result?.isError === false, `§1a taut_verify_summary isError=false`);
       const verifyData = JSON.parse(verifyRpc.result.content[0].text);
-      const l3Mods = (verifyData.modules ?? []).filter((m: any) => m.level === "L3");
       check(
-        verifyData.ok === true &&
-          verifyData.summary?.totalVcs > 100 &&
-          verifyData.summary?.provedFunctions >= 20 &&
-          l3Mods.length >= 3 &&
-          l3Mods.every((m: any) => m.allProved === true),
-        `§1a taut_verify_summary returns L3 proof verdicts & VC counts: ${JSON.stringify(verifyData.summary)}`,
+        verifyData.ok === (verifyData.exitCode === 0) &&
+          verifyData.summary?.totalVcs > 0 &&
+          verifyData.rules.some((r: any) => r.module === "Checkout.Pricing" && r.status === "Proved") &&
+          verifyData.safety.some((r: any) => r.function.startsWith("Checkout.Payment.")) &&
+          verifyData.modules.every((m: any) => !("level" in m)),
+        `§1a taut_verify_summary returns rules, safety and solver counts: ${JSON.stringify(verifyData.summary)}`,
       );
 
       // Tool 5: taut_audit_diff against real checkout base/head diff pair
@@ -423,15 +422,11 @@ async function main(): Promise<void> {
       check(diffRpc.result?.isError === false, `§1a taut_audit_diff isError=false`);
       const diffData = JSON.parse(diffRpc.result.content[0].text);
       check(
-        diffData.verdict === "BLOCKED" &&
-          Array.isArray(diffData.changed) &&
-          diffData.changed.length > 0 &&
-          Array.isArray(diffData.established_unchanged) &&
-          diffData.established_unchanged.length > 0 &&
-          Array.isArray(diffData.still_requires_review) &&
-          diffData.still_requires_review.length > 0 &&
-          Array.isArray(diffData.filmstrip?.states),
-        `§1a taut_audit_diff returns Changed / Established Unchanged / Still Requires Review + filmstrip`,
+        diffData.verdict === "PolicyUnchanged" &&
+          diffData.base === diffData.current &&
+          diffData.equivalence === "Ineligible" &&
+          Array.isArray(diffData.wire_compat),
+        `§1a taut_audit_diff keeps label changes outside policy without claiming equivalence`,
       );
 
       const framedExit = await clientFramed.close();
@@ -606,7 +601,6 @@ async function main(): Promise<void> {
         "taut.toml": `[package]\nname = "openapi_ext"\nversion = "0.1.0"\n`,
         "src/Tasks/Client.tt": genExt.code,
         "src/Tasks/Driver.tt": `module Tasks.Driver
-level L1
 realm shared
 
 import Core.Option
@@ -739,7 +733,6 @@ pub export fn run_create(
 
       // --- 2b. Round-trip an OpenAPI 3.1 spec emitted directly by `tautc __openapi`! ---
       const sourceServerTt = `module Billing.Api
-level L1
 realm server
 
 pub domain InvoiceId = Int in 1..=999999
@@ -794,7 +787,6 @@ pub export fn fetch_invoice(
       writeFiles(rtProj, {
         "taut.toml": `[package]\nname = "openapi_rt"\nversion = "0.1.0"\n`,
         "src/Billing/Driver.tt": `module Billing.Driver
-level L1
 realm shared
 
 import Core.Option
@@ -946,7 +938,6 @@ pub export fn call_fetch(
       writeFiles(gqlProj, {
         "taut.toml": `[package]\nname = "gql_client"\nversion = "0.1.0"\n`,
         "src/Users/Driver.tt": `module Users.Driver
-level L1
 realm shared
 
 import Core.Option

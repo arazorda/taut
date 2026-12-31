@@ -1,0 +1,98 @@
+module Shop.Hold
+level L3
+realm shared
+
+pub domain SeatId = Int in 1..=100_000
+pub struct Flags { seat: SeatId, charge_unanswered: Bool }
+pub type State = | Holding(SeatId) | Charging(SeatId) | Unknown(SeatId) | Confirmed(SeatId) | Failed(SeatId) | Released(SeatId)
+pub type UiMsg = | Buy | Check | Cancel
+pub type Answer = | Charged | Rejected | Timeout | Expired
+pub struct ServerMsg { seat: SeatId, answer: Answer }
+pub type Cmd = | Charge(SeatId) | Query(SeatId) | Release(SeatId)
+
+pub export fn init(flags: Flags) -> (State, Array(Cmd))
+  ensures match outcome {
+    Ok(r) => r.0 == (if flags.charge_unanswered { State.Unknown(flags.seat) } else { State.Holding(flags.seat) }) && r.1 == [],
+    Fail(_) => false,
+  }
+= (if flags.charge_unanswered { State.Unknown(flags.seat) } else { State.Holding(flags.seat) }, [])
+
+pub export fn on_ui(state: State, msg: UiMsg) -> (State, Array(Cmd))
+  ensures match outcome {
+    Ok(r) => match state {
+      Holding(s) => match msg {
+        Buy => r.0 == State.Charging(s) && r.1 == [Cmd.Charge(s)],
+        Cancel => r.0 == State.Released(s) && r.1 == [Cmd.Release(s)],
+        Check => r.0 == state && r.1 == [],
+      },
+      Unknown(s) => match msg {
+        Check => r.0 == State.Charging(s) && r.1 == [Cmd.Query(s)],
+        Buy | Cancel => r.0 == state && r.1 == [],
+      },
+      Charging(_) | Confirmed(_) | Failed(_) | Released(_) => r.0 == state && r.1 == [],
+    },
+    Fail(_) => false,
+  }
+= match state {
+  Holding(s) => match msg {
+    Buy => (State.Charging(s), [Cmd.Charge(s)]),
+    Cancel => (State.Released(s), [Cmd.Release(s)]),
+    Check => (state, []),
+  },
+  Unknown(s) => match msg {
+    Check => (State.Charging(s), [Cmd.Query(s)]),
+    Buy | Cancel => (state, []),
+  },
+  Charging(_) | Confirmed(_) | Failed(_) | Released(_) => (state, []),
+}
+
+fn answered(state: State, answer: Answer) -> State
+= match state {
+  Holding(s) => match answer {
+    Expired => State.Released(s),
+    Charged | Rejected | Timeout => state,
+  },
+  Charging(s) => match answer {
+    Charged => State.Confirmed(s),
+    Rejected => State.Failed(s),
+    Timeout => State.Unknown(s),
+    Expired => state,
+  },
+  Unknown(s) => match answer {
+    Charged => State.Confirmed(s),
+    Rejected => State.Failed(s),
+    Timeout | Expired => state,
+  },
+  Confirmed(_) | Failed(_) | Released(_) => state,
+}
+
+fn seat_of(state: State) -> SeatId
+= match state { Holding(s) | Charging(s) | Unknown(s) | Confirmed(s) | Failed(s) | Released(s) => s }
+
+pub export fn on_server(state: State, msg: ServerMsg) -> (State, Array(Cmd))
+  ensures match outcome {
+    Ok(r) => r.1 == [] && match state {
+      Holding(s) => r.0 == (if s == msg.seat && msg.answer == Answer.Expired { State.Released(s) } else { state }),
+      Charging(s) => r.0 == (if s != msg.seat { state } else { match msg.answer {
+        Charged => State.Confirmed(s), Rejected => State.Failed(s), Timeout => State.Unknown(s), Expired => state,
+      } }),
+      Unknown(s) => r.0 == (if s != msg.seat { state } else { match msg.answer {
+        Charged => State.Confirmed(s), Rejected => State.Failed(s), Timeout | Expired => state,
+      } }),
+      Confirmed(_) | Failed(_) | Released(_) => r.0 == state,
+    },
+    Fail(_) => false,
+  }
+= (if msg.seat == seat_of(state: state) { answered(state: state, answer: msg.answer) } else { state }, [])
+
+pub export machine Hold {
+  flags: Flags, state: State, ui_msg: UiMsg, server_msg: ServerMsg, cmd: Cmd,
+  init: init, on_ui: on_ui, on_server: on_server,
+}
+
+test "a charge happens once and survives a timeout" = {
+  let a = on_ui(state: State.Holding(7), msg: UiMsg.Buy)
+  let b = on_server(state: a.0, msg: ServerMsg { seat: 7, answer: Answer.Timeout })
+  let c = on_ui(state: b.0, msg: UiMsg.Buy)
+  a.1 == [Cmd.Charge(7)] && c.0 == State.Unknown(7) && c.1 == []
+}

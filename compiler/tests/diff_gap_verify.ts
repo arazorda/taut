@@ -16,6 +16,7 @@
  *   node compiler/tests/diff_gap_verify.ts --bin <path-to-tautc>
  */
 
+import { lockContracts } from "./rulesV1.ts";
 import { countTestZ3 as countZombieZ3 } from "./helpers/process_leaks.ts";
 import { spawnSync } from "node:child_process";
 import {
@@ -124,15 +125,16 @@ interface VerifyJson {
 }
 
 function verifyProjectJson(bin: string, projDir: string, target: string) {
-  const res = runBin(bin, ["--std-dir", STD_DIR, "verify", "--ci", "--no-cache", "--json", target], projDir);
+  lockContracts(bin, projDir, ["--std-dir", STD_DIR]);
+  const res = runBin(bin, ["--std-dir", STD_DIR, "verify", "--ci", "--no-cache", "--json", projDir]);
   let parsed: VerifyJson | null = null;
   try {
-    parsed = JSON.parse(res.stdout) as VerifyJson;
+    parsed = JSON.parse(res.stdout).report as VerifyJson;
   } catch {
     const start = res.stdout.indexOf("{");
     if (start >= 0) {
       try {
-        parsed = JSON.parse(res.stdout.slice(start)) as VerifyJson;
+        parsed = JSON.parse(res.stdout.slice(start)).report as VerifyJson;
       } catch {
         parsed = null;
       }
@@ -197,7 +199,6 @@ async function main() {
         dir,
         "src/Gap8/MathKernel.tt",
         `module Gap8.MathKernel
-level L3
 realm shared
 
 import Core.Array
@@ -209,23 +210,22 @@ pub fn sum_clamped(xs: Array(Int)) -> Int
   uses {}
   requires Array.len(xs) <= 20
   requires Array.sum_by(xs, fn(w) => if 0 <= w && w <= 1000 { 0 } else { 1 }) == 0
-  ensures match outcome {
-    Ok(s) => 0 <= s && s <= Array.len(xs) * 1000 && s == Array.sum_by(xs, fn(x) => if 0 <= x && x <= 1000 { x } else { 0 }),
-    Fail(_) => false,
-  }
 = Array.fold(
   xs,
   init: 0,
   invariant (i, acc) => 0 <= acc && acc <= i * 1000 && acc == Array.prefix_sum_by(xs, i, fn(x) => if 0 <= x && x <= 1000 { x } else { 0 }),
   step: fn(acc, x) => acc + (if 0 <= x && x <= 1000 { x } else { 0 }),
 )
+
+summary rule "sum clamped" for sum_clamped {
+  0 <= result && result <= Array.len(xs) * 1000 && result == Array.sum_by(xs, fn(x) => if 0 <= x && x <= 1000 { x } else { 0 })
+}
 `,
       );
       writeProjFile(
         dir,
         "src/Gap8/CallerOk.tt",
         `module Gap8.CallerOk
-level L3
 realm shared
 
 import Core.Array
@@ -235,11 +235,11 @@ pub export fn call_sum_ok(xs: Array(Int)) -> Int
   uses {}
   requires Array.len(xs) <= 20
   requires Array.sum_by(xs, fn(w) => if 0 <= w && w <= 1000 { 0 } else { 1 }) == 0
-  ensures match outcome {
-    Ok(s) => s == Array.sum_by(xs, fn(x) => if 0 <= x && x <= 1000 { x } else { 0 }),
-    Fail(_) => false,
-  }
 = Gap8.MathKernel.sum_clamped(xs: xs)
+
+summary rule "call sum ok" for call_sum_ok {
+  result == Array.sum_by(xs, fn(x) => if 0 <= x && x <= 1000 { x } else { 0 })
+}
 `,
       );
       const rOk = verifyProjectJson(bin, dir, ".");
@@ -254,7 +254,6 @@ pub export fn call_sum_ok(xs: Array(Int)) -> Int
         dirBad,
         "src/Gap8/MathKernel.tt",
         `module Gap8.MathKernel
-level L3
 realm shared
 
 import Core.Array
@@ -266,23 +265,22 @@ pub fn sum_clamped(xs: Array(Int)) -> Int
   uses {}
   requires Array.len(xs) <= 20
   requires Array.sum_by(xs, fn(w) => if 0 <= w && w <= 1000 { 0 } else { 1 }) == 0
-  ensures match outcome {
-    Ok(s) => 0 <= s && s <= Array.len(xs) * 1000 && s == Array.sum_by(xs, fn(x) => if 0 <= x && x <= 1000 { x } else { 0 }),
-    Fail(_) => false,
-  }
 = Array.fold(
   xs,
   init: 0,
   invariant (i, acc) => 0 <= acc && acc <= i * 1000 && acc == Array.prefix_sum_by(xs, i, fn(x) => if 0 <= x && x <= 1000 { x } else { 0 }),
   step: fn(acc, x) => acc + (if 0 <= x && x <= 1000 { x } else { 0 }),
 )
+
+summary rule "sum clamped" for sum_clamped {
+  0 <= result && result <= Array.len(xs) * 1000 && result == Array.sum_by(xs, fn(x) => if 0 <= x && x <= 1000 { x } else { 0 })
+}
 `,
       );
       writeProjFile(
         dirBad,
         "src/Gap8/CallerBad.tt",
         `module Gap8.CallerBad
-level L3
 realm shared
 
 import Core.Array
@@ -297,11 +295,11 @@ pub fn bad_wrong_ens(xs: Array(Int)) -> Int
   uses {}
   requires Array.len(xs) <= 20
   requires Array.sum_by(xs, fn(w) => if 0 <= w && w <= 1000 { 0 } else { 1 }) == 0
-  ensures match outcome {
-    Ok(s) => s == Array.sum_by(xs, fn(x) => if 0 <= x && x <= 1000 { x } else { 0 }) + 1,
-    Fail(_) => false,
-  }
 = Gap8.MathKernel.sum_clamped(xs: xs)
+
+summary rule "bad wrong ens" for bad_wrong_ens {
+  result == Array.sum_by(xs, fn(x) => if 0 <= x && x <= 1000 { x } else { 0 }) + 1
+}
 `,
       );
       const rBad = verifyProjectJson(bin, dirBad, ".");
@@ -321,7 +319,6 @@ pub fn bad_wrong_ens(xs: Array(Int)) -> Int
         dir,
         "src/Gap4/Shares.tt",
         `module Gap4.Shares
-level L3
 realm shared
 
 import Core.Array
@@ -347,10 +344,6 @@ pub struct Expense {
 pub export fn build_shares(ps: Array(Participant)) -> Array(Share)
   uses {}
   requires Array.len(ps) <= 50
-  ensures match outcome {
-    Ok(out) => Array.len(out) == Array.len(ps),
-    Fail(_) => false,
-  }
 = {
   let empty: Array(Share) = []
   Array.fold(
@@ -364,10 +357,6 @@ pub export fn build_shares(ps: Array(Participant)) -> Array(Share)
 pub export fn push_and_set_shares(ps: Array(Participant), extra: Participant) -> Array(Share)
   uses {}
   requires Array.len(ps) >= 1 && Array.len(ps) <= 50
-  ensures match outcome {
-    Ok(out) => Array.len(out) == Array.len(ps) + 1 && Array.get(out, 0).amount == extra.shares && Array.get(out, Array.len(ps)).amount == extra.shares,
-    Fail(_) => false,
-  }
 = {
   let base = build_shares(ps: ps)
   let pushed = Array.push(base, value: Share { participant_id: extra.id, amount: extra.shares })
@@ -377,11 +366,19 @@ pub export fn push_and_set_shares(ps: Array(Participant), extra: Participant) ->
 pub export fn nested_first_share(e: Expense) -> Int
   uses {}
   requires Array.len(e.paid_for) >= 1
-  ensures match outcome {
-    Ok(r) => 0 <= r && r <= 1_000_000_000,
-    Fail(_) => false,
-  }
 = Array.get(e.paid_for, 0).shares
+
+summary rule "build shares" for build_shares {
+  Array.len(result) == Array.len(ps)
+}
+
+summary rule "push and set shares" for push_and_set_shares {
+  Array.len(result) == Array.len(ps) + 1 && Array.get(result, 0).amount == extra.shares && Array.get(result, Array.len(ps)).amount == extra.shares
+}
+
+summary rule "nested first share" for nested_first_share {
+  0 <= result && result <= 1_000_000_000
+}
 `,
       );
       const rOk = verifyProjectJson(bin, dir, "src/Gap4/Shares.tt");
@@ -411,7 +408,6 @@ pub export fn nested_first_share(e: Expense) -> Int
         dirBad,
         "src/Gap4/Bad.tt",
         `module Gap4.Bad
-level L3
 realm shared
 
 import Core.Array
@@ -454,7 +450,7 @@ pub fn bad_concat_leak(a: Array(Int), b: Array(Int)) -> Int
       check(rBad.status !== 0, "GAP-004 negative verify exits non-zero");
       check(findFn(rBad.json, "Gap4.Bad", "bad_neg_push")?.status === "Refuted", "GAP-004 bad_neg_push Refuted");
       check(findFn(rBad.json, "Gap4.Bad", "bad_raw_overflow")?.status === "Refuted", "GAP-004 bad_raw_overflow Refuted");
-      check(findFn(rBad.json, "Gap4.Bad", "bad_concat_leak")?.status === "Refuted", "GAP-004 bad_concat_leak Refuted (no branch leak)");
+      check(findFn(rBad.json, "Gap4.Bad", "bad_concat_leak")?.status === "Unknown", "GAP-004 bad_concat_leak is never proved: no branch leak (3e9 elements cannot be replayed)");
     }
 
     // =========================================================================
@@ -468,7 +464,6 @@ pub fn bad_concat_leak(a: Array(Int), b: Array(Int)) -> Int
         dir,
         "src/Gap7/Dispatch.tt",
         `module Gap7.Dispatch
-level L3
 realm shared
 
 import Core.Array
@@ -480,10 +475,6 @@ pub type Kind =
 fn count_zeros(xs: Array(Int)) -> Int
   uses {}
   requires Array.len(xs) <= 50
-  ensures match outcome {
-    Ok(s) => s == 0,
-    Fail(_) => false,
-  }
 = Array.fold(
   xs,
   init: 0,
@@ -494,10 +485,6 @@ fn count_zeros(xs: Array(Int)) -> Int
 fn count_elems(xs: Array(Int)) -> Int
   uses {}
   requires Array.len(xs) <= 50
-  ensures match outcome {
-    Ok(s) => s == Array.len(xs),
-    Fail(_) => false,
-  }
 = Array.fold(
   xs,
   init: 0,
@@ -508,10 +495,6 @@ fn count_elems(xs: Array(Int)) -> Int
 pub fn if_inline_fold(xs: Array(Int), flag: Bool) -> Int
   uses {}
   requires Array.len(xs) <= 50
-  ensures match outcome {
-    Ok(s) => s == (if flag { 0 } else { Array.len(xs) }),
-    Fail(_) => false,
-  }
 = if flag {
   Array.fold(xs, init: 0, invariant (i, acc) => acc == 0, step: fn(acc, _x) => acc)
 } else {
@@ -521,10 +504,6 @@ pub fn if_inline_fold(xs: Array(Int), flag: Bool) -> Int
 pub fn match_inline_fold(xs: Array(Int), k: Kind) -> Int
   uses {}
   requires Array.len(xs) <= 50
-  ensures match outcome {
-    Ok(s) => s == match k { Zero => 0, Count => Array.len(xs) },
-    Fail(_) => false,
-  }
 = match k {
   Zero => Array.fold(xs, init: 0, invariant (i, acc) => acc == 0, step: fn(acc, _x) => acc),
   Count => Array.fold(xs, init: 0, invariant (i, acc) => acc == i, step: fn(acc, _x) => acc + 1),
@@ -533,14 +512,30 @@ pub fn match_inline_fold(xs: Array(Int), k: Kind) -> Int
 pub fn if_same_mod_helpers(xs: Array(Int), flag: Bool) -> Int
   uses {}
   requires Array.len(xs) <= 50
-  ensures match outcome {
-    Ok(s) => s == (if flag { 0 } else { Array.len(xs) }),
-    Fail(_) => false,
-  }
 = if flag {
   count_zeros(xs: xs)
 } else {
   count_elems(xs: xs)
+}
+
+summary rule "count zeros" for count_zeros {
+  result == 0
+}
+
+summary rule "count elems" for count_elems {
+  result == Array.len(xs)
+}
+
+summary rule "if inline fold" for if_inline_fold {
+  result == (if flag { 0 } else { Array.len(xs) })
+}
+
+summary rule "match inline fold" for match_inline_fold {
+  result == match k { Zero => 0, Count => Array.len(xs) }
+}
+
+summary rule "if same mod helpers" for if_same_mod_helpers {
+  result == (if flag { 0 } else { Array.len(xs) })
 }
 `,
       );
@@ -558,7 +553,6 @@ pub fn if_same_mod_helpers(xs: Array(Int), flag: Bool) -> Int
         dirBad,
         "src/Gap7/Bad.tt",
         `module Gap7.Bad
-level L3
 realm shared
 
 import Core.Array
@@ -566,19 +560,16 @@ import Core.Array
 fn broken_helper(xs: Array(Int)) -> Int
   uses {}
   requires Array.len(xs) <= 50
-  ensures match outcome { Ok(s) => s == 999, Fail(_) => false }
 = 0
 
 pub fn caller_of_broken(xs: Array(Int)) -> Int
   uses {}
   requires Array.len(xs) <= 50
-  ensures match outcome { Ok(s) => s == 999, Fail(_) => false }
 = broken_helper(xs: xs)
 
 pub fn bad_branch_fold(xs: Array(Int), flag: Bool) -> Int
   uses {}
   requires Array.len(xs) <= 50
-  ensures match outcome { Ok(s) => s == 0, Fail(_) => false }
 = if flag {
   Array.fold(xs, init: 0, invariant (i, acc) => acc == 0, step: fn(acc, _x) => acc)
 } else {
@@ -587,7 +578,6 @@ pub fn bad_branch_fold(xs: Array(Int), flag: Bool) -> Int
 
 fn helper_id_int53(x: Int) -> Int
   uses {}
-  ensures match outcome { Ok(r) => r <= 9007199254740991, Fail(_) => false }
 = {
   let _ = Array.fold([1], init: 0, invariant (i, acc) => acc >= 0, step: fn(acc, _v) => acc)
   x
@@ -600,6 +590,22 @@ pub fn bad_branch_leak(a: Int) -> Int
   helper_id_int53(x: a + 9007199254740981)
 } else {
   100 / (a - 11)
+}
+
+summary rule "broken helper" for broken_helper {
+  result == 999
+}
+
+summary rule "caller of broken" for caller_of_broken {
+  result == 999
+}
+
+summary rule "bad branch fold" for bad_branch_fold {
+  result == 0
+}
+
+summary rule "helper id int53" for helper_id_int53 {
+  result <= 9007199254740991
 }
 `,
       );
@@ -621,53 +627,46 @@ pub fn bad_branch_leak(a: Int) -> Int
       writeProjFile(dir, "taut.toml", `[package]\nname = "gap3"\nversion = "0.1.0"\n`);
       writeProjFile(
         dir,
-        "src/Std/WrapInt32.tt",
-        `module Std.WrapInt32
-level L3
-realm shared
-
-pub fn from_int(x: Int) -> WrapInt32 uses {} = 0
-pub fn to_int(x: WrapInt32) -> Int uses {} = 0
-pub fn not(x: WrapInt32) -> WrapInt32 uses {} = 0
-pub fn and(a: WrapInt32, b: WrapInt32) -> WrapInt32 uses {} = 0
-pub fn or(a: WrapInt32, b: WrapInt32) -> WrapInt32 uses {} = 0
-pub fn xor(a: WrapInt32, b: WrapInt32) -> WrapInt32 uses {} = 0
-pub fn shl(a: WrapInt32, b: Int) -> WrapInt32 uses {} = 0
-pub fn shr(a: WrapInt32, b: Int) -> WrapInt32 uses {} = 0
-pub fn ushr(a: WrapInt32, b: Int) -> WrapInt32 uses {} = 0
-`,
-      );
-      writeProjFile(
-        dir,
         "src/Gap3/Bitwise.tt",
         `module Gap3.Bitwise
-level L3
 realm shared
 
-import Std.WrapInt32
+import Core.WrapInt32
 
 pub fn xor_self(x: WrapInt32) -> Int
   uses {}
-  ensures match outcome { Ok(r) => r == 0, Fail(_) => false }
-= WrapInt32.to_int(x: WrapInt32.xor(a: x, b: x))
+= WrapInt32.to_int(WrapInt32.xor(x, x))
 
 pub fn shift_mask_33() -> Int
   uses {}
-  ensures match outcome { Ok(r) => r == 2, Fail(_) => false }
-= WrapInt32.to_int(x: WrapInt32.shl(a: WrapInt32.from_int(x: 1), b: 33))
+= WrapInt32.to_int(WrapInt32.shl(WrapInt32.from_int(1), 33))
 
 pub fn ushr_min_diff() -> Int
   uses {}
-  ensures match outcome { Ok(r) => r == 2, Fail(_) => false }
 = {
-  let m = WrapInt32.from_int(x: -2147483648)
-  WrapInt32.to_int(x: WrapInt32.ushr(a: m, b: 31)) - WrapInt32.to_int(x: WrapInt32.shr(a: m, b: 31))
+  let m = WrapInt32.from_int(-2147483648)
+  WrapInt32.to_int(WrapInt32.ushr(m, 31)) - WrapInt32.to_int(WrapInt32.shr(m, 31))
 }
 
 pub fn de_morgan(a: WrapInt32, b: WrapInt32) -> Bool
   uses {}
-  ensures match outcome { Ok(ok) => ok, Fail(_) => false }
-= WrapInt32.not(x: WrapInt32.and(a: a, b: b)) == WrapInt32.or(a: WrapInt32.not(x: a), b: WrapInt32.not(x: b))
+= WrapInt32.not(WrapInt32.and(a, b)) == WrapInt32.or(WrapInt32.not(a), WrapInt32.not(b))
+
+summary rule "xor self" for xor_self {
+  result == 0
+}
+
+summary rule "shift mask 33" for shift_mask_33 {
+  result == 2
+}
+
+summary rule "ushr min diff" for ushr_min_diff {
+  result == 2
+}
+
+summary rule "de morgan" for de_morgan {
+  result
+}
 `,
       );
       const rOk = verifyProjectJson(bin, dir, ".");
@@ -681,35 +680,19 @@ pub fn de_morgan(a: WrapInt32, b: WrapInt32) -> Bool
       writeProjFile(dirBad, "taut.toml", `[package]\nname = "gap3bad"\nversion = "0.1.0"\n`);
       writeProjFile(
         dirBad,
-        "src/Std/WrapInt32.tt",
-        `module Std.WrapInt32
-level L3
-realm shared
-
-pub fn from_int(x: Int) -> WrapInt32 uses {} = 0
-pub fn to_int(x: WrapInt32) -> Int uses {} = 0
-pub fn not(x: WrapInt32) -> WrapInt32 uses {} = 0
-pub fn and(a: WrapInt32, b: WrapInt32) -> WrapInt32 uses {} = 0
-pub fn or(a: WrapInt32, b: WrapInt32) -> WrapInt32 uses {} = 0
-pub fn xor(a: WrapInt32, b: WrapInt32) -> WrapInt32 uses {} = 0
-pub fn shl(a: WrapInt32, b: Int) -> WrapInt32 uses {} = 0
-pub fn shr(a: WrapInt32, b: Int) -> WrapInt32 uses {} = 0
-pub fn ushr(a: WrapInt32, b: Int) -> WrapInt32 uses {} = 0
-`,
-      );
-      writeProjFile(
-        dirBad,
         "src/Gap3/Bad.tt",
         `module Gap3.Bad
-level L3
 realm shared
 
-import Std.WrapInt32
+import Core.WrapInt32
 
 pub fn bad_ushr_eq_shr(x: WrapInt32) -> Bool
   uses {}
-  ensures match outcome { Ok(ok) => ok, Fail(_) => false }
-= WrapInt32.ushr(a: x, b: 1) == WrapInt32.shr(a: x, b: 1)
+= WrapInt32.ushr(x, 1) == WrapInt32.shr(x, 1)
+
+summary rule "bad ushr eq shr" for bad_ushr_eq_shr {
+  result
+}
 `,
       );
       const rBad = verifyProjectJson(bin, dirBad, ".");
@@ -728,7 +711,6 @@ pub fn bad_ushr_eq_shr(x: WrapInt32) -> Bool
         dir,
         "src/Gap1/CalDate.tt",
         `module Gap1.CalDate
-level L3
 realm shared
 
 import Core.Time
@@ -745,7 +727,6 @@ pub struct CalDate {
 pub export fn make_jan1(y: Int) -> CalDate
   uses {}
   requires y >= 0 && y <= 9999
-  ensures match outcome { Ok(d) => d.day == 1, Fail(_) => false }
 = CalDate { year: y, month: 1, day: 1 }
 
 pub export fn make_checked(y: Int, m: Int, d: Int) -> CalDate
@@ -753,8 +734,15 @@ pub export fn make_checked(y: Int, m: Int, d: Int) -> CalDate
   requires y >= 0 && y <= 9999
   requires m >= 1 && m <= 12
   requires d >= 1 && d <= Core.Time.days_in_month(year: y, month: m)
-  ensures match outcome { Ok(res) => res.day == d, Fail(_) => false }
 = CalDate { year: y, month: m, day: d }
+
+summary rule "make jan1" for make_jan1 {
+  result.day == 1
+}
+
+summary rule "make checked" for make_checked {
+  result.day == d
+}
 `,
       );
       const rOk = verifyProjectJson(bin, dir, "src/Gap1/CalDate.tt");
@@ -770,7 +758,6 @@ pub export fn make_checked(y: Int, m: Int, d: Int) -> CalDate
         dirBad,
         "src/Gap1/BadOrder.tt",
         `module Gap1.BadOrder
-level L3
 realm shared
 
 import Core.Time
@@ -803,7 +790,6 @@ pub fn get_day(d: BadDate) -> Int uses {} = d.day
         dir,
         "src/Gap6/Scalars.tt",
         `module Gap6.Scalars
-level L3
 realm shared
 
 import Core.Array
@@ -812,10 +798,6 @@ import Core.Text
 pub export fn first_scalar_valid(s: Text) -> Int
   uses {}
   requires !Text.is_empty(s)
-  ensures match outcome {
-    Ok(cp) => 0 <= cp && cp <= 1_114_111,
-    Fail(_) => false,
-  }
 = {
   let cps = Text.scalars(s)
   Array.get(cps, 0)
@@ -823,11 +805,15 @@ pub export fn first_scalar_valid(s: Text) -> Int
 
 pub export fn scalars_empty_equiv(s: Text) -> Bool
   uses {}
-  ensures match outcome {
-    Ok(b) => b,
-    Fail(_) => false,
-  }
 = (Array.len(Text.scalars(s)) == 0) == Text.is_empty(s)
+
+summary rule "first scalar valid" for first_scalar_valid {
+  0 <= result && result <= 1_114_111
+}
+
+summary rule "scalars empty equiv" for scalars_empty_equiv {
+  result
+}
 `,
       );
       const rOk = verifyProjectJson(bin, dir, "src/Gap6/Scalars.tt");
@@ -842,7 +828,6 @@ pub export fn scalars_empty_equiv(s: Text) -> Bool
         dirBad,
         "src/Gap6/NegAndUnk.tt",
         `module Gap6.NegAndUnk
-level L3
 realm shared
 
 import Core.Array
@@ -851,12 +836,15 @@ import Core.Text
 pub fn bad_bmp_only(s: Text) -> Int
   uses {}
   requires !Text.is_empty(s)
-  ensures match outcome { Ok(cp) => cp <= 65_535, Fail(_) => false }
 = Array.get(Text.scalars(s), 0)
 
 pub fn uses_text_split(s: Text) -> Int
   uses {}
 = Array.len(Text.split(s, ",")) + Array.len(Text.split(s, ";"))
+
+summary rule "bad bmp only" for bad_bmp_only {
+  result <= 65_535
+}
 `,
       );
       const rBad = verifyProjectJson(bin, dirBad, "src/Gap6/NegAndUnk.tt");
@@ -879,17 +867,12 @@ pub fn uses_text_split(s: Text) -> Int
         dir,
         "src/Gap5/RecOk.tt",
         `module Gap5.RecOk
-level L3
 realm shared
 
 pub export fn sum_to(n: Int) -> Int
   uses {}
   requires 0 <= n && n <= 1000
   decreases n
-  ensures match outcome {
-    Ok(r) => r == n * (n + 1) / 2,
-    Fail(_) => false,
-  }
 = if n == 0 {
   0
 } else {
@@ -900,14 +883,18 @@ pub export fn add_k(start: Int, k: Int) -> Int
   uses {}
   requires 0 <= start && 0 <= k && start + k <= 10_000
   decreases k
-  ensures match outcome {
-    Ok(r) => r == start + k,
-    Fail(_) => false,
-  }
 = if k == 0 {
   start
 } else {
   add_k(start: start + 1, k: k - 1)
+}
+
+summary rule "sum to" for sum_to {
+  result == n * (n + 1) / 2
+}
+
+summary rule "add k" for add_k {
+  result == start + k
 }
 `,
       );
@@ -934,43 +921,57 @@ pub export fn add_k(start: Int, k: Int) -> Int
         dirBad,
         "src/Gap5/RecBad.tt",
         `module Gap5.RecBad
-level L3
 realm shared
 
 pub fn bad_base(n: Int) -> Int
   uses {}
   requires 0 <= n && n <= 100
   decreases n
-  ensures match outcome { Ok(r) => r == n + 1, Fail(_) => false }
 = if n == 0 { 0 } else { 1 + bad_base(n: n - 1) }
 
 pub fn bad_step(n: Int) -> Int
   uses {}
   requires 0 <= n && n <= 100
   decreases n
-  ensures match outcome { Ok(r) => r == n * 2, Fail(_) => false }
 = if n == 0 { 0 } else { 1 + bad_step(n: n - 1) }
 
 pub fn bad_non_dec(n: Int) -> Int
   uses {}
   requires 0 <= n && n <= 100
   decreases n
-  ensures match outcome { Ok(r) => r == 0, Fail(_) => false }
 = if n == 0 { 0 } else { bad_non_dec(n: n) }
 
 pub fn bad_false_ens(n: Int) -> Int
   uses {}
   requires 0 <= n && n <= 100
   decreases n
-  ensures match outcome { Ok(_) => false, Fail(_) => false }
 = if n == 0 { 0 } else { bad_false_ens(n: n - 1) }
 
 pub fn bad_branch_false(n: Int) -> Int
   uses {}
   requires 0 <= n && n <= 100
   decreases n
-  ensures match outcome { Ok(_) => false, Fail(_) => false }
 = if n == 10 { bad_branch_false(n: n - 1) } else { 0 }
+
+summary rule "bad base" for bad_base {
+  result == n + 1
+}
+
+summary rule "bad step" for bad_step {
+  result == n * 2
+}
+
+summary rule "bad non dec" for bad_non_dec {
+  result == 0
+}
+
+summary rule "bad false ens" for bad_false_ens {
+  false
+}
+
+summary rule "bad branch false" for bad_branch_false {
+  false
+}
 `,
       );
       const rBad = verifyProjectJson(bin, dirBad, "src/Gap5/RecBad.tt");

@@ -1,0 +1,103 @@
+module Shop.Refund
+level L3
+realm shared
+
+import Core.Decimal
+
+pub domain Money = Decimal53(2) in 0.00d..=100_000.00d
+
+pub struct Order { paid: Money, refunded: Money, days: Int, final_sale: Bool, damaged: Bool }
+  invariant self.refunded <= self.paid && self.days >= 0 && self.days <= 3650
+
+pub struct Refund { payout: Money, fee: Money }
+
+pub error RefundError = | ExceedsRemaining | FinalSale | TooLate
+
+-- The compiler has no Decimal53(2) -> Money conversion (Decimal.mul returns the base type),
+-- so the fee is rebuilt as Money from binary steps and proved equal to the rounded value.
+fn add_if_fits(_ acc: Money, step: Money, target: Decimal53(2)) -> Money
+  requires acc <= 30_000.00d && step <= 30_000.00d
+  ensures match outcome {
+    Ok(r) => r == (if Decimal.compare(acc + step, target) <= 0 { acc + step } else { acc }),
+    Fail(_) => false,
+  }
+= if Decimal.compare(acc + step, target) <= 0 { acc + step } else { acc }
+
+fn as_money(_ target: Decimal53(2)) -> Money
+  requires target >= 0.00d && target <= 15_000.00d
+  ensures match outcome { Ok(r) => Decimal.compare(r, target) == 0, Fail(_) => false }
+= {
+  let m0: Money = 0.00d
+  let m1 = add_if_fits(m0, step: 10485.76d, target: target)
+  let m2 = add_if_fits(m1, step: 5242.88d, target: target)
+  let m3 = add_if_fits(m2, step: 2621.44d, target: target)
+  let m4 = add_if_fits(m3, step: 1310.72d, target: target)
+  let m5 = add_if_fits(m4, step: 655.36d, target: target)
+  let m6 = add_if_fits(m5, step: 327.68d, target: target)
+  let m7 = add_if_fits(m6, step: 163.84d, target: target)
+  let m8 = add_if_fits(m7, step: 81.92d, target: target)
+  let m9 = add_if_fits(m8, step: 40.96d, target: target)
+  let m10 = add_if_fits(m9, step: 20.48d, target: target)
+  let m11 = add_if_fits(m10, step: 10.24d, target: target)
+  let m12 = add_if_fits(m11, step: 5.12d, target: target)
+  let m13 = add_if_fits(m12, step: 2.56d, target: target)
+  let m14 = add_if_fits(m13, step: 1.28d, target: target)
+  let m15 = add_if_fits(m14, step: 0.64d, target: target)
+  let m16 = add_if_fits(m15, step: 0.32d, target: target)
+  let m17 = add_if_fits(m16, step: 0.16d, target: target)
+  let m18 = add_if_fits(m17, step: 0.08d, target: target)
+  let m19 = add_if_fits(m18, step: 0.04d, target: target)
+  let m20 = add_if_fits(m19, step: 0.02d, target: target)
+  let m21 = add_if_fits(m20, step: 0.01d, target: target)
+  m21
+}
+
+fn rounded_fee(_ amount: Money) -> Decimal53(2)
+  ensures match outcome {
+    Ok(r) => r == Decimal.mul(amount, 0.15d, to: 2, round: HalfEven) && r >= 0.00d && r <= 15_000.00d,
+    Fail(_) => false,
+  }
+= Decimal.mul(amount, 0.15d, to: 2, round: HalfEven)
+
+pub export fn decide(order: Order, amount: Money) -> Refund
+  fails RefundError
+  requires amount >= 0.01d
+  ensures match outcome {
+    Ok(r) => amount - 0.00d <= order.paid - order.refunded
+      && (order.damaged || (!order.final_sale && order.days <= 30))
+      && (if !order.damaged && order.days > 14 {
+        Decimal.compare(r.fee, Decimal.mul(amount, 0.15d, to: 2, round: HalfEven)) == 0
+      } else { r.fee == 0.00d })
+      && r.payout == amount - r.fee,
+    Fail(e) => match e {
+      ExceedsRemaining => amount - 0.00d > order.paid - order.refunded,
+      FinalSale => amount - 0.00d <= order.paid - order.refunded && !order.damaged && order.final_sale,
+      TooLate => amount - 0.00d <= order.paid - order.refunded && !order.damaged && !order.final_sale && order.days > 30,
+    },
+  }
+= {
+  if amount - 0.00d > order.paid - order.refunded { fail ExceedsRemaining }
+  if !order.damaged && order.final_sale { fail FinalSale }
+  if !order.damaged && order.days > 30 { fail TooLate }
+  let fee: Money = if !order.damaged && order.days > 14 {
+    as_money(rounded_fee(amount))
+  } else { 0.00d }
+  let payout: Money = amount - fee
+  Refund { payout: payout, fee: fee }
+}
+
+fn sample(days: Int, final_sale: Bool, damaged: Bool) -> Order
+  requires days >= 0 && days <= 3650
+= Order { paid: 100.00d, refunded: 40.00d, days: days, final_sale: final_sale, damaged: damaged }
+
+test "fee rounds half to even after day 14" = try {
+  let a = decide(order: sample(days: 15, final_sale: false, damaged: false), amount: 0.10d)?
+  let b = decide(order: sample(days: 30, final_sale: false, damaged: false), amount: 0.30d)?
+  let c = decide(order: sample(days: 14, final_sale: false, damaged: false), amount: 60.00d)?
+  a.fee == 0.02d && b.fee == 0.04d && c.fee == 0.00d
+} catch { ExceedsRemaining => false, FinalSale => false, TooLate => false }
+
+test "remaining is checked before final sale" = try {
+  let _ = decide(order: sample(days: 99, final_sale: true, damaged: false), amount: 60.01d)?
+  false
+} catch { ExceedsRemaining => true, FinalSale => false, TooLate => false }

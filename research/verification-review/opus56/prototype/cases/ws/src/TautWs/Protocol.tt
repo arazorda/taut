@@ -1,0 +1,116 @@
+module TautWs.Protocol
+
+pub type OverflowPolicy =
+  | Suspend
+  | DropOldest
+  | DropNewest
+  | Fail
+
+pub type UpgradeDecision =
+  | AcceptUpgrade
+  | RejectUnauthorized401
+  | RejectOrigin403
+  | RejectCapacity503
+
+pub type IngressDecision =
+  | AdmitFrame
+  | CloseTooBig1009
+  | CloseRateLimited1008
+  | CloseInvalidPayload1007
+
+pub type OutboundDecision =
+  | Enqueued(Int)
+  | WaitBackpressure(Int)
+  | DroppedOldest(Int)
+  | DroppedNewest(Int)
+  | FailedFull(Int)
+  | ConnectionClosed
+
+pub struct WsConfig {
+  max_frame_bytes: Int,
+  max_outbound_queue: Int,
+  max_connections: Int,
+  max_missed_pongs: Int,
+}
+  invariant 1 <= self.max_frame_bytes && self.max_frame_bytes <= 1_048_576 && 1 <= self.max_outbound_queue && self.max_outbound_queue <= 4_096 && 1 <= self.max_connections && self.max_connections <= 100_000 && 1 <= self.max_missed_pongs && self.max_missed_pongs <= 10
+
+pub export fn authorize_upgrade(cfg: WsConfig, authenticated: Bool, origin_allowed: Bool, active_connections: Int) -> UpgradeDecision
+= if !authenticated {
+  UpgradeDecision.RejectUnauthorized401
+} else if !origin_allowed {
+  UpgradeDecision.RejectOrigin403
+} else if active_connections >= cfg.max_connections {
+  UpgradeDecision.RejectCapacity503
+} else {
+  UpgradeDecision.AcceptUpgrade
+}
+
+pub export fn check_ingress_frame(cfg: WsConfig, frame_bytes: Int, within_rate_limit: Bool, schema_valid: Bool) -> IngressDecision
+= if frame_bytes > cfg.max_frame_bytes {
+  IngressDecision.CloseTooBig1009
+} else if !within_rate_limit {
+  IngressDecision.CloseRateLimited1008
+} else if !schema_valid {
+  IngressDecision.CloseInvalidPayload1007
+} else {
+  IngressDecision.AdmitFrame
+}
+
+pub export fn decide_outbound_enqueue(cfg: WsConfig, policy: OverflowPolicy, queued: Int, is_closed: Bool) -> OutboundDecision
+  requires 0 <= queued && queued <= cfg.max_outbound_queue
+= if is_closed {
+  OutboundDecision.ConnectionClosed
+} else if queued < cfg.max_outbound_queue {
+  OutboundDecision.Enqueued(queued + 1)
+} else {
+  match policy {
+    OverflowPolicy.Suspend => OutboundDecision.WaitBackpressure(queued),
+    OverflowPolicy.DropOldest => OutboundDecision.DroppedOldest(queued),
+    OverflowPolicy.DropNewest => OutboundDecision.DroppedNewest(queued),
+    OverflowPolicy.Fail => OutboundDecision.FailedFull(queued),
+  }
+}
+
+pub export fn is_sendable_close_code(code: Int) -> Bool
+= (1000 <= code && code <= 1003) || (1007 <= code && code <= 1014) || (3000 <= code && code <= 4999)
+
+pub export fn sanitize_close_code(code: Int) -> Int
+= if is_sendable_close_code(code: code) {
+  code
+} else {
+  1000
+}
+
+pub export fn heartbeat_should_close(cfg: WsConfig, missed_pongs: Int) -> Bool
+= missed_pongs >= cfg.max_missed_pongs
+
+rule "the outbound queue never grows past its limit" for cfg: WsConfig, policy: OverflowPolicy, queued: Int, closed: Bool when 0 <= queued && queued <= cfg.max_outbound_queue {
+  match decide_outbound_enqueue(cfg: cfg, policy: policy, queued: queued, is_closed: closed) {
+    OutboundDecision.Enqueued(n) => n <= cfg.max_outbound_queue,
+    OutboundDecision.WaitBackpressure(n) | OutboundDecision.DroppedOldest(n) | OutboundDecision.DroppedNewest(n) | OutboundDecision.FailedFull(n) => n <= cfg.max_outbound_queue,
+    OutboundDecision.ConnectionClosed => true,
+  }
+}
+
+rule "whatever we send as a close code is allowed on the wire" for code: Int {
+  is_sendable_close_code(code: sanitize_close_code(code: code))
+}
+
+example "a frame that is too big and over the rate closes as too big" from "header of the shipped module: byte cap, rate limit, then decoding" {
+  check_ingress_frame(cfg: small(), frame_bytes: 11, within_rate_limit: false, schema_valid: false) == IngressDecision.CloseTooBig1009
+}
+
+example "closes on the second missed pong, not the third" from "header of the shipped module: closes once missed pongs reach the maximum" {
+  !heartbeat_should_close(cfg: small(), missed_pongs: 1) && heartbeat_should_close(cfg: small(), missed_pongs: 2)
+}
+
+example "service restart, try again later and bad gateway may be sent" from "IANA WebSocket Close Code registry" {
+  is_sendable_close_code(code: 1012) && is_sendable_close_code(code: 1013) && is_sendable_close_code(code: 1014)
+}
+
+example "codes reserved for local use are never sent" from "RFC 6455 §7.4.1" {
+  !is_sendable_close_code(code: 1005) && !is_sendable_close_code(code: 1006) && !is_sendable_close_code(code: 1015)
+}
+
+fn small() -> WsConfig
+= WsConfig { max_frame_bytes: 10, max_outbound_queue: 2, max_connections: 2, max_missed_pongs: 2 }

@@ -16,19 +16,20 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { oracleInput } from "./oracleInput.ts";
 import { parseModule } from "../../phase0/0a-kernel/src/parser.ts";
 import { typecheckModule, typecheckProgram } from "../../phase0/0a-kernel/src/typecheck.ts";
 
 const THIS_DIR = dirname(fileURLToPath(import.meta.url));
 const PROBES_DIR = resolve(THIS_DIR, "opus_probes");
-const DEFAULT_HEADER = "module Test.Mod\nlevel L3\nrealm shared\n";
+const DEFAULT_HEADER = "module Test.Mod\nrealm shared\n";
 const PROBE_FILES = ["a", "b", "c", "d", "e", "f", "h", "k", "m", "r", "n", "z", "y"];
 
 function spawnWithRetry(
   binPath: string,
   args: string[],
   input?: string,
-): ReturnType<typeof spawnSync> {
+) {
   const opts = {
     input,
     encoding: "utf8" as const,
@@ -42,21 +43,16 @@ function spawnWithRetry(
   return r;
 }
 
-// Intentional Phase 1 `cap` extensions + verified frozen Phase 0A oracle soundness bugs
-// where native `tautc` is intentionally stricter than Phase 0A.
-const PHASE1_ALLOWLIST = new Set<string>([
-  "e:realm-omitted-cap",
-  "d:cap-private-xmod",
-  "r:reg-pipe-into-outer-closure", // Phase 0A oracle misses `(fn() => i.push(1)) |> put` escaping inner builder `i` to outer builder `o`.
-  "y:push-self-let", // Phase 0A oracle omits `capturedRegions` on `b.push(b.push)`.
-  "y:push-self-method-inner", // Phase 0A oracle misses inner builder method value escaping via `o.push(i.push)`.
-  "y:pushval-tuple-escape", // Phase 0A oracle misses inner builder method value escaping inside tuple `o.push((1, i.push))`.
-  "y:put-pipe", // Phase 0A oracle misses `(fn() => i.push(1)) |> put` escaping inner builder `i` to outer builder `o`.
-  // Intentional Phase 2 SPEC §4.2 enforcement: L2/L3 recursive functions require `decreases`
-  // (frozen Phase 0A does not check `MissingDecreases`).
-  "d:polyrec-swap",
-  "d:polyrec-swap-ret",
-  "d:polyrec-grow",
+// Check both sides of known differences. Phase 0A has no cap declarations
+// and misses these escapes of ArrayBuilder methods and captured regions.
+const expectedDiagnostics = new Map<string, [oracle: string, native: string]>([
+  ["e:realm-omitted-cap", ["UnexpectedToken", "ACCEPT"]],
+  ["d:cap-private-xmod", ["UnexpectedToken", "PrivateSymbolAccess"]],
+  ["r:reg-pipe-into-outer-closure", ["ACCEPT", "TypeMismatch"]],
+  ["y:push-self-let", ["ACCEPT", "TypeMismatch"]],
+  ["y:push-self-method-inner", ["ACCEPT", "TypeMismatch"]],
+  ["y:pushval-tuple-escape", ["ACCEPT", "TypeMismatch"]],
+  ["y:put-pipe", ["ACCEPT", "TypeMismatch"]],
 ]);
 
 function main(): void {
@@ -76,7 +72,7 @@ function main(): void {
 
   let total = 0;
   let same = 0;
-  let allowlisted = 0;
+  const checked = new Set<string>();
   let unsound = 0;
   let falserej = 0;
   let crashes = 0;
@@ -96,10 +92,6 @@ function main(): void {
     for (const c of cases) {
       if (filter && !c.id.includes(filter)) continue;
       total++;
-      if (PHASE1_ALLOWLIST.has(c.id)) {
-        allowlisted++;
-        continue;
-      }
 
       const isMulti = /^=== (.+)$/m.test(c.body);
       let files: Record<string, string> | null = null;
@@ -114,12 +106,14 @@ function main(): void {
         src = (/^module /m.test(c.body) ? "" : DEFAULT_HEADER) + c.body;
       }
 
+      let oracleCode = "ACCEPT";
       let oracleRes = "ACCEPT";
       try {
-        if (files) typecheckProgram(Object.values(files).map((s) => parseModule(s)));
-        else typecheckModule(parseModule(src));
+        if (files) typecheckProgram(Object.values(files).map((s) => parseModule(oracleInput(s))));
+        else typecheckModule(parseModule(oracleInput(src)));
       } catch (err: any) {
-        oracleRes = `reject ${err.code ?? err.name}: ${String(err.message).slice(0, 90).replace(/\n/g, " ")}`;
+        oracleCode = err.code ?? err.name;
+        oracleRes = `reject ${oracleCode}: ${String(err.message).slice(0, 90).replace(/\n/g, " ")}`;
       }
 
       let r;
@@ -139,6 +133,7 @@ function main(): void {
         r = spawnWithRetry(binPath, ["__diff-typecheck", "--stdin"], src);
       }
 
+      let nativeCode = "";
       let tautcRes = "";
       let isCrash = false;
       try {
@@ -147,6 +142,7 @@ function main(): void {
           tautcRes = `CRASH status=${r.status} sig=${r.signal} ${(r.stderr || "").slice(0, 120).replace(/\n/g, " ")}`;
         } else {
           const j = JSON.parse(r.stdout.trim());
+          nativeCode = j.ok ? "ACCEPT" : j.diagnostics[0].code;
           tautcRes = j.ok
             ? "ACCEPT"
             : `reject ${j.diagnostics
@@ -161,9 +157,16 @@ function main(): void {
 
       const oa = oracleRes === "ACCEPT";
       const ta = tautcRes === "ACCEPT";
+      const expected = expectedDiagnostics.get(c.id);
       if (isCrash) {
         crashes++;
         failures.push(`CRASH [${c.id}]\n    oracle: ${oracleRes}\n    tautc : ${tautcRes}`);
+      } else if (expected) {
+        if (oracleCode === expected[0] && nativeCode === expected[1]) {
+          checked.add(c.id);
+        } else {
+          failures.push(`EXPECTED [${c.id}] ${expected.join(" / ")}, got ${oracleRes} / ${tautcRes}`);
+        }
       } else if (oa === ta) {
         same++;
       } else if (ta) {
@@ -176,14 +179,17 @@ function main(): void {
     }
   }
 
+  for (const id of expectedDiagnostics.keys()) {
+    if ((!filter || id.includes(filter)) && !checked.has(id)) failures.push(`Missing or failed probe: ${id}`);
+  }
   const elapsedMs = performance.now() - started;
   console.log(
     JSON.stringify(
       {
-        status: unsound + falserej + crashes === 0 ? "PASS" : "FAIL",
+        status: failures.length === 0 ? "PASS" : "FAIL",
         total,
         same,
-        allowlisted,
+        checkedDifferences: checked.size,
         unsound,
         falserej,
         crashes,

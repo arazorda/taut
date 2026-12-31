@@ -36,6 +36,7 @@ import {
   vWrapInt32,
 } from "../../phase0/0a-kernel/src/interpreter.ts";
 import { formatDecimal53 } from "../../phase0/0a-kernel/src/numerics.ts";
+import { oracleInput } from "./oracleInput.ts";
 import { parseModule } from "../../phase0/0a-kernel/src/parser.ts";
 import { typecheckModule } from "../../phase0/0a-kernel/src/typecheck.ts";
 
@@ -101,9 +102,7 @@ function oracleToTagged(v: TautValue): TaggedVal {
       return {
         k: "Domain",
         def: `${v.moduleName}.${v.name}`,
-        inner: v.inner.kind === "Decimal53"
-          ? { k: "Decimal53", c: String(v.inner.coeff), s: v.inner.scale }
-          : { k: v.inner.kind as "Int", v: String((v.inner as any).value) },
+        inner: oracleToTagged(v.inner),
       };
     case "Tuple": return { k: "Tuple", v: v.elements.map(oracleToTagged) };
     case "Array": return { k: "Array", v: v.elements.map(oracleToTagged) };
@@ -146,7 +145,7 @@ function toJsFacadeArg(v: TautValue): unknown {
     case "Decimal53": return formatDecimal53(v.coeff, v.scale);
     case "DecimalBig": return fmtDecBigStr(v.coeff, v.scale);
     case "Domain":
-      return v.inner.kind === "Decimal53" ? formatDecimal53(v.inner.coeff, v.inner.scale) : v.inner.value;
+      return toJsFacadeArg(v.inner);
     default:
       return undefined;
   }
@@ -227,7 +226,7 @@ interface GenProg {
 
 function genProgram(idx: number, rng: Rng): GenProg {
   const modName = `Fuzz.P${idx}`;
-  const hdr = `module ${modName}\nlevel L3\nrealm shared\nimport Core.Array\nimport Core.Decimal\n\n`;
+  const hdr = `module ${modName}\nrealm shared\nimport Core.Array\nimport Core.Decimal\n\n`;
   const fam = idx % 50;
 
   switch (fam) {
@@ -313,18 +312,17 @@ pub export fn main(n: Int) -> Int fails E uses {} = {
       return { family: "errors-try-q", modName, src, args: [vInt(n)] };
     }
     case 5: {
-      // Tail recursion with closure capture (direct & tuple) — L1 (Phase 2 requires `decreases` on L2/L3)
+      // Tail recursion with closure capture (direct & tuple)
       const n = rng.int(0, 12);
       const inTuple = rng.bool();
-      const l1hdr = hdr.replace("level L3", "level L1");
       const src = inTuple
-        ? `${l1hdr}fn go(n: Int, p: (Int, fn(Int) -> Int)) -> Int = {
+        ? `${hdr}fn go(n: Int, p: (Int, fn(Int) -> Int)) -> Int = {
   if n == 0 { let (_, f) = p
     f(0) } else { go(n: n - 1, p: (0, fn(y: Int) => y + n)) }
 }
 pub export fn main(n: Int) -> Int uses {} = { go(n: n, p: (0, fn(z: Int) => z)) }
 `
-        : `${l1hdr}fn go(n: Int, k: fn(Int) -> Int) -> Int = {
+        : `${hdr}fn go(n: Int, k: fn(Int) -> Int) -> Int = {
   if n == 0 { k(0) } else { go(n: n - 1, k: fn(y: Int) => y + n) }
 }
 pub export fn main(n: Int) -> Int uses {} = { go(n: n, k: fn(z: Int) => z) }
@@ -390,16 +388,16 @@ pub export fn main(n: BigInt) -> Int uses {} = {
       return { family: "wrap32-arith", modName, src, args: [vWrapInt32(v)] };
     }
     case 9: {
-      // Generic helper + contract requires / ensures
+      // Generic helper with a precondition and summary
       const n = rng.int(-2, 10);
       const src = `${hdr}fn id(x: a) -> a = { x }
 pub export fn main(n: Int) -> Int
   uses {}
   requires n >= 0
-  ensures match outcome { Ok(r) => r >= 0, Fail(_) => false }
 = {
   id(x: n) + ${rng.int(0, 5)}
 }
+summary rule "nonnegative" for main { result >= 0 }
 `;
       return { family: "generic-contract", modName, src, args: [vInt(n)] };
     }
@@ -556,10 +554,9 @@ pub export fn main(n: Int) -> Int
       return { family: "ann-fold-acc", modName, src, args: [vInt(n)] };
     }
     case 22: {
-      // Tail-call argument narrowing order (Opus B4) — L1 (Phase 2 requires `decreases` on L2/L3)
+      // Tail-call argument narrowing order (Opus B4)
       const n = rng.pick([10, 60]);
-      const l1hdr = hdr.replace("level L3", "level L1");
-      const src = `${l1hdr}pub domain Qty = Int in 0..=100\npub error E = | Bad\nfn chk(n: Int) -> Int fails E = { if n == 60 { fail Bad }\n  n }\nfn go(q: Qty, k: Int, n: Int) -> Int fails E = { if k == 0 { 1 } else { go(q: q + q, k: k - 1, n: chk(n: n)?)? } }\npub export fn main(n: Int) -> Int uses {} = {\n  let a = Qty.from_int(n)\n  try { go(q: a, k: 3, n: n)? } catch { Bad => 7, }\n}\n`;
+      const src = `${hdr}pub domain Qty = Int in 0..=100\npub error E = | Bad\nfn chk(n: Int) -> Int fails E = { if n == 60 { fail Bad }\n  n }\nfn go(q: Qty, k: Int, n: Int) -> Int fails E = { if k == 0 { 1 } else { go(q: q + q, k: k - 1, n: chk(n: n)?)? } }\npub export fn main(n: Int) -> Int uses {} = {\n  let a = Qty.from_int(n)\n  try { go(q: a, k: 3, n: n)? } catch { Bad => 7, }\n}\n`;
       return { family: "tail-call-arg-order", modName, src, args: [vInt(n)] };
     }
     case 23: {
@@ -1109,19 +1106,19 @@ async function main(): Promise<void> {
   const failures: string[] = [];
 
   try {
-    for (let i = 0; i < totalPrograms; i++) {
+    for (let i = 0; tested + oracleSkipped < totalPrograms && i < 4 * totalPrograms; i++) {
       const prog = genProgram(i, rng);
 
       // Skip `pub export fn` contract-testing programs under `--no-specs` because the public JS facade
       // still enforces `requires` at the untrusted boundary even without `--runtime-check-specs`.
-      if (noSpecs && /\b(requires|ensures)\b/.test(prog.src)) {
+      if (noSpecs && /\b(requires|summary rule)\b/.test(prog.src)) {
         continue;
       }
 
       // 1. Frozen Phase 0A Oracle
       let checked;
       try {
-        checked = typecheckModule(parseModule(prog.src));
+        checked = typecheckModule(parseModule(oracleInput(prog.src)));
       } catch (err) {
         oracleSkipped++;
         if (failures.length < 15) {
@@ -1238,12 +1235,12 @@ async function main(): Promise<void> {
   }
 
   const elapsedMs = performance.now() - started;
-  const ok = discrepancies === 0 && oracleSkipped === 0 && (noSpecs ? tested > 0 : tested === totalPrograms);
+  const ok = discrepancies === 0 && oracleSkipped === 0 && tested === totalPrograms && tested > 0;
   console.log(
     JSON.stringify(
       {
         status: ok ? "PASS" : "FAIL",
-        runtime: typeof Bun !== "undefined" ? `bun-${Bun.version}` : `node-${process.version}`,
+        runtime: process.versions.bun ? `bun-${process.versions.bun}` : `node-${process.version}`,
         specs: !noSpecs,
         seed: seed0,
         requested: totalPrograms,

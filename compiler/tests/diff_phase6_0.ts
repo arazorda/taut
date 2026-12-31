@@ -116,7 +116,6 @@ async function main(): Promise<void> {
         proj,
         "src/App/JsonTest.tt",
         `module App.JsonTest
-level L1
 realm server
 
 pub domain Qty = Int in 1..=100
@@ -264,13 +263,13 @@ pub export fn decode_box(s: Schema(Box(Array(Int)), Text, Text), raw: Text) -> B
 
       // Compile-time Schema rejections: StaticText, Url, ClassList, Fn, Ref, Scope, Task, View, polymorphic Schema(a, ...)
       const badSchemas: Array<[string, string]> = [
-        ["StaticText in Schema", `module T.S1\nlevel L1\npub fn f(s: Schema({ sql: StaticText, params: Array(Int) }, Text, Text), raw: Text) -> Int = 0\n`],
-        ["Url in Schema", `module T.S2\nlevel L1\npub fn f(s: Schema(Url, Text, Text)) -> Int = 0\n`],
-        ["ClassList in Schema", `module T.S3\nlevel L1\npub fn f(s: Schema(ClassList, Text, Text)) -> Int = 0\n`],
-        ["Fn in Schema", `module T.S4\nlevel L1\npub fn f(s: Schema(fn(Int) -> Int, Text, Text)) -> Int = 0\n`],
-        ["Ref in Schema", `module T.S5\nlevel L1\npub fn f(s: Schema(Ref(Int), Text, Text)) -> Int = 0\n`],
-        ["View in Schema", `module T.S6\nlevel L1\nrealm client\npub type M = | A\npub fn f(s: Schema(View(M), Text, Text)) -> Int = 0\n`],
-        ["polymorphic Json.decode_string", `module T.S7\nlevel L1\npub fn decode_any(s: Schema(a, Text, Text), raw: Text) -> a = Json.decode_string(s, raw)\n`],
+        ["StaticText in Schema", `module T.S1\npub fn f(s: Schema({ sql: StaticText, params: Array(Int) }, Text, Text), raw: Text) -> Int = 0\n`],
+        ["Url in Schema", `module T.S2\npub fn f(s: Schema(Url, Text, Text)) -> Int = 0\n`],
+        ["ClassList in Schema", `module T.S3\npub fn f(s: Schema(ClassList, Text, Text)) -> Int = 0\n`],
+        ["Fn in Schema", `module T.S4\npub fn f(s: Schema(fn(Int) -> Int, Text, Text)) -> Int = 0\n`],
+        ["Ref in Schema", `module T.S5\npub fn f(s: Schema(Ref(Int), Text, Text)) -> Int = 0\n`],
+        ["View in Schema", `module T.S6\nrealm client\npub type M = | A\npub fn f(s: Schema(View(M), Text, Text)) -> Int = 0\n`],
+        ["polymorphic Json.decode_string", `module T.S7\npub fn decode_any(s: Schema(a, Text, Text), raw: Text) -> a = Json.decode_string(s, raw)\n`],
       ];
       for (const [label, src] of badSchemas) {
         const j = typecheckStdin(bin, src);
@@ -298,27 +297,27 @@ pub export fn decode_box(s: Schema(Box(Array(Int)), Text, Text), raw: Text) -> B
       const badDebugs: Array<[string, string]> = [
         [
           "toJSON Secret leak via generic where a: Debug",
-          `module T.C1\nlevel L1\nrealm server\npub fn pretty(x: a) -> Text where a: Debug = Debug.show(x)\npub fn token() -> Secret(Text) = Secret.wrap("canary")\npub export fn f() -> Text = pretty(x: { toJSON: token })\n`,
+          `module T.C1\nrealm server\npub fn pretty(x: a) -> Text where a: Debug = Debug.show(x)\npub fn token() -> Secret(Text) = Secret.wrap("canary")\npub export fn f() -> Text = pretty(x: { toJSON: token })\n`,
         ],
         [
           "where a: Debug rejects toJSON fn even without Debug.show",
-          `module T.C1a\nlevel L1\nrealm server\npub fn id_dbg(x: a) -> a where a: Debug = x\npub fn token() -> Secret(Text) = Secret.wrap("canary")\npub fn f() -> Int = { let _ = id_dbg(x: { toJSON: token })\n 0 }\n`,
+          `module T.C1a\nrealm server\npub fn id_dbg(x: a) -> a where a: Debug = x\npub fn token() -> Secret(Text) = Secret.wrap("canary")\npub fn f() -> Int = { let _ = id_dbg(x: { toJSON: token })\n 0 }\n`,
         ],
         [
           "Secret via generic where a: Debug",
-          `module T.C1b\nlevel L1\nrealm server\npub fn id_dbg(x: a) -> a where a: Debug = x\npub fn f() -> Int = { let _ = id_dbg(x: Secret.wrap("canary"))\n 0 }\n`,
+          `module T.C1b\nrealm server\npub fn id_dbg(x: a) -> a where a: Debug = x\npub fn f() -> Int = { let _ = id_dbg(x: Secret.wrap("canary"))\n 0 }\n`,
         ],
         [
           "generic Debug.show(x: a) where a: Debug rejected cleanly (no raw JS encoding leak)",
-          `module T.GenDbg\nlevel L1\nrealm server\npub fn show_any(x: a) -> Text where a: Debug = Debug.show(x)\n`,
+          `module T.GenDbg\nrealm server\npub fn show_any(x: a) -> Text where a: Debug = Debug.show(x)\n`,
         ],
         [
           "Debug.show on Fn",
-          `module T.DbgFn\nlevel L1\nimport Core.Text\npub export fn crash() -> Int = Text.utf16_len(Debug.show(fn(x: Int) => x))\n`,
+          `module T.DbgFn\nimport Core.Text\npub export fn crash() -> Int = Text.utf16_len(Debug.show(fn(x: Int) => x))\n`,
         ],
         [
           "Debug.show on Schema",
-          `module T.DbgSc\nlevel L1\npub fn bad() -> Text = Debug.show(Decimal.decimal_string_schema(2))\n`,
+          `module T.DbgSc\npub fn bad() -> Text = Debug.show(Decimal.decimal_string_schema(2))\n`,
         ],
       ];
       for (const [label, src] of badDebugs) {
@@ -328,12 +327,12 @@ pub export fn decode_box(s: Schema(Box(Array(Int)), Text, Text), raw: Text) -> B
 
       // Sql.query param admissibility rejections (Astra H8, Opus M5, Neon 1.8)
       const badSqls: Array<[string, string, string]> = [
-        ["generic Array(a) param", `module T.Sq1\nlevel L1\npub fn f(xs: Array(a)) -> Int = { let _ = Sql.query("SELECT $1", xs)\n 1 }\n`, "TypeMismatch"],
-        ["nested Array param", `module T.Sq2\nlevel L1\npub fn f() -> Int = { let _ = Sql.query("SELECT $1", [[42]])\n 1 }\n`, "TypeMismatch"],
-        ["Fn param", `module T.Sq3\nlevel L1\npub fn f() -> Int = { let _ = Sql.query("SELECT $1", [fn() => 42])\n 1 }\n`, "TypeMismatch"],
-        ["Ref param", `module T.Sq4\nlevel L1\npub fn f() -> Int = { let r = Ref.new(1)\n let _ = Sql.query("SELECT $1", [r])\n 1 }\n`, "TypeMismatch"],
-        ["Secret param", `module T.Sq5\nlevel L1\npub fn f() -> Int = { let _ = Sql.query("SELECT $1", [Secret.wrap(42)])\n 1 }\n`, "SecretLeak"],
-        ["1-arg non-Array record params", `module T.BadSql\nlevel L1\nrealm server\npub fn bad() -> { sql: StaticText, params: Int } = Sql.query("SELECT 1")\n`, "TypeMismatch"],
+        ["generic Array(a) param", `module T.Sq1\npub fn f(xs: Array(a)) -> Int = { let _ = Sql.query("SELECT $1", xs)\n 1 }\n`, "TypeMismatch"],
+        ["nested Array param", `module T.Sq2\npub fn f() -> Int = { let _ = Sql.query("SELECT $1", [[42]])\n 1 }\n`, "TypeMismatch"],
+        ["Fn param", `module T.Sq3\npub fn f() -> Int = { let _ = Sql.query("SELECT $1", [fn() => 42])\n 1 }\n`, "TypeMismatch"],
+        ["Ref param", `module T.Sq4\npub fn f() -> Int = { let r = Ref.new(1)\n let _ = Sql.query("SELECT $1", [r])\n 1 }\n`, "TypeMismatch"],
+        ["Secret param", `module T.Sq5\npub fn f() -> Int = { let _ = Sql.query("SELECT $1", [Secret.wrap(42)])\n 1 }\n`, "SecretLeak"],
+        ["1-arg non-Array record params", `module T.BadSql\nrealm server\npub fn bad() -> { sql: StaticText, params: Int } = Sql.query("SELECT 1")\n`, "TypeMismatch"],
       ];
       for (const [label, src, code] of badSqls) {
         const j = typecheckStdin(bin, src);
@@ -346,7 +345,6 @@ pub export fn decode_box(s: Schema(Box(Array(Int)), Text, Text), raw: Text) -> B
         proj,
         "src/App/Sinks.tt",
         `module App.Sinks
-level L1
 realm server
 import Core.Array
 
@@ -503,7 +501,7 @@ pub export fn dbg_nonalpha_adt_rec() -> Text = Debug.show(Ev.Made { z: 1, a: "hi
       // Expression-form layer must reject non-layer / non-record bodies (Astra H4 / Opus M7)
       const badLayer = typecheckStdin(
         bin,
-        `module T.BadLayer\nlevel L1\nrealm server\npub cap DbCap in realm server\npub layer L provides { DbCap } = 5\n`,
+        `module T.BadLayer\nrealm server\npub cap DbCap in realm server\npub layer L provides { DbCap } = 5\n`,
       );
       check(!badLayer.ok && badLayer.diagnostics.some((d) => d.code === "InvalidLayerBinding"),
         `expression-form layer = 5 must fail with InvalidLayerBinding, got ${JSON.stringify(badLayer)}`);
@@ -511,7 +509,7 @@ pub export fn dbg_nonalpha_adt_rec() -> Text = Debug.show(Ev.Made { z: 1, a: "hi
       // Pure sync 0 B overhead check
       const pureProj = mkTmp("taut_p60_puresync_");
       const pureOut = join(pureProj, "out");
-      writeProjFile(pureProj, "src/App/Pure.tt", `module App.Pure\nlevel L1\nrealm shared\npub export fn add(a: Int, b: Int) -> Int = a + b\n`);
+      writeProjFile(pureProj, "src/App/Pure.tt", `module App.Pure\nrealm shared\npub export fn add(a: Int, b: Int) -> Int = a + b\n`);
       const bp = runBin(bin, ["build", "--js", "--no-cache", pureProj, "--out", pureOut]);
       check(bp.status === 0, `pure sync build failed: ${bp.stderr}`);
       check(!existsSync(join(pureOut, "_taut_async.mjs")), `pure sync module must have 0 B async runtime overhead`);
@@ -523,7 +521,6 @@ pub export fn dbg_nonalpha_adt_rec() -> Text = Debug.show(Ev.Made { z: 1, a: "hi
         proj,
         "src/ModA/Cap.tt",
         `module ModA.Cap
-level L1
 realm server
 pub cap Store in realm server
 pub layer LayerA provides { Store } = { Store: 111, }
@@ -533,7 +530,6 @@ pub layer LayerA provides { Store } = { Store: 111, }
         proj,
         "src/ModB/Cap.tt",
         `module ModB.Cap
-level L1
 realm server
 pub cap Store in realm server
 pub layer LayerB provides { Store } = { Store: 222, }
@@ -543,7 +539,6 @@ pub layer LayerB provides { Store } = { Store: 222, }
         proj,
         "src/App/Layers.tt",
         `module App.Layers
-level L1
 realm server
 import Core.Array
 import ModA.Cap
@@ -691,7 +686,6 @@ pub export fn run_sync_layer() -> Int = {
         simProj,
         "src/App/SimLayer.tt",
         `module App.SimLayer
-level L1
 realm server
 
 pub cap DbCap in realm server
@@ -742,15 +736,15 @@ simulate "sim_with_layer_parity" uses { Async } = {
     // -------------------------------------------------------------------------
     {
       const diagCases: Array<[string, string, string, string]> = [
-        ["Text.concat", `module T.M\nlevel L1\nimport Core.Text\npub fn f(a: Text, b: Text) -> Text = Text.concat(a, b)\n`, "Text.concat", "Core.Text"],
-        ["Array.no_such_op", `module T.M\nlevel L1\nimport Core.Array\npub fn f(xs: Array(Int)) -> Array(Int) = Array.no_such_op(xs, fn(x) => x > 0)\n`, "Array.no_such_op", "Core.Array"],
-        ["Int.no_such_op", `module T.M\nlevel L1\nimport Core.Int\npub fn f(x: Int) -> Int = Int.no_such_op(x)\n`, "Int.no_such_op", "Core.Int"],
-        ["Int32.missing", `module T.M\nlevel L1\nimport Core.Int32\npub fn f() -> Int = Int32.missing()\n`, "Int32.missing", "Core.Int32"],
-        ["ArrayBuilder.missing", `module T.M\nlevel L1\nimport Core.ArrayBuilder\npub fn f() -> Int = ArrayBuilder.missing()\n`, "ArrayBuilder.missing", "Core.ArrayBuilder"],
-        ["Decimal.no_such_op", `module T.M\nlevel L1\nimport Core.Decimal\npub fn f(x: Decimal53(2)) -> Decimal53(2) = Decimal.no_such_op(x)\n`, "Decimal.no_such_op", "Core.Decimal"],
-        ["Float64.abs", `module T.M\nlevel L1\nimport Core.Float64\npub fn f(x: Float64) -> Float64 = Float64.abs(x)\n`, "Float64.abs", "Core.Float64"],
-        ["pipe Array.no_such_op", `module T.M\nlevel L1\nimport Core.Array\npub fn f(xs: Array(Int)) -> Array(Int) = xs |> Array.no_such_op(fn(x) => x > 0)\n`, "Array.no_such_op", "Core.Array"],
-        ["first-class Text.concat", `module T.M\nlevel L1\nimport Core.Text\npub fn f() -> Int = { let _ = Text.concat\n 0 }\n`, "Text.concat", "Core.Text"],
+        ["Text.concat", `module T.M\nimport Core.Text\npub fn f(a: Text, b: Text) -> Text = Text.concat(a, b)\n`, "Text.concat", "Core.Text"],
+        ["Array.no_such_op", `module T.M\nimport Core.Array\npub fn f(xs: Array(Int)) -> Array(Int) = Array.no_such_op(xs, fn(x) => x > 0)\n`, "Array.no_such_op", "Core.Array"],
+        ["Int.no_such_op", `module T.M\nimport Core.Int\npub fn f(x: Int) -> Int = Int.no_such_op(x)\n`, "Int.no_such_op", "Core.Int"],
+        ["Int32.missing", `module T.M\nimport Core.Int32\npub fn f() -> Int = Int32.missing()\n`, "Int32.missing", "Core.Int32"],
+        ["ArrayBuilder.missing", `module T.M\nimport Core.ArrayBuilder\npub fn f() -> Int = ArrayBuilder.missing()\n`, "ArrayBuilder.missing", "Core.ArrayBuilder"],
+        ["Decimal.no_such_op", `module T.M\nimport Core.Decimal\npub fn f(x: Decimal53(2)) -> Decimal53(2) = Decimal.no_such_op(x)\n`, "Decimal.no_such_op", "Core.Decimal"],
+        ["Float64.abs", `module T.M\nimport Core.Float64\npub fn f(x: Float64) -> Float64 = Float64.abs(x)\n`, "Float64.abs", "Core.Float64"],
+        ["pipe Array.no_such_op", `module T.M\nimport Core.Array\npub fn f(xs: Array(Int)) -> Array(Int) = xs |> Array.no_such_op(fn(x) => x > 0)\n`, "Array.no_such_op", "Core.Array"],
+        ["first-class Text.concat", `module T.M\nimport Core.Text\npub fn f() -> Int = { let _ = Text.concat\n 0 }\n`, "Text.concat", "Core.Text"],
       ];
       for (const [label, src, fnLabel, modLabel] of diagCases) {
         const j = typecheckStdin(bin, src);
@@ -768,22 +762,22 @@ simulate "sim_with_layer_parity" uses { Async } = {
       // Local `foreign npm "kv" as Text` must NOT be intercepted by Core.Text UnknownField (Astra M1)
       const foreignText = typecheckStdin(
         bin,
-        `module T.FT\nlevel L1\nrealm server\nimport Core.Text\npub cap KvCap in realm server\nforeign npm "kv" as Text\nforeign fn Text.put(k: Text) -> Int\n  access write\n  idempotent true\n  uses { KvCap }\npub fn wrap(k: Text) -> Int uses { KvCap, Write } = Text.put(k: k)\n`,
+        `module T.FT\nrealm server\nimport Core.Text\npub cap KvCap in realm server\nforeign npm "kv" as Text\nforeign fn Text.put(k: Text) -> Int\n  access write\n  idempotent true\n  uses { KvCap }\npub fn wrap(k: Text) -> Int uses { KvCap, Write } = Text.put(k: k)\n`,
       );
       check(foreignText.ok, `§4 foreign npm as Text regressed: ${JSON.stringify(foreignText.diagnostics)}`);
 
       // Real Core.Decimal / Core.Array members must NEVER emit false UnknownField (Neon 1.7)
       const realMembers: Array<[string, string]> = [
-        ["Decimal.mul_int ref", `module T.R1\nlevel L1\nimport Core.Decimal\npub fn f() -> Int = { let _ = Decimal.mul_int\n 0 }\n`],
-        ["Array.fold ref", `module T.R2\nlevel L1\nimport Core.Array\npub fn f() -> Int = { let _ = Array.fold\n 0 }\n`],
-        ["Decimal.decimal_string_schema ref", `module T.R3\nlevel L1\nimport Core.Decimal\npub fn f() -> Int = { let _ = Decimal.decimal_string_schema\n 0 }\n`],
+        ["Decimal.mul_int ref", `module T.R1\nimport Core.Decimal\npub fn f() -> Int = { let _ = Decimal.mul_int\n 0 }\n`],
+        ["Array.fold ref", `module T.R2\nimport Core.Array\npub fn f() -> Int = { let _ = Array.fold\n 0 }\n`],
+        ["Decimal.decimal_string_schema ref", `module T.R3\nimport Core.Decimal\npub fn f() -> Int = { let _ = Decimal.decimal_string_schema\n 0 }\n`],
       ];
       for (const [label, src] of realMembers) {
         const j = typecheckStdin(bin, src);
         check(!j.diagnostics.some((d) => d.code === "UnknownField"),
           `§4 ${label} must NOT emit false UnknownField: ${JSON.stringify(j.diagnostics)}`);
       }
-      const pipeDec = typecheckStdin(bin, `module T.PD\nlevel L1\nimport Core.Decimal\npub fn f() -> Decimal53(2) = 1.25d |> Decimal.mul_int(2)\n`);
+      const pipeDec = typecheckStdin(bin, `module T.PD\nimport Core.Decimal\npub fn f() -> Decimal53(2) = 1.25d |> Decimal.mul_int(2)\n`);
       check(pipeDec.ok, `§4 1.25d |> Decimal.mul_int(2) failed: ${JSON.stringify(pipeDec.diagnostics)}`);
       console.log(`  [§4] Core.* diagnostics + foreign npm as Text + no false UnknownField (${engine}): OK`);
     }
@@ -812,7 +806,7 @@ simulate "sim_with_layer_parity" uses { Async } = {
     {
       const cProj = mkTmp("taut_p60_cache_");
       const cOut = join(cProj, "out");
-      writeProjFile(cProj, "src/App/CacheTest.tt", `module App.CacheTest\nlevel L1\nrealm shared\npub export fn f() -> Text = Debug.show(1.25d)\n`);
+      writeProjFile(cProj, "src/App/CacheTest.tt", `module App.CacheTest\nrealm shared\npub export fn f() -> Text = Debug.show(1.25d)\n`);
       const b1 = runBin(bin, ["build", "--js", cProj, "--out", cOut]);
       check(b1.status === 0, `§5 warm cache initial build failed: ${b1.stderr}`);
       // Tamper cached .tmi compiler version to old "tautc-phase5b-c169" and corrupt emitted JS with old hollow code
@@ -823,7 +817,7 @@ simulate "sim_with_layer_parity" uses { Async } = {
           if (f.endsWith(".tmi")) {
             const p = join(cacheDir, f);
             const buf = readFileSync(p);
-            const curVer = "tautc-phase6a-c172";
+            const curVer = "tautc-phase6a-c183";
             const oldIdx = buf.indexOf(Buffer.from(curVer));
             if (oldIdx >= 0) {
               const patched = Buffer.concat([
@@ -837,7 +831,7 @@ simulate "sim_with_layer_parity" uses { Async } = {
           }
         }
       }
-      check(tamperedTmi > 0, `§5 expected at least 1 .tmi file with tautc-phase6a-c172 in ${cacheDir}`);
+      check(tamperedTmi > 0, `§5 expected at least 1 .tmi file with tautc-phase6a-c183 in ${cacheDir}`);
       writeFileSync(join(cOut, "_internal/App.CacheTest.mjs"), "// STALE_PHASE5B_HOLLOW\n", "utf8");
       const b2 = runBin(bin, ["build", "--js", cProj, "--out", cOut]);
       check(b2.status === 0, `§5 warm cache rebuild failed: ${b2.stderr}`);
@@ -849,13 +843,13 @@ simulate "sim_with_layer_parity" uses { Async } = {
     // C99 named UnsupportedTargetFeature refusals (Opus L4 / Neon 1.10)
     {
       const c99Cases: Array<[string, string, string]> = [
-        ["Debug.show", `module T.M\nlevel L1\npub fn f() -> Text = Debug.show(1)\n`, "Debug.show"],
-        ["Sql.query", `module T.M\nlevel L1\npub fn f() -> StaticText = Sql.query("SELECT 1")\n`, "Sql.query"],
-        ["Html.trusted", `module T.M\nlevel L1\npub fn f() -> StaticText = Html.trusted("<p>x</p>")\n`, "Html.trusted"],
-        ["Shell.arg", `module T.M\nlevel L1\npub fn f() -> StaticText = Shell.arg("--ok")\n`, "Shell.arg"],
-        ["Json.decode_string", `module T.M\nlevel L1\npub fn f(s: Schema(Int, Text, Text), r: Text) -> Int = Json.decode_string(s, r)\n`, "Json.decode_string"],
-        ["Decimal.decimal_string_schema", `module T.M\nlevel L1\npub fn f() -> Schema(Decimal53(2), Text, Text) = Decimal.decimal_string_schema(2)\n`, "Decimal.decimal_string_schema"],
-        ["with_layer", `module T.M\nlevel L1\npub cap C\npub layer L provides { C } = { C: 1, }\npub fn f() -> Int = with_layer(L, fn() => 1)\n`, "with_layer"],
+        ["Debug.show", `module T.M\npub fn f() -> Text = Debug.show(1)\n`, "Debug.show"],
+        ["Sql.query", `module T.M\npub fn f() -> StaticText = Sql.query("SELECT 1")\n`, "Sql.query"],
+        ["Html.trusted", `module T.M\npub fn f() -> StaticText = Html.trusted("<p>x</p>")\n`, "Html.trusted"],
+        ["Shell.arg", `module T.M\npub fn f() -> StaticText = Shell.arg("--ok")\n`, "Shell.arg"],
+        ["Json.decode_string", `module T.M\npub fn f(s: Schema(Int, Text, Text), r: Text) -> Int = Json.decode_string(s, r)\n`, "Json.decode_string"],
+        ["Decimal.decimal_string_schema", `module T.M\npub fn f() -> Schema(Decimal53(2), Text, Text) = Decimal.decimal_string_schema(2)\n`, "Decimal.decimal_string_schema"],
+        ["with_layer", `module T.M\npub cap C\npub layer L provides { C } = { C: 1, }\npub fn f() -> Int = with_layer(L, fn() => 1)\n`, "with_layer"],
       ];
       for (const [label, src, wantName] of c99Cases) {
         const cp = mkTmp("taut_p60_c99_");
@@ -925,7 +919,6 @@ simulate "sim_with_layer_parity" uses { Async } = {
       const allProj = mkTmp("taut_p60_allbuiltins_");
       const allOut = join(allProj, "out");
       const allBuiltinsSrc = `module App.AllBuiltins
-level L1
 realm shared
 import Core.Text
 import Core.Int

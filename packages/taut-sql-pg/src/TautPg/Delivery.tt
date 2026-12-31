@@ -1,0 +1,138 @@
+module TautPg.Delivery
+realm server
+
+import Std.Outbox
+
+-- One row, two workers, one lease expiry and one transient delivery
+-- failure. Keep the expired claim independently of the current owner.
+pub type Action =
+  | ClaimA
+  | ClaimB
+  | AckA
+  | AckB
+  | Expire
+  | LateAck
+  | LateFailure
+  | FailCurrent
+
+pub struct World {
+  owner: Text,
+  row: Std.Outbox.OutboxStatus,
+  token: Int,
+  expired_owner: Text,
+  expired_token: Int,
+  deadline: Int,
+  clock: Int,
+  stale: Bool,
+}
+  invariant 0 <= self.clock && self.clock <= 4_000_000_000_000 && 0 <= self.deadline && 0 <= self.token && self.token <= 3
+
+pub export fn init() -> World
+= World { owner: "", row: Std.Outbox.OutboxStatus.Pending, token: 0, expired_owner: "", expired_token: 0, deadline: 0, clock: 0, stale: false }
+
+fn done(
+  s: World,
+) -> Bool
+= s.row == Std.Outbox.OutboxStatus.Acked
+
+fn claim(
+  s: World,
+  worker: Text,
+) -> (Bool, World)
+= if s.token >= 3 {
+  (false, s)
+} else {
+  match Std.Outbox.decide_claim(status: s.row, lease_until_ms: s.deadline, available_at_ms: 0, now_ms: s.clock, cfg: Std.Outbox.default_config()) {
+    Std.Outbox.ClaimDecision.NotClaimable => (false, s),
+    Std.Outbox.ClaimDecision.Claimable { next_lease_until_ms: until } => (true, World { ..s, owner: worker, token: s.token + 1, row: Std.Outbox.OutboxStatus.Leased, deadline: until }),
+  }
+}
+
+fn complete(
+  s: World,
+  worker: Text,
+  token: Int,
+  failed: Bool,
+  late: Bool,
+) -> (Bool, World)
+= if token <= 0 || s.token == 0 {
+  (false, s)
+} else {
+  match Std.Outbox.decide_ack(status: s.row, owner_worker: s.owner, caller_worker: worker, current_token: s.token, claim_token: token, lease_until_ms: s.deadline, now_ms: s.clock) {
+    Std.Outbox.AckDecision.AckAccepted => {
+      let stale = late || s.owner != worker || s.clock >= s.deadline
+      if failed {
+        match Std.Outbox.decide_failure(cfg: Std.Outbox.default_config(), status: s.row, attempts: s.token - 1, max_retries: 3, now_ms: s.clock) {
+          Std.Outbox.FailureDecision.ScheduleRetry { available_at_ms, .. } => if available_at_ms <= 4_000_000_000_000 && available_at_ms >= 0 {
+            (true, World { ..s, row: Std.Outbox.OutboxStatus.Pending, deadline: 0, clock: available_at_ms, stale: stale })
+          } else {
+            (false, s)
+          },
+          Std.Outbox.FailureDecision.MoveToDlq { .. } => (true, World { ..s, row: Std.Outbox.OutboxStatus.DeadLettered, stale: stale }),
+          Std.Outbox.FailureDecision.FailureIgnored => (false, s),
+        }
+      } else {
+        (true, World { ..s, row: Std.Outbox.OutboxStatus.Acked, stale: stale })
+      }
+    },
+    Std.Outbox.AckDecision.AckRejectedStaleLease | Std.Outbox.AckDecision.AckRejectedWrongStatus => (false, s),
+  }
+}
+
+pub export fn step(
+  s: World,
+  a: Action,
+) -> (Bool, World)
+= match a {
+  ClaimA => claim(s: s, worker: "A"),
+  ClaimB => claim(s: s, worker: "B"),
+  AckA => complete(s: s, worker: "A", token: s.token, failed: false, late: false),
+  AckB => complete(s: s, worker: "B", token: s.token, failed: false, late: false),
+  FailCurrent => complete(s: s, worker: s.owner, token: s.token, failed: true, late: false),
+  LateAck | LateFailure => complete(s: s, worker: s.expired_owner, token: s.expired_token, failed: a == Action.LateFailure, late: true),
+  Expire => if s.row == Std.Outbox.OutboxStatus.Leased && s.clock < s.deadline && s.deadline <= 4_000_000_000_000 {
+    (true, World { ..s, expired_owner: s.owner, expired_token: s.token, clock: s.deadline })
+  } else {
+    (false, s)
+  },
+}
+
+rule "only a live claim can settle" for run of step within delivery {
+  always !snapshot.stale
+}
+
+rule "delivery survives lease expiry" for run of step within delivery {
+  snapshot.row == Std.Outbox.OutboxStatus.Pending leads_to done(s: snapshot)
+}
+
+-- A poison event never succeeds. The first or second claim may expire
+-- once. The last worker always reports failure, as in the database test.
+pub type PoisonEvent =
+  | TryA
+  | TryB
+  | ExpireEarly
+  | RejectDelivery
+
+pub export fn poison_step(
+  s: World,
+  a: PoisonEvent,
+) -> (Bool, World)
+= match a {
+  TryA => step(s: s, a: Action.ClaimA),
+  TryB => step(s: s, a: Action.ClaimB),
+  ExpireEarly => if s.token < 3 {
+    step(s: s, a: Action.Expire)
+  } else {
+    (false, s)
+  },
+  RejectDelivery => step(s: s, a: Action.FailCurrent),
+}
+
+fn dead_lettered(
+  s: World,
+) -> Bool
+= s.row == Std.Outbox.OutboxStatus.DeadLettered
+
+rule "permanent failures reach the dead letter queue on claim three" for run of poison_step within poison {
+  snapshot.row == Std.Outbox.OutboxStatus.Pending leads_to (dead_lettered(s: snapshot) && snapshot.token == 3)
+}

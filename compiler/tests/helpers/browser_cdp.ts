@@ -123,7 +123,7 @@ export class CdpBrowser {
   private nextId = 1;
   private pending = new Map<number, PendingReq>();
   private eventWaiters = new Map<string, Array<(params: any) => void>>();
-  private closed = false;
+  private closing?: Promise<void>;
   private onSigInt: () => void;
   private onSigTerm: () => void;
   private onExit: () => void;
@@ -156,9 +156,7 @@ export class CdpBrowser {
       forceKill();
       process.exit(143);
     };
-    this.onExit = () => {
-      if (!this.closed) forceKill();
-    };
+    this.onExit = forceKill;
     process.once("SIGINT", this.onSigInt);
     process.once("SIGTERM", this.onSigTerm);
     process.once("exit", this.onExit);
@@ -295,7 +293,7 @@ export class CdpBrowser {
   }
 
   send<T = any>(method: string, params: Record<string, unknown> = {}): Promise<T> {
-    if (this.closed) return Promise.reject(new Error("CDP browser already closed"));
+    if (this.closing) return Promise.reject(new Error("CDP browser already closed"));
     const id = this.nextId++;
     return new Promise<T>((resolve, reject) => {
       this.pending.set(id, { resolve, reject });
@@ -361,13 +359,11 @@ export class CdpBrowser {
     return [...this.pageErrors, ...this.consoleErrors];
   }
 
-  async close(): Promise<void> {
-    if (this.closed) return;
-    this.closed = true;
-    process.off("SIGINT", this.onSigInt);
-    process.off("SIGTERM", this.onSigTerm);
-    process.off("exit", this.onExit);
+  close(): Promise<void> {
+    return this.closing ??= this.shutdown();
+  }
 
+  private async shutdown(): Promise<void> {
     try {
       this.ws.send(JSON.stringify({ id: this.nextId++, method: "Browser.close", params: {} }));
     } catch {}
@@ -375,22 +371,25 @@ export class CdpBrowser {
       this.ws.close();
     } catch {}
 
-    const exited = new Promise<void>((res) => {
-      if (this.proc.exitCode !== null || this.proc.killed) return res();
-      this.proc.once("exit", () => res());
-      try {
-        this.proc.kill("SIGTERM");
-      } catch {}
-      setTimeout(() => {
-        if (this.proc.exitCode === null) {
-          try {
-            this.proc.kill("SIGKILL");
-          } catch {}
-        }
-        res();
-      }, 1500);
-    });
-    await exited;
+    // Sending a signal sets ChildProcess.killed before the OS reaps
+    // the child. Even after escalation, wait for actual exit.
+    const proc = this.proc;
+    if (proc.exitCode === null && proc.signalCode === null) {
+      await new Promise<void>((resolveExit, reject) => {
+        const escalate = setTimeout(() => proc.kill("SIGKILL"), 1500);
+        const timeout = setTimeout(() => reject(new Error(`Chromium PID ${this.pid} did not exit`)), 10_000);
+        proc.once("exit", () => {
+          clearTimeout(escalate);
+          clearTimeout(timeout);
+          resolveExit();
+        });
+        proc.kill("SIGTERM");
+      });
+    }
+
+    process.off("SIGINT", this.onSigInt);
+    process.off("SIGTERM", this.onSigTerm);
+    process.off("exit", this.onExit);
 
     try {
       rmSync(this.userDataDir, { recursive: true, force: true });

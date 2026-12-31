@@ -1,28 +1,35 @@
 ---
 name: taut
-description: Author, verify, test, audit, and ship Taut applications (Z3-verified L0-L3 language compiling to boundary-safe JS/ESM, SPA, C99, native, and Wasm).
+description: Author, verify, test, audit, and ship Taut applications (executable rules, boundary-safe JS/ESM, SPA, C99, native, and Wasm).
 ---
 
 # Taut Engineering Skill
 
 ## Cold-Start Rule (NEVER GUESS)
 Before writing helper functions, adding npm dependencies, or claiming Taut lacks a feature:
-1. Run `tautc docs "<task or keyword>"` (or `tautc docs -s "<query>"`) to search the offline catalog (134 intrinsics, 801 stdlib decls, 19 official packages, 2 JS tools, 25 runtime units).
+1. Run `tautc docs "<task or keyword>"` (or `tautc docs -s "<query>"`) to search the offline catalog (134 intrinsics, 805 stdlib decls, 19 official packages, 2 JS tools, 25 runtime units).
 2. Check your own project declarations and emitted JS symbols with `tautc query <pattern>` and `tautc query --emitted`.
 3. Only an explicit `NOT SHIPPED` result (such as `ssr.compiler_resumability`) means a capability is absent — and its entry links the exact `foreign npm` recipe.
 4. For fast offline symbol grepping, inspect sibling indexes in this skill directory:
-   - `std.sig` (935 Core/Std signatures)
-   - `pkg.sig` (631 official package signatures across 19 packages)
+   - `std.sig` (939 Core/Std signatures)
+   - `pkg.sig` (632 official package signatures across 19 packages)
    - `runtime.sig` (25 runtime units & host/compiler/sim exports)
+
+## Choose evidence
+
+Start with checked code. Use `tautc docs rules` to choose executable claims and understand which evidence each command produces.
+
+Write a rule when it catches a plausible fault that examples miss or replaces repeated checks. Express the observation independently of the implementation. Keep tests for different behavior or execution layers. For example, check tab navigation across the wrap and exercise focus in a browser. A simple view helper needs no extra rule by default.
 
 ## Edit / Verify / Ship Loop
 ```sh
-tautc check                              # parse, resolve, typecheck, realm & sink checks
-tautc verify --ci                        # Z3 SMT contracts + offline .tmi FP7 proof cache
-tautc test                               # unit tests (add --sim --dpor --shrink for simulate)
-tautc build --js --verified --opt        # emit dist/*.mjs + .d.mts + dist/_taut_artifacts.json
-tautc audit --ci --diff main             # verify contracts not weakened & wire ABI intact
+tautc check
+tautc test
+tautc verify --ci
+tautc build --js --verified
 ```
+
+Generate candidate policy with `tautc lock --contracts`. Review protected changes with `tautc audit --diff <trusted-base-directory>`. Rewriting the lock cannot approve the change.
 
 ## Write | Not Table (TS / JS / React / Rust -> Taut)
 | Write (Taut) | Not (TS / JS / Rust) |
@@ -42,12 +49,12 @@ tautc audit --ci --diff main             # verify contracts not weakened & wire 
 | `ClassList.of("btn")` + `style_vars` | raw `style` / `innerHTML` |
 
 ## Full-Stack Map (`tautc init --template fullstack`)
-- **Domain** (`L3 shared`): `domain` bounds, `opaque` types, struct `invariant`s, pure math
-- **Machine** (`L3 shared`): split-channel `machine` (`ui_msg`, `server_msg`, `cmd`, `on_ui`, `on_server`)
-- **Api** (`L1 shared`): `pub auth`, `pub remote fn` HTTP/SSE contracts + wire errors
-- **Server** (`L1 server`): `@auth_verifier`, `remote fn` handlers (emits `__tautHttpRoutes` + `__tautAuthVerifiers`)
-- **View** (`L2 shared`): `pub view` (emits `<view>Ssr`, `<view>Block`, `__tautSsrMeta`)
-- **Client** (`L1 client`): `pub export app` + thin JS host (`_taut_hydrate.mjs`, `_taut_router.mjs`, `_taut_storage.mjs`)
+- **Domain** (`shared`): `domain` bounds, `opaque` types, struct `invariant`s, pure math
+- **Machine** (`shared`): split-channel `machine` (`ui_msg`, `server_msg`, `cmd`, `on_ui`, `on_server`)
+- **Api** (`shared`): `pub auth`, `pub remote fn` HTTP/SSE contracts + wire errors
+- **Server** (`server`): `@auth_verifier`, `remote fn` handlers (emits `__tautHttpRoutes` + `__tautAuthVerifiers`)
+- **View** (`shared`): `pub view` (emits `<view>Ssr`, `<view>Block`, `__tautSsrMeta`)
+- **Client** (`client`): `pub export app` + thin JS host (`_taut_hydrate.mjs`, `_taut_router.mjs`, `_taut_storage.mjs`)
 - **Materialize host runtimes in `taut.toml`:** `[build] runtime_units = ["ssr", "hydrate", "router", "storage", "http_server"]`
 
 ## Honesty Reminders (Zero Overclaiming!)
@@ -61,12 +68,13 @@ tautc audit --ci --diff main             # verify contracts not weakened & wire 
 - `tautc docs std` — Everyday Core.* and Std.* typed signatures (one line per operation)
 - `tautc docs idioms` — Write vs Not table, pipes, match, or-patterns, Array HOFs, Parse-Don't-Validate
 - `tautc docs traps` — Compiler/verifier gotchas, runtime honesty notes, and explicit 1.0.0 non-shipped list
-- `tautc docs verification` — Verification levels, contracts, invariants, decreases, verify --ci, mutate-spec, audit --diff
+- `tautc docs rules` — rule, summary rule, check rule, capture, finite worker profiles, fairness, audit --diff
+- `tautc docs verification` — Executable rules, summaries, invariants, decreases, verify --ci, mutate-spec, audit --diff
 - `tautc docs ssr` — <view>Ssr, __tautSsrMeta, _taut_ssr.mjs, _taut_hydrate.mjs, moving-model holes, resumable regions
 - `tautc docs browser` — Std.Ui.Router/_taut_router, Std.Ui.Form, Std.Ui.Storage/_taut_storage, OpKey, taut-local
 - `tautc docs http` — pub remote fn, RFC 9110 methods, serve_modules, __tautHttpRoutes, SSE, Std.HttpClient SSRF
 - `tautc docs fullstack` — Layered modules (Domain/Machine/Api/Server/View/Client), init --template fullstack, runtime_units
 - `tautc docs packages` — All 19 Taut packages in 7 categories + 2 standalone JS tools (taut-devtools, taut-import-openapi)
 - `tautc docs testing` — test blocks, simulate --sim --dpor --shrink, SimClock/SimRandom/SimPg, taut-prop
-- `tautc docs audit` — audit --interactions/--filmstrip/--separated/--ci --diff, tautc query, MCP devtools
+- `tautc docs audit` — audit --interactions/--filmstrip/--diff, tautc query, MCP devtools
 - `tautc docs ffi` — foreign npm/fn, capabilities, boundary schemas, host adapters, browser clipboard recipe

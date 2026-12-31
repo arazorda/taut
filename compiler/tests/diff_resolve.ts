@@ -25,12 +25,11 @@ import { fileURLToPath } from "node:url";
 
 const THIS_DIR = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(THIS_DIR, "../..");
-const CORES_DIR = resolve(REPO_ROOT, "phase0/0b-verify/cores");
+const CORES_DIR = resolve(REPO_ROOT, "compiler/tests/cores");
 
 interface ResolveModule {
   name: string;
   path: string;
-  level: string;
   realm: string;
   explicit_realm: boolean;
   imports: string[];
@@ -114,10 +113,10 @@ function buildCases(): ProjectCase[] {
     {
       id: "pos/realm-dag-legal-and-topo",
       files: {
-        "src/Shared/Base.tt": "module Shared.Base\nlevel L1\nrealm shared\n\npub fn one() -> Int = { 1 }\nfn secret_helper() -> Int = { 2 }\n",
-        "src/Shared/Types.tt": "module Shared.Types\nlevel L1\nrealm shared\n\nimport Shared.Base\n\npub fn two() -> Int = { Shared.Base.one() + 1 }\n",
-        "src/Client/Ui.tt": "module Client.Ui\nlevel L1\nrealm client\n\nimport Shared.Types\n\npub fn render() -> Int = { Shared.Types.two() }\n",
-        "src/Server/Api.tt": "module Server.Api\nlevel L1\nrealm server\n\nimport Shared.Types\n\npub fn handle() -> Int = { Shared.Types.two() }\n",
+        "src/Shared/Base.tt": "module Shared.Base\nrealm shared\n\npub fn one() -> Int = { 1 }\nfn secret_helper() -> Int = { 2 }\n",
+        "src/Shared/Types.tt": "module Shared.Types\nrealm shared\n\nimport Shared.Base\n\npub fn two() -> Int = { Shared.Base.one() + 1 }\n",
+        "src/Client/Ui.tt": "module Client.Ui\nrealm client\n\nimport Shared.Types\n\npub fn render() -> Int = { Shared.Types.two() }\n",
+        "src/Server/Api.tt": "module Server.Api\nrealm server\n\nimport Shared.Types\n\npub fn handle() -> Int = { Shared.Types.two() }\n",
       },
       expectOk: true,
       check: (out) => {
@@ -135,9 +134,9 @@ function buildCases(): ProjectCase[] {
     {
       id: "pos/leaf-collision-full-path",
       files: {
-        "src/A/User.tt": "module A.User\nlevel L1\nrealm shared\n\npub fn id() -> Int = { 1 }\n",
-        "src/B/User.tt": "module B.User\nlevel L1\nrealm shared\n\npub fn id() -> Int = { 2 }\n",
-        "src/App/Main.tt": "module App.Main\nlevel L1\nrealm shared\n\nimport A.User\nimport B.User\n\npub fn total() -> Int = { A.User.id() + B.User.id() }\n",
+        "src/A/User.tt": "module A.User\nrealm shared\n\npub fn id() -> Int = { 1 }\n",
+        "src/B/User.tt": "module B.User\nrealm shared\n\npub fn id() -> Int = { 2 }\n",
+        "src/App/Main.tt": "module App.Main\nrealm shared\n\nimport A.User\nimport B.User\n\npub fn total() -> Int = { A.User.id() + B.User.id() }\n",
       },
       expectOk: true,
       check: (out) => {
@@ -151,8 +150,8 @@ function buildCases(): ProjectCase[] {
     {
       id: "pos/omitted-realm-is-server-importable-by-server",
       files: {
-        "src/Internal/Secret.tt": "module Internal.Secret\nlevel L1\n\npub fn key() -> Int = { 7 }\n",
-        "src/Server/Boot.tt": "module Server.Boot\nlevel L1\nrealm server\n\nimport Internal.Secret\n\npub fn run() -> Int = { Internal.Secret.key() }\n",
+        "src/Internal/Secret.tt": "module Internal.Secret\n\npub fn key() -> Int = { 7 }\n",
+        "src/Server/Boot.tt": "module Server.Boot\nrealm server\n\nimport Internal.Secret\n\npub fn run() -> Int = { Internal.Secret.key() }\n",
       },
       expectOk: true,
       check: (out) => {
@@ -166,16 +165,16 @@ function buildCases(): ProjectCase[] {
     {
       id: "pos/cap-realm-compatible",
       files: {
-        "src/Shared/Caps.tt": "module Shared.Caps\nlevel L1\nrealm shared\n\npub cap Clock in realm shared\n",
-        "src/Server/Db.tt": "module Server.Db\nlevel L1\nrealm server\n\nimport Shared.Caps\n\npub cap OrdersDb in realm server\npub fn read() -> Int uses { OrdersDb } = { 1 }\n",
-        "src/Client/Intl.tt": "module Client.Intl\nlevel L1\nrealm client\n\nimport Shared.Caps\n\npub cap HostIntl in realm client\npub fn fmt() -> Int uses { HostIntl } = { 1 }\n",
+        "src/Shared/Caps.tt": "module Shared.Caps\nrealm shared\n\npub cap Clock in realm shared\n",
+        "src/Server/Db.tt": "module Server.Db\nrealm server\n\nimport Shared.Caps\n\npub cap OrdersDb in realm server\npub fn read() -> Int uses { OrdersDb } = { 1 }\n",
+        "src/Client/Intl.tt": "module Client.Intl\nrealm client\n\nimport Shared.Caps\n\npub cap HostIntl in realm client\npub fn fmt() -> Int uses { HostIntl } = { 1 }\n",
       },
       expectOk: true,
     },
     {
       id: "pos/core-builtin-imports",
       files: {
-        "src/Demo/CoreUse.tt": "module Demo.CoreUse\nlevel L1\nrealm shared\n\nimport Core.Text\nimport Core.Array\nimport Core.Decimal\n\npub fn ok() -> Int = { 0 }\n",
+        "src/Demo/CoreUse.tt": "module Demo.CoreUse\nrealm shared\n\nimport Core.Text\nimport Core.Array\nimport Core.Decimal\n\npub fn ok() -> Int = { 0 }\n",
       },
       expectOk: true,
     },
@@ -186,7 +185,7 @@ function buildCases(): ProjectCase[] {
     {
       id: "neg/module-path-mismatch",
       files: {
-        "src/Billing/Wrong.tt": "module Billing.Ledger\nlevel L1\nrealm shared\n\npub fn x() -> Int = { 1 }\n",
+        "src/Billing/Wrong.tt": "module Billing.Ledger\nrealm shared\n\npub fn x() -> Int = { 1 }\n",
       },
       expectOk: false,
       expectedErrorCode: "ModulePathMismatch",
@@ -194,7 +193,7 @@ function buildCases(): ProjectCase[] {
     {
       id: "neg/module-not-found",
       files: {
-        "src/App/Main.tt": "module App.Main\nlevel L1\nrealm shared\n\nimport Missing.Dep\n\npub fn x() -> Int = { 1 }\n",
+        "src/App/Main.tt": "module App.Main\nrealm shared\n\nimport Missing.Dep\n\npub fn x() -> Int = { 1 }\n",
       },
       expectOk: false,
       expectedErrorCode: "ModuleNotFound",
@@ -202,8 +201,8 @@ function buildCases(): ProjectCase[] {
     {
       id: "neg/cycle-2-node",
       files: {
-        "src/A.tt": "module A\nlevel L1\nrealm shared\n\nimport B\n\npub fn a() -> Int = { 1 }\n",
-        "src/B.tt": "module B\nlevel L1\nrealm shared\n\nimport A\n\npub fn b() -> Int = { 2 }\n",
+        "src/A.tt": "module A\nrealm shared\n\nimport B\n\npub fn a() -> Int = { 1 }\n",
+        "src/B.tt": "module B\nrealm shared\n\nimport A\n\npub fn b() -> Int = { 2 }\n",
       },
       expectOk: false,
       expectedErrorCode: "ImportCycle",
@@ -219,9 +218,9 @@ function buildCases(): ProjectCase[] {
     {
       id: "neg/cycle-3-node",
       files: {
-        "src/A.tt": "module A\nlevel L1\nrealm shared\n\nimport B\n\npub fn a() -> Int = { 1 }\n",
-        "src/B.tt": "module B\nlevel L1\nrealm shared\n\nimport C\n\npub fn b() -> Int = { 2 }\n",
-        "src/C.tt": "module C\nlevel L1\nrealm shared\n\nimport A\n\npub fn c() -> Int = { 3 }\n",
+        "src/A.tt": "module A\nrealm shared\n\nimport B\n\npub fn a() -> Int = { 1 }\n",
+        "src/B.tt": "module B\nrealm shared\n\nimport C\n\npub fn b() -> Int = { 2 }\n",
+        "src/C.tt": "module C\nrealm shared\n\nimport A\n\npub fn c() -> Int = { 3 }\n",
       },
       expectOk: false,
       expectedErrorCode: "ImportCycle",
@@ -237,8 +236,8 @@ function buildCases(): ProjectCase[] {
     {
       id: "neg/realm-shared-to-server",
       files: {
-        "src/Srv.tt": "module Srv\nlevel L1\nrealm server\n\npub fn s() -> Int = { 1 }\n",
-        "src/Shd.tt": "module Shd\nlevel L1\nrealm shared\n\nimport Srv\n\npub fn x() -> Int = { 2 }\n",
+        "src/Srv.tt": "module Srv\nrealm server\n\npub fn s() -> Int = { 1 }\n",
+        "src/Shd.tt": "module Shd\nrealm shared\n\nimport Srv\n\npub fn x() -> Int = { 2 }\n",
       },
       expectOk: false,
       expectedErrorCode: "RealmViolation",
@@ -246,8 +245,8 @@ function buildCases(): ProjectCase[] {
     {
       id: "neg/realm-shared-to-client",
       files: {
-        "src/Cli.tt": "module Cli\nlevel L1\nrealm client\n\npub fn c() -> Int = { 1 }\n",
-        "src/Shd.tt": "module Shd\nlevel L1\nrealm shared\n\nimport Cli\n\npub fn x() -> Int = { 2 }\n",
+        "src/Cli.tt": "module Cli\nrealm client\n\npub fn c() -> Int = { 1 }\n",
+        "src/Shd.tt": "module Shd\nrealm shared\n\nimport Cli\n\npub fn x() -> Int = { 2 }\n",
       },
       expectOk: false,
       expectedErrorCode: "RealmViolation",
@@ -255,8 +254,8 @@ function buildCases(): ProjectCase[] {
     {
       id: "neg/realm-client-to-server",
       files: {
-        "src/Srv.tt": "module Srv\nlevel L1\nrealm server\n\npub fn s() -> Int = { 1 }\n",
-        "src/Cli.tt": "module Cli\nlevel L1\nrealm client\n\nimport Srv\n\npub fn x() -> Int = { 2 }\n",
+        "src/Srv.tt": "module Srv\nrealm server\n\npub fn s() -> Int = { 1 }\n",
+        "src/Cli.tt": "module Cli\nrealm client\n\nimport Srv\n\npub fn x() -> Int = { 2 }\n",
       },
       expectOk: false,
       expectedErrorCode: "RealmViolation",
@@ -264,8 +263,8 @@ function buildCases(): ProjectCase[] {
     {
       id: "neg/realm-client-to-omitted",
       files: {
-        "src/Internal.tt": "module Internal\nlevel L1\n\npub fn secret() -> Int = { 1 }\n",
-        "src/Cli.tt": "module Cli\nlevel L1\nrealm client\n\nimport Internal\n\npub fn x() -> Int = { 2 }\n",
+        "src/Internal.tt": "module Internal\n\npub fn secret() -> Int = { 1 }\n",
+        "src/Cli.tt": "module Cli\nrealm client\n\nimport Internal\n\npub fn x() -> Int = { 2 }\n",
       },
       expectOk: false,
       expectedErrorCode: "RealmViolation",
@@ -273,8 +272,8 @@ function buildCases(): ProjectCase[] {
     {
       id: "neg/realm-shared-to-omitted",
       files: {
-        "src/Internal.tt": "module Internal\nlevel L1\n\npub fn secret() -> Int = { 1 }\n",
-        "src/Shd.tt": "module Shd\nlevel L1\nrealm shared\n\nimport Internal\n\npub fn x() -> Int = { 2 }\n",
+        "src/Internal.tt": "module Internal\n\npub fn secret() -> Int = { 1 }\n",
+        "src/Shd.tt": "module Shd\nrealm shared\n\nimport Internal\n\npub fn x() -> Int = { 2 }\n",
       },
       expectOk: false,
       expectedErrorCode: "RealmViolation",
@@ -282,8 +281,8 @@ function buildCases(): ProjectCase[] {
     {
       id: "neg/realm-server-to-client",
       files: {
-        "src/Cli.tt": "module Cli\nlevel L1\nrealm client\n\npub fn c() -> Int = { 1 }\n",
-        "src/Srv.tt": "module Srv\nlevel L1\nrealm server\n\nimport Cli\n\npub fn x() -> Int = { 2 }\n",
+        "src/Cli.tt": "module Cli\nrealm client\n\npub fn c() -> Int = { 1 }\n",
+        "src/Srv.tt": "module Srv\nrealm server\n\nimport Cli\n\npub fn x() -> Int = { 2 }\n",
       },
       expectOk: false,
       expectedErrorCode: "RealmViolation",
@@ -291,7 +290,7 @@ function buildCases(): ProjectCase[] {
     {
       id: "neg/duplicate-declaration",
       files: {
-        "src/Dup.tt": "module Dup\nlevel L1\nrealm shared\n\npub fn foo() -> Int = { 1 }\npub fn foo() -> Int = { 2 }\n",
+        "src/Dup.tt": "module Dup\nrealm shared\n\npub fn foo() -> Int = { 1 }\npub fn foo() -> Int = { 2 }\n",
       },
       expectOk: false,
       expectedErrorCode: "DuplicateDeclaration",
@@ -299,7 +298,7 @@ function buildCases(): ProjectCase[] {
     {
       id: "neg/cap-server-in-client",
       files: {
-        "src/Cli.tt": "module Cli\nlevel L1\nrealm client\n\npub cap Db in realm server\n",
+        "src/Cli.tt": "module Cli\nrealm client\n\npub cap Db in realm server\n",
       },
       expectOk: false,
       expectedErrorCode: "RealmViolation",
@@ -307,7 +306,7 @@ function buildCases(): ProjectCase[] {
     {
       id: "neg/cap-server-in-shared",
       files: {
-        "src/Shd.tt": "module Shd\nlevel L1\nrealm shared\n\npub cap Db in realm server\n",
+        "src/Shd.tt": "module Shd\nrealm shared\n\npub cap Db in realm server\n",
       },
       expectOk: false,
       expectedErrorCode: "RealmViolation",
@@ -315,7 +314,7 @@ function buildCases(): ProjectCase[] {
     {
       id: "neg/cap-client-in-server",
       files: {
-        "src/Srv.tt": "module Srv\nlevel L1\nrealm server\n\npub cap Dom in realm client\n",
+        "src/Srv.tt": "module Srv\nrealm server\n\npub cap Dom in realm client\n",
       },
       expectOk: false,
       expectedErrorCode: "RealmViolation",
@@ -323,9 +322,9 @@ function buildCases(): ProjectCase[] {
     {
       id: "neg/ambiguous-leaf-qualifier",
       files: {
-        "src/A/User.tt": "module A.User\nlevel L1\nrealm shared\n\npub fn id() -> Int = { 1 }\n",
-        "src/B/User.tt": "module B.User\nlevel L1\nrealm shared\n\npub fn id() -> Int = { 2 }\n",
-        "src/App/Main.tt": "module App.Main\nlevel L1\nrealm shared\n\nimport A.User\nimport B.User\n\npub fn bad() -> Int = { User.id() }\n",
+        "src/A/User.tt": "module A.User\nrealm shared\n\npub fn id() -> Int = { 1 }\n",
+        "src/B/User.tt": "module B.User\nrealm shared\n\npub fn id() -> Int = { 2 }\n",
+        "src/App/Main.tt": "module App.Main\nrealm shared\n\nimport A.User\nimport B.User\n\npub fn bad() -> Int = { User.id() }\n",
       },
       expectOk: false,
       expectedErrorCode: "AmbiguousModuleQualifier",
@@ -333,8 +332,8 @@ function buildCases(): ProjectCase[] {
     {
       id: "neg/private-symbol-access",
       files: {
-        "src/Other.tt": "module Other\nlevel L1\nrealm shared\n\nfn secret() -> Int = { 42 }\npub fn ok() -> Int = { 1 }\n",
-        "src/App/Main.tt": "module App.Main\nlevel L1\nrealm shared\n\nimport Other\n\npub fn bad() -> Int = { Other.secret() }\n",
+        "src/Other.tt": "module Other\nrealm shared\n\nfn secret() -> Int = { 42 }\npub fn ok() -> Int = { 1 }\n",
+        "src/App/Main.tt": "module App.Main\nrealm shared\n\nimport Other\n\npub fn bad() -> Int = { Other.secret() }\n",
       },
       expectOk: false,
       expectedErrorCode: "PrivateSymbolAccess",
@@ -342,8 +341,8 @@ function buildCases(): ProjectCase[] {
     {
       id: "neg/private-foreign-fn-access",
       files: {
-        "src/Other.tt": "module Other\nlevel L1\nrealm server\n\nforeign npm \"pg\" as Pg\nforeign fn Pg.query(x: Int) -> Int\n",
-        "src/App.tt": "module App\nlevel L1\nrealm server\n\nimport Other\n\npub fn go() -> Int = { Other.Pg.query(x: 1) }\n",
+        "src/Other.tt": "module Other\nrealm server\n\nforeign npm \"pg\" as Pg\nforeign fn Pg.query(x: Int) -> Int\n",
+        "src/App.tt": "module App\nrealm server\n\nimport Other\n\npub fn go() -> Int = { Other.Pg.query(x: 1) }\n",
       },
       expectOk: false,
       expectedErrorCode: "PrivateSymbolAccess",
@@ -351,24 +350,24 @@ function buildCases(): ProjectCase[] {
     {
       id: "pos/overlapping-module-prefix",
       files: {
-        "src/A.tt": "module A\nlevel L1\nrealm shared\n\ntype B = | Bx\n",
-        "src/A/B.tt": "module A.B\nlevel L1\nrealm shared\n\npub fn foo() -> Int = { 1 }\n",
-        "src/App.tt": "module App\nlevel L1\nrealm shared\n\nimport A\nimport A.B\n\npub fn go() -> Int = { A.B.foo() }\n",
+        "src/A.tt": "module A\nrealm shared\n\ntype B = | Bx\n",
+        "src/A/B.tt": "module A.B\nrealm shared\n\npub fn foo() -> Int = { 1 }\n",
+        "src/App.tt": "module App\nrealm shared\n\nimport A\nimport A.B\n\npub fn go() -> Int = { A.B.foo() }\n",
       },
       expectOk: true,
     },
     {
       id: "pos/cap-multi-realm-client-server",
       files: {
-        "src/Cli.tt": "module Cli\nlevel L1\nrealm client\n\npub cap HostIntl in realm client | server\n",
-        "src/Srv.tt": "module Srv\nlevel L1\nrealm server\n\npub cap HostIntl in realm client | server\n",
+        "src/Cli.tt": "module Cli\nrealm client\n\npub cap HostIntl in realm client | server\n",
+        "src/Srv.tt": "module Srv\nrealm server\n\npub cap HostIntl in realm client | server\n",
       },
       expectOk: true,
     },
     {
       id: "neg/cap-multi-realm-in-shared",
       files: {
-        "src/Shd.tt": "module Shd\nlevel L1\nrealm shared\n\npub cap HostIntl in realm client | server\n",
+        "src/Shd.tt": "module Shd\nrealm shared\n\npub cap HostIntl in realm client | server\n",
       },
       expectOk: false,
       expectedErrorCode: "RealmViolation",

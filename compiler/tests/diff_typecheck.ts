@@ -26,6 +26,7 @@
  *   8. 60-level shared tuple DAG performance gate (`< 5 ms` per-check budget / cold-CLI tracked).
  */
 
+import { oracleInput } from "./oracleInput.ts";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -41,8 +42,8 @@ import {
 
 const THIS_DIR = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(THIS_DIR, "../..");
-const CORES_DIR = resolve(REPO_ROOT, "phase0/0b-verify/cores");
-const PILOT_D_DIR = resolve(REPO_ROOT, "phase0/0d-audit-pilot/arms/arm_d_taut");
+const CORES_DIR = resolve(REPO_ROOT, "compiler/tests/cores");
+const PILOT_D_DIR = CORES_DIR;
 
 // =============================================================================
 // Types (exact match to `#304`)
@@ -114,6 +115,9 @@ interface TcCase {
     | "unify"
     | "region"
     | "l1"
+    | "stdlib"
+    | "opaque"
+    | "type"
     | "perf";
   files?: Record<string, string>;
   src?: string;
@@ -126,7 +130,7 @@ interface TcCase {
 // Helpers
 // =============================================================================
 
-function wrapMod(body: string, header = "module Test.Mod\nlevel L3\nrealm shared\n"): string {
+function wrapMod(body: string, header = "module Test.Mod\nrealm shared\n"): string {
   return `${header}\n${body}\n`;
 }
 
@@ -137,7 +141,7 @@ function evalOracle(tc: TcCase): { ok: boolean; code?: string; msg?: string } {
       typecheckProgram(mods);
       return { ok: true };
     }
-    typecheckModule(parseModule(tc.src!));
+    typecheckModule(parseModule(oracleInput(tc.src!)));
     return { ok: true };
   } catch (err) {
     if (err instanceof TautTypeError || err instanceof PatternCompileError) {
@@ -603,14 +607,12 @@ pub fn ok(x: BigId) -> BigId
 
   addFiles("domain/opaque-encapsulation-cross-mod", "domain", {
     "src/Auth/Id.tt": `module Auth.Id
-level L3
 realm shared
 import Core.Text
 pub opaque type AccountId = Text
   invariant !Text.is_empty(self)
 `,
     "src/Auth/Bad.tt": `module Auth.Bad
-level L3
 realm shared
 import Core.Text
 import Auth.Id
@@ -902,7 +904,7 @@ pub fn rec(p: ArrayBuilder(fn() -> ()), x: fn() -> (), go: Bool) -> () = {
     ()
   }
 }
-`, "module Test.Mod\nlevel L1\nrealm shared\n"),
+`, "module Test.Mod\nrealm shared\n"),
     { ok: false, code: "TypeMismatch" },
   );
 
@@ -921,7 +923,7 @@ pub fn rec(p: ArrayBuilder(fn() -> ()), x: fn() -> (), go: Bool) -> () = {
     ()
   }
 }
-`, "module Test.Mod\nlevel L1\nrealm shared\n"),
+`, "module Test.Mod\nrealm shared\n"),
     { ok: true },
   );
 
@@ -930,7 +932,6 @@ pub fn rec(p: ArrayBuilder(fn() -> ()), x: fn() -> (), go: Bool) -> () = {
     "l1/cap-server-ok",
     "l1",
     `module App.Db
-level L1
 realm server
 
 pub cap DbRead in realm server
@@ -948,7 +949,6 @@ pub fn query(x: Int) -> Int
     "l1/cap-server-in-client-rejected",
     "l1",
     `module App.Ui
-level L1
 realm client
 
 pub cap DbRead in realm server
@@ -966,7 +966,6 @@ pub fn render() -> Int
     "l1/cap-missing-from-uses",
     "l1",
     `module App.Svc
-level L1
 realm server
 
 pub cap Clock in realm shared
@@ -990,7 +989,6 @@ pub fn bad_caller() -> Int
     "l1/cap-propagated-in-uses",
     "l1",
     `module App.Svc2
-level L1
 realm server
 
 pub cap Clock in realm shared
@@ -1015,7 +1013,6 @@ pub fn ok_caller() -> Int
     "l1/pure-calls-impure-without-uses",
     "l1",
     `module App.PureLeak
-level L1
 realm server
 
 pub cap Db in realm server
@@ -1280,7 +1277,6 @@ pub fn bad(xs: Array(Int)) -> Int = {
     "l1/fs-cap-in-client-realm",
     "l1",
     `module App.ClientFs
-level L1
 realm client
 
 pub fn bad() -> Int
@@ -1317,9 +1313,9 @@ pub error E =
 
 pub fn bad() -> Int
   fails E
-  ensures outcome == Fail(3)
-= {
-  fail E.A
+= fail E.A
+summary rule "failure" for bad {
+  match outcome { Ok(_) => false, Fail(e) => e == 3, }
 }
 `),
     { ok: false, code: "TypeMismatch" },
@@ -1418,7 +1414,6 @@ pub fn bad(xs: Array(Int)) -> Array(Int) fails Boom = {
     "l1/neon-b5-fnty-ghost-cap",
     "l1",
     `module App.GhostCap
-level L1
 realm server
 
 pub fn bad(f: fn() -> Int uses { NonExistentCap }) -> Int = {
@@ -1430,13 +1425,11 @@ pub fn bad(f: fn() -> Int uses { NonExistentCap }) -> Int = {
 
   addFiles("trait/neon-b5-error-leaf-collision", "trait", {
     "src/A/Mod.tt": `module A.Mod
-level L3
 realm shared
 pub error Err =
   | Bad
 `,
     "src/B/Mod.tt": `module B.Mod
-level L3
 realm shared
 pub error Err =
   | Bad
@@ -1445,7 +1438,6 @@ pub fn boom() -> Int fails Err = {
 }
 `,
     "src/App.tt": `module App
-level L3
 realm shared
 import A.Mod
 import B.Mod
@@ -1542,14 +1534,12 @@ pub fn mk() -> Ev = {
 
   addFiles("domain/neon-b7-cross-mod-opaque-id", "domain", {
     "src/Auth/Id.tt": `module Auth.Id
-level L3
 realm shared
 import Core.Text
 pub opaque type AccountId = Text
   invariant !Text.is_empty(self)
 `,
     "src/Auth/Use.tt": `module Auth.Use
-level L3
 realm shared
 import Auth.Id
 pub fn passthrough(a: Id.AccountId) -> Id.AccountId = {
@@ -1560,12 +1550,10 @@ pub fn passthrough(a: Id.AccountId) -> Id.AccountId = {
 
   addFiles("domain/neon-b7-cross-mod-domain-lit", "domain", {
     "src/Money.tt": `module Money
-level L3
 realm shared
 pub domain Usd = Decimal53(2) in 0.00d..=100.00d
 `,
     "src/Use.tt": `module Use
-level L3
 realm shared
 import Money
 pub fn zero_ish() -> Money.Usd = {
@@ -1619,12 +1607,12 @@ pub error E =
 
 pub fn bad() -> Int
   fails E
-  ensures match outcome {
+= 0
+summary rule "result" for bad {
+  match outcome {
     Ok(v) => v == 0,
     Fail(E.A) => true,
   }
-= {
-  0
 }
 `),
     { ok: false, code: "NonExhaustiveMatch" },
@@ -1634,7 +1622,6 @@ pub fn bad() -> Int
     "l1/neon-b7-foreign-fn-call",
     "l1",
     `module App.Gw
-level L1
 realm server
 
 foreign npm "stripe" as Stripe
@@ -6167,7 +6154,7 @@ pub export fn wrap(n: Int) -> Int = {
   add(
     "domain/c80-c79-8-ofp-inv-rev-reject",
     "domain",
-    `module Test.Mod level L1
+    `module Test.Mod
 
 pub opaque type OFP = FiniteFloat invariant 0.0 < self
 `,
@@ -9153,7 +9140,6 @@ pub export fn wrap(a: Decimal53(2), n: Int) -> Decimal53(2) =
     "unify/c88-rev-447213-blk-boom-ok",
     "unify",
     `module Test.Int
-level L3
 realm shared
 pub error E =
   | A
@@ -9166,7 +9152,6 @@ pub fn f() -> Int fails E = { { boom }()? }
     "unify/c88-rev-447213-blk-boom-where-reject",
     "unify",
     `module Test.Int
-level L3
 realm shared
 pub error E =
   | A
@@ -9697,7 +9682,6 @@ pub export fn wrap() -> B = 42.${"0".repeat(256)}d
     "unify/c90-rev-314159-blk-boom-add-reject",
     "unify",
     `module Test.Mod
-level L3
 realm shared
 pub error E =
   | A
@@ -9710,7 +9694,6 @@ pub fn f() -> Int fails E = { { boom }()? + 1 }
     "unify/c90-rev-r2-blk-boom-add-rhs-ok",
     "unify",
     `module Test.Mod
-level L3
 realm shared
 pub error E =
   | A
@@ -9723,7 +9706,6 @@ pub fn f() -> Int fails E = { 1 + { { boom }()? } }
     "unify/c90-rev-r2-blk-boom-neg-reject",
     "unify",
     `module Test.Mod
-level L3
 realm shared
 pub error E =
   | A
@@ -9878,8 +9860,8 @@ pub export fn main() -> Int = {
     id: "stdlib/c91-astra-p01-paren-user-mod-let-fn-reject",
     group: "stdlib",
     files: {
-      "src/Array.tt": `module Array\nlevel L0\npub let push: fn(Array(Int), Int) -> Bool = fn(xs, x) => true\n`,
-      "src/Probe.tt": `module Probe\nlevel L0\nimport Array\nimport Core.Array\npub export fn main(n: Int) -> Int = Core.Array.len((Array.push)([n], n))\n`,
+      "src/Array.tt": `module Array\npub let push: fn(Array(Int), Int) -> Bool = fn(xs, x) => true\n`,
+      "src/Probe.tt": `module Probe\nimport Array\nimport Core.Array\npub export fn main(n: Int) -> Int = Core.Array.len((Array.push)([n], n))\n`,
     },
     oracleCheck: true,
     expected: { ok: false, code: "TypeMismatch" },
@@ -9888,8 +9870,8 @@ pub export fn main() -> Int = {
     id: "stdlib/c91-astra-p01-paren-user-mod-let-int-reject",
     group: "stdlib",
     files: {
-      "src/Array.tt": `module Array\nlevel L0\npub let push: Int = 1\n`,
-      "src/Probe.tt": `module Probe\nlevel L0\nimport Array\nimport Core.Array\npub export fn main(n: Int) -> Int = Core.Array.len((Array.push)([n], n))\n`,
+      "src/Array.tt": `module Array\npub let push: Int = 1\n`,
+      "src/Probe.tt": `module Probe\nimport Array\nimport Core.Array\npub export fn main(n: Int) -> Int = Core.Array.len((Array.push)([n], n))\n`,
     },
     oracleCheck: true,
     expected: { ok: false, code: "NonCallableType" },
@@ -9905,8 +9887,8 @@ pub export fn main() -> Int = {
       id: `stdlib/c91-astra-p01-paren-user-mod-missing-${m}-reject`,
       group: "stdlib",
       files: {
-        "src/Array.tt": `module Array\nlevel L0\npub fn other() -> Int = 1\n`,
-        "src/Probe.tt": `module Probe\nlevel L0\nimport Array\nimport Core.Array\npub export fn main(n: Int) -> Int = {\n  let _ = (Array.${m})(${args})\n  1\n}\n`,
+        "src/Array.tt": `module Array\npub fn other() -> Int = 1\n`,
+        "src/Probe.tt": `module Probe\nimport Array\nimport Core.Array\npub export fn main(n: Int) -> Int = {\n  let _ = (Array.${m})(${args})\n  1\n}\n`,
       },
       oracleCheck: true,
       expected: { ok: false, code: "UnknownField" },
@@ -10075,7 +10057,6 @@ pub export fn main() -> Int = {
     "unify/c91-neon-m1-chain-fn-r-mid-ok",
     "unify",
     `module Test.Mod
-level L3
 realm shared
 pub error E =
   | A
@@ -10088,7 +10069,6 @@ pub fn f() -> Int fails E = { 1 + { { boom }()? } + 2 }
     "unify/c91-neon-m1-chain-fn-r-end-ok",
     "unify",
     `module Test.Mod
-level L3
 realm shared
 pub error E =
   | A
@@ -10118,8 +10098,8 @@ pub export fn main(n: Int) -> Bool = {
     id: "stdlib/c92-pipe-imported-array-let-closure-ok",
     group: "stdlib",
     files: {
-      "src/Array.tt": `module Array\nlevel L0\npub let f: fn(Int, Int) -> Int = fn(a, b) => a * 10 + b\n`,
-      "src/Main.tt": `module Main\nlevel L0\nimport Array\npub export fn main(n: Int) -> Int = n |> Array.f(2)\n`,
+      "src/Array.tt": `module Array\npub let f: fn(Int, Int) -> Int = fn(a, b) => a * 10 + b\n`,
+      "src/Main.tt": `module Main\nimport Array\npub export fn main(n: Int) -> Int = n |> Array.f(2)\n`,
     },
     oracleCheck: true,
     expected: { ok: true },
@@ -10128,8 +10108,8 @@ pub export fn main(n: Int) -> Bool = {
     id: "stdlib/c92-pipe-imported-foo-let-closure-ok",
     group: "stdlib",
     files: {
-      "src/Foo.tt": `module Foo\nlevel L0\npub let f: fn(Int, Int) -> Int = fn(a, b) => a * 10 + b\n`,
-      "src/Main.tt": `module Main\nlevel L0\nimport Foo\npub export fn main(n: Int) -> Int = n |> Foo.f(2)\n`,
+      "src/Foo.tt": `module Foo\npub let f: fn(Int, Int) -> Int = fn(a, b) => a * 10 + b\n`,
+      "src/Main.tt": `module Main\nimport Foo\npub export fn main(n: Int) -> Int = n |> Foo.f(2)\n`,
     },
     oracleCheck: true,
     expected: { ok: true },
@@ -10232,8 +10212,8 @@ pub export fn mk5(n: Int) -> Array(D) = {
     id: "stdlib/c92-neon-b5-user-array-let-pipes-ok",
     group: "stdlib",
     files: {
-      "src/Array.tt": `module Array\nlevel L0\npub let len: fn(Array(Int)) -> Int = fn(xs) => 999\npub let foo: fn(Int) -> Int = fn(x) => x + 1\n`,
-      "src/Main.tt": `module Main\nlevel L0\nimport Array\nimport Core.Array\npub export fn main(n: Int) -> Int = ([1, 2] |> Array.len) + ([1, 2] |> Array.len()) + (n |> Array.foo()) + (n |> Array.foo)\n`,
+      "src/Array.tt": `module Array\npub let len: fn(Array(Int)) -> Int = fn(xs) => 999\npub let foo: fn(Int) -> Int = fn(x) => x + 1\n`,
+      "src/Main.tt": `module Main\nimport Array\nimport Core.Array\npub export fn main(n: Int) -> Int = ([1, 2] |> Array.len) + ([1, 2] |> Array.len()) + (n |> Array.foo()) + (n |> Array.foo)\n`,
     },
     oracleCheck: true,
     expected: { ok: true },
@@ -10292,8 +10272,8 @@ pub fn ok_eq() -> Bool = {
     id: "stdlib/c93-neon-b8-direct-array-let-len-reject",
     group: "stdlib",
     files: {
-      "src/Array.tt": `module Array\nlevel L0\npub let len: fn(Array(Int)) -> Int = fn(xs) => 999\n`,
-      "src/Main.tt": `module Main\nlevel L0\nimport Array\nimport Core.Array\npub export fn main() -> Int = Array.len([1, 2])\n`,
+      "src/Array.tt": `module Array\npub let len: fn(Array(Int)) -> Int = fn(xs) => 999\n`,
+      "src/Main.tt": `module Main\nimport Array\nimport Core.Array\npub export fn main() -> Int = Array.len([1, 2])\n`,
     },
     oracleCheck: true,
     expected: { ok: false, code: "UnknownField" },
@@ -10302,8 +10282,8 @@ pub fn ok_eq() -> Bool = {
     id: "stdlib/c93-neon-b1-pipe-fallible-let-closure-ok",
     group: "stdlib",
     files: {
-      "src/Foo.tt": `module Foo\nlevel L3\npub error E = | Boom\npub let f: fn(Int) -> Int fails E = fn(x) => { if x == 0 { fail E.Boom } else { x } }\n`,
-      "src/Main.tt": `module Main\nlevel L3\nimport Foo\npub export fn main(n: Int) -> Int = try { n |> Foo.f() } catch { Boom => 99 }\n`,
+      "src/Foo.tt": `module Foo\npub error E = | Boom\npub let f: fn(Int) -> Int fails E = fn(x) => { if x == 0 { fail E.Boom } else { x } }\n`,
+      "src/Main.tt": `module Main\nimport Foo\npub export fn main(n: Int) -> Int = try { n |> Foo.f() } catch { Boom => 99 }\n`,
     },
     oracleCheck: true,
     expected: { ok: true },
@@ -10371,7 +10351,6 @@ pub export fn main(n: Int) -> Bool = {
     "stdlib/c94-neon-c93-b1-local-fallible-closure-pipe-ok",
     "stdlib",
     `module Test.Mod
-level L3
 realm shared
 pub error E = | Boom
 pub export fn main(n: Int) -> Int = {
@@ -10390,7 +10369,6 @@ pub export fn main(n: Int) -> Int = {
     "stdlib/c95-astra-p04-fold-step-block-try-ok",
     "stdlib",
     `module Test.Mod
-level L3
 realm shared
 import Core.Array
 pub error E = | Boom
@@ -10408,7 +10386,6 @@ pub export fn main(n: Int) -> Int = try {
     "stdlib/c95-astra-p04-pipe-fold-step-block-try-ok",
     "stdlib",
     `module Test.Mod
-level L3
 realm shared
 import Core.Array
 pub error E = | Boom
@@ -10426,7 +10403,6 @@ pub export fn main(n: Int) -> Int = try {
     "stdlib/c95-astra-p04-map-cb-block-try-ok",
     "stdlib",
     `module Test.Mod
-level L3
 realm shared
 import Core.Array
 pub error E = | Boom
@@ -10444,7 +10420,6 @@ pub export fn main(n: Int) -> Int = try {
     "stdlib/c95-astra-p04-pipe-map-cb-block-try-ok",
     "stdlib",
     `module Test.Mod
-level L3
 realm shared
 import Core.Array
 pub error E = | Boom
@@ -10849,7 +10824,10 @@ pub fn f(q: D) -> D = {
     "type",
     wrapMod(`
 pub error E = | Boom
-pub fn chk(o: Outcome(Text, E)) -> Int ensures match o { Ok(s) => s + 1 == 2, Fail(_) => false, } = 1
+pub fn chk(o: Outcome(Text, E)) -> Int = 1
+summary rule "result" for chk {
+  match o { Ok(s) => s + 1 == 2, Fail(_) => false, }
+}
 `),
     { ok: false, code: "TypeMismatch" },
   );
@@ -10858,7 +10836,10 @@ pub fn chk(o: Outcome(Text, E)) -> Int ensures match o { Ok(s) => s + 1 == 2, Fa
     "type",
     wrapMod(`
 pub error E = | Boom
-pub fn chk(o: Outcome(Text, E)) -> Int ensures match o { Ok(s) => s == "hi", Fail(_) => false, } = 1
+pub fn chk(o: Outcome(Text, E)) -> Int = 1
+summary rule "result" for chk {
+  match o { Ok(s) => s == "hi", Fail(_) => false, }
+}
 `),
     { ok: true },
   );
@@ -11304,7 +11285,10 @@ pub fn main(b: Box(E)) -> Int = match b { Box { val: E.A } => 1, }
     "pattern",
     wrapMod(`
 pub error E = | A | B
-pub fn f(o: Outcome(Int, E)) -> Bool ensures match o { Ok(_) | Fail(_) => true, } = true
+pub fn f(o: Outcome(Int, E)) -> Bool = true
+summary rule "result" for f {
+  match o { Ok(_) | Fail(_) => true, }
+}
 `),
     { ok: true },
   );
@@ -11313,7 +11297,10 @@ pub fn f(o: Outcome(Int, E)) -> Bool ensures match o { Ok(_) | Fail(_) => true, 
     "pattern",
     wrapMod(`
 pub error E = | A | B
-pub fn f(n: Int) -> Int fails E ensures match outcome { Ok(v) => v == 0, Fail(E.A) => true, Fail(E.B) => true, } = n
+pub fn f(n: Int) -> Int fails E = n
+summary rule "result" for f {
+  match outcome { Ok(v) => v == 0, Fail(E.A) => true, Fail(E.B) => true, }
+}
 `),
     { ok: true },
   );
@@ -11322,7 +11309,10 @@ pub fn f(n: Int) -> Int fails E ensures match outcome { Ok(v) => v == 0, Fail(E.
     "pattern",
     wrapMod(`
 pub error E = | A | B
-pub fn f(n: Int) -> Int fails E ensures match outcome { Ok(v) => v == 0, Fail(E.A) => true, } = n
+pub fn f(n: Int) -> Int fails E = n
+summary rule "result" for f {
+  match outcome { Ok(v) => v == 0, Fail(E.A) => true, }
+}
 `),
     { ok: false, code: "NonExhaustiveMatch" },
   );
@@ -11331,7 +11321,10 @@ pub fn f(n: Int) -> Int fails E ensures match outcome { Ok(v) => v == 0, Fail(E.
     "pattern",
     wrapMod(`
 pub error E = | A | B
-pub fn f(n: Int) -> Int fails E ensures match outcome { Ok(_) => true, Fail(E.A | E.B) => true, } = n
+pub fn f(n: Int) -> Int fails E = n
+summary rule "result" for f {
+  match outcome { Ok(_) => true, Fail(E.A | E.B) => true, }
+}
 `),
     { ok: true },
   );
@@ -11359,7 +11352,10 @@ pub fn f(o: Outcome(Int, E)) -> Int = match o { Ok(v) => v, Fail(E.A) => 1, }
     wrapMod(`
 pub error E1 = | A1
 pub error E2 = | B1
-pub fn f(n: Int) -> Int fails { E1, E2 } ensures match outcome { Ok(_) => true, Fail(E1.A1) => true, Fail(E2.B1) => true, } = n
+pub fn f(n: Int) -> Int fails { E1, E2 } = n
+summary rule "result" for f {
+  match outcome { Ok(_) => true, Fail(E1.A1) => true, Fail(E2.B1) => true, }
+}
 `),
     { ok: true },
   );
@@ -11369,7 +11365,10 @@ pub fn f(n: Int) -> Int fails { E1, E2 } ensures match outcome { Ok(_) => true, 
     wrapMod(`
 pub error E1 = | A1
 pub error E2 = | B1
-pub fn f(n: Int) -> Int fails { E1, E2 } ensures match outcome { Ok(_) => true, Fail(E2.B1) => true, } = n
+pub fn f(n: Int) -> Int fails { E1, E2 } = n
+summary rule "result" for f {
+  match outcome { Ok(_) => true, Fail(E2.B1) => true, }
+}
 `),
     { ok: false, code: "NonExhaustiveMatch" },
   );
@@ -11379,7 +11378,10 @@ pub fn f(n: Int) -> Int fails { E1, E2 } ensures match outcome { Ok(_) => true, 
     wrapMod(`
 type Opt(a) = | Some(a) | None
 pub error E = | A
-pub fn f(o: Outcome(Opt(Int), E)) -> Bool ensures match o { Ok(Some(_)) => true, Ok(None) => true, Fail(E.A) => true, } = true
+pub fn f(o: Outcome(Opt(Int), E)) -> Bool = true
+summary rule "result" for f {
+  match o { Ok(Some(_)) => true, Ok(None) => true, Fail(E.A) => true, }
+}
 `),
     { ok: true },
   );
@@ -11389,8 +11391,8 @@ pub fn f(o: Outcome(Opt(Int), E)) -> Bool ensures match o { Ok(Some(_)) => true,
     wrapMod(`
 pub error E = | Boom | Ok
 pub fn g(x: Int) -> Int fails E
-  ensures match outcome { Ok(v) => v == x, Fail(_) => true, }
 = x
+summary rule "identity" for g { match outcome { Ok(v) => v == x, Fail(_) => true, } }
 `),
     { ok: true },
   );
@@ -11929,7 +11931,13 @@ pub fn f(o: Outcome(Int, E), n: Int) -> Int = match (o, n) { (Ok(x), _) => x, (F
     "pattern",
     wrapMod(`
 pub error E = | Bad
-pub fn f(n: Int) -> Int fails E ensures match (outcome, true) { (Ok(x), _) => x == n, (Fail(E.Bad), _) => true, } = n
+pub fn f(n: Int) -> Int fails E = n
+summary rule "result" for f {
+  match outcome {
+    Ok(value) => match (value, true) { (x, _) => x == n, },
+    Fail(E.Bad) => true,
+  }
+}
 `),
     { ok: true },
   );
@@ -12074,7 +12082,10 @@ pub fn f(m: RoundingMode) -> Int = match m { Core.RoundingMode.HalfEven => 1, Co
     "pattern",
     wrapMod(`
 pub error E = | X
-pub fn g(n: Int) -> Outcome(Int, E) ensures match outcome { Ok(_) => true, Fail(_) => true, } = Ok(n)
+pub fn g(n: Int) -> Outcome(Int, E) = Ok(n)
+summary rule "result" for g {
+  match outcome { Ok(_) => true, Fail(_) => true, }
+}
 `),
     { ok: true },
   );

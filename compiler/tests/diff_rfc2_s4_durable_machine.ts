@@ -3,7 +3,7 @@
  * Automatic Finite `Machine` Transition Counters (`diff_rfc2_s4_durable_machine.ts`)
  *
  * Verifies on BOTH Bun (JSC) and Node (V8):
- *   §0. `tautc fmt --check std/Std/Durable.tt`, pure `level L3` / `realm shared`
+ *   §0. `tautc fmt --check std/Std/Durable.tt`, `realm shared`
  *       purity audit (zero FFI, zero `uses`, zero `assume`, `0 B` JS runtime),
  *       multi-realm importability (`client`, `server`, `shared`), static PII /
  *       dynamic-`Text` rejection on `Std.Durable.record_transition`, and
@@ -46,6 +46,7 @@
  *   node compiler/tests/diff_rfc2_s4_durable_machine.ts [--bin <path-to-tautc>]
  */
 
+import { lockContracts } from "./rulesV1.ts";
 import { countTestZ3 as countLiveZ3 } from "./helpers/process_leaks.ts";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -212,7 +213,6 @@ interface VerifyJson {
   totalDurationMs?: number;
   modules: Array<{
     module: string;
-    level: string;
     allProved: boolean;
     functions: Array<{
       fnName: string;
@@ -248,7 +248,6 @@ function summarizeVerify(rep: VerifyJson) {
 }
 
 const ORDER_SAGA_APP_SOURCE = `module App.OrderSaga
-level L1
 realm server
 
 import Core.Array
@@ -848,7 +847,7 @@ fn sq_drive_saga_loop(
               -- CRASH AFTER EXTERNAL SIDE EFFECT EXECUTED, BEFORE OUTBOX ACK!
               -- Advance time past lease expiry (500ms) and verify dead worker's late ack is rejected.
               let late_time = now_ms + 600
-              let late_ack = TautPg.Outbox.sqlite_ack(id: row.id, worker_id: worker_id, now_ms: late_time)?
+              let late_ack = TautPg.Outbox.sqlite_ack(id: row.id, worker_id: worker_id, fencing_token: row.fencing_token, now_ms: late_time)?
               let rej = match late_ack {
                 Std.Outbox.AckDecision.AckRejectedStaleLease => true,
                 Std.Outbox.AckDecision.AckAccepted => false,
@@ -867,7 +866,7 @@ fn sq_drive_saga_loop(
                 iters_left: iters_left - 1,
               )?
             } else {
-              let _ = TautPg.Outbox.sqlite_ack(id: row.id, worker_id: worker_id, now_ms: now_ms + 5)?
+              let _ = TautPg.Outbox.sqlite_ack(id: row.id, worker_id: worker_id, fencing_token: row.fencing_token, now_ms: now_ms + 5)?
               if fault_kind == 4 && fault_step == env.step_seq && !fault_fired {
                 -- CRASH RIGHT AFTER OUTBOX ACK, BEFORE NEXT SAGA STEP TRANSITION!
                 sq_drive_saga_loop(
@@ -1572,7 +1571,7 @@ fn pg_drive_saga_loop(
             }
             if fault_kind == 3 && fault_step == env.step_seq && !fault_fired {
               let late_time = now_ms + 600
-              let late_ack = TautPg.Outbox.pg_ack(id: row.id, worker_id: worker_id, now_ms: late_time).await?
+              let late_ack = TautPg.Outbox.pg_ack(id: row.id, worker_id: worker_id, fencing_token: row.fencing_token, now_ms: late_time).await?
               let rej = match late_ack {
                 Std.Outbox.AckDecision.AckRejectedStaleLease => true,
                 Std.Outbox.AckDecision.AckAccepted => false,
@@ -1592,7 +1591,7 @@ fn pg_drive_saga_loop(
                 iters_left: iters_left - 1,
               ).await?
             } else {
-              let _ = TautPg.Outbox.pg_ack(id: row.id, worker_id: worker_id, now_ms: now_ms + 5).await?
+              let _ = TautPg.Outbox.pg_ack(id: row.id, worker_id: worker_id, fencing_token: row.fencing_token, now_ms: now_ms + 5).await?
               if fault_kind == 4 && fault_step == env.step_seq && !fault_fired {
                 pg_drive_saga_loop(
                   pg_key: pg_key,
@@ -1994,7 +1993,6 @@ pub export fn test_counter_table_and_trace_propagation() -> Text = {
 `;
 
 const CONSUMER_LAWS_SOURCE = `module Verify.OrderSagaLaws
-level L3
 realm shared
 
 import Core.Array
@@ -2008,10 +2006,6 @@ pub fn wire_version_mismatch_blocks_advance(
   v_expected: Int,
 ) -> Bool
   requires v_expected >= 1 && v_expected != env.schema_version
-  ensures match outcome {
-    Ok(ok) => ok == true,
-    Fail(_) => false,
-  }
 = !Verify.Durable.is_schema_compatible(
   expected_version: v_expected,
   expected_hash: env.schema_hash,
@@ -2031,10 +2025,6 @@ pub fn op_key_restart_deterministic(
   action_name: Text,
 ) -> Bool
   requires !Text.is_empty(tenant) && !Text.is_empty(saga_id) && step_seq >= 0 && step_seq <= 1_000_000_000 && !Text.is_empty(action_name)
-  ensures match outcome {
-    Ok(ok) => ok == true,
-    Fail(_) => false,
-  }
 = {
   let k1 = Verify.Durable.next_op_key(tenant: tenant, saga_id: saga_id, step_seq: step_seq, action_name: action_name)
   let k2 = Verify.Durable.next_op_key(tenant: tenant, saga_id: saga_id, step_seq: step_seq, action_name: action_name)
@@ -2049,10 +2039,6 @@ pub fn compensation_budget_exhaustion_terminates(
   requires env.status == Verify.Durable.SagaStatus.Compensating
   requires env.comp_steps_taken == env.max_comp_steps
   requires env.step_seq < 1_000_000_000
-  ensures match outcome {
-    Ok(ok) => ok == true,
-    Fail(_) => false,
-  }
 = Verify.Durable.compensation_remaining(env) == 0 && Verify.Durable.can_advance(env: env, expected_version: env.schema_version, expected_hash: env.schema_hash) && !Verify.Durable.is_terminal(env.status)
 
 -- Law 4: Finite 8-edge order saga transition counter table stays strictly
@@ -2062,14 +2048,26 @@ pub fn finite_order_saga_cardinality_bound(
   edges: Array(Verify.Durable.TransitionEdge),
 ) -> Bool
   requires Array.len(edges) <= 1_000_000
-  ensures match outcome {
-    Ok(ok) => ok == true,
-    Fail(_) => false,
-  }
 = {
   let t0 = Verify.Durable.new_counter_table(state_count: 8, msg_count: 8, edge_count: 8)
   let t1 = Verify.Durable.record_trace(table: t0, edges: edges)
   Verify.Durable.is_cardinality_bounded(t1) && t1.distinct_label_sets <= 8 && t1.distinct_label_sets <= Verify.Durable.max_transition_cardinality(state_count: 8, msg_count: 8) && t1.total_recorded == Array.len(edges)
+}
+
+summary rule "wire version mismatch blocks advance" for wire_version_mismatch_blocks_advance {
+  result == true
+}
+
+summary rule "op key restart deterministic" for op_key_restart_deterministic {
+  result == true
+}
+
+summary rule "compensation budget exhaustion terminates" for compensation_budget_exhaustion_terminates {
+  result == true
+}
+
+summary rule "finite order saga cardinality bound" for finite_order_saga_cardinality_bound {
+  result == true
 }
 `;
 
@@ -2116,7 +2114,7 @@ async function main(): Promise<void> {
 
       const src = readFileSync(durablePath, "utf8");
       check(src.includes("module Std.Durable"), "§0 must declare module Std.Durable");
-      check(src.includes("level L3"), "§0 must declare level L3");
+
       check(src.includes("realm shared"), "§0 must declare realm shared");
       check(!src.includes("foreign "), "§0 Std.Durable must be 100% pure Taut (0 B JS runtime, zero foreign fn)");
       check(!src.includes("uses {"), "§0 Std.Durable must have empty effect set (uses {})");
@@ -2127,7 +2125,6 @@ async function main(): Promise<void> {
         const proj = mkTmp(`taut_dur_realm_${realm}_`);
         writeFiles(proj, {
           "src/RealmSmoke.tt": `module RealmSmoke
-level L3
 realm ${realm}
 
 import Std.Durable
@@ -2157,7 +2154,6 @@ pub fn smoke() -> Int = {
       const piiGuardProj = mkTmp("taut_dur_pii_guard_");
       writeFiles(piiGuardProj, {
         "src/BadPii.tt": `module BadPii
-level L1
 realm server
 
 import Std.Durable
@@ -2179,6 +2175,7 @@ pub fn bad(order_id: Text) -> Std.Durable.TransitionMetric =
         "src/Verify/Durable.tt": src.replace("module Std.Durable", "module Verify.Durable"),
         "src/Verify/OrderSagaLaws.tt": CONSUMER_LAWS_SOURCE,
       });
+      lockContracts(bin, verifyDir, ["--std-dir", pinnedStd]);
       const verRes = runTautc(bin, [
         "--std-dir",
         pinnedStd,
@@ -2189,7 +2186,7 @@ pub fn bad(order_id: Text) -> Std.Durable.TransitionMetric =
         verifyDir,
       ]);
       check(verRes.status === 0, `§0 verify --ci failed:\n${verRes.stdout}\n${verRes.stderr}`);
-      const rep = JSON.parse(verRes.stdout.trim()) as VerifyJson;
+      const rep = JSON.parse(verRes.stdout.trim()).report as VerifyJson;
       const sum = summarizeVerify(rep);
       check(rep.allProved === true, "§0 verify --ci allProved must be true");
       check(sum.provedModulo === 0, `§0 verify --ci expected 0 ProvedModulo, got ${sum.provedModulo}`);
@@ -2221,6 +2218,7 @@ pub fn bad(order_id: Text) -> Std.Durable.TransitionMetric =
       const verifyMutantRefuted = (label: string, mutatedSrc: string, targetFn: string) => {
         const mutDir = mkTmp(`taut_dur_mut_${label}_`);
         writeFiles(mutDir, { "src/Verify/Durable.tt": mutatedSrc });
+        lockContracts(bin, mutDir, ["--std-dir", pinnedStd]);
         const mr = runTautc(bin, [
           "--std-dir",
           pinnedStd,
@@ -2231,7 +2229,7 @@ pub fn bad(order_id: Text) -> Std.Durable.TransitionMetric =
           mutDir,
         ]);
         check(mr.status !== 0, `§0 mutant '${label}' MUST fail verify --ci, got rc=${mr.status}`);
-        const mrep = JSON.parse(mr.stdout.trim()) as VerifyJson;
+        const mrep = JSON.parse(mr.stdout.trim()).report as VerifyJson;
         check(mrep.allProved === false, `§0 mutant '${label}' must have allProved=false`);
         const mfn = mrep.modules.find((m) => m.module === "Verify.Durable")?.functions.find((f) => f.fnName === targetFn);
         check(
@@ -2287,7 +2285,6 @@ pub fn bad(order_id: Text) -> Std.Durable.TransitionMetric =
       const dupDist = join(dupProj, "dist");
       writeFiles(dupProj, {
         "src/DupTable.tt": `module DupTable
-level L1
 realm shared
 
 import Std.Durable

@@ -170,6 +170,23 @@ await test("sidecar runtimes (_taut_sql, _taut_services, _taut_stream, _taut_asy
 // 2. SQLite Migrations (SHA-256 + Tamper Refusal) & Full Workshop CRUD
 // =============================================================================
 
+await test("An ignored insert returns a typed failure instead of indexing an empty RETURNING result", async () => {
+  const file = join(mkTmp("ws_empty_returning_"), "workshop.sqlite");
+  expectOk(RoomStore.api_init_db(file), "initialize file database");
+  const db = isBun
+    ? new (await import("bun:sqlite")).Database(file)
+    : new (await import("node:sqlite")).DatabaseSync(file);
+  try {
+    db.exec("CREATE TRIGGER skip_insert BEFORE INSERT ON presentations BEGIN SELECT RAISE(IGNORE); END;");
+  } finally {
+    db.close();
+  }
+  const result = RoomStore.api_create_room(file, "New room") as Outcome<unknown>;
+  assert(!result.ok, "The insert unexpectedly returned a presentation");
+  assertEq(result.error.kind, "Workshop.RoomStore.StoreError.SqlFailure", "ignored insert");
+  assertEq(result.error.details?.[0], "Expected exactly one RETURNING row", "cardinality diagnostic");
+});
+
 await test("SQLite :memory: migrations, tamper refusal, presentation/poll CRUD, edit lock, hidden results, join-code rotation & participant removal", () => {
   const s = expectOk<{
     presentation_count: number;

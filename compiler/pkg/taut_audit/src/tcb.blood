@@ -61,7 +61,6 @@ pub struct RemoteFnEntry {
 pub struct ModuleTcb {
     pub module_name: str,
     pub file_path: str,
-    pub level: str,
     pub realm: str,
     pub contracts_sha256: str,
     pub exports_sha256: str,
@@ -120,15 +119,6 @@ pub fn sha256_hex_bytes(data: [u8]) -> str {
     try { taut_base.hex32(digest)? } catch { std.Malformed { .. } => "" }
 }
 
-pub fn level_rank(l: taut_syntax.AssuranceLevel) -> u8 {
-    match l {
-        taut_syntax.AssuranceLevel.L0 => 0u8,
-        taut_syntax.AssuranceLevel.L1 => 1u8,
-        taut_syntax.AssuranceLevel.L2 => 2u8,
-        taut_syntax.AssuranceLevel.L3 => 3u8,
-    }
-}
-
 pub fn realm_rank(r: taut_syntax.Realm) -> u8 {
     match r {
         taut_syntax.Realm.Server => 0u8,
@@ -175,6 +165,29 @@ pub fn attr_is(ast: taut_syntax.Ast, attrs: taut_syntax.SliceRange, target: view
         i = i + 1u32
     }
     false
+}
+
+/// Prints one `uses` item so that equal rows print equally: `sync e` is
+/// shorthand for `e without { Async }`, and excluded capabilities are a set.
+fn push_row_item(mut out: std.bytes.Bytes, item: view str) {
+    let (info, name) = taut_syntax.Ast.parse_row_item_str(item)
+    if !info.is_row { out.push_str(item); return }
+    if info.is_spread { out.push_str("..") }
+    out.push_str(name)
+    let excluded = taut_syntax.Ast.parse_row_exclusions_str(item)
+    if info.is_sync { excluded.push("Async") }
+    if excluded.len() == 0u64 { return }
+    taut_core.sort_strs(mut excluded)
+    out.push_str(" without{")
+    let i = 0u64
+    while i < excluded.len() {
+        if i == 0u64 || excluded[i] != excluded[i - 1u64] {
+            if i > 0u64 { out.push_str(",") }
+            out.push_str(excluded[i])
+        }
+        i = i + 1u64
+    }
+    out.push_byte(125u8)
 }
 
 pub fn push_type_compact(mut out: std.bytes.Bytes, ast: taut_syntax.Ast, ty_id: u32, depth: u32) {
@@ -255,7 +268,7 @@ pub fn push_type_compact(mut out: std.bytes.Bytes, ast: taut_syntax.Ast, ty_id: 
                 let ui: u32 = 0u32
                 while ui < uses.len {
                     if ui > 0u32 { out.push_str(",") }
-                    out.push_str(ast.path_str(ast.id_pool[(uses.start + ui).to_u64()]))
+                    push_row_item(mut out, ast.path_str(ast.id_pool[(uses.start + ui).to_u64()]))
                     ui = ui + 1u32
                 }
                 out.push_byte(125u8)
@@ -701,7 +714,7 @@ pub fn push_fn_sig_compact(mut out: std.bytes.Bytes, ast: taut_syntax.Ast, fd: t
         let ui: u32 = 0u32
         while ui < fd.uses.len {
             if ui > 0u32 { out.push_str(",") }
-            out.push_str(ast.path_str(ast.id_pool[(fd.uses.start + ui).to_u64()]))
+            push_row_item(mut out, ast.path_str(ast.id_pool[(fd.uses.start + ui).to_u64()]))
             ui = ui + 1u32
         }
         out.push_byte(125u8)
@@ -731,13 +744,6 @@ pub fn push_fn_contracts_compact(mut out: std.bytes.Bytes, ast: taut_syntax.Ast,
         out.push_str(" dec:")
         push_expr_compact(mut out, ast, fd.decreases, 0u32)
     }
-    let ui: u32 = 0u32
-    while ui < fd.unspecified.len {
-        let uid = ast.id_pool[(fd.unspecified.start + ui).to_u64()]
-        out.push_str(" unspec:")
-        out.push_str(ast.idents[uid.to_u64()].name)
-        ui = ui + 1u32
-    }
 }
 
 pub fn fn_contracts_compact_str(ast: taut_syntax.Ast, fd: taut_syntax.FnDecl) -> str {
@@ -748,10 +754,8 @@ pub fn fn_contracts_compact_str(ast: taut_syntax.Ast, fd: taut_syntax.FnDecl) ->
 
 pub fn compute_exports_sha256(ast: taut_syntax.Ast) -> str {
     let out = std.bytes.Bytes.new()
-    out.push_str("TAUT_EXPORTS_SHA256_V1:")
+    out.push_str("TAUT_EXPORTS_SHA256_V2:")
     out.push_str(ast.path_str(ast.header.name))
-    out.push_str(" level=")
-    out.push_str(ast.header.level.as_str())
     out.push_str(" realm=")
     out.push_str(taut_core.effective_realm_of(ast.header).as_str())
     let di: u64 = 0u64
@@ -903,7 +907,7 @@ pub fn compute_contracts_sha256(ast: taut_syntax.Ast) -> str {
                 }
             }
             taut_syntax.TopDecl.Fn(fd) => {
-                if fd.req_clauses.len > 0u32 || fd.ens_clauses.len > 0u32 || fd.decreases != taut_syntax.NO_ID || fd.unspecified.len > 0u32 {
+                if fd.req_clauses.len > 0u32 || fd.ens_clauses.len > 0u32 || fd.decreases != taut_syntax.NO_ID {
                     out.push_str("\nFN ")
                     out.push_str(ast.idents[fd.name.to_u64()].name)
                     push_fn_contracts_compact(mut out, ast, fd)
@@ -1232,6 +1236,28 @@ pub fn extract_foreign_fn_entry(ast: taut_syntax.Ast, ff: taut_syntax.ForeignFnD
     }
 }
 
+pub fn params_text(ast: taut_syntax.Ast, params: taut_syntax.SliceRange) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u32 = 0u32
+    while i < params.len {
+        if i > 0u32 { out.push_str(",") }
+        let p = ast.fn_params[(params.start + i).to_u64()]
+        if p.positional { out.push_str("pos:") }
+        out.push_str(ast.idents[p.name.to_u64()].name)
+        out.push_byte(58u8)
+        push_type_compact(mut out, ast, p.ty, 0u32)
+        i = i + 1u32
+    }
+    try { out.into_str()? } catch { std.Malformed { .. } => "" }
+}
+
+pub fn type_text(ast: taut_syntax.Ast, ty: u32) -> str {
+    if ty == taut_syntax.NO_ID { return "" }
+    let out = std.bytes.Bytes.new()
+    push_type_compact(mut out, ast, ty, 0u32)
+    try { out.into_str()? } catch { std.Malformed { .. } => "" }
+}
+
 pub fn extract_foreign_component_entry(ast: taut_syntax.Ast, fc: taut_syntax.ForeignComponentDecl) -> ForeignComponentEntry {
     let from: str = ""
     let props: str = ""
@@ -1267,25 +1293,8 @@ pub fn extract_foreign_component_entry(ast: taut_syntax.Ast, fc: taut_syntax.For
         ci = ci + 1u32
     }
 
-    let pbuf = std.bytes.Bytes.new()
-    let pi: u32 = 0u32
-    while pi < fc.params.len {
-        if pi > 0u32 { pbuf.push_str(",") }
-        let fp = ast.fn_params[(fc.params.start + pi).to_u64()]
-        if fp.positional { pbuf.push_str("pos:") }
-        pbuf.push_str(ast.idents[fp.name.to_u64()].name)
-        pbuf.push_byte(58u8)
-        push_type_compact(mut pbuf, ast, fp.ty, 0u32)
-        pi = pi + 1u32
-    }
-    let params_s = try { std.bytes.Bytes.into_str(move pbuf)? } catch { std.Malformed { .. } => "" }
-    let ret_s: str = if fc.ret_type != taut_syntax.NO_ID {
-        let rbuf = std.bytes.Bytes.new()
-        push_type_compact(mut rbuf, ast, fc.ret_type, 0u32)
-        try { std.bytes.Bytes.into_str(move rbuf)? } catch { std.Malformed { .. } => "" }
-    } else {
-        ""
-    }
+    let params_s = params_text(ast, fc.params)
+    let ret_s = type_text(ast, fc.ret_type)
 
     ForeignComponentEntry {
         name: ast.idents[fc.name.to_u64()].name.clone(),
@@ -1443,7 +1452,6 @@ pub fn collect_module_tcb(ast: taut_syntax.Ast, file_path: view str) -> ModuleTc
     ModuleTcb {
         module_name,
         file_path: file_path.to_owned(),
-        level: ast.header.level.as_str(),
         realm: taut_core.effective_realm_of(ast.header).as_str(),
         contracts_sha256,
         exports_sha256,
@@ -1523,8 +1531,6 @@ pub fn dump_tcb_json(report: TcbReport) -> std.bytes.Bytes {
         push_json_str(mut out, m.module_name)
         out.push_str(",\"file\":")
         push_json_str(mut out, m.file_path)
-        out.push_str(",\"level\":")
-        push_json_str(mut out, m.level)
         out.push_str(",\"realm\":")
         push_json_str(mut out, m.realm)
         out.push_str(",\"contracts_sha256\":")

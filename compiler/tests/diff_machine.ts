@@ -351,7 +351,6 @@ if (r.ok) {
     writeFileSync(
       join(decDir, "src/Dec/Mach.tt"),
       `module Dec.Mach
-level L3
 realm shared
 pub type Msg = | Bump
 fn m_init() -> (Int, Array(Decimal53(2))) = (0, [])
@@ -388,7 +387,6 @@ pub export machine Counter {
     writeFileSync(
       join(dstDir, "src/Dec/Balance.tt"),
       `module Dec.Balance
-level L3
 realm shared
 pub type Msg = | Deposit(Decimal53(2))
 fn b_init() -> (Decimal53(2), Array(Int)) = (0.00d, [])
@@ -425,7 +423,6 @@ pub export machine Wallet {
     writeFileSync(
       join(opqDir, "src/Opq/Ids.tt"),
       `module Opq.Ids
-level L3
 realm shared
 pub opaque type Id = Int
 pub opaque type Amt = Decimal53(2)
@@ -471,7 +468,6 @@ pub export machine AmtStore {
     writeFileSync(
       join(impDir, "src/Imp/Types.tt"),
       `module Imp.Types
-level L3
 realm shared
 pub struct MState { count: Int }
 pub type MMsg = | Inc
@@ -481,7 +477,6 @@ pub type MCmd = | Log(Int)
     writeFileSync(
       join(impDir, "src/Imp/App.tt"),
       `module Imp.App
-level L3
 realm shared
 import Imp.Types
 fn a_init() -> (Types.MState, Array(Types.MCmd)) = (Types.MState { count: 0 }, [])

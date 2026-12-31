@@ -806,7 +806,6 @@ export function generateOpenApiClient(specInput, options = {}) {
   const out = [];
   out.push(`-- Generated from OpenAPI ${version} by taut-import-openapi (Decision D4: plain .tt + Std.Http)`);
   out.push(`module ${moduleName}`);
-  out.push(`level L1`);
   out.push(`realm ${realm}`);
 
   if (imports.length > 0) {

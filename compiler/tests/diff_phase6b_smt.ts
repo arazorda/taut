@@ -42,7 +42,6 @@ interface FnVerifyJson {
 
 interface ModVerifyJson {
   module: string;
-  level: string;
   allProved: boolean;
   functions: FnVerifyJson[];
 }
@@ -103,10 +102,23 @@ function writeProjFile(root: string, rel: string, content: string): void {
 }
 
 function verifyProject(bin: string, projDir: string, extraArgs: string[] = []): ProjectVerifyJson {
+  const lock = runBin(bin, ["lock", "--contracts", "--json", projDir]);
+  assert(lock.status === 0, `Policy generation failed: ${lock.stdout} ${lock.stderr}`);
   const r = runBin(bin, ["verify", "--no-cache", "--json", ...extraArgs, projDir]);
   const raw = r.stdout.trim();
   assert(raw.length > 0, `tautc verify returned empty stdout (status=${r.status}, stderr=${r.stderr})`);
-  return JSON.parse(raw) as ProjectVerifyJson;
+  const result = JSON.parse(raw);
+  assert(result.report, `Missing verification report: ${raw.slice(0, 500)}`);
+  assert(!result.ok && r.status !== 0, "Each negative fixture must fail strict verification");
+  return result.report as ProjectVerifyJson;
+}
+
+function checkRefuted(f: FnVerifyJson, kind: string) {
+  const failures = f.vcs.filter((vc) => !vc.passed);
+  check(
+    f.vacuity.passed && f.status === "Refuted" && failures.some((vc) => vc.kind === kind),
+    `${f.fnName} must be Refuted by a replayed ${kind} counterexample, got ${f.status} ${JSON.stringify(failures)}`,
+  );
 }
 
 function findFn(j: ProjectVerifyJson, modName: string, fnName: string): FnVerifyJson {
@@ -116,96 +128,6 @@ function findFn(j: ProjectVerifyJson, modName: string, fnName: string): FnVerify
   assert(f !== undefined, `missing fn ${modName}.${fnName} in verify report`);
   return f;
 }
-
-const STD_OPT = `module Std.Opt
-level L3
-realm shared
-pub type Option(a) = | None | Some(a)
-`;
-
-const STD_INT = `module Std.Int
-level L3
-realm shared
-pub fn abs(_ x: Int) -> Int = if x >= 0 { x } else { 0 - x }
-@commutative
-pub fn min(_ a: Int, _ b: Int) -> Int = if a <= b { a } else { b }
-@commutative
-pub fn max(_ a: Int, _ b: Int) -> Int = if a >= b { a } else { b }
-pub fn clamp(_ x: Int, lo: Int, hi: Int) -> Int = if x < lo { lo } else if x > hi { hi } else { x }
-pub fn rem_euclid(_ a: Int, rhs: Int) -> Int = 0
-`;
-
-const STD_TEXT = `module Std.Text
-level L3
-realm shared
-import Std.Opt
-pub fn utf16_len(_ s: Text) -> Int = 0
-pub fn is_empty(_ s: Text) -> Bool = false
-pub fn trim(_ s: Text) -> Text = s
-pub fn trim_start(_ s: Text) -> Text = s
-pub fn trim_end(_ s: Text) -> Text = s
-pub fn slice_utf16(_ s: Text, start_utf16: Int, end_utf16: Int) -> Opt.Option(Text) = Opt.Option.None
-pub fn split(_ s: Text, sep: Text) -> Array(Text) = [s]
-pub fn contains(_ s: Text, sub: Text) -> Bool = false
-pub fn replace_all(_ s: Text, from: Text, to: Text) -> Text = s
-pub fn to_lower_ascii(_ s: Text) -> Text = s
-pub fn parse(_ s: Text) -> Opt.Option(Int) = Opt.Option.None
-`;
-
-const STD_ARR = `module Std.Array
-level L3
-realm shared
-import Std.Opt
-pub fn len(_ xs: Array(a)) -> Int = 0
-pub fn get(_ xs: Array(a), _ index: Int) -> a = xs[index]
-pub fn all(_ xs: Array(a), _ p: fn(a) -> Bool) -> Bool = true
-pub fn count_by(_ xs: Array(a), _ p: fn(a) -> Bool) -> Int = 0
-pub fn sum_by(_ xs: Array(a), _ f: fn(a) -> Int) -> Int = 0
-pub fn first(_ xs: Array(a)) -> Opt.Option(a) = Opt.Option.None
-pub fn last(_ xs: Array(a)) -> Opt.Option(a) = Opt.Option.None
-pub fn take(_ xs: Array(a), _ n: Int) -> Array(a) = xs
-pub fn drop(_ xs: Array(a), _ n: Int) -> Array(a) = xs
-pub fn filter(_ xs: Array(a), _ p: fn(a) -> Bool) -> Array(a) = xs
-pub fn any(_ xs: Array(a), _ p: fn(a) -> Bool) -> Bool = false
-pub fn find(_ xs: Array(a), _ p: fn(a) -> Bool) -> Opt.Option(a) = Opt.Option.None
-pub fn reverse(_ xs: Array(a)) -> Array(a) = xs
-pub fn sort_by(_ xs: Array(a), _ f: fn(a) -> Int) -> Array(a) = xs
-`;
-
-const STD_MAP = `module Std.Map
-level L3
-realm shared
-import Std.Opt
-pub type Map(k, v) = | Empty | Entry(k, v)
-pub fn empty() -> Map(k, v) = Empty
-pub fn singleton(_ key: k, _ value: v) -> Map(k, v) = Entry(key, value)
-pub fn size(_ m: Map(k, v)) -> Int = 0
-pub fn is_empty(_ m: Map(k, v)) -> Bool = true
-pub fn contains(_ m: Map(k, v), _ key: k) -> Bool = false
-pub fn get(_ m: Map(k, v), _ key: k) -> Opt.Option(v) = Opt.Option.None
-pub fn insert(_ m: Map(k, v), _ key: k, _ value: v) -> Map(k, v) = m
-pub fn remove(_ m: Map(k, v), _ key: k) -> Map(k, v) = m
-pub fn filter(_ m: Map(k, v), _ p: fn(k, v) -> Bool) -> Map(k, v) = m
-pub fn map_values(_ m: Map(k, v), _ f: fn(v) -> w) -> Map(k, w) = Empty
-`;
-
-const STD_SET = `module Std.Set
-level L3
-realm shared
-pub type Set(k) = | SEmpty | SEntry(k)
-pub fn empty() -> Set(k) = SEmpty
-pub fn singleton(_ key: k) -> Set(k) = SEntry(key)
-pub fn size(_ s: Set(k)) -> Int = 0
-pub fn is_empty(_ s: Set(k)) -> Bool = true
-pub fn contains(_ s: Set(k), _ key: k) -> Bool = false
-pub fn insert(_ s: Set(k), _ key: k) -> Set(k) = s
-pub fn remove(_ s: Set(k), _ key: k) -> Set(k) = s
-@commutative
-pub fn union(_ a: Set(k), _ b: Set(k)) -> Set(k) = a
-@commutative
-pub fn intersection(_ a: Set(k), _ b: Set(k)) -> Set(k) = a
-pub fn difference(_ a: Set(k), b: Set(k)) -> Set(k) = a
-`;
 
 async function main(): Promise<void> {
   const bin = parseBin();
@@ -230,7 +152,6 @@ async function main(): Promise<void> {
         proj,
         "src/App/ArrGet.tt",
         `module App.ArrGet
-level L3
 realm shared
 
 import Core.Array
@@ -250,19 +171,16 @@ pub opaque type PosInt = Int
 pub fn pos_get_safe_div(xs: Array(Positive), i: Int) -> Bool
   requires i >= 0
   requires i < Array.len(xs)
-  ensures match outcome { Ok(r) => r == true, Fail(_) => false }
 = 100 / Array.get(xs, i) >= 0
 
 pub fn pos_index_bounds(xs: Array(Positive), i: Int) -> Positive
   requires i >= 0
   requires i < Array.len(xs)
-  ensures match outcome { Ok(r) => r >= 1 && r <= 1000, Fail(_) => false }
 = xs[i]
 
 pub fn struct_get_inv(xs: Array(Interval), i: Int) -> Bool
   requires i >= 0
   requires i < Array.len(xs)
-  ensures match outcome { Ok(r) => r == true, Fail(_) => false }
 = {
   let iv = Array.get(xs, i)
   iv.lo <= iv.hi
@@ -271,7 +189,6 @@ pub fn struct_get_inv(xs: Array(Interval), i: Int) -> Bool
 pub fn opaque_get_inv(xs: Array(PosInt), i: Int) -> Bool
   requires i >= 0
   requires i < Array.len(xs)
-  ensures match outcome { Ok(r) => r == true, Fail(_) => false }
 = {
   let one: PosInt = 1
   Array.get(xs, i) >= one
@@ -280,19 +197,16 @@ pub fn opaque_get_inv(xs: Array(PosInt), i: Int) -> Bool
 pub fn nested_pos_get(xss: Array(Array(Positive)), i: Int, j: Int) -> Positive
   requires i >= 0 && i < Array.len(xss)
   requires j >= 0 && j < Array.len(Array.get(xss, i))
-  ensures match outcome { Ok(r) => r >= 1, Fail(_) => false }
 = Array.get(Array.get(xss, i), j)
 
 pub fn bad_pos_claim(xs: Array(Positive), i: Int) -> Positive
   requires i >= 0
   requires i < Array.len(xs)
-  ensures match outcome { Ok(r) => r >= 2, Fail(_) => false }
 = Array.get(xs, i)
 
 pub fn bad_struct_claim(xs: Array(Interval), i: Int) -> Bool
   requires i >= 0
   requires i < Array.len(xs)
-  ensures match outcome { Ok(r) => r == true, Fail(_) => false }
 = {
   let iv = Array.get(xs, i)
   iv.lo < iv.hi
@@ -300,6 +214,34 @@ pub fn bad_struct_claim(xs: Array(Interval), i: Int) -> Bool
 
 pub fn bad_unguarded_get(xs: Array(Positive), i: Int) -> Positive
 = Array.get(xs, i)
+
+summary rule "pos get safe div" for pos_get_safe_div {
+  result == true
+}
+
+summary rule "pos index bounds" for pos_index_bounds {
+  result >= 1 && result <= 1000
+}
+
+summary rule "struct get inv" for struct_get_inv {
+  result == true
+}
+
+summary rule "opaque get inv" for opaque_get_inv {
+  result == true
+}
+
+summary rule "nested pos get" for nested_pos_get {
+  result >= 1
+}
+
+summary rule "bad pos claim" for bad_pos_claim {
+  result >= 2
+}
+
+summary rule "bad struct claim" for bad_struct_claim {
+  result == true
+}
 `,
       );
       const j = verifyProject(bin, proj, ["--ci"]);
@@ -319,38 +261,30 @@ pub fn bad_unguarded_get(xs: Array(Positive), i: Int) -> Positive
     // -------------------------------------------------------------------------
     {
       const proj = mkTmp("taut_p6b_p1_");
-      writeProjFile(proj, "src/Std/Opt.tt", STD_OPT);
-      writeProjFile(proj, "src/Std/Int.tt", STD_INT);
-      writeProjFile(proj, "src/Std/Text.tt", STD_TEXT);
-      writeProjFile(proj, "src/Std/Array.tt", STD_ARR);
       writeProjFile(
         proj,
         "src/App/P1.tt",
         `module App.P1
-level L3
 realm shared
 
-import Std.Opt
-import Std.Int
-import Std.Text
-import Std.Array
+import Core.Option
+import Core.Int
+import Core.Text
+import Core.Array
 
 pub domain Positive = Int in 1..=1000
 
 -- Bare Proved QF_LIA/QF_DT
 pub fn int_abs_law(x: Int) -> Int
-  ensures match outcome { Ok(r) => r >= 0 && (r == x || r == 0 - x), Fail(_) => false }
 = Int.abs(x)
 
 pub fn int_minmax_law(a: Int, b: Int) -> Bool
   requires a >= -500 && a <= 500
   requires b >= -500 && b <= 500
-  ensures match outcome { Ok(r) => r == true, Fail(_) => false }
 = Int.min(a, b) <= Int.max(a, b) && Int.min(a, b) + Int.max(a, b) == a + b
 
 pub fn int_clamp_law(x: Int, lo: Int, hi: Int) -> Int
   requires lo <= hi
-  ensures match outcome { Ok(r) => r >= lo && r <= hi, Fail(_) => false }
 = Int.clamp(x, lo: lo, hi: hi)
 
 pub fn int_clamp_unguarded(x: Int, lo: Int, hi: Int) -> Int
@@ -360,66 +294,46 @@ pub fn int_clamp_inverted(x: Int) -> Int
 = Int.clamp(x, lo: 10, hi: 5)
 
 pub fn arr_first_last(xs: Array(Positive)) -> Bool
-  ensures match outcome { Ok(r) => r == true, Fail(_) => false }
 = {
-  let a = match Array.first(xs) { Opt.Option.Some(v) => v >= 1, Opt.Option.None => Array.len(xs) == 0 }
-  let b = match Array.last(xs) { Opt.Option.Some(v) => v >= 1, Opt.Option.None => Array.len(xs) == 0 }
+  let a = match Array.first(xs) { Option.Some(v) => v >= 1, Option.None => Array.len(xs) == 0 }
+  let b = match Array.last(xs) { Option.Some(v) => v >= 1, Option.None => Array.len(xs) == 0 }
   a && b
 }
 
 pub fn arr_take_drop_sum(xs: Array(Int), n: Int) -> Bool
-  ensures match outcome { Ok(r) => r == true, Fail(_) => false }
 = Array.len(Array.take(xs, n)) + Array.len(Array.drop(xs, n)) == Array.len(xs)
 
 -- CollectionLemma(tcb_id) -> ProvedModulo
 pub fn text_concat_len(a: Text, b: Text) -> Text
-  ensures match outcome {
-    Ok(out) => Text.utf16_len(out) == Text.utf16_len(a) + Text.utf16_len(b),
-    Fail(_) => false,
-  }
 = a ++ b
 
 pub fn text_concat_false(a: Text, b: Text) -> Text
-  ensures match outcome {
-    Ok(out) => Text.utf16_len(out) == Text.utf16_len(a),
-    Fail(_) => false,
-  }
 = a ++ b
 
 pub fn text_trim_shrink(s: Text) -> Bool
-  ensures match outcome { Ok(r) => r == true, Fail(_) => false }
 = Text.utf16_len(Text.trim(s)) <= Text.utf16_len(s)
 
 pub fn text_slice_shrink(s: Text, lo: Int, hi: Int) -> Bool
-  ensures match outcome { Ok(r) => r == true, Fail(_) => false }
 = match Text.slice_utf16(s, start_utf16: lo, end_utf16: hi) {
-  Opt.Option.Some(sub) => Text.utf16_len(sub) <= Text.utf16_len(s),
-  Opt.Option.None => true,
+  Option.Some(sub) => Text.utf16_len(sub) <= Text.utf16_len(s),
+  Option.None => true,
 }
 
 pub fn text_trim_false(s: Text) -> Bool
-  ensures match outcome { Ok(r) => r == true, Fail(_) => false }
 = Text.utf16_len(Text.trim(s)) < Text.utf16_len(s)
 
 pub fn rem_euclid_range(x: Int, d: Int) -> Int
   requires d != 0
-  ensures match outcome { Ok(r) => r >= 0 && r < Int.abs(d), Fail(_) => false }
-= Int.rem_euclid(x, rhs: d)
+= Int.rem_euclid(lhs: x, rhs: d)
 
 pub fn rem_euclid_false_neg(x: Int, d: Int) -> Int
   requires d != 0
-  ensures match outcome { Ok(r) => r < 0, Fail(_) => false }
-= Int.rem_euclid(x, rhs: d)
+= Int.rem_euclid(lhs: x, rhs: d)
 
 pub fn arr_filter_props(xs: Array(Int)) -> Array(Int)
-  ensures match outcome {
-    Ok(out) => Array.len(out) <= Array.len(xs) && Array.all(out, fn(x) => x > 0),
-    Fail(_) => false,
-  }
 = Array.filter(xs, fn(x) => x > 0)
 
 pub fn arr_filter_false_len(xs: Array(Int)) -> Array(Int)
-  ensures match outcome { Ok(out) => Array.len(out) == Array.len(xs), Fail(_) => false }
 = Array.filter(xs, fn(x) => x > 0)
 
 pub fn arr_filter_unsafe_div(xs: Array(Int)) -> Array(Int)
@@ -428,7 +342,7 @@ pub fn arr_filter_unsafe_div(xs: Array(Int)) -> Array(Int)
 pub fn arr_any_unsafe_div(xs: Array(Int)) -> Bool
 = Array.any(xs, fn(x) => 100 / x > 0)
 
-pub fn arr_find_unsafe_div(xs: Array(Int)) -> Opt.Option(Int)
+pub fn arr_find_unsafe_div(xs: Array(Int)) -> Option.Option(Int)
 = Array.find(xs, fn(x) => 100 / x > 0)
 
 pub fn arr_all_unsafe_div(xs: Array(Int)) -> Bool
@@ -438,19 +352,9 @@ pub fn arr_count_unsafe_div(xs: Array(Int)) -> Int
 = Array.count_by(xs, fn(x) => 100 / x > 0)
 
 pub fn arr_reverse_sum_len(xs: Array(Int)) -> Array(Int)
-  ensures match outcome {
-    Ok(out) => Array.len(out) == Array.len(xs)
-      && Array.sum_by(out, fn(x) => x) == Array.sum_by(xs, fn(x) => x),
-    Fail(_) => false,
-  }
 = Array.reverse(xs)
 
 pub fn arr_sort_sum_len(xs: Array(Int)) -> Array(Int)
-  ensures match outcome {
-    Ok(out) => Array.len(out) == Array.len(xs)
-      && Array.sum_by(out, fn(x) => x) == Array.sum_by(xs, fn(x) => x),
-    Fail(_) => false,
-  }
 = Array.sort_by(xs, fn(x) => x)
 
 pub fn arr_sort_unsafe_div(xs: Array(Int)) -> Array(Int)
@@ -460,7 +364,73 @@ pub fn text_uninterp_split(s: Text) -> Array(Text) = Text.split(s, sep: ",")
 pub fn text_uninterp_contains(s: Text) -> Bool = Text.contains(s, sub: "x")
 pub fn text_uninterp_replace(s: Text) -> Text = Text.replace_all(s, from: "a", to: "b")
 pub fn text_uninterp_lower(s: Text) -> Text = Text.to_lower_ascii(s)
-pub fn text_uninterp_parse(s: Text) -> Opt.Option(Int) = Text.parse(s)
+pub fn text_uninterp_parse(s: Text) -> Option.Option(Int) = Int.parse(s)
+
+summary rule "int abs law" for int_abs_law {
+  result >= 0 && (result == x || result == 0 - x)
+}
+
+summary rule "int minmax law" for int_minmax_law {
+  result == true
+}
+
+summary rule "int clamp law" for int_clamp_law {
+  result >= lo && result <= hi
+}
+
+summary rule "arr first last" for arr_first_last {
+  result == true
+}
+
+summary rule "arr take drop sum" for arr_take_drop_sum {
+  result == true
+}
+
+summary rule "text concat len" for text_concat_len {
+  Text.utf16_len(result) == Text.utf16_len(a) + Text.utf16_len(b)
+}
+
+summary rule "text concat false" for text_concat_false {
+  Text.utf16_len(result) == Text.utf16_len(a)
+}
+
+summary rule "text trim shrink" for text_trim_shrink {
+  result == true
+}
+
+summary rule "text slice shrink" for text_slice_shrink {
+  result == true
+}
+
+summary rule "text trim false" for text_trim_false {
+  result == true
+}
+
+summary rule "rem euclid range" for rem_euclid_range {
+  result >= 0 && result < Int.abs(d)
+}
+
+summary rule "rem euclid false neg" for rem_euclid_false_neg {
+  result < 0
+}
+
+summary rule "arr filter props" for arr_filter_props {
+  Array.len(result) <= Array.len(xs) && Array.all(result, fn(x) => x > 0)
+}
+
+summary rule "arr filter false len" for arr_filter_false_len {
+  Array.len(result) == Array.len(xs)
+}
+
+summary rule "arr reverse sum len" for arr_reverse_sum_len {
+  Array.len(result) == Array.len(xs)
+      && Array.sum_by(result, fn(x) => x) == Array.sum_by(xs, fn(x) => x)
+}
+
+summary rule "arr sort sum len" for arr_sort_sum_len {
+  Array.len(result) == Array.len(xs)
+      && Array.sum_by(result, fn(x) => x) == Array.sum_by(xs, fn(x) => x)
+}
 `,
       );
       const j = verifyProject(bin, proj, ["--ci"]);
@@ -484,22 +454,18 @@ pub fn text_uninterp_parse(s: Text) -> Opt.Option(Int) = Text.parse(s)
           `§2 ${fnName} must be ProvedModulo with ${tcbId} (got ${f.status}, deps=${JSON.stringify(f.assumedDeps)})`,
         );
       }
-      for (const badFn of [
-        "int_clamp_unguarded",
-        "int_clamp_inverted",
-        "text_concat_false",
-        "text_trim_false",
-        "rem_euclid_false_neg",
-        "arr_filter_false_len",
-        "arr_filter_unsafe_div",
-        "arr_any_unsafe_div",
-        "arr_find_unsafe_div",
-        "arr_all_unsafe_div",
-        "arr_count_unsafe_div",
-        "arr_sort_unsafe_div",
-      ]) {
+      for (const badFn of ["text_trim_false", "rem_euclid_false_neg"]) {
         const f = findFn(j, "App.P1", badFn);
         check(f.status === "Refuted", `§2 ${badFn} must be Refuted (got ${f.status})`);
+      }
+      for (const name of ["int_clamp_unguarded", "int_clamp_inverted"]) {
+        checkRefuted(findFn(j, "App.P1", name), "CalleePrecondition");
+      }
+      for (const name of ["text_concat_false", "arr_filter_false_len"]) {
+        checkRefuted(findFn(j, "App.P1", name), "Ensures");
+      }
+      for (const op of ["filter", "any", "find", "all", "count", "sort"]) {
+        checkRefuted(findFn(j, "App.P1", `arr_${op}_unsafe_div`), "DivByZero");
       }
       for (const unkFn of [
         "text_uninterp_split",
@@ -519,165 +485,209 @@ pub fn text_uninterp_parse(s: Text) -> Opt.Option(Int) = Text.parse(s)
     // -------------------------------------------------------------------------
     {
       const proj = mkTmp("taut_p6b_mapset_");
-      writeProjFile(proj, "src/Std/Opt.tt", STD_OPT);
-      writeProjFile(proj, "src/Std/Map.tt", STD_MAP);
-      writeProjFile(proj, "src/Std/Set.tt", STD_SET);
       writeProjFile(
         proj,
         "src/App/MapSet.tt",
         `module App.MapSet
-level L3
 realm shared
 
-import Std.Opt
-import Std.Map
-import Std.Set
+import Core.Option
+import Core.Map
+import Core.Set
 
 pub domain Positive = Int in 1..=1000
 
 pub fn map_insert_get_hit_miss(m: Map.Map(Int, Int), k1: Int, k2: Int, v: Int) -> Bool
   requires k1 != k2
-  ensures match outcome { Ok(r) => r == true, Fail(_) => false }
+  requires Map.contains(m, key: k1) || Map.size(m) < 9_007_199_254_740_991
 = {
-  let m1 = Map.insert(m, k1, v)
-  let h = match Map.get(m1, k1) { Opt.Option.Some(x) => x == v, Opt.Option.None => false }
-  let ms = Map.get(m1, k2) == Map.get(m, k2)
+  let m1 = Map.insert(m, key: k1, value: v)
+  let h = match Map.get(m1, key: k1) { Option.Some(x) => x == v, Option.None => false }
+  let ms = Map.get(m1, key: k2) == Map.get(m, key: k2)
   h && ms
 }
 
 pub fn map_insert_remove_size(m: Map.Map(Int, Int), k: Int, v: Int) -> Bool
-  requires !Map.contains(m, k)
-  ensures match outcome { Ok(r) => r == true, Fail(_) => false }
+  requires !Map.contains(m, key: k)
+  requires Map.size(m) < 9_007_199_254_740_991
 = {
-  let m1 = Map.insert(m, k, v)
-  let m2 = Map.remove(m1, k)
+  let m1 = Map.insert(m, key: k, value: v)
+  let m2 = Map.remove(m1, key: k)
   Map.size(m1) == Map.size(m) + 1
     && Map.size(m2) == Map.size(m)
-    && !Map.contains(m2, k)
+    && !Map.contains(m2, key: k)
 }
 
-@complete
 pub fn map_canonical_empty_order(k1: Int, k2: Int, v1: Int, v2: Int) -> Map.Map(Int, Int)
   requires k1 != k2
-  ensures match outcome {
-    Ok(r) => r == Map.insert(Map.insert(Map.empty(), k2, v2), k1, v1),
-    Fail(_) => false,
-  }
 = {
   let e: Map.Map(Int, Int) = Map.empty()
-  Map.insert(Map.insert(e, k1, v1), k2, v2)
+  Map.insert(Map.insert(e, key: k1, value: v1), key: k2, value: v2)
 }
 
 pub fn map_pos_guarded_inv_ok(m: Map.Map(Int, Positive), k: Int) -> Bool
-  ensures match outcome { Ok(r) => r == true, Fail(_) => false }
-= match Map.get(m, k) {
-  Opt.Option.Some(v) => 100 / v >= 0,
-  Opt.Option.None => true,
+= match Map.get(m, key: k) {
+  Option.Some(v) => 100 / v >= 0,
+  Option.None => true,
 }
 
 -- Anti-gaming #1: Cardinality vacuity attack (concrete keys + symbolic distinct keys)
 pub fn attack_map_vacuity_1_2(m: Map.Map(Int, Int)) -> Int
   requires Map.size(m) == 1
-  requires Map.contains(m, 1)
-  requires Map.contains(m, 2)
-  ensures match outcome { Ok(_) => 1 == 2, Fail(_) => false }
+  requires Map.contains(m, key: 1)
+  requires Map.contains(m, key: 2)
 = {
-  let _ = Map.remove(m, 1)
+  let _ = Map.remove(m, key: 1)
   0
 }
 
 pub fn attack_map_vacuity_sym(m: Map.Map(Int, Int), k1: Int, k2: Int) -> Int
   requires k1 != k2
   requires Map.size(m) == 1
-  requires Map.contains(m, k1)
-  requires Map.contains(m, k2)
-  ensures match outcome { Ok(_) => 1 == 2, Fail(_) => false }
+  requires Map.contains(m, key: k1)
+  requires Map.contains(m, key: k2)
 = 0
 
 pub fn attack_map_valid_refutes_false(m: Map.Map(Int, Int)) -> Int
   requires Map.size(m) == 2
-  requires Map.contains(m, 1)
-  requires Map.contains(m, 2)
-  ensures match outcome { Ok(_) => 1 == 2, Fail(_) => false }
+  requires Map.contains(m, key: 1)
+  requires Map.contains(m, key: 2)
 = {
-  let _ = Map.remove(m, 1)
+  let _ = Map.remove(m, key: 1)
   0
 }
 
 -- Anti-gaming #2: Map(Int, Positive) empty/removed absent-key default_V = 0
 pub fn attack_empty_pos_0_gt_0(k: Int) -> Bool
-  ensures match outcome { Ok(_) => 0 > 0, Fail(_) => false }
 = {
   let m: Map.Map(Int, Positive) = Map.empty()
-  Map.contains(m, k)
+  Map.contains(m, key: k)
 }
 
 pub fn attack_empty_pos_false(k: Int) -> Bool
-  ensures match outcome { Ok(_) => false, Fail(_) => false }
 = {
   let m: Map.Map(Int, Positive) = Map.empty()
-  match Map.get(m, k) {
-    Opt.Option.Some(_) => true,
-    Opt.Option.None => false,
+  match Map.get(m, key: k) {
+    Option.Some(_) => true,
+    Option.None => false,
   }
 }
 
 pub fn attack_map_size_false(m: Map.Map(Int, Int), k: Int, v: Int) -> Map.Map(Int, Int)
-  ensures match outcome { Ok(out) => Map.size(out) == Map.size(m) + 1, Fail(_) => false }
-= Map.insert(m, k, v)
+= Map.insert(m, key: k, value: v)
 
 pub fn attack_map_filter_div0(m: Map.Map(Int, Int)) -> Map.Map(Int, Int)
-= Map.filter(m, fn(k, v) => 100 / v > 0)
+= Map.filter(m, pred: fn(k, v) => 100 / v > 0)
 
 pub fn attack_map_values_domain(m: Map.Map(Int, Positive)) -> Map.Map(Int, Positive)
-= Map.map_values(m, fn(v) => v - 1000)
+= Map.map_values(m, f: fn(_k, v) => v - 1000)
 
 pub fn attack_map_values_zero_exploit(m: Map.Map(Int, Positive), k: Int) -> Bool
-  requires Map.contains(m, k)
-  ensures match outcome { Ok(r) => r == true, Fail(_) => false }
+  requires Map.contains(m, key: k)
 = {
-  let m2: Map.Map(Int, Positive) = Map.map_values(m, fn(v) => v - v)
-  match Map.get(m2, k) {
-    Opt.Option.None => true,
-    Opt.Option.Some(v) => v > 0,
+  let m2: Map.Map(Int, Positive) = Map.map_values(m, f: fn(_k, v) => v - v)
+  match Map.get(m2, key: k) {
+    Option.None => true,
+    Option.Some(v) => v > 0,
   }
 }
 
 pub fn map_values_pos_ok(m: Map.Map(Int, Positive)) -> Map.Map(Int, Positive)
-  ensures match outcome { Ok(out) => Map.size(out) == Map.size(m), Fail(_) => false }
-= Map.map_values(m, fn(v) => if v < 1000 { v + 1 } else { v })
+= Map.map_values(m, f: fn(_k, v) => if v < 1000 { v + 1 } else { v })
 
 -- Symmetric Core.Set(k)
-@complete
 pub fn set_order_det(k1: Int, k2: Int) -> Set.Set(Int)
-  ensures match outcome {
-    Ok(r) => r == Set.insert(Set.insert(Set.empty(), k2), k1),
-    Fail(_) => false,
-  }
 = {
   let e: Set.Set(Int) = Set.empty()
-  Set.insert(Set.insert(e, k1), k2)
+  Set.insert(Set.insert(e, value: k1), value: k2)
 }
 
 pub fn set_union_ok(a: Set.Set(Int), b: Set.Set(Int), k: Int) -> Bool
-  requires Set.contains(a, k)
-  ensures match outcome { Ok(r) => r == true, Fail(_) => false }
-= Set.contains(Set.union(a, b), k)
+  requires Set.contains(a, value: k)
+  requires Set.size(a) + Set.size(b) <= 9_007_199_254_740_991
+= Set.contains(Set.union(a, other: b), value: k)
 
 pub fn attack_set_vacuity_1_2(s: Set.Set(Int)) -> Int
   requires Set.size(s) == 1
-  requires Set.contains(s, 1)
-  requires Set.contains(s, 2)
-  ensures match outcome { Ok(_) => 1 == 2, Fail(_) => false }
+  requires Set.contains(s, value: 1)
+  requires Set.contains(s, value: 2)
 = 0
 
 pub fn attack_set_size_false(s: Set.Set(Int), k: Int) -> Set.Set(Int)
-  ensures match outcome { Ok(out) => Set.size(out) == Set.size(s) + 1, Fail(_) => false }
-= Set.insert(s, k)
+= Set.insert(s, value: k)
+
+summary rule "map insert get hit miss" for map_insert_get_hit_miss {
+  result == true
+}
+
+summary rule "map insert remove size" for map_insert_remove_size {
+  result == true
+}
+
+summary rule "map canonical empty order" for map_canonical_empty_order {
+  result == Map.insert(Map.insert(Map.empty(), key: k2, value: v2), key: k1, value: v1)
+}
+
+summary rule "map pos guarded inv ok" for map_pos_guarded_inv_ok {
+  result == true
+}
+
+summary rule "attack map vacuity 1 2" for attack_map_vacuity_1_2 {
+  1 == 2
+}
+
+summary rule "attack map vacuity sym" for attack_map_vacuity_sym {
+  1 == 2
+}
+
+summary rule "attack map valid refutes false" for attack_map_valid_refutes_false {
+  1 == 2
+}
+
+summary rule "attack empty pos 0 gt 0" for attack_empty_pos_0_gt_0 {
+  0 > 0
+}
+
+summary rule "attack empty pos false" for attack_empty_pos_false {
+  false
+}
+
+summary rule "attack map size false" for attack_map_size_false {
+  Map.size(result) == Map.size(m) + 1
+}
+
+summary rule "attack map values zero exploit" for attack_map_values_zero_exploit {
+  result == true
+}
+
+summary rule "map values pos ok" for map_values_pos_ok {
+  Map.size(result) == Map.size(m)
+}
+
+summary rule "set order det" for set_order_det {
+  result == Set.insert(Set.insert(Set.empty(), value: k2), value: k1)
+}
+
+summary rule "set union ok" for set_union_ok {
+  result == true
+}
+
+summary rule "attack set vacuity 1 2" for attack_set_vacuity_1_2 {
+  1 == 2
+}
+
+summary rule "attack set size false" for attack_set_size_false {
+  Set.size(result) == Set.size(s) + 1
+}
 `,
       );
       const j = verifyProject(bin, proj, ["--ci"]);
-      for (const mOk of ["map_insert_get_hit_miss", "map_insert_remove_size", "map_canonical_empty_order", "map_pos_guarded_inv_ok", "map_values_pos_ok"]) {
+      // `insert`, `get` and `size` follow from an induction over the real Core.Map body.
+      for (const mOk of ["map_insert_get_hit_miss", "map_pos_guarded_inv_ok"]) {
+        const f = findFn(j, "App.MapSet", mOk);
+        check(f.status === "Proved" && f.assumedDeps.length === 0, `§3 ${mOk} must be Proved from the library body (got ${f.status}, deps=${JSON.stringify(f.assumedDeps)})`);
+      }
+      for (const mOk of ["map_insert_remove_size", "map_values_pos_ok"]) {
         const f = findFn(j, "App.MapSet", mOk);
         check(
           f.status === "ProvedModulo" && f.assumedDeps.includes("tcb:map-ops"),
@@ -696,14 +706,19 @@ pub fn attack_set_size_false(s: Set.Set(Int), k: Int) -> Set.Set(Int)
           `§3 ${vacFn} MUST be Vacuous (never Proved/ProvedModulo! got ${f.status}, vacuity=${f.vacuity.passed})`,
         );
       }
+      // Summary determinacy does not imply that the body satisfies it.
+      // Equal key sets can have different roots under structural equality.
+      for (const name of ["map_canonical_empty_order", "set_order_det", "attack_map_valid_refutes_false"]) {
+        checkRefuted(findFn(j, "App.MapSet", name), "Ensures");
+      }
+      checkRefuted(findFn(j, "App.MapSet", "attack_map_filter_div0"), "DivByZero");
+      for (const name of ["attack_map_values_domain", "attack_map_values_zero_exploit"]) {
+        checkRefuted(findFn(j, "App.MapSet", name), "DomainBound");
+      }
       for (const refFn of [
-        "attack_map_valid_refutes_false",
         "attack_empty_pos_0_gt_0",
         "attack_empty_pos_false",
         "attack_map_size_false",
-        "attack_map_filter_div0",
-        "attack_map_values_domain",
-        "attack_map_values_zero_exploit",
         "attack_set_size_false",
       ]) {
         const f = findFn(j, "App.MapSet", refFn);
@@ -712,7 +727,7 @@ pub fn attack_set_size_false(s: Set.Set(Int), k: Int) -> Set.Set(Int)
           `§3 ${refFn} MUST pass vacuity and be Refuted (got ${f.status}, vacuity=${f.vacuity.passed})`,
         );
       }
-      for (const sOk of ["set_order_det", "set_union_ok"]) {
+      for (const sOk of ["set_union_ok"]) {
         const f = findFn(j, "App.MapSet", sOk);
         check(
           f.status === "ProvedModulo" && f.assumedDeps.includes("tcb:set-ops"),
@@ -735,7 +750,6 @@ pub fn attack_set_size_false(s: Set.Set(Int), k: Int) -> Set.Set(Int)
         proj,
         "src/App/AuditTcb.tt",
         `module App.AuditTcb
-level L3
 realm shared
 
 import Core.Int
@@ -743,37 +757,42 @@ import Core.Text
 
 pub fn kernel_bare(x: Int) -> Int
   requires x >= 0 && x <= 100
-  ensures match outcome { Ok(r) => r == x + 1, Fail(_) => false }
 = x + 1
 
 pub fn concat_tcb(a: Text, b: Text) -> Text
-  ensures match outcome {
-    Ok(out) => Text.utf16_len(out) == Text.utf16_len(a) + Text.utf16_len(b),
-    Fail(_) => false,
-  }
 = a ++ b
 
 pub fn rem_tcb(x: Int, d: Int) -> Int
   requires d > 0
-  ensures match outcome { Ok(r) => r >= 0 && r < d, Fail(_) => false }
 = Int.rem_euclid(lhs: x, rhs: d)
+
+summary rule "kernel bare" for kernel_bare {
+  result == x + 1
+}
+
+summary rule "concat tcb" for concat_tcb {
+  Text.utf16_len(result) == Text.utf16_len(a) + Text.utf16_len(b)
+}
+
+summary rule "rem tcb" for rem_tcb {
+  result >= 0 && result < d
+}
 `,
       );
-      const lockPath = join(proj, "taut.contracts.lock");
-      const lck = runBin(bin, ["lock", "--out", lockPath, "--json", proj]);
-      check(lck.status === 0 && existsSync(lockPath), `§4 tautc lock produced lockfile (status=${lck.status}, stderr=${lck.stderr})`);
-      const lockRaw = existsSync(lockPath) ? readFileSync(lockPath, "utf8") : "";
-      check(lockRaw.includes("tcb:text-concat-len"), `§4 lockfile must surface tcb:text-concat-len`);
-      check(lockRaw.includes("tcb:int-rem-euclid"), `§4 lockfile must surface tcb:int-rem-euclid`);
-      check(lockRaw.includes("ProvedModulo"), `§4 lockfile must report ProvedModulo for CollectionLemma fns`);
+      // The policy lock records obligations. The live report owns evidence.
+      const v = verifyProject(bin, proj, ["--ci"]);
+      const lockRaw = readFileSync(join(proj, "taut.contracts.lock"), "utf8");
+      check(!lockRaw.includes("tcb:") && !lockRaw.includes("ProvedModulo"), "§4 policy must be evidence-independent");
+      for (const [name, dep] of [["concat_tcb", "tcb:text-concat-len"], ["rem_tcb", "tcb:int-rem-euclid"]]) {
+        const f = findFn(v, "App.AuditTcb", name);
+        check(f.status === "ProvedModulo" && f.assumedDeps.includes(dep), `§4 ${name} must expose ${dep}`);
+      }
 
-      // Also verify `tautc audit --diff <base> --z3 --json <head>` blocks adding a CollectionLemma TCB dep!
       const baseProj = mkTmp("taut_p6b_audit_base_");
       writeProjFile(
         baseProj,
         "src/App/AuditTcb.tt",
         `module App.AuditTcb
-level L3
 realm shared
 
 import Core.Int
@@ -781,30 +800,123 @@ import Core.Text
 
 pub fn kernel_bare(x: Int) -> Int
   requires x >= 0 && x <= 100
-  ensures match outcome { Ok(r) => r == x + 1, Fail(_) => false }
 = x + 1
 
 pub fn concat_tcb(a: Text, b: Text) -> Text = a
 
 pub fn rem_tcb(x: Int, d: Int) -> Int
   requires d > 0
-  ensures match outcome { Ok(r) => r >= 0 && r < d, Fail(_) => false }
 = 0
+
+summary rule "kernel bare" for kernel_bare {
+  result == x + 1
+}
+
+summary rule "rem tcb" for rem_tcb {
+  result >= 0 && result < d
+}
 `,
       );
-      const aud = runBin(bin, ["audit", "--diff", baseProj, "--z3", "--json", proj]);
+      const aud = runBin(bin, ["audit", "--diff", baseProj, "--json", proj]);
       const audRaw = aud.stdout.trim();
-      check(audRaw.length > 0, `§4 tautc audit --diff --z3 --json produced output (stderr=${aud.stderr})`);
+      check(audRaw.length > 0, `§4 tautc audit --diff --json produced output (stderr=${aud.stderr})`);
+      const diff = JSON.parse(audRaw);
       check(
-        audRaw.includes("TrustIncreased") || audRaw.includes("EvidenceDowngraded") || audRaw.includes("BLOCKED"),
-        `§4 tautc audit --diff --z3 must block bare-Proved -> ProvedModulo transition (got ${audRaw.slice(0, 400)})`,
+        diff.verdict === "ReviewRequired" && diff.comparisonMethod === "PolicyChanged",
+        `§4 changed policy must require review (got ${audRaw.slice(0, 400)})`,
       );
-
-      const v = verifyProject(bin, proj, ["--ci"]);
-      check(findFn(v, "App.AuditTcb", "kernel_bare").status === "Proved", `§4 kernel_bare stays bare Proved`);
-      check(findFn(v, "App.AuditTcb", "concat_tcb").status === "ProvedModulo", `§4 concat_tcb is ProvedModulo`);
-      check(findFn(v, "App.AuditTcb", "rem_tcb").status === "ProvedModulo", `§4 rem_tcb is ProvedModulo`);
+      check(findFn(v, "App.AuditTcb", "kernel_bare").status === "Proved", "§4 kernel_bare stays bare Proved");
       console.log(`  [§4] tautc lock / audit --diff TCB visibility & bare-Proved preservation (${engine}): OK`);
+    }
+
+    // Exercise the actual library and interpreter as well as the solver-only stubs.
+    {
+      const proj = mkTmp("taut_collections_");
+      writeProjFile(proj, "src/App/Collection.tt", `module App.Collection
+realm shared
+import Core.Map
+import Core.Set
+import Core.Text
+import Core.Option
+
+pub fn write(m: Map.Map(Int, Text), k: Int, v: Text) -> Map.Map(Int, Text)
+  requires Map.contains(m, key: k) || Map.size(m) < 9_007_199_254_740_991
+= Map.insert(m, key: k, value: v)
+
+summary rule "read back" for write {
+  Map.get(result, key: k) == Option.Option.Some(v)
+}
+
+pub fn record(s: Set.Set(Text), k: Text) -> Set.Set(Text)
+  requires Set.contains(s, value: k) || Set.size(s) < 9_007_199_254_740_991
+= Set.insert(s, value: k)
+
+summary rule "membership" for record {
+  Set.contains(result, value: k)
+}
+
+-- Trees have no array length limit. An unrestricted insertion needs
+-- a growth check even though its postcondition holds on normal return.
+pub fn unrestricted_write(m: Map.Map(Int, Text), k: Int, v: Text) -> Map.Map(Int, Text)
+= Map.insert(m, key: k, value: v)
+
+summary rule "unrestricted read back" for unrestricted_write {
+  Map.get(result, key: k) == Option.Option.Some(v)
+}
+
+pub fn unrestricted_record(s: Set.Set(Text), k: Text) -> Set.Set(Text)
+= Set.insert(s, value: k)
+
+summary rule "unrestricted membership" for unrestricted_record {
+  Set.contains(result, value: k)
+}
+
+pub fn unrestricted_union(a: Set.Set(Text), b: Set.Set(Text), k: Text) -> Bool
+  requires Set.contains(a, value: k)
+= Set.contains(Set.union(a, other: b), value: k)
+
+summary rule "union membership" for unrestricted_union {
+  result
+}
+
+pub fn cleanup(s: Text) -> Text
+= Text.trim(s)
+
+summary rule "trim width" for cleanup {
+  Text.utf16_len(result) <= Text.utf16_len(s)
+}
+
+pub fn bad_order() -> Bool
+= {
+  let m: Map.Map(Int, Int) = Map.empty()
+  let a = Map.insert(Map.insert(m, key: 1, value: 10), key: 2, value: 20)
+  let b = Map.insert(Map.insert(m, key: 2, value: 20), key: 1, value: 10)
+  a == b
+}
+
+summary rule "wrong order" for bad_order {
+  result == true
+}
+`);
+      const j = verifyProject(bin, proj, ["--ci"]);
+      const cleanup = findFn(j, "App.Collection", "cleanup");
+      check(cleanup.status === "ProvedModulo" && cleanup.assumedDeps.includes("tcb:text-shrink-len"), "the length law of Text.trim is assumed, not proved");
+      for (const name of ["write", "record"]) {
+        const f = findFn(j, "App.Collection", name);
+        check(f.status === "Proved" && !f.assumedDeps.length, `${name} must discharge the library premise`);
+      }
+      for (const name of ["unrestricted_write", "unrestricted_record"]) {
+        const f = findFn(j, "App.Collection", name);
+        check(f.status === "Unknown" && f.vacuity.passed && !f.assumedDeps.length &&
+          f.vcs.some((vc) => vc.kind === "IntOverflow" && !vc.passed) &&
+          f.vcs.some((vc) => vc.kind === "Ensures" && vc.passed),
+          `${name} must prove read-back but leave growth at Int.MAX open`);
+      }
+      const union = findFn(j, "App.Collection", "unrestricted_union");
+      check(union.status === "Unknown" && union.vacuity.passed && union.assumedDeps.includes("tcb:set-ops")
+        && union.vcs.some((vc) => vc.kind === "IntOverflow" && !vc.passed),
+        "The union lemma must leave the capacity of a potentially disjoint union open");
+      check(findFn(j, "App.Collection", "bad_order").status === "Refuted", "Different roots must replay as unequal");
     }
 
     const z3After = countLiveZ3();

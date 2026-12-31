@@ -179,7 +179,7 @@ async function main(): Promise<void> {
 
       const syncSrc = readFileSync(syncTt, "utf8");
       check(syncSrc.includes("module Std.Sync"), "§0 Std/Sync.tt must declare module Std.Sync");
-      check(syncSrc.includes("level L1"), "§0 Std/Sync.tt must declare level L1");
+
       check(syncSrc.includes("realm shared"), "§0 Std/Sync.tt must declare realm shared");
 
       // Pure module imports 0 B of `_taut_coord.mjs`
@@ -189,7 +189,6 @@ async function main(): Promise<void> {
         pureProj,
         "src/App/Pure.tt",
         `module App.Pure
-level L3
 realm shared
 pub export fn inc(x: Int) -> Int
   requires x >= -1000 && x <= 1000
@@ -208,7 +207,6 @@ pub export fn inc(x: Int) -> Int
         clientProj,
         "src/App/ClientUse.tt",
         `module App.ClientUse
-level L1
 realm client
 import Std.Sync
 pub fn ping() -> Int uses { Async } = {
@@ -251,7 +249,6 @@ pub fn ping() -> Int uses { Async } = {
       runNeg(
         "deferred_escape",
         `module App.Neg
-level L1
 realm server
 import Std.Sync
 pub fn leak() -> Std.Sync.Deferred(Int) uses { Async } = {
@@ -264,7 +261,6 @@ pub fn leak() -> Std.Sync.Deferred(Int) uses { Async } = {
       runNeg(
         "semaphore_escape",
         `module App.Neg
-level L1
 realm server
 import Std.Sync
 pub fn leak() -> Std.Sync.Semaphore fails Std.Sync.SyncError uses { Async } = {
@@ -277,7 +273,6 @@ pub fn leak() -> Std.Sync.Semaphore fails Std.Sync.SyncError uses { Async } = {
       runNeg(
         "mutex_escape",
         `module App.Neg
-level L1
 realm server
 import Std.Sync
 pub fn leak() -> Std.Sync.Mutex uses { Async } = {
@@ -290,7 +285,6 @@ pub fn leak() -> Std.Sync.Mutex uses { Async } = {
       runNeg(
         "latch_escape",
         `module App.Neg
-level L1
 realm server
 import Std.Sync
 pub fn leak() -> Std.Sync.Latch uses { Async } = {
@@ -303,7 +297,6 @@ pub fn leak() -> Std.Sync.Latch uses { Async } = {
       runNeg(
         "supervisor_escape",
         `module App.Neg
-level L1
 realm server
 import Std.Sync
 pub fn leak() -> Std.Sync.Supervisor uses { Async } = {
@@ -316,7 +309,6 @@ pub fn leak() -> Std.Sync.Supervisor uses { Async } = {
       runNeg(
         "fibermap_escape",
         `module App.Neg
-level L1
 realm server
 import Std.Sync
 pub fn leak() -> Std.Sync.FiberMap(Text) uses { Async } = {
@@ -339,7 +331,6 @@ pub fn leak() -> Std.Sync.FiberMap(Text) uses { Async } = {
       proj,
       "src/App/SyncHarness.tt",
       `module App.SyncHarness
-level L1
 realm server
 
 import Core.Array

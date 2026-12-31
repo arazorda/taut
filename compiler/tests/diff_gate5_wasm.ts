@@ -16,6 +16,7 @@
  *   node compiler/tests/diff_gate5_wasm.ts --bin <path-to-tautc>
  */
 
+import { lockContracts } from "./rulesV1.ts";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -152,7 +153,6 @@ async function runSuite(): Promise<void> {
         pricingDir,
         "src/Pricing.tt",
         `module Pricing
-level L3
 realm shared
 import Core.Decimal
 
@@ -162,38 +162,18 @@ pub domain SignedUsd = Decimal53(2) in -1000000.00d..=1000000.00d
 pub domain Rate = Decimal53(4) in 0.0000d..=1.0000d
 
 pub export fn line_subtotal(unit_price: Usd, qty: Qty) -> Decimal53(2)
-  ensures match outcome {
-    Ok(v) => v >= 0.00d,
-    Fail(_) => false,
-  }
 = Decimal.mul_int(unit_price, qty)
 
 pub export fn calc_tax_half_even(subtotal: Usd, tax_rate: Rate) -> Decimal53(2)
-  ensures match outcome {
-    Ok(v) => v >= 0.00d,
-    Fail(_) => false,
-  }
 = Decimal.mul(subtotal, tax_rate, to: 2, round: HalfEven)
 
 pub export fn calc_tax_floor(subtotal: Usd, tax_rate: Rate) -> Decimal53(2)
-  ensures match outcome {
-    Ok(v) => v >= 0.00d,
-    Fail(_) => false,
-  }
 = Decimal.mul(subtotal, tax_rate, to: 2, round: Floor)
 
 pub export fn calc_tax_ceil(subtotal: Usd, tax_rate: Rate) -> Decimal53(2)
-  ensures match outcome {
-    Ok(v) => v >= 0.00d,
-    Fail(_) => false,
-  }
 = Decimal.mul(subtotal, tax_rate, to: 2, round: Ceil)
 
 pub export fn total_with_tax(unit_price: Usd, qty: Qty, tax_rate: Rate) -> Decimal53(2)
-  ensures match outcome {
-    Ok(v) => v >= 0.00d,
-    Fail(_) => false,
-  }
 = {
   let sub = Decimal.mul_int(unit_price, qty)
   let tax = Decimal.mul(sub, tax_rate, to: 2, round: HalfEven)
@@ -214,9 +194,30 @@ pub export fn round_neg_mul(a: SignedUsd, r: Rate, mode_idx: Int) -> Decimal53(2
   } else {
     Decimal.mul(a, r, to: 2, round: Trunc)
   }
+
+summary rule "line subtotal" for line_subtotal {
+  result >= 0.00d
+}
+
+summary rule "calc tax half even" for calc_tax_half_even {
+  result >= 0.00d
+}
+
+summary rule "calc tax floor" for calc_tax_floor {
+  result >= 0.00d
+}
+
+summary rule "calc tax ceil" for calc_tax_ceil {
+  result >= 0.00d
+}
+
+summary rule "total with tax" for total_with_tax {
+  result >= 0.00d
+}
 `,
       );
 
+      lockContracts(BIN, pricingDir);
       const bW = runBin(BIN, ["build", "--wasm", "--verified", "--opt", "--no-cache", pricingDir, "--out", pricingWasmOut, "--json"]);
       check(bW.status === 0, `§1 build --wasm --verified --opt failed:\n${bW.stdout}\n${bW.stderr}`);
       const meta = JSON.parse(bW.stdout.trim());
@@ -291,7 +292,6 @@ pub export fn round_neg_mul(a: SignedUsd, r: Rate, mode_idx: Int) -> Decimal53(2
         mathDir,
         "src/MathCore.tt",
         `module MathCore
-level L1
 realm shared
 import Core.Int
 
@@ -388,7 +388,6 @@ pub export fn f64_poly(x: Float64, y: Float64) -> Float64 = (x * x + y * y) / (x
         arrDir,
         "src/ArrayCore.tt",
         `module ArrayCore
-level L1
 realm shared
 import Core.Array
 import Core.Decimal
@@ -496,7 +495,6 @@ pub export fn get_at(xs: Array(Int), idx: Int) -> Int = xs[idx]
       writeFileSync(
         ttPath,
         `module Quick
-level L3
 realm shared
 
 pub export fn square(x: Int) -> Int = x * x
@@ -523,7 +521,6 @@ pub export fn square(x: Int) -> Int = x * x
           "effect_clock",
           "NegClock",
           `module NegClock
-level L1
 realm server
 pub cap Clock { fn now() -> Int }
 pub fn tick() -> Int uses { Clock } = 1
@@ -534,7 +531,6 @@ pub fn tick() -> Int uses { Clock } = 1
           "effect_async",
           "NegAsync",
           `module NegAsync
-level L1
 realm server
 pub fn work() -> Int uses { Async } = 1
 `,
@@ -544,7 +540,6 @@ pub fn work() -> Int uses { Async } = 1
           "view_decl",
           "NegView",
           `module NegView
-level L1
 realm client
 pub type Msg = | Tap
 pub view page(n: Int) -> View(Msg) content { Flow, Phrasing } = {
@@ -557,7 +552,6 @@ pub view page(n: Int) -> View(Msg) content { Flow, Phrasing } = {
           "machine_decl",
           "NegMach",
           `module NegMach
-level L1
 realm shared
 pub type Msg = | Inc
 pub fn step(s: Int, m: Msg) -> (Int, Array(Never)) = match m { Inc => (s + 1, []) }
@@ -576,7 +570,6 @@ pub machine Counter {
           "app_and_widget",
           "NegAppWidget",
           `module NegAppWidget
-level L1
 realm client
 pub type Msg = | Inc
 pub fn step(s: Int, m: Msg) -> (Int, Array(Never)) = match m { Inc => (s + 1, []) }
@@ -608,7 +601,6 @@ pub export widget MyWidget {
           "auth_decl",
           "NegAuth",
           `module NegAuth
-level L1
 realm shared
 pub struct User { id: Int }
 pub error Unauthorized = | Missing
@@ -621,7 +613,6 @@ pub fn ok(x: Int) -> Int = x
           "remote_fn",
           "NegRemote",
           `module NegRemote
-level L1
 realm server
 pub remote fn ping(x: Int) -> Int
   uses { Async }

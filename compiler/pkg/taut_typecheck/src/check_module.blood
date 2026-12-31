@@ -2221,7 +2221,79 @@ pub fn check_files_reuse_asts(
     rel_paths: Vec<str>,
     contents: Vec<str>,
 ) -> (TypecheckResult, Vec<taut_syntax.Ast>, std.Map<str, u64>) {
-    let (env, parsed_asts, path_to_ast) = check_files_decls_reuse_asts(rel_paths, contents)
+    let (env, asts, index) = check_files_decls_reuse_asts(rel_paths, contents)
+    check_resolved_modules(move env, move asts, move index)
+}
+
+pub fn check_rule_preview(
+    path: view str,
+    src: view str,
+) -> (TypecheckResult, Vec<taut_syntax.Ast>, std.Map<str, u64>) {
+    let files: Vec<(str, str)> = Vec.new()
+    files.push((path.to_owned(), src.to_owned()))
+    check_rule_files(files, taut_syntax.RuleMode.Preview)
+}
+
+pub fn check_rule_files(
+    files: Vec<(str, str)>,
+    mode: taut_syntax.RuleMode,
+) -> (TypecheckResult, Vec<taut_syntax.Ast>, std.Map<str, u64>) {
+    check_rule_project(Vec.new(), Vec.new(), files, mode)
+}
+
+pub fn check_rule_project(
+    deps: Vec<Vec<(str, str)>>, std_files: Vec<(str, str)>, files: Vec<(str, str)>, mode: taut_syntax.RuleMode,
+) -> (TypecheckResult, Vec<taut_syntax.Ast>, std.Map<str, u64>) {
+    check_rule_graph(deps, std_files, files, mode, std.Map.new())
+}
+
+pub fn check_rule_graph(
+    deps: Vec<Vec<(str, str)>>, std_files: Vec<(str, str)>, files: Vec<(str, str)>, mode: taut_syntax.RuleMode,
+    published: std.Map<str, str>,
+) -> (TypecheckResult, Vec<taut_syntax.Ast>, std.Map<str, u64>) {
+    let local: std.Set<str> = std.Set.new()
+    let i = 0u64
+    while i < files.len() { local.insert(taut_core.normalize_rel_path(files[i].0)); i = i + 1u64 }
+    // Resolve rules sources in their own syntax. Preserve checked
+    // boundaries by using the original project membership below.
+    let executable: Vec<Vec<(str, str)>> = Vec.new()
+    let sources = files.clone()
+    i = 0u64
+    while i < deps.len() {
+        let pairs: Vec<(str, str)> = Vec.new()
+        let j = 0u64
+        while j < deps[i].len() {
+            let (path, src) = deps[i][j]
+            if mode == taut_syntax.RuleMode.Rules {
+                match published.get_view_str(path) {
+                    .Some(raw) => sources.push((path.clone(), raw.to_owned())),
+                    .None => pairs.push((path.clone(), src.clone())),
+                }
+            } else { pairs.push((path.clone(), src.clone())) }
+            j = j + 1u64
+        }
+        executable.push(pairs)
+        i = i + 1u64
+    }
+    let graph = taut_core.resolve_rule_project(std_files, executable, sources, mode)
+    let (env, asts, index) = check_files_decls_from_graph(move graph, Vec.new(), Vec.new())
+    if deps.len() > 0u64 {
+        i = 0u64
+        while i < env.modules.len() {
+            if !env.modules[i].is_std && !local.contains(env.modules[i].path) {
+                env.modules[i].checked_dependency = true
+            }
+            i = i + 1u64
+        }
+    }
+    check_resolved_modules(move env, move asts, move index)
+}
+
+fn check_resolved_modules(
+    move env: TypeEnv,
+    move parsed_asts: Vec<taut_syntax.Ast>,
+    move path_to_ast: std.Map<str, u64>,
+) -> (TypecheckResult, Vec<taut_syntax.Ast>, std.Map<str, u64>) {
     let reports: Vec<ModuleCheckReport> = Vec.new()
     if env.diagnostics.len() > 0u64 {
         return (TypecheckResult { env, reports }, parsed_asts, path_to_ast)
@@ -2361,6 +2433,7 @@ pub fn check_files_reuse_asts(
         }
         // Check all decl invariants, top-level `let`s, and `fn` bodies in this module.
         check_module_bodies(mut ctx)
+        if ctx.ast.rules.len() > 0u64 { check_run_rules(mut ctx) }
         // Emit `MissingDecreases` after body checking so body errors (e.g. `TypeMismatch`) are never preempted.
         report_missing_decreases(mut ctx.env, ctx.mod_idx, ctx.ast)
         // Resolve any inference TypeVars (including nested in ADTs/Structs/Fns) recorded in `expr_types`.
@@ -2422,6 +2495,7 @@ pub fn check_files_reuse_asts(
         closed_tbl = ctx.closed_tbl
         mi = mi + 1u64
     }
+    follow_spec_calls(env.spec_edges.view_of(), mut env.contract_proof_calls)
     env.propagate_row_spec_reachability()
     populate_cross_mod_sym_graph(mut env, parsed_asts.view_of(), path_to_ast)
     (TypecheckResult { env, reports }, parsed_asts, path_to_ast)
@@ -3869,7 +3943,7 @@ fn check_fn_decl(mut ctx: CheckCtx, f: taut_syntax.FnDecl) {
     ctx.fn_effects.push(FnEffectEntry { name: fname.clone(), uses: eff_uses })
     ctx.fn_fails.push(FnFailsEntry { name: fname.clone(), fails: eff_fails })
 
-    // L1: `export fn` `fails` error payloads must not carry `Secret(a)` (SPEC §5.1).
+    // `export fn` `fails` error payloads must not carry `Secret(a)` (SPEC §5.1).
     if finfo.is_export {
         let efi: u64 = 0u64
         while efi < ctx.current_fails_defs.len() {
@@ -3964,8 +4038,7 @@ fn check_fn_decl(mut ctx: CheckCtx, f: taut_syntax.FnDecl) {
         ctx.outcome_err_ty = TypeId { raw: NO_TYPE }
     }
 
-    // Check `decreases` & `unspecified` clauses.
-    check_decreases_and_unspecified(mut ctx, f, finfo.ret_type)
+    check_decreases(mut ctx, f)
 
     // Check executable body (spec/proof/law bodies run in contract mode).
     let ret_captured_tx: bool = false
@@ -6678,5 +6751,67 @@ fn check_top_level_let_init_purity(
         },
         taut_syntax.ExprKind.Lambda { body, .. } => check_top_level_let_init_purity(mut ctx, lname, body, true),
         _ => false,
+    }
+}
+
+// Only executable contract roots retain a spec helper in generated JS.
+// Calls from other ghost functions are edges, not roots. Follow them
+// after checking every module, including mutually recursive helpers.
+fn record_contract_call(mut ctx: CheckCtx, target: u32) {
+    if ctx.cur_expr_id.to_u64() < ctx.ast.exprs.len() {
+        match ctx.ast.exprs[ctx.cur_expr_id.to_u64()].kind {
+            taut_syntax.ExprKind.Call { callee, .. } => {
+                match ctx.ast.exprs[callee.to_u64()].kind {
+                    taut_syntax.ExprKind.Var { name } => if ctx.ast.idents[name.to_u64()].name == "use_lemma" { return },
+                    _ => {},
+                }
+            },
+            _ => {},
+        }
+    }
+    if ctx.cur_fn_idx.to_u64() < ctx.env.fns.len() {
+        let caller = ctx.env.fns[ctx.cur_fn_idx.to_u64()]
+        if caller.is_spec {
+            ctx.env.spec_edges.push((caller.def.raw, target))
+            return
+        }
+    }
+    let _ = ctx.env.contract_proof_calls.insert(target)
+}
+
+pub fn follow_spec_calls(edges: [(u32, u32)], mut reachable: std.Set<u32>) {
+    let index: std.Map<u32, u64> = std.Map.new()
+    let adjacency: Vec<Vec<u32>> = Vec.new()
+    let queue: Vec<u32> = Vec.new()
+    let i = 0u64
+    while i < edges.len() {
+        let (from, to) = edges[i]
+        let slot = match index.get_view(from) {
+            .Some(k) => k,
+            .None => {
+                let k = adjacency.len()
+                adjacency.push(Vec.new())
+                index.insert(from, k)
+                if reachable.contains(from) { queue.push(from) }
+                k
+            },
+        }
+        adjacency[slot].push(to)
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < queue.len() {
+        match index.get_view(queue[i]) {
+            .Some(k) => {
+                let j = 0u64
+                while j < adjacency[k].len() {
+                    let id = adjacency[k][j]
+                    if reachable.insert(id) { queue.push(id) }
+                    j = j + 1u64
+                }
+            },
+            .None => {},
+        }
+        i = i + 1u64
     }
 }

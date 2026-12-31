@@ -1,6 +1,7 @@
 # Taut Language Specification — v3.4 Amendment Draft
 
 > **Status:** Draft Amendment (Rev 2) to Frozen [`SPEC.md`](../SPEC.md) (**v3.3 — Frozen Phase-0 Baseline**)
+> **Verification:** [RFC-0003](../research/RFC-0003-verification.md) replaces the level ladder, `ensures` on ordinary functions, `SpecMirrorsBody` grading, check erasure and automatic approval described here. Follow the RFC wherever they differ.
 > **Purpose:** Formalizes the exact five language/compiler additions required for Phase 6 (`tautc` 6A–6H) without modifying frozen `SPEC.md` v3.3 until ratified.
 > **Scope Discipline:** Every addition preserves v3.3's core invariants: zero-overhead pure sync JS (`uses {}` = `0 B`), 1-to-1 greppability (no barrels/aliases/cycles), fail-closed realm DAG, zero user type-level programming, zero global quantified SMT axioms, mandatory `UiMsg`/`ServerMsg` isolation, and strict `Equivalent`-only `taut audit --diff` auto-approval.
 
@@ -24,7 +25,7 @@ All new surface keywords are strictly **contextual** so ordinary field/parameter
 - `public` — only immediately after `auth` in a `remote fn` header (`auth public`).
 - `app` — only at top-level item start (`[pub] [export] app Name { ... }`).
 - `intrinsic` — only before `fn` at top-level item start (`[pub] intrinsic fn ...`), valid solely in `std` root modules.
-- `transparent` — only as a `@transparent` attribute on non-recursive, loop-free `std`-root HOFs; forbidden in user modules.
+- `transparent` — only as a `@transparent` attribute on non-recursive, loop-free functions. Outside `std` the function must be `pub`.
 
 ### Comma & List Discipline (`SPEC.md` §2.2.2)
 Throughout all v3.4 grammars, delimited comma-separated lists accept optional trailing commas on single-line forms (`(Entry ("," Entry)* [","])?`) and **require mandatory trailing commas** on multiline forms per `SPEC.md` §2.2.2.
@@ -102,7 +103,7 @@ Scope.on_exit(scope: Scope(r), cb: fn() -> Unit uses e fails {}) -> Unit uses e
    - `Host` (`in realm client | server`) is a compiler-known, runtime-erased marker capability denoting live host I/O or nondeterminism.
    - **No `layer` may include `Host` in `provides { ... }`** (`CannotProvideHostEffect`).
    - Every host-backed layer (`LiveClock`, `LiveRandom`, `LiveDb`, `LiveHttp`, `LiveTrace`, or any layer whose initializer or op implementation calls a live host `foreign fn`) declares `uses { Host, ... }`.
-   - Therefore `with_layer(LiveClock, fn() => Clock.now())` discharges `Clock` while **retaining `uses { Host }`** — it can **NEVER** discharge to `uses {}`, preserving L3 purity, `taut test` DAG caching, and SSR determinism!
+   - Therefore `with_layer(LiveClock, fn() => Clock.now())` discharges `Clock` while **retaining `uses { Host }`** — it can **NEVER** discharge to `uses {}`, preserving purity, `taut test` DAG caching, and SSR determinism!
    - Pure deterministic test/simulation layers (e.g., `FixedClock(t0)` whose initializer and op implementations are `uses {}`) do NOT require `Host`, so `with_layer(FixedClock(t0), fn() => Clock.now())` cleanly discharges to `uses {}`.
 5. **Scoped layer (`LayerScopeParam`) & capability region tainting (Tofte–Talpin):**
    - When `layer L(scope: Scope(r))` is declared, `r` is a fresh region bound for the layer body and its provided capabilities.
@@ -133,7 +134,7 @@ Scope.on_exit(scope: Scope(r), cb: fn() -> Unit uses e fails {}) -> Unit uses e
 - **C99:** Any function with non-empty runtime `uses` (including capability ops and `layer`/`with_layer`) is explicitly refused by name (`UnsupportedTargetFeature: capabilities/layers are not supported in taut_c`).
 
 ### A.6 Verification, `taut.contracts.lock` & `taut audit --diff` Rules
-- Functions whose `uses` contains any capability (including `Host` or capability ops) are effectful and outside L3 pure verification (`SPEC.md` §4.2.3). Pure functions (`uses {}`, including tests running against pure deterministic `FixedClock` layers) retain full L2/L3 verification.
+- Functions whose `uses` contains any capability (including `Host` or capability ops) are effectful and outside pure verification (`SPEC.md` §4.2.3). Pure functions (`uses {}`, including tests running against pure deterministic `FixedClock` layers) retain full rule verification.
 - `ModuleContractLock` (`compiler/pkg/taut_verify/src/lockfile.blood:50`) records:
   - For each `pub cap`: qualified name, `realm_mask`, and canonical hashes of all `CapOpDecl` signatures (including visibility, `uses`, `fails`).
   - For each `pub layer`: `provides`, `uses`, `fails`, `is_scoped`, **and the canonical transitive body hash** of the layer initializer and all provided op implementations.
@@ -199,7 +200,7 @@ FailsItems    ::= Path ("," Path)* ["," ".." LowerIdent] [","]
 5. **No Escaping Uninstantiated Row-Polymorphic Values:** Taking a first-class reference to a row-polymorphic function requires monomorphic instantiation at the reference site.
 
 ### B.3 Realm & Effect Rules
-- Instantiating `e` with `Write`, `NonIdempotent`, `Host`, or `Div` propagates those markers transitively to the caller (preserving `SPEC.md` §5.4.2 RFC 9110 enforcement inside UI `load`, `GET` routes, `Schedule.retry`, and L3 purity).
+- Instantiating `e` with `Write`, `NonIdempotent`, `Host`, or `Div` propagates those markers transitively to the caller (preserving `SPEC.md` §5.4.2 RFC 9110 enforcement inside UI `load`, `GET` routes, `Schedule.retry`, and purity).
 - Every capability instantiated into `e` is checked against the caller module's `realm` using `CapInfo.realm_mask` (fail-closed).
 
 ### B.4 Lowering ABI — Call-Site `_ctx` Convention, Eta-Adapters & 3-Bit Row Specialization
@@ -230,15 +231,15 @@ is_async(U)    = Async ∈ U
      - Callback `i`'s `async` = `is_async(C_i) || (e ∈ cb_i && row_async)`, `has_caps` = `has_caps(C_i) || (e ∈ cb_i && row_has_caps)`, `fallible` = `(E_i ≠ ∅) || (x ∈ cb_i && row_fallible)`.
      - Thus even when a HOF has fixed outer effects or failures (e.g., `run(f: fn(Int) -> Int uses sync e) -> Int uses { Clock, ..sync e }`), `run(pure_cb)` selects `row_bits = (0,0,0)` (outer takes `_ctx` for `Clock`, calls `f(1)` directly) while `run(clock_cb)` selects `row_bits = (0,1,0)` (outer takes `_ctx`, calls `f(_ctx, 1)`), with **at most 6 valid variants** (`row_async => row_has_caps`) and **zero ABI ambiguity**.
    - **Zero-cost pure specialization:** When `C_hdr \ ERASED_MARKERS == ∅`, `E_hdr == ∅`, and `row_bits == (0,0,0)`: plain sync `function f(a, cb)` with **no `_ctx`, no `async`, no `_Fail` checks (`0 B` overhead, byte-identical to Phase 5B)**.
-   - **On-demand emission:** Driven by the shared `TypeEnv` `DefId` reachability pass (`PHASE6_PLAN.md` §2.4), only reached `(DefId, row_bits)` pairs are emitted (`_F$$mod$$fn$r000`, `$r010`, `$r111`, etc.; non-polymorphic functions keep clean un-suffixed symbols).
+   - **On-demand emission:** Driven by the shared `TypeEnv` `DefId` reachability pass, only reached `(DefId, row_bits)` pairs are emitted (`_F$$mod$$fn$r000`, `$r010`, `$r111`, etc.; non-polymorphic functions keep clean un-suffixed symbols).
 - **C99:** Supports monomorphic `(outer_async=0, outer_has_caps=0, outer_fallible=0|1)` specializations; refuses any specialization with `outer_async == 1` or `outer_has_caps == 1` by name (`UnsupportedTargetFeature`).
 
 ### B.5 Verification Rules — Strict ANF `@transparent` Inlining vs. SMT Combinator Models
 *Extends `SPEC.md` §4.2.3 (First-Order + Combinators).*
 1. **Strict scope of `@transparent`:**
-   - Allowed **only** on `std`-root functions (`TransparentForbiddenOutsideStd` in user code) that are **non-recursive, loop-free** (`for`/`while` forbidden → `TransparentMustBeLoopFree`), pure when `e = {}`, and carry zero `assume`s.
+   - Allowed on `std`-root functions and on `pub` functions elsewhere (`TransparentMustBePublic` otherwise) that are **non-recursive, loop-free** (`for`/`while` forbidden → `TransparentMustBeLoopFree`), pure when `e = {}`, and carry zero `assume`s.
    - Eligible examples: `Option.{map, and_then, filter, with_default, to_outcome}`, `Outcome.{map, map_error, and_then, recover}`.
-   - **Looping collection HOFs (`Array.filter`, `Array.any`, `Array.find`, `Array.all`, `Array.count_by`, `Array.map`, `Array.fold`, `Map.*`):** Explicitly **NOT** `@transparent`. They use dedicated, TCB-tracked SMT combinator models (`PHASE6_PLAN.md` P1/P2) that emit **mandatory symbolic-element callback safety VCs** (e.g., `Array.filter(xs, fn(x) => 100 / x > 0)` generates a division-by-zero VC under `elem_inv(x)`), matching `Array.sum_by` (`vcgen.blood:3268–3282`).
+   - **Looping collection HOFs (`Array.filter`, `Array.any`, `Array.find`, `Array.all`, `Array.count_by`, `Array.map`, `Array.fold`, `Map.*`):** Explicitly **NOT** `@transparent`. They use dedicated, TCB-tracked SMT combinator models ( P1/P2) that emit **mandatory symbolic-element callback safety VCs** (e.g., `Array.filter(xs, fn(x) => 100 / x > 0)` generates a division-by-zero VC under `elem_inv(x)`), matching `Array.sum_by` (`vcgen.blood:3268–3282`).
 2. **ANF Strict Left-to-Right Inlining Semantics:**
    - When `vcgen.blood` expands a call to a `@transparent` std HOF instantiated with `e = {}` whose callback argument is a literal lambda or named total function, it lowers the call into **A-Normal Form (ANF)** first, binding every argument expression left-to-right **strictly once** (`let _a0 = arg0; let _a1 = arg1; ...`) before substituting the HOF body with alpha-renaming.
    - **Preserved obligations:**
@@ -343,7 +344,7 @@ IdempotentClause ::= "idempotent" ("true" | "false")
 ---
 
 ## §D. `app` & Keyed `subscriptions` Declarations (`Taut UI`)
-*Amends `SPEC.md` §7.2 (Pure L3 TEA State Machines Over React 19 Adapter) and §4.5 (`taut.contracts.lock`).*
+*Amends `SPEC.md` §7.2 (Pure TEA State Machines Over React 19 Adapter) and §4.5 (`taut.contracts.lock`).*
 
 ### D.1 Grammar
 ```ebnf
@@ -384,7 +385,7 @@ Let `machine` resolve to a `MachineDecl` with `(Flags, State, UiMsg, ServerMsg, 
 8. `View` and `Sub` remain banned inside `State`.
 
 ### D.3 Realm & Subscription Lifecycle Rules
-- `app` declarations live in `realm client`. Referenced `machine` and `view` stay in `realm shared` so SSR and L3 verification remain client-free.
+- `app` declarations live in `realm client`. Referenced `machine` and `view` stay in `realm shared` so SSR and rule verification remain client-free.
 - **Deterministic `(key, source_id)` lifecycle & epoch retirement:**
   - Each active subscription tracks `(key, source_id, epoch, scope, instance_id, last_revision)`.
   - New `key` added → opens fresh `Scope(r)` with epoch `ep` and starts source.
@@ -402,7 +403,7 @@ Let `machine` resolve to a `MachineDecl` with `(Flags, State, UiMsg, ServerMsg, 
 - **C99:** Explicitly refused by name (`UnsupportedTargetFeature: app/UI not supported in taut_c`).
 
 ### D.5 Verification, `taut.contracts.lock` & `taut audit --diff` Rules
-- `machine` (`init`/`update`), `needs`, `subscriptions`, and `on_defect` are pure (`uses {}`, `fails {}`) and eligible for L2/L3 verification.
+- `machine` (`init`/`update`), `needs`, `subscriptions`, and `on_defect` are pure (`uses {}`, `fails {}`) and eligible for rule verification.
 - `ModuleContractLock` locks **every `pub app` AND every `export app`**, recording: target symbols (`machine`, `view`, `needs`, `load`, `perform`, `subscriptions`, `on_defect`, `route`), `Flags` wire schema fingerprint, `View` action witness tables (`SPEC.md` §7.3), **and canonical transitive implementation hashes of the `route` codec and `load`/`perform`/`subscriptions`/`on_defect` providers**.
 - Modifying any target, witness table, `Flags` schema, route codec, or provider blocks auto-approval (`ExposureChanged` / `ViewWitnessChanged` / `WireIncompatible`).
 
@@ -427,10 +428,10 @@ Let `machine` resolve to a `MachineDecl` with `(Flags, State, UiMsg, ServerMsg, 
    - `manifest.json` lists **canonical normalized relative paths** (lexicographically sorted, no `..`, no leading `/`, no duplicate entries, no symlinks escaping `std/<sha256>/`) and SHA-256 digests for EVERY `.tt`, `.mjs`, AND precompiled `.tmi` file in the sidecar.
    - At load time, `tautc` reads `manifest.json` and every consumed `.tt`, `.mjs`, and `.tmi` file into immutable in-memory byte buffers, verifies exact SHA-256 hashes over those in-memory bytes, and **never re-opens sidecar files from disk** (zero TOCTOU window in `tautc` CLI or daemon). Any mismatch, missing file, symlink escape, or unhashed file aborts with `StdlibIntegrityError`.
    - **Read-only sidecar & partitioned local cache:** `tautc` NEVER writes local cache updates into `std/<sha256>/` or `std/<sha256>/tmi/`. All local incremental and proof caches live in the project cache directory, **partitioned by `std_sha256`**. Non-CI dev flag `--allow-unpinned-std` (forbidden under `--ci` and `taut audit`) uses a strictly isolated unpinned cache namespace so unpinned dev runs can NEVER poison pinned builds.
-2. **Ordered multi-root resolution & L2 trap-free std `let`s:**
+2. **Ordered multi-root resolution & trap-free std `let`s:**
    - Resolver (`compiler/pkg/taut_core/src/resolver.blood:523,989`) resolves across `[std, project]`.
    - `Core.*` and `Std.*` are strictly reserved for the `std` root (`ReservedStdNamespace`); zero shadowing, zero barrels, zero aliases, zero cycles.
-   - All top-level `let` initializers in `Core.*` and `Std.*` MUST be both **`uses {}`** AND **L2 trap-free** (verified zero overflow/div-by-zero/OOB traps), ensuring reachability pruning of unreached std `let`s is strictly semantics-preserving.
+   - All top-level `let` initializers in `Core.*` and `Std.*` MUST be both **`uses {}`** AND **trap-free** (verified zero overflow/div-by-zero/OOB traps), ensuring reachability pruning of unreached std `let`s is strictly semantics-preserving.
 3. **Per-Module FP#7 Proof Cache (`TMI_VERSION = 5`) & `taut.contracts.lock` Pinning:**
    - `TMI_VERSION` bumps from `4u32` to `5u32` (`compiler/pkg/taut_cache/src/tmi.blood:16`).
    - Per-module proof cache key MUST include:
@@ -458,7 +459,7 @@ IntrinsicFnDecl ::= Attr* ["pub"] "intrinsic" "fn" Ident "(" ParamList? ")"
   3. `trust_tier`:
      - **`KernelAxiom`:** Frozen Phase 0–5B core language primitives already in the Phase 0–5B SMT kernel (`Int`, `Int32`, `Decimal53`, `Text.{is_empty, utf16_len}`, `Array.{len, get, set, push, concat, sum_by, prefix_sum_by, fold}`, `Int.div_euclid`, `Decimal.{mul_int, mul, div}`). Preserves existing bare-`Proved` status with **zero accidental downgrade to `ProvedModulo`**.
      - **`CollectionLemma(tcb_id)`:** New Phase 6 SMT ground lemmas (`Map`, `Set`, `Array.{filter, any, find, reverse, sort_by, slice, all, count_by, contains}`, `Text.{trim, slice_utf16}`, `Int.rem_euclid`). Surfaced explicitly in `tautc audit` and taints callers as **`ProvedModulo`** (never authorizing check erasure) until formally promoted.
-     - **`Uninterpreted`:** No SMT semantics; returns `Unknown` in L2/L3 proofs (`Text.split`, host I/O intrinsics).
+     - **`Uninterpreted`:** No SMT semantics; returns `Unknown` in proofs (`Text.split`, host I/O intrinsics).
 
 ### E.3 Compiler-Synthesized `<Type>.schema` (`Schema(a, rd, re)`) & Decode-Only `ConfigSchema(T)`
 *Extends `SPEC.md` §5.3 (Unified Bidirectional Schemas `Schema(a, rd, re)`).*
@@ -467,7 +468,7 @@ IntrinsicFnDecl ::= Attr* ["pub"] "intrinsic" "fn" Ident "(" ParamList? ")"
 - Preserves frozen `SPEC.md` §5.3's 3-parameter `Schema(a, rd, re)` (`a` = decoded Taut type, `rd` = decode-error report payload type, `re` = encode-error report payload type; `l1_schema.blood:48–81`).
 - Standard alias sugar: `Schema(T)` is shorthand for `Schema(T, Schema.DecodeError, Schema.EncodeError)`.
 - **Primitive & container schemas** exposed by `Core.*`:
-  - `Bool.schema`, `Int.schema`, `Int32.schema`, `WrapInt32.schema`, `BigInt.schema`, `Float64.schema`, `Text.schema`, `Unit.schema`, `Bytes.schema`, `Decimal.decimal_string_schema(scale)` (all returning `Schema(T, Schema.DecodeError, Schema.EncodeError)`, remaining backward-compatible with v3.3's `Schema(Decimal53(s), Text, Text)` where legacy signatures expect `Text`).
+  - `Bool.schema`, `Int.schema`, `Int32.schema`, `WrapInt32.schema`, `BigInt.schema`, `Float64.schema`, `Text.schema`, `Unit.schema`, `Bytes.schema`, `Decimal.decimal_string_schema(scale)` (all returning `Schema(T, Schema.DecodeError, Schema.EncodeError)`, remaining backward-compatible with v3.3's `Schema(Decimal53(s), Text, Text)` where signatures expect `Text`).
   - Compositional container constructors (polymorphic in inner `rd`/`re` so `Decimal.decimal_string_schema(2)` composes seamlessly!):
     - `Array.schema(elem: Schema(a, rd, re)) -> Schema(Array(a), Schema.DecodeError, Schema.EncodeError)`
     - `Option.schema(inner: Schema(a, rd, re)) -> Schema(Option(a), Schema.DecodeError, Schema.EncodeError)`
@@ -524,7 +525,7 @@ A type `T` is **schema-eligible** iff every transitively contained field/variant
 | Compile Error | `DroppedEffectRow` / `InvalidRowVarPosition` | Callback row variable missing from header, header row variable missing from callbacks, or row var outside top-level callback param. |
 | Compile Error | `AsyncCallbackForbiddenInSyncRow` | Passing `Async` callback to a `uses sync e` parameter (e.g., `Option.map`, `Sql.transaction`, `Sql.after_commit`). |
 | Compile Error | `OverlappingErrorRow` | Callback failure set intersecting a HOF's fixed `E_fixed` set (`F_cb ∩ E_fixed ≠ ∅`). |
-| Compile Error | `TransparentForbiddenOutsideStd` / `TransparentMustBeLoopFree` | `@transparent` used outside `std` root or on a recursive/looping function. |
+| Compile Error | `TransparentMustBePublic` / `TransparentMustBeLoopFree` | `@transparent` used on a private function outside `std`, or on a recursive/looping function. |
 | Compile Error | `MissingRemoteAuth` / `MissingAuthVerifier` | `remote fn` missing `auth` clause, or server router missing verifier binding for an `auth Policy`. |
 | Compile Error | `UnmappedRemoteErrorStatus` / `DuplicateRemoteErrorStatus` / `AmbiguousRemoteErrorStatus` | Missing, duplicate, or ambiguous error-variant mapping in `remote fn` `status`. |
 | Compile Error | `UnboundStreamRegion` | SSE `remote fn` returning `Stream(r, T)` without a `scope: Scope(r)` parameter. |

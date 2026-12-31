@@ -180,7 +180,6 @@ async function main() {
         proj,
         "src/Gap20/Types.tt",
         `module Gap20.Types
-level L3
 realm shared
 
 pub domain Cents = Int in -100_000_000..=100_000_000
@@ -192,7 +191,6 @@ pub domain Rate = Decimal53(2) in 0.00d..=100.00d
         proj,
         "src/Gap20/Unbox.tt",
         `module Gap20.Unbox
-level L3
 realm shared
 
 import Core.Int
@@ -204,43 +202,23 @@ pub domain LocalCents = Int in -5000..=5000
 fn double_int(n: Int) -> Int
   uses {}
   requires n >= -100_000_000 && n <= 100_000_000
-  ensures match outcome {
-    Ok(v) => v == n + n,
-    Fail(_) => false,
-  }
 = n + n
 
 pub export fn cents_direct(c: Gap20.Types.Cents) -> Int
   uses {}
-  ensures match outcome {
-    Ok(n) => n >= -100_000_000 && n <= 100_000_000,
-    Fail(_) => false,
-  }
 = Gap20.Types.Cents.to_int(c)
 
 pub export fn cents_pipe(c: Gap20.Types.Cents) -> Int
   uses {}
-  ensures match outcome {
-    Ok(n) => n >= -100_000_000 && n <= 100_000_000,
-    Fail(_) => false,
-  }
 = c |> Gap20.Types.Cents.to_int
 
 pub export fn cents_unwrap_double(c: Gap20.Types.Cents) -> Int
   uses {}
-  ensures match outcome {
-    Ok(n) => n >= -200_000_000 && n <= 200_000_000,
-    Fail(_) => false,
-  }
 = double_int(n: Gap20.Types.Cents.unwrap(c))
 
 pub export fn local_cents_roundtrip(n: Int) -> Int
   uses {}
   requires n >= -5000 && n <= 5000
-  ensures match outcome {
-    Ok(v) => v == n,
-    Fail(_) => false,
-  }
 = {
   let c: LocalCents = LocalCents.from_int(n)
   c |> LocalCents.unwrap
@@ -248,18 +226,10 @@ pub export fn local_cents_roundtrip(n: Int) -> Int
 
 pub export fn small_unbox(s: Gap20.Types.Small) -> Int32
   uses {}
-  ensures match outcome {
-    Ok(v) => v >= -1000 && v <= 1000,
-    Fail(_) => false,
-  }
 = Gap20.Types.Small.to_int32(s)
 
 pub export fn rate_to_decimal_ok(r: Gap20.Types.Rate) -> Decimal53(2)
   uses {}
-  ensures match outcome {
-    Ok(d) => d >= 0.00d && d <= 100.00d,
-    Fail(_) => false,
-  }
 = Gap20.Types.Rate.to_decimal(r)
 
 pub export fn parity_summary(n: Int) -> Int
@@ -274,13 +244,40 @@ pub export fn parity_summary(n: Int) -> Int
   let l: Int = lc |> LocalCents.to_int
   a + b + u + l
 }
+
+summary rule "double int" for double_int {
+  result == n + n
+}
+
+summary rule "cents direct" for cents_direct {
+  result >= -100_000_000 && result <= 100_000_000
+}
+
+summary rule "cents pipe" for cents_pipe {
+  result >= -100_000_000 && result <= 100_000_000
+}
+
+summary rule "cents unwrap double" for cents_unwrap_double {
+  result >= -200_000_000 && result <= 200_000_000
+}
+
+summary rule "local cents roundtrip" for local_cents_roundtrip {
+  result == n
+}
+
+summary rule "small unbox" for small_unbox {
+  result >= -1000 && result <= 1000
+}
+
+summary rule "rate to decimal ok" for rate_to_decimal_ok {
+  result >= 0.00d && result <= 100.00d
+}
 `,
       );
       writeProjFile(
         proj,
         "src/Gap20/Format.tt",
         `module Gap20.Format
-level L1
 realm shared
 
 import Core.Int
@@ -299,8 +296,9 @@ pub export fn rate_unwrap_text(r: Gap20.Types.Rate) -> Text = Decimal.to_text(r 
       // 1b. L3 Z3 Verification
       const ver = runBin(["verify", "--json", proj]);
       check(ver.status === 0, `§1b verify failed (exit ${ver.status}): ${ver.stdout}\n${ver.stderr}`);
-      const verJson = JSON.parse(ver.stdout.trim()) as VerifyJson;
-      check(verJson.allProved === true, `§1b expected allProved === true`);
+      const verJson = JSON.parse(ver.stdout.trim()).report as VerifyJson;
+      const unbox = verJson.modules.find((m) => (m.module ?? m.moduleName) === "Gap20.Unbox");
+      check(unbox !== undefined && unbox.functions.every((f) => f.status === "Proved"), `§1b expected every Gap20.Unbox function Proved`);
       for (const fnName of [
         "cents_direct",
         "cents_pipe",
@@ -376,7 +374,6 @@ pub export fn rate_unwrap_text(r: Gap20.Types.Rate) -> Text = Decimal.to_text(r 
         projC,
         "src/Gap20C.tt",
         `module Gap20C
-level L1
 realm shared
 
 import Core.Int
@@ -438,42 +435,42 @@ pub export fn c_rate_unwrap(r: Rate) -> Decimal53(2) = r |> Rate.unwrap
       const negCases: Array<{ name: string; src: string; wantCode: string }> = [
         {
           name: "Rate.to_int(r) rejected",
-          src: `module Neg\nlevel L1\nrealm shared\ndomain Rate = Decimal53(2) in 0.00d..=100.00d\npub fn f(r: Rate) -> Int = Rate.to_int(r)\n`,
+          src: `module Neg\nrealm shared\ndomain Rate = Decimal53(2) in 0.00d..=100.00d\npub fn f(r: Rate) -> Int = Rate.to_int(r)\n`,
           wantCode: "UnknownField",
         },
         {
           name: "Cents.to_decimal(c) rejected",
-          src: `module Neg\nlevel L1\nrealm shared\ndomain Cents = Int in -100..=100\npub fn f(c: Cents) -> Decimal53(2) = Cents.to_decimal(c)\n`,
+          src: `module Neg\nrealm shared\ndomain Cents = Int in -100..=100\npub fn f(c: Cents) -> Decimal53(2) = Cents.to_decimal(c)\n`,
           wantCode: "UnknownField",
         },
         {
           name: "Cents.to_int32(c) rejected",
-          src: `module Neg\nlevel L1\nrealm shared\ndomain Cents = Int in -100..=100\npub fn f(c: Cents) -> Int32 = Cents.to_int32(c)\n`,
+          src: `module Neg\nrealm shared\ndomain Cents = Int in -100..=100\npub fn f(c: Cents) -> Int32 = Cents.to_int32(c)\n`,
           wantCode: "UnknownField",
         },
         {
           name: "Small.to_int(s) rejected",
-          src: `module Neg\nlevel L1\nrealm shared\ndomain Small = Int32 in -100..=100\npub fn f(s: Small) -> Int = Small.to_int(s)\n`,
+          src: `module Neg\nrealm shared\ndomain Small = Int32 in -100..=100\npub fn f(s: Small) -> Int = Small.to_int(s)\n`,
           wantCode: "UnknownField",
         },
         {
           name: "Cents.to_int(42) plain Int rejected",
-          src: `module Neg\nlevel L1\nrealm shared\ndomain Cents = Int in -100..=100\npub fn f() -> Int = Cents.to_int(42)\n`,
+          src: `module Neg\nrealm shared\ndomain Cents = Int in -100..=100\npub fn f() -> Int = Cents.to_int(42)\n`,
           wantCode: "TypeMismatch",
         },
         {
           name: "n |> Cents.to_int plain Int rejected",
-          src: `module Neg\nlevel L1\nrealm shared\ndomain Cents = Int in -100..=100\npub fn f(n: Int) -> Int = n |> Cents.to_int\n`,
+          src: `module Neg\nrealm shared\ndomain Cents = Int in -100..=100\npub fn f(n: Int) -> Int = n |> Cents.to_int\n`,
           wantCode: "TypeMismatch",
         },
         {
           name: "Cents.to_int(other) distinct domain rejected",
-          src: `module Neg\nlevel L1\nrealm shared\ndomain Cents = Int in -100..=100\ndomain Other = Int in -100..=100\npub fn f(o: Other) -> Int = Cents.to_int(o)\n`,
+          src: `module Neg\nrealm shared\ndomain Cents = Int in -100..=100\ndomain Other = Int in -100..=100\npub fn f(o: Other) -> Int = Cents.to_int(o)\n`,
           wantCode: "DomainMismatch",
         },
         {
           name: "First-class Cents.to_int rejected",
-          src: `module Neg\nlevel L1\nrealm shared\ndomain Cents = Int in -100..=100\npub fn f(c: Cents) -> Int = {\n  let g = Cents.to_int\n  g(c)\n}\n`,
+          src: `module Neg\nrealm shared\ndomain Cents = Int in -100..=100\npub fn f(c: Cents) -> Int = {\n  let g = Cents.to_int\n  g(c)\n}\n`,
           wantCode: "FirstClassConversionForbidden",
         },
       ];
@@ -501,7 +498,6 @@ pub export fn c_rate_unwrap(r: Rate) -> Decimal53(2) = r |> Rate.unwrap
         d,
         "src/Gap20/BadBounds.tt",
         `module Gap20.BadBounds
-level L3
 realm shared
 
 pub domain Cents = Int in -100_000_000..=100_000_000
@@ -509,32 +505,32 @@ pub domain Rate = Decimal53(2) in 0.00d..=100.00d
 
 pub fn bad_above_hi(c: Cents) -> Int
   uses {}
-  ensures match outcome {
-    Ok(n) => n > 100_000_000,
-    Fail(_) => false,
-  }
 = Cents.to_int(c)
 
 pub fn bad_pipe_below_lo(c: Cents) -> Int
   uses {}
-  ensures match outcome {
-    Ok(n) => n < -100_000_000,
-    Fail(_) => false,
-  }
 = c |> Cents.to_int
 
 pub fn bad_rate_above_hi(r: Rate) -> Decimal53(2)
   uses {}
-  ensures match outcome {
-    Ok(d) => d > 100.00d,
-    Fail(_) => false,
-  }
 = Rate.to_decimal(r)
+
+summary rule "bad above hi" for bad_above_hi {
+  result > 100_000_000
+}
+
+summary rule "bad pipe below lo" for bad_pipe_below_lo {
+  result < -100_000_000
+}
+
+summary rule "bad rate above hi" for bad_rate_above_hi {
+  result > 100.00d
+}
 `,
       );
       const r = runBin(["verify", "--json", d]);
       check(r.status !== 0, `§3 negative verify expected non-zero exit (got ${r.status})`);
-      const j = JSON.parse(r.stdout.trim()) as VerifyJson;
+      const j = JSON.parse(r.stdout.trim()).report as VerifyJson;
       for (const fnName of ["bad_above_hi", "bad_pipe_below_lo", "bad_rate_above_hi"]) {
         const fn = findFn(j, "Gap20.BadBounds", fnName);
         check(fn?.status === "Refuted", `§3 ${fnName} expected Refuted, got ${fn?.status}`);

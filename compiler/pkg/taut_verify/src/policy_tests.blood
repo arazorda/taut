@@ -1,0 +1,57 @@
+namespace taut_verify
+
+fn policy_reason(changes: Vec<PolicyChange>, r: BlockReason) -> bool {
+    let i = 0u64
+    while i < changes.len() {
+        let j = 0u64
+        while j < changes[i].block_reasons.len() {
+            if changes[i].block_reasons[j] == r { return true }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+fn source_changes(old: view str, current: view str) -> Vec<PolicyChange> {
+    diff_policies(source_policy(old), source_policy(current))
+}
+
+fn source_policy(source: view str) -> ContractLockfile {
+    let (header, _, _) = taut_typecheck.scan_module_header_fast(source)
+    let paths: Vec<str> = Vec.new()
+    paths.push("src/${header.replace(".", "/")}.tt")
+    let contents: Vec<str> = Vec.new()
+    contents.push(source.to_owned())
+    let (checked, asts, index) = taut_typecheck.check_files_reuse_asts(paths, contents)
+    assert checked.env.diagnostics.len() == 0u64
+    let modules: Vec<ModuleContractLock> = Vec.new()
+    modules.push(build_module_lock(checked.env, 0u64, asts, index))
+    build_lockfile(move modules)
+}
+
+test "a policy ignores bodies and names each interface change" {
+    let base = "module Sec.Gate\nrealm server\nfn helper(x: Int) -> Int = x\npub fn check(x: Int) -> Int\n  requires 0 <= x\n= helper(x: x)\nsummary rule \"same\" for check { result == x }\n"
+    assert source_changes(base, base.replace("Int = x\n", "Int = x + 0\n")).len() == 0u64
+    assert source_changes(base, base.replace("  requires 0 <= x\n", "")).len() == 1u64
+    assert policy_reason(source_changes(base, base.replace("  requires 0 <= x\n", "")), BlockReason.DomainChanged)
+    assert policy_reason(source_changes(base, base.replace("result == x", "result >= 0")), BlockReason.SummaryChanged)
+    assert policy_reason(source_changes(base, base.replace("summary rule \"same\" for check { result == x }\n", "")), BlockReason.SummaryChanged)
+    assert policy_reason(source_changes(base, base.replace("realm server", "realm shared")), BlockReason.RealmWidened)
+    let exported = source_changes(base, base.replace("pub fn", "pub export fn"))
+    assert exported[0u64].fn_name == "check" && policy_reason(exported, BlockReason.ExposureIncreased)
+    assert policy_reason(source_changes(base.replace("pub fn", "pub export fn"), base), BlockReason.ExposureChanged)
+    let spec = "module Sec.Gate\nrealm server\npub spec fn check(x: Int) -> Int\n  requires 0 <= x\n= x\n"
+    assert source_changes("module Sec.Gate\nrealm server\npub fn check(x: Int) -> Int\n  requires 0 <= x\n= x\n", spec).len() > 0u64
+}
+
+test "a policy covers modules without functions" {
+    assert policy_reason(source_changes("module C.Empty\nrealm server\n", "module C.Empty\nrealm client\n"), BlockReason.RealmWidened)
+    assert source_changes("module C.Empty\nrealm shared\n", "module C.Empty\nrealm shared\n-- no exports\n").len() == 0u64
+    let foreign = "module C.Ffi\nrealm server\nforeign npm \"foo\" as Pkg\nforeign fn Pkg.work(a: Int) -> Int access read idempotent true\n"
+    assert policy_reason(source_changes(foreign, foreign.replace("access read", "access write")), BlockReason.TrustIncreased)
+    assert source_changes(foreign, foreign.replace("\"foo\"", "\"bar\"")).len() > 0u64
+    assert policy_reason(source_changes("module C.A\nrealm shared\nassume t -> Int = 1\n", "module C.A\nrealm shared\nassume t -> Int = 2\n"), BlockReason.TypesChanged)
+        || policy_reason(source_changes("module C.A\nrealm shared\nassume t -> Int = 1\n", "module C.A\nrealm shared\nassume t -> Int = 2\n"), BlockReason.TrustIncreased)
+    assert source_changes("module C.L\nrealm shared\npub let c: Int = 1\n", "module C.L\nrealm shared\npub let c: Int = 2\n").len() > 0u64
+}

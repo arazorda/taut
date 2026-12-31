@@ -1,0 +1,264 @@
+namespace taut_verify
+
+// Finds claims that only say again what the function body computes. Such a
+// claim changes together with the body, so it cannot reveal a wrong body.
+
+priv fn is_named(ast: taut_syntax.Ast, id: u32, name: view str) -> bool {
+    let e = unwrap_norm_expr(ast, id)
+    if e == taut_syntax.NO_ID { return false }
+    match ast.exprs[e.to_u64()].kind {
+        taut_syntax.ExprKind.Var { name: n } => ast.idents[n.to_u64()].name == name,
+        _ => false,
+    }
+}
+
+priv fn same_expr(ast: taut_syntax.Ast, a: u32, b: u32) -> bool {
+    let x = unwrap_norm_expr(ast, a)
+    let y = unwrap_norm_expr(ast, b)
+    x != taut_syntax.NO_ID && y != taut_syntax.NO_ID && canon_lock_expr(ast, x) == canon_lock_expr(ast, y)
+}
+
+// The argument of `Ok(value)` or `Fail(value)`, whichever `tag` names.
+priv fn outcome_arg(ast: taut_syntax.Ast, id: u32, tag: view str) -> u32 {
+    let e = unwrap_norm_expr(ast, id)
+    if e == taut_syntax.NO_ID { return e }
+    match ast.exprs[e.to_u64()].kind {
+        taut_syntax.ExprKind.Call { callee, args, .. } => {
+            let named = match ast.exprs[callee.to_u64()].kind {
+                taut_syntax.ExprKind.Var { name } => ast.idents[name.to_u64()].name == tag,
+                taut_syntax.ExprKind.PathExpr { path } => {
+                    let name = ast.path_str(path)
+                    name == tag || name == "Outcome.${tag}"
+                },
+                _ => false,
+            }
+            if named && args.len == 1u32 { ast.call_args[args.start.to_u64()].value } else { taut_syntax.NO_ID }
+        },
+        _ => taut_syntax.NO_ID,
+    }
+}
+
+// The rest of a block, starting at statement `at`.
+struct Steps {
+    stmts: taut_syntax.SliceRange,
+    at: u32,
+    tail: u32,
+}
+
+priv fn steps_of(ast: taut_syntax.Ast, id: u32) -> Steps {
+    let e = unwrap_norm_expr(ast, id)
+    let whole = Steps { stmts: taut_syntax.SliceRange { start: 0u32, len: 0u32 }, at: 0u32, tail: e }
+    if e == taut_syntax.NO_ID { return whole }
+    match ast.exprs[e.to_u64()].kind {
+        taut_syntax.ExprKind.Block { stmts, tail, .. } => Steps { stmts, at: 0u32, tail },
+        _ => whole,
+    }
+}
+
+// Does `claim`, written with `Ok` and `Fail` values, compute the same as
+// `body`, written with `fail` and early exits?
+priv fn is_outcome_of(ast: taut_syntax.Ast, claim: Steps, body: Steps) -> bool {
+    if body.at < body.stmts.len {
+        let rest = Steps { stmts: body.stmts, at: body.at + 1u32, tail: body.tail }
+        match ast.stmts[(body.stmts.start + body.at).to_u64()].kind {
+            taut_syntax.StmtKind.Let { pat, value, .. } => {
+                if claim.at >= claim.stmts.len { return false }
+                match ast.stmts[(claim.stmts.start + claim.at).to_u64()].kind {
+                    taut_syntax.StmtKind.Let { pat: p, value: v, .. } =>
+                        canon_lock_pat(ast, p) == canon_lock_pat(ast, pat) && same_expr(ast, v, value)
+                            && is_outcome_of(ast, Steps { stmts: claim.stmts, at: claim.at + 1u32, tail: claim.tail }, rest),
+                    _ => false,
+                }
+            },
+            // `if c { fail E }` then the rest is `if c { Fail(E) } else { rest }`.
+            taut_syntax.StmtKind.Expr { expr } => {
+                if claim.at < claim.stmts.len || claim.tail == taut_syntax.NO_ID { return false }
+                let guard = unwrap_norm_expr(ast, expr)
+                let choice = unwrap_norm_expr(ast, claim.tail)
+                if guard == taut_syntax.NO_ID || choice == taut_syntax.NO_ID { return false }
+                match (ast.exprs[guard.to_u64()].kind, ast.exprs[choice.to_u64()].kind) {
+                    (taut_syntax.ExprKind.If { cond, then_blk, .. }, taut_syntax.ExprKind.If { cond: c, then_blk: t, else_expr: e }) =>
+                        same_expr(ast, c, cond) && is_failure(ast, then_blk)
+                            && is_outcome_of(ast, steps_of(ast, t), steps_of(ast, then_blk))
+                            && is_outcome_of(ast, steps_of(ast, e), rest),
+                    _ => false,
+                }
+            },
+        }
+    } else {
+        if claim.at < claim.stmts.len || claim.tail == taut_syntax.NO_ID || body.tail == taut_syntax.NO_ID { return false }
+        let c = unwrap_norm_expr(ast, claim.tail)
+        let b = unwrap_norm_expr(ast, body.tail)
+        match (ast.exprs[c.to_u64()].kind, ast.exprs[b.to_u64()].kind) {
+            (_, taut_syntax.ExprKind.Fail { error }) => same_expr(ast, outcome_arg(ast, c, "Fail"), error),
+            (taut_syntax.ExprKind.Block { .. }, _) | (_, taut_syntax.ExprKind.Block { .. }) =>
+                is_outcome_of(ast, steps_of(ast, c), steps_of(ast, b)),
+            (taut_syntax.ExprKind.If { cond: cc, then_blk: ct, else_expr: ce }, taut_syntax.ExprKind.If { cond: bc, then_blk: bt, else_expr: be }) =>
+                same_expr(ast, cc, bc) && is_outcome_of(ast, steps_of(ast, ct), steps_of(ast, bt))
+                    && is_outcome_of(ast, steps_of(ast, ce), steps_of(ast, be)),
+            (taut_syntax.ExprKind.Match { scrutinee: cs, arms: ca }, taut_syntax.ExprKind.Match { scrutinee: bs, arms: ba }) => {
+                if ca.len != ba.len || !same_expr(ast, cs, bs) { return false }
+                let i = 0u32
+                while i < ca.len {
+                    let x = ast.match_arms[(ca.start + i).to_u64()]
+                    let y = ast.match_arms[(ba.start + i).to_u64()]
+                    if canon_lock_pat(ast, x.pat) != canon_lock_pat(ast, y.pat)
+                        || !is_outcome_of(ast, steps_of(ast, x.body), steps_of(ast, y.body)) { return false }
+                    i = i + 1u32
+                }
+                true
+            },
+            _ => same_expr(ast, outcome_arg(ast, c, "Ok"), b),
+        }
+    }
+}
+
+priv fn is_failure(ast: taut_syntax.Ast, id: u32) -> bool {
+    let e = unwrap_norm_expr(ast, id)
+    e != taut_syntax.NO_ID && ast.exprs[e.to_u64()].kind is taut_syntax.ExprKind.Fail
+}
+
+// The name that an `Ok(name)` pattern binds, or "".
+priv fn ok_binding(ast: taut_syntax.Ast, pat: u32) -> str {
+    match ast.pats[pat.to_u64()].kind {
+        taut_syntax.PatKind.Ctor { path, args, .. } => {
+            if args.len != 1u32 || !(ast.path_str(path) == "Ok" || ast.path_str(path) == "Outcome.Ok") { return "" }
+            match ast.pats[ast.id_pool[args.start.to_u64()].to_u64()].kind {
+                taut_syntax.PatKind.Var { name } => ast.idents[name.to_u64()].name.clone(),
+                _ => "",
+            }
+        },
+        _ => "",
+    }
+}
+
+priv fn restates(ast: taut_syntax.Ast, claim: u32, body: u32, expanded: view str, result: view str) -> bool {
+    let c = unwrap_norm_expr(ast, claim)
+    let b = unwrap_norm_expr(ast, body)
+    if c == taut_syntax.NO_ID || b == taut_syntax.NO_ID { return false }
+    match (ast.exprs[c.to_u64()].kind, ast.exprs[b.to_u64()].kind) {
+        (taut_syntax.ExprKind.If { cond: cc, then_blk: ct, else_expr: ce }, taut_syntax.ExprKind.If { cond: bc, then_blk: bt, else_expr: be }) =>
+            same_expr(ast, cc, bc) && restates(ast, ct, bt, "", result) && restates(ast, ce, be, "", result),
+        (taut_syntax.ExprKind.Match { scrutinee: cs, arms: ca }, taut_syntax.ExprKind.Match { scrutinee: bs, arms: ba }) => {
+            if ca.len != ba.len || !same_expr(ast, cs, bs) { return false }
+            let i = 0u32
+            while i < ca.len {
+                let x = ast.match_arms[(ca.start + i).to_u64()]
+                let y = ast.match_arms[(ba.start + i).to_u64()]
+                if canon_lock_pat(ast, x.pat) != canon_lock_pat(ast, y.pat) || !restates(ast, x.body, y.body, "", result) { return false }
+                i = i + 1u32
+            }
+            true
+        },
+        (taut_syntax.ExprKind.Binary { op, left, right }, _) => {
+            if op is taut_syntax.BinOp.And {
+                return restates(ast, left, b, expanded, result) && restates(ast, right, b, expanded, result)
+            }
+            if !(op is taut_syntax.BinOp.Eq) { return false }
+            if is_named(ast, left, "outcome") {
+                return is_outcome_of(ast, steps_of(ast, right), steps_of(ast, b))
+                    || equals_body(ast, outcome_arg(ast, right, "Ok"), b, expanded)
+            }
+            if is_named(ast, left, result) { return equals_body(ast, right, b, expanded) }
+            if is_named(ast, right, result) { return equals_body(ast, left, b, expanded) }
+            restates_part(ast, left, right, b, result) || restates_part(ast, right, left, b, result)
+        },
+        _ => false,
+    }
+}
+
+priv fn equals_body(ast: taut_syntax.Ast, value: u32, body: u32, expanded: view str) -> bool {
+    if same_expr(ast, value, body) { return true }
+    if expanded.len() == 0u64 || expanded.contains("OTHER") { return false }
+    let key = std.bytes.Bytes.new()
+    norm_expr_key(ast, value, mut key)
+    let text = try { key.into_str()? } catch { _ => return false }
+    text == expanded
+}
+
+// `result.field == value` where the body builds a record with that field.
+priv fn restates_part(ast: taut_syntax.Ast, part: u32, value: u32, body: u32, result: view str) -> bool {
+    let p = unwrap_norm_expr(ast, part)
+    if p == taut_syntax.NO_ID { return false }
+    match (ast.exprs[p.to_u64()].kind, ast.exprs[body.to_u64()].kind) {
+        (taut_syntax.ExprKind.Field { target, field }, taut_syntax.ExprKind.StructLit { fields, .. }) => {
+            if !is_named(ast, target, result) { return false }
+            let i = 0u32
+            while i < fields.len {
+                let f = ast.field_inits[(fields.start + i).to_u64()]
+                if ast.idents[f.name.to_u64()].name == ast.idents[field.to_u64()].name { return same_expr(ast, value, f.value) }
+                i = i + 1u32
+            }
+            false
+        },
+        (taut_syntax.ExprKind.TupleIndex { target, index }, taut_syntax.ExprKind.Tuple { elems }) =>
+            is_named(ast, target, result) && index < elems.len.to_u64()
+                && same_expr(ast, value, ast.id_pool[elems.start.to_u64() + index]),
+        _ => false,
+    }
+}
+
+priv fn is_false(ast: taut_syntax.Ast, id: u32) -> bool {
+    let e = unwrap_norm_expr(ast, id)
+    if e == taut_syntax.NO_ID { return false }
+    match ast.exprs[e.to_u64()].kind {
+        taut_syntax.ExprKind.BoolLit { val } => !val,
+        _ => false,
+    }
+}
+
+/// Reports whether any part of the claims repeats the body, and whether any
+/// part says something else.
+pub fn find_restated_body(
+    ast: taut_syntax.Ast,
+    fn_decl: taut_syntax.FnDecl,
+    tenv: taut_typecheck.TypeEnv,
+    mod_idx: u32,
+    all_asts: [taut_syntax.Ast],
+    path_to_ast: std.Map<str, u64>,
+) -> SpecMirrorsBodyReport {
+    let report = SpecMirrorsBodyReport { mirrors_body: false, has_independent_ensures: false }
+    if fn_decl.body == taut_syntax.NO_ID || fn_decl.ens_clauses.len == 0u32 { return report }
+    // Calls to `@transparent` helpers compare by their bodies.
+    let key = std.bytes.Bytes.new()
+    norm_expr_key_tr_subst(ast, tenv, mod_idx, all_asts, path_to_ast, fn_decl.body, std.Map.new(), mut key, 0u32)
+    let expanded = try { key.into_str()? } catch { _ => "" }
+    let parts: Vec<(u32, str)> = Vec.new()
+    let i = fn_decl.ens_clauses.len
+    while i > 0u32 {
+        i = i - 1u32
+        parts.push((ast.id_pool[(fn_decl.ens_clauses.start + i).to_u64()], "result"))
+    }
+    while parts.len() > 0u64 {
+        let (part, result) = try { parts.pop()? } catch { std.NotFound { .. } => break }
+        let e = unwrap_norm_expr(ast, part)
+        if e == taut_syntax.NO_ID { continue }
+        match ast.exprs[e.to_u64()].kind {
+            taut_syntax.ExprKind.Binary { op, left, right } => {
+                if op is taut_syntax.BinOp.And {
+                    parts.push((right, result.clone()))
+                    parts.push((left, result))
+                    continue
+                }
+            },
+            // `result` in a rule is written as `match outcome { Ok(result) => ... }`.
+            taut_syntax.ExprKind.Match { scrutinee, arms } => {
+                if is_named(ast, scrutinee, "outcome") {
+                    let k = arms.len
+                    while k > 0u32 {
+                        k = k - 1u32
+                        let arm = ast.match_arms[(arms.start + k).to_u64()]
+                        let name = ok_binding(ast, arm.pat)
+                        if name.len() > 0u64 { parts.push((arm.body, name)) }
+                            else if fn_decl.fails.len > 0u32 || !is_false(ast, arm.body) { report.has_independent_ensures = true }
+                    }
+                    continue
+                }
+            },
+            _ => {},
+        }
+        if restates(ast, e, fn_decl.body, expanded, result) { report.mirrors_body = true }
+            else { report.has_independent_ensures = true }
+    }
+    report
+}

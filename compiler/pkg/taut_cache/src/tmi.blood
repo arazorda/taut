@@ -3,113 +3,22 @@ namespace taut_cache
 // Commit 54: Binary `.tmi` incremental cache format (`TMI1`).
 // Layout:
 //   [0..4]   magic "TMI1"
-//   [4..8]   version u32 LE (2)
-//   [8..12]  flags u32 LE (bit 0 = runtime_check_specs, bit 1 = proved_by_z3_only)
+//   [4..8]   version u32 LE (`TMI_VERSION`)
+//   [8..12]  flags u32 LE (bit 0 = runtime_check_specs)
 //   [12..16] payload_len u32 LE
 //   [16..20] CRC32C (Castagnoli) over payload[20..20+payload_len]
-//   [20..]   payload (8 × 32-byte digests, evidence_tag u8, metadata strings, cached js/dts/map bytes,
+//   [20..]   payload (6 × 32-byte digests, metadata strings, cached js/dts/map bytes,
 //            exports list, hoisted_len_caps list)
 //
+// Proof results are never stored here: `tautc verify` keeps its own whole-program cache.
+//
 // Strict validation on read: ANY truncated, corrupt, bit-flipped, version-mismatched,
-// invalid evidence_tag, or trailing-byte buffer returns `Option.None` (clean cache miss, ZERO traps/panics!).
+// or trailing-byte buffer returns `Option.None` (clean cache miss, ZERO traps/panics!).
 
-pub const TMI_VERSION: u32 = 6u32
+pub const TMI_VERSION: u32 = 8u32
 pub const TMI_HEADER_LEN: u64 = 20u64
 
 pub const TMI_FLAG_RUNTIME_CHECK_SPECS: u32 = 1u32
-pub const TMI_FLAG_PROVED_BY_Z3_ONLY: u32 = 2u32
-
-pub const VC_KIND_MAX: u8 = 13u8
-pub const Z3_STATUS_MAX: u8 = 3u8
-pub const DET_STATUS_MAX: u8 = 3u8
-
-pub struct CachedVcSummary {
-    pub id: str,
-    pub kind_tag: u8,
-    pub description: str,
-    pub line: u32,
-    pub col: u32,
-    pub passed: bool,
-    pub z3_status_tag: u8,
-    pub discharged_by: str,
-    pub modular_spec_gap: bool,
-    pub error_message: str,
-    pub replay_detail: str,
-}
-
-pub struct CachedCheckReport {
-    pub passed: bool,
-    pub z3_status_tag: u8,
-    pub message: str,
-}
-
-pub struct CachedDeterminacyReport {
-    pub status_tag: u8,
-    pub is_complete_attr: bool,
-    pub z3_status_tag: u8,
-    pub differences: Vec<str>,
-    pub unspecified_fields: Vec<str>,
-    pub message: str,
-}
-
-pub struct CachedSpecMirrorsBody {
-    pub mirrors_body: bool,
-    pub matching_ensures_indices: Vec<u32>,
-    pub has_independent_ensures: bool,
-}
-
-pub struct CachedFnVerifyReport {
-    pub fn_name: str,
-    pub level: str,
-    pub evidence_tag: u8,
-    pub vcs: Vec<CachedVcSummary>,
-    pub vacuity: CachedCheckReport,
-    pub ok_reachable: CachedCheckReport,
-    pub inhabitation: CachedCheckReport,
-    pub determinacy: CachedDeterminacyReport,
-    pub spec_mirrors_body: CachedSpecMirrorsBody,
-    pub assumed_deps: Vec<str>,
-    pub unverified_deps: Vec<str>,
-    pub modular_spec_gaps: Vec<str>,
-}
-
-pub struct CachedModuleProof {
-    pub module_name: str,
-    pub level: str,
-    pub all_proved: bool,
-    pub z3_version: str,
-    pub std_sha256: str,
-    pub fp7_key: [u8; 32],
-    pub dep_interface_fp: [u8; 32],
-    pub evidence_tag: u8,
-    pub proved_by_z3_only: bool,
-    pub functions: Vec<CachedFnVerifyReport>,
-}
-
-pub fn can_reuse_fp7_proof(
-    proof: view CachedModuleProof,
-    expected_fp7_key: [u8; 32],
-    expected_std_sha256: view str,
-    ci_mode: bool,
-    z3_only: bool,
-) -> bool {
-    if ci_mode {
-        return false
-    }
-    if z3_only && !proof.proved_by_z3_only {
-        return false
-    }
-    if proof.evidence_tag != EVIDENCE_PROVED
-        && proof.evidence_tag != EVIDENCE_PROVED_MODULO
-        && proof.evidence_tag != EVIDENCE_EXHAUSTIVE
-    {
-        return false
-    }
-    if proof.std_sha256 != expected_std_sha256 {
-        return false
-    }
-    digest_eq(proof.fp7_key, expected_fp7_key)
-}
 
 pub struct TmiEntry {
     pub module_name: str,
@@ -118,15 +27,12 @@ pub struct TmiEntry {
     pub map_file_name: str,
     pub compiler_version: str,
     pub runtime_check_specs: bool,
-    pub evidence_tag: u8,
-    pub proved_by_z3_only: bool,
     pub fps: ModuleFingerprints,
     pub js_bytes: std.bytes.Bytes,
     pub dts_bytes: std.bytes.Bytes,
     pub map_bytes: std.bytes.Bytes,
     pub exports: Vec<str>,
     pub hoisted_len_caps: Vec<taut_js.HoistedLenCap>,
-    pub bare_proved_fns: Vec<str>,
 }
 
 /// Castagnoli CRC32C (polynomial `0x82f63b78` reflected).
@@ -232,271 +138,17 @@ fn tmi_read_digest(data: [u8], mut pos: u64) -> Option<[u8; 32]> {
     .Some(out)
 }
 
+/// Encodes a `TmiEntry` as a checksummed `TMI1` frame.
 @inline(never)
-fn tmi_write_str_vec(mut out: std.bytes.Bytes, xs: [str]) {
-    tmi_write_u32_le(mut out, xs.len().to_u32())
-    let i: u64 = 0u64
-    while i < xs.len() {
-        tmi_write_str(mut out, xs[i])
-        i = i + 1u64
-    }
-}
-
-@inline(never)
-fn tmi_read_str_vec(data: [u8], mut pos: u64) -> Option<Vec<str>> {
-    let n = match tmi_read_u32_le(data, mut pos) {
-        .Some(v) => v.to_u64(),
-        .None => return .None,
-    }
-    if n > 100000u64 {
-        return .None
-    }
-    let out: Vec<str> = Vec.with_capacity(n)
-    let i: u64 = 0u64
-    while i < n {
-        match tmi_read_str(data, mut pos) {
-            .Some(s) => out.push(move s),
-            .None => return .None,
-        }
-        i = i + 1u64
-    }
-    .Some(out)
-}
-
-fn tmi_write_u8(mut out: std.bytes.Bytes, v: u8) {
-    out.push_byte(v)
-}
-
-@inline(never)
-fn tmi_read_u8(data: [u8], mut pos: u64) -> Option<u8> {
-    if pos >= data.len() {
-        return .None
-    }
-    let v: u8 = data[pos]
-    pos = pos + 1u64
-    .Some(v)
-}
-
-@inline(never)
-fn tmi_read_bool(data: [u8], mut pos: u64) -> Option<bool> {
-    match tmi_read_u8(data, mut pos) {
-        .Some(v) => {
-            if v == 0u8 { .Some(false) }
-            else if v == 1u8 { .Some(true) }
-            else { .None }
-        },
-        .None => .None,
-    }
-}
-
-@inline(never)
-fn tmi_write_check_report(mut out: std.bytes.Bytes, c: view CachedCheckReport) {
-    tmi_write_u8(mut out, if c.passed { 1u8 } else { 0u8 })
-    tmi_write_u8(mut out, c.z3_status_tag)
-    tmi_write_str(mut out, c.message)
-}
-
-@inline(never)
-fn tmi_read_check_report(data: [u8], mut pos: u64) -> Option<CachedCheckReport> {
-    let passed = match tmi_read_bool(data, mut pos) { .Some(v) => v, .None => return .None }
-    let z3_status_tag = match tmi_read_u8(data, mut pos) { .Some(v) => v, .None => return .None }
-    if z3_status_tag > Z3_STATUS_MAX { return .None }
-    let message = match tmi_read_str(data, mut pos) { .Some(s) => s, .None => return .None }
-    .Some(CachedCheckReport { passed, z3_status_tag, message })
-}
-
-@inline(never)
-fn tmi_write_module_proof(mut out: std.bytes.Bytes, proof: view CachedModuleProof) {
-    tmi_write_str(mut out, proof.module_name)
-    tmi_write_str(mut out, proof.level)
-    tmi_write_u8(mut out, if proof.all_proved { 1u8 } else { 0u8 })
-    tmi_write_str(mut out, proof.z3_version)
-    tmi_write_str(mut out, proof.std_sha256)
-    tmi_write_digest(mut out, proof.fp7_key)
-    tmi_write_digest(mut out, proof.dep_interface_fp)
-    tmi_write_u8(mut out, proof.evidence_tag)
-    tmi_write_u8(mut out, if proof.proved_by_z3_only { 1u8 } else { 0u8 })
-    tmi_write_u32_le(mut out, proof.functions.len().to_u32())
-    let fi: u64 = 0u64
-    while fi < proof.functions.len() {
-        let f: view CachedFnVerifyReport = proof.functions[fi]
-        tmi_write_str(mut out, f.fn_name)
-        tmi_write_str(mut out, f.level)
-        tmi_write_u8(mut out, f.evidence_tag)
-        tmi_write_u32_le(mut out, f.vcs.len().to_u32())
-        let vi: u64 = 0u64
-        while vi < f.vcs.len() {
-            let v: view CachedVcSummary = f.vcs[vi]
-            tmi_write_str(mut out, v.id)
-            tmi_write_u8(mut out, v.kind_tag)
-            tmi_write_str(mut out, v.description)
-            tmi_write_u32_le(mut out, v.line)
-            tmi_write_u32_le(mut out, v.col)
-            tmi_write_u8(mut out, if v.passed { 1u8 } else { 0u8 })
-            tmi_write_u8(mut out, v.z3_status_tag)
-            tmi_write_str(mut out, v.discharged_by)
-            tmi_write_u8(mut out, if v.modular_spec_gap { 1u8 } else { 0u8 })
-            tmi_write_str(mut out, v.error_message)
-            tmi_write_str(mut out, v.replay_detail)
-            vi = vi + 1u64
-        }
-        tmi_write_check_report(mut out, f.vacuity)
-        tmi_write_check_report(mut out, f.ok_reachable)
-        tmi_write_check_report(mut out, f.inhabitation)
-        tmi_write_u8(mut out, f.determinacy.status_tag)
-        tmi_write_u8(mut out, if f.determinacy.is_complete_attr { 1u8 } else { 0u8 })
-        tmi_write_u8(mut out, f.determinacy.z3_status_tag)
-        tmi_write_str_vec(mut out, f.determinacy.differences.view_of())
-        tmi_write_str_vec(mut out, f.determinacy.unspecified_fields.view_of())
-        tmi_write_str(mut out, f.determinacy.message)
-        tmi_write_u8(mut out, if f.spec_mirrors_body.mirrors_body { 1u8 } else { 0u8 })
-        tmi_write_u32_le(mut out, f.spec_mirrors_body.matching_ensures_indices.len().to_u32())
-        let mi: u64 = 0u64
-        while mi < f.spec_mirrors_body.matching_ensures_indices.len() {
-            tmi_write_u32_le(mut out, f.spec_mirrors_body.matching_ensures_indices[mi])
-            mi = mi + 1u64
-        }
-        tmi_write_u8(mut out, if f.spec_mirrors_body.has_independent_ensures { 1u8 } else { 0u8 })
-        tmi_write_str_vec(mut out, f.assumed_deps.view_of())
-        tmi_write_str_vec(mut out, f.unverified_deps.view_of())
-        tmi_write_str_vec(mut out, f.modular_spec_gaps.view_of())
-        fi = fi + 1u64
-    }
-}
-
-@inline(never)
-fn tmi_read_module_proof(data: [u8], mut pos: u64) -> Option<CachedModuleProof> {
-    let module_name = match tmi_read_str(data, mut pos) { .Some(s) => s, .None => return .None }
-    let level = match tmi_read_str(data, mut pos) { .Some(s) => s, .None => return .None }
-    let all_proved = match tmi_read_bool(data, mut pos) { .Some(v) => v, .None => return .None }
-    let z3_version = match tmi_read_str(data, mut pos) { .Some(s) => s, .None => return .None }
-    let std_sha256 = match tmi_read_str(data, mut pos) { .Some(s) => s, .None => return .None }
-    let fp7_key = match tmi_read_digest(data, mut pos) { .Some(d) => d, .None => return .None }
-    let dep_interface_fp = match tmi_read_digest(data, mut pos) { .Some(d) => d, .None => return .None }
-    let evidence_tag = match tmi_read_u8(data, mut pos) { .Some(v) => v, .None => return .None }
-    if !is_valid_evidence_tag(evidence_tag) { return .None }
-    let proved_by_z3_only = match tmi_read_bool(data, mut pos) { .Some(v) => v, .None => return .None }
-    let n_fns = match tmi_read_u32_le(data, mut pos) { .Some(v) => v.to_u64(), .None => return .None }
-    if n_fns > 100000u64 { return .None }
-    let functions: Vec<CachedFnVerifyReport> = Vec.with_capacity(n_fns)
-    let fi: u64 = 0u64
-    while fi < n_fns {
-        let fn_name = match tmi_read_str(data, mut pos) { .Some(s) => s, .None => return .None }
-        let fn_level = match tmi_read_str(data, mut pos) { .Some(s) => s, .None => return .None }
-        let fn_ev = match tmi_read_u8(data, mut pos) { .Some(v) => v, .None => return .None }
-        if !is_valid_evidence_tag(fn_ev) { return .None }
-        let n_vcs = match tmi_read_u32_le(data, mut pos) { .Some(v) => v.to_u64(), .None => return .None }
-        if n_vcs > 100000u64 { return .None }
-        let vcs: Vec<CachedVcSummary> = Vec.with_capacity(n_vcs)
-        let vi: u64 = 0u64
-        while vi < n_vcs {
-            let id = match tmi_read_str(data, mut pos) { .Some(s) => s, .None => return .None }
-            let kind_tag = match tmi_read_u8(data, mut pos) { .Some(v) => v, .None => return .None }
-            if kind_tag > VC_KIND_MAX { return .None }
-            let description = match tmi_read_str(data, mut pos) { .Some(s) => s, .None => return .None }
-            let line = match tmi_read_u32_le(data, mut pos) { .Some(v) => v, .None => return .None }
-            let col = match tmi_read_u32_le(data, mut pos) { .Some(v) => v, .None => return .None }
-            let passed = match tmi_read_bool(data, mut pos) { .Some(v) => v, .None => return .None }
-            let z3_status_tag = match tmi_read_u8(data, mut pos) { .Some(v) => v, .None => return .None }
-            if z3_status_tag > Z3_STATUS_MAX { return .None }
-            let discharged_by = match tmi_read_str(data, mut pos) { .Some(s) => s, .None => return .None }
-            let modular_spec_gap = match tmi_read_bool(data, mut pos) { .Some(v) => v, .None => return .None }
-            let error_message = match tmi_read_str(data, mut pos) { .Some(s) => s, .None => return .None }
-            let replay_detail = match tmi_read_str(data, mut pos) { .Some(s) => s, .None => return .None }
-            vcs.push(CachedVcSummary {
-                id,
-                kind_tag,
-                description,
-                line,
-                col,
-                passed,
-                z3_status_tag,
-                discharged_by,
-                modular_spec_gap,
-                error_message,
-                replay_detail,
-            })
-            vi = vi + 1u64
-        }
-        let vacuity = match tmi_read_check_report(data, mut pos) { .Some(c) => c, .None => return .None }
-        let ok_reachable = match tmi_read_check_report(data, mut pos) { .Some(c) => c, .None => return .None }
-        let inhabitation = match tmi_read_check_report(data, mut pos) { .Some(c) => c, .None => return .None }
-        let det_status = match tmi_read_u8(data, mut pos) { .Some(v) => v, .None => return .None }
-        if det_status > DET_STATUS_MAX { return .None }
-        let det_complete = match tmi_read_bool(data, mut pos) { .Some(v) => v, .None => return .None }
-        let det_z3 = match tmi_read_u8(data, mut pos) { .Some(v) => v, .None => return .None }
-        if det_z3 > Z3_STATUS_MAX { return .None }
-        let det_diffs = match tmi_read_str_vec(data, mut pos) { .Some(v) => v, .None => return .None }
-        let det_unspec = match tmi_read_str_vec(data, mut pos) { .Some(v) => v, .None => return .None }
-        let det_msg = match tmi_read_str(data, mut pos) { .Some(s) => s, .None => return .None }
-        let smb_mirrors = match tmi_read_bool(data, mut pos) { .Some(v) => v, .None => return .None }
-        let n_mi = match tmi_read_u32_le(data, mut pos) { .Some(v) => v.to_u64(), .None => return .None }
-        if n_mi > 100000u64 { return .None }
-        let smb_indices: Vec<u32> = Vec.with_capacity(n_mi)
-        let mi: u64 = 0u64
-        while mi < n_mi {
-            match tmi_read_u32_le(data, mut pos) {
-                .Some(v) => smb_indices.push(v),
-                .None => return .None,
-            }
-            mi = mi + 1u64
-        }
-        let smb_indep = match tmi_read_bool(data, mut pos) { .Some(v) => v, .None => return .None }
-        let assumed_deps = match tmi_read_str_vec(data, mut pos) { .Some(v) => v, .None => return .None }
-        let unverified_deps = match tmi_read_str_vec(data, mut pos) { .Some(v) => v, .None => return .None }
-        let modular_spec_gaps = match tmi_read_str_vec(data, mut pos) { .Some(v) => v, .None => return .None }
-        functions.push(CachedFnVerifyReport {
-            fn_name,
-            level: fn_level,
-            evidence_tag: fn_ev,
-            vcs,
-            vacuity,
-            ok_reachable,
-            inhabitation,
-            determinacy: CachedDeterminacyReport {
-                status_tag: det_status,
-                is_complete_attr: det_complete,
-                z3_status_tag: det_z3,
-                differences: det_diffs,
-                unspecified_fields: det_unspec,
-                message: det_msg,
-            },
-            spec_mirrors_body: CachedSpecMirrorsBody {
-                mirrors_body: smb_mirrors,
-                matching_ensures_indices: smb_indices,
-                has_independent_ensures: smb_indep,
-            },
-            assumed_deps,
-            unverified_deps,
-            modular_spec_gaps,
-        })
-        fi = fi + 1u64
-    }
-    .Some(CachedModuleProof {
-        module_name,
-        level,
-        all_proved,
-        z3_version,
-        std_sha256,
-        fp7_key,
-        dep_interface_fp,
-        evidence_tag,
-        proved_by_z3_only,
-        functions,
-    })
-}
-
-@inline(never)
-fn encode_tmi_common(entry: TmiEntry, mut payload: std.bytes.Bytes) {
+pub fn encode_tmi(entry: TmiEntry) -> std.bytes.Bytes {
+    let est = entry.js_bytes.len() + entry.dts_bytes.len() + entry.map_bytes.len() + 512u64
+    let payload: std.bytes.Bytes = std.bytes.Bytes.with_capacity(est)
     tmi_write_digest(mut payload, entry.fps.fp_source)
     tmi_write_digest(mut payload, entry.fps.fp_ast)
     tmi_write_digest(mut payload, entry.fps.fp_exports)
     tmi_write_digest(mut payload, entry.fps.fp_contracts)
     tmi_write_digest(mut payload, entry.fps.fp_deps_exports)
     tmi_write_digest(mut payload, entry.fps.fp_codegen)
-    tmi_write_digest(mut payload, entry.fps.fp_proof_local)
-    tmi_write_digest(mut payload, entry.fps.fp_proof_transitive)
-    payload.push_byte(entry.evidence_tag)
 
     tmi_write_str(mut payload, entry.module_name)
     tmi_write_str(mut payload, entry.file_name)
@@ -525,17 +177,7 @@ fn encode_tmi_common(entry: TmiEntry, mut payload: std.bytes.Bytes) {
         hi = hi + 1u64
     }
 
-    tmi_write_u32_le(mut payload, entry.bare_proved_fns.len().to_u32())
-    let bi: u64 = 0u64
-    while bi < entry.bare_proved_fns.len() {
-        tmi_write_str(mut payload, entry.bare_proved_fns[bi])
-        bi = bi + 1u64
-    }
-}
-
-fn finalize_tmi_frame(entry: TmiEntry, payload: std.bytes.Bytes) -> std.bytes.Bytes {
-    let flags: u32 = (if entry.runtime_check_specs { TMI_FLAG_RUNTIME_CHECK_SPECS } else { 0u32 })
-        | (if entry.proved_by_z3_only { TMI_FLAG_PROVED_BY_Z3_ONLY } else { 0u32 })
+    let flags: u32 = if entry.runtime_check_specs { TMI_FLAG_RUNTIME_CHECK_SPECS } else { 0u32 }
     let csum = crc32c(payload.view_of())
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(TMI_HEADER_LEN + payload.len())
     out.push_str("TMI1")
@@ -547,30 +189,10 @@ fn finalize_tmi_frame(entry: TmiEntry, payload: std.bytes.Bytes) -> std.bytes.By
     out
 }
 
-/// Encodes a `TmiEntry` (without FP#7 full proof section) into binary `TMI1` v6 format with CRC32C.
-pub fn encode_tmi(entry: TmiEntry) -> std.bytes.Bytes {
-    let est = entry.js_bytes.len() + entry.dts_bytes.len() + entry.map_bytes.len() + 512u64
-    let payload: std.bytes.Bytes = std.bytes.Bytes.with_capacity(est)
-    encode_tmi_common(entry, mut payload)
-    tmi_write_u8(mut payload, 0u8)
-    finalize_tmi_frame(entry, payload)
-}
-
-/// Encodes a `TmiEntry` together with a complete `TMI_VERSION = 6` `CachedModuleProof` section.
-pub fn encode_tmi_with_proof(entry: TmiEntry, proof: view CachedModuleProof) -> std.bytes.Bytes {
-    let est = entry.js_bytes.len() + entry.dts_bytes.len() + entry.map_bytes.len() + 1024u64
-    let payload: std.bytes.Bytes = std.bytes.Bytes.with_capacity(est)
-    encode_tmi_common(entry, mut payload)
-    tmi_write_u8(mut payload, 1u8)
-    tmi_write_module_proof(mut payload, proof)
-    finalize_tmi_frame(entry, payload)
-}
-
-/// Decodes and strictly validates a binary `TMI1` v6 buffer, returning both `TmiEntry`
-/// and optional full `CachedModuleProof` section.
-/// Returns `Option.None` on ANY corruption, truncation, bad magic/version, invalid tags, or trailing bytes.
+/// Decodes and strictly validates a binary `TMI1` buffer.
+/// Returns `Option.None` on ANY corruption, truncation, bad magic/version, or trailing bytes.
 @inline(never)
-pub fn decode_tmi_with_proof(data: [u8]) -> Option<(TmiEntry, Option<CachedModuleProof>)> {
+pub fn decode_tmi(data: [u8]) -> Option<TmiEntry> {
     if data.len() < TMI_HEADER_LEN {
         return .None
     }
@@ -600,16 +222,6 @@ pub fn decode_tmi_with_proof(data: [u8]) -> Option<(TmiEntry, Option<CachedModul
     let fp_contracts = match tmi_read_digest(payload, mut p) { .Some(d) => d, .None => return .None }
     let fp_deps_exports = match tmi_read_digest(payload, mut p) { .Some(d) => d, .None => return .None }
     let fp_codegen = match tmi_read_digest(payload, mut p) { .Some(d) => d, .None => return .None }
-    let fp_proof_local = match tmi_read_digest(payload, mut p) { .Some(d) => d, .None => return .None }
-    let fp_proof_transitive = match tmi_read_digest(payload, mut p) { .Some(d) => d, .None => return .None }
-    if p >= payload.len() {
-        return .None
-    }
-    let evidence_tag: u8 = payload[p]
-    p = p + 1u64
-    if !is_valid_evidence_tag(evidence_tag) {
-        return .None
-    }
 
     let module_name = match tmi_read_str(payload, mut p) { .Some(s) => s, .None => return .None }
     let file_name = match tmi_read_str(payload, mut p) { .Some(s) => s, .None => return .None }
@@ -649,72 +261,29 @@ pub fn decode_tmi_with_proof(data: [u8]) -> Option<(TmiEntry, Option<CachedModul
         hi = hi + 1u64
     }
 
-    let n_bp = match tmi_read_u32_le(payload, mut p) { .Some(v) => v.to_u64(), .None => return .None }
-    if n_bp > 100000u64 {
-        return .None
-    }
-    let bare_proved_fns: Vec<str> = Vec.with_capacity(n_bp)
-    let bi: u64 = 0u64
-    while bi < n_bp {
-        match tmi_read_str(payload, mut p) {
-            .Some(s) => bare_proved_fns.push(move s),
-            .None => return .None,
-        }
-        bi = bi + 1u64
-    }
-
-    let has_proof = match tmi_read_u8(payload, mut p) { .Some(v) => v, .None => return .None }
-    let proof_opt: Option<CachedModuleProof> = if has_proof == 0u8 {
-        .None
-    } else if has_proof == 1u8 {
-        match tmi_read_module_proof(payload, mut p) {
-            .Some(pr) => .Some(pr),
-            .None => return .None,
-        }
-    } else {
-        return .None
-    }
-
     if p != payload.len() {
         return .None
     }
 
-    .Some((
-        TmiEntry {
-            module_name,
-            file_name,
-            dts_file_name,
-            map_file_name,
-            compiler_version,
-            runtime_check_specs: (flags & TMI_FLAG_RUNTIME_CHECK_SPECS) != 0u32,
-            evidence_tag,
-            proved_by_z3_only: (flags & TMI_FLAG_PROVED_BY_Z3_ONLY) != 0u32,
-            fps: ModuleFingerprints {
-                fp_source,
-                fp_ast,
-                fp_exports,
-                fp_contracts,
-                fp_deps_exports,
-                fp_codegen,
-                fp_proof_local,
-                fp_proof_transitive,
-            },
-            js_bytes,
-            dts_bytes,
-            map_bytes,
-            exports,
-            hoisted_len_caps,
-            bare_proved_fns,
+    .Some(TmiEntry {
+        module_name,
+        file_name,
+        dts_file_name,
+        map_file_name,
+        compiler_version,
+        runtime_check_specs: (flags & TMI_FLAG_RUNTIME_CHECK_SPECS) != 0u32,
+        fps: ModuleFingerprints {
+            fp_source,
+            fp_ast,
+            fp_exports,
+            fp_contracts,
+            fp_deps_exports,
+            fp_codegen,
         },
-        proof_opt,
-    ))
-}
-
-/// Decodes and strictly validates a binary `TMI1` v6 buffer, returning the `TmiEntry`.
-/// Returns `Option.None` on ANY corruption, truncation, bad magic/version, or trailing bytes.
-pub fn decode_tmi(data: [u8]) -> Option<TmiEntry> {
-    match decode_tmi_with_proof(data) {
-        .Some((entry, _)) => .Some(entry),
-        .None => .None,
-    }
+        js_bytes,
+        dts_bytes,
+        map_bytes,
+        exports,
+        hoisted_len_caps,
+    })
 }

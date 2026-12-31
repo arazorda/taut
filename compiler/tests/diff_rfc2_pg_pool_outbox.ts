@@ -4,7 +4,7 @@
  *
  * Verifies on BOTH Bun (JSC) and Node (V8):
  *   §0. `tautc fmt --check`, `_taut_pool.mjs <= 2.2 KiB` gz9 budget, zero global
- *       row stash static audit, `tautc verify --ci` on L3 `Std.Outbox`,
+ *       row stash static audit, `tautc verify --ci` on `Std.Outbox`,
  *       `TautPg.Lexer`, and `TautSqlCheck.Model` (100% bare Z3 `Proved`),
  *       and static realm / `Host` / `Write` capability guards.
  *   §1. Compiled `Std.Pool`: `Opening` capacity counting, `min_size`/`max_size`,
@@ -37,6 +37,8 @@
  *   node compiler/tests/diff_rfc2_pg_pool_outbox.ts [--bin <path-to-tautc>]
  */
 
+import type { RawPoolCreate } from "../../std/runtime/_taut_pool.d.ts";
+import { lockedModule } from "./rulesV1.ts";
 import { countTestZ3 as countLiveZ3 } from "./helpers/process_leaks.ts";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -77,6 +79,32 @@ function check(cond: unknown, msg: string): void {
     failed++;
     console.error(`  FAIL (${ENGINE}): ${msg}`);
   }
+}
+
+// Exercise the public enqueue boundary before any valid writes in a real
+// transaction. A duplicate-key error must not count as input validation.
+function rejectRetryLimits(pg: boolean): string {
+  const enqueue = pg ? "pg_enqueue(tx: tx" : "sqlite_enqueue(_tx: tx";
+  const abort = pg ? 'Std.Sql.SqlError.DriverError("bad retry limit accepted")' : "AbortOrderTx.SimulatedCrash";
+  return [0, 21].map(limit => `
+            let bad${limit} = try {
+              let invalid_key = Std.Outbox.OutboxKey { tenant: "invalid", op_key: "limit${limit}", event_type: "bad", event_seq: 0 }
+              let _ = TautPg.Outbox.${enqueue}, key: invalid_key, payload_json: "{}", trace_ctx: Core.Option.Option.None, max_retries: ${limit}, now_ms: 1)${pg ? ".await" : ""}?
+              false
+            } catch {
+              Std.Sql.SqlError.DriverError(msg) => msg == "Invalid outbox retry limit or enqueue timestamp",
+              Std.Sql.SqlError.ReadOnlyViolation(_) => false,
+              Std.Sql.SqlError.SyntaxError(_) => false,
+              Std.Sql.SqlError.ConstraintViolation(_) => false,
+              Std.Sql.SqlError.Decode(_) => false,
+              Std.Sql.SqlError.NotFound => false,
+              Std.Sql.SqlError.MultipleRows(_) => false,
+              Std.Sql.SqlError.TransactionError(_) => false,
+              Std.Sql.SqlError.MigrationTampered(_, _) => false,
+              Std.Sql.SqlError.MigrationMissing(_, _) => false,
+              Std.Sql.SqlError.MigrationError(_) => false,
+            }
+            let _ = if bad${limit} { () } else { fail ${abort} }`).join("");
 }
 
 function mkTmp(prefix: string): string {
@@ -202,7 +230,6 @@ interface VerifyJson {
   allProved: boolean;
   modules: Array<{
     module: string;
-    level: string;
     allProved: boolean;
     functions: Array<{
       fnName: string;
@@ -288,22 +315,26 @@ async function main(): Promise<void> {
       const outboxVerifyFile = join(verifyTmp, "VerifyOutbox.tt");
       writeFileSync(
         outboxVerifyFile,
-        readFileSync(join(STD_DIR, "Std/Outbox.tt"), "utf8").replace("module Std.Outbox", "module Verify.Outbox", 1),
+        readFileSync(join(STD_DIR, "Std/Outbox.tt"), "utf8").replace("module Std.Outbox", "module Verify.Outbox"),
         "utf8",
       );
 
       const verifyTargets = [
         { label: "Std.Outbox", file: outboxVerifyFile, minFns: 12, minVcs: 50 },
-        { label: "TautPg.Lexer", file: join(PKG_PG, "src/TautPg/Lexer.tt"), minFns: 12, minVcs: 14 },
+        { label: "TautPg.Lexer", file: join(PKG_PG, "src/TautPg/Lexer.tt"), minFns: 12, minVcs: 6 },
         { label: "TautSqlCheck.Model", file: join(PKG_CHECK, "src/TautSqlCheck/Model.tt"), minFns: 5, minVcs: 40 },
       ];
       const verifySummaries: string[] = [];
       for (const vt of verifyTargets) {
-        const vr = runTautc(bin, ["--std-dir", pinnedStd, "verify", "--ci", "--no-cache", "--json", vt.file]);
+        const project = lockedModule(bin, readFileSync(vt.file, "utf8"), join(verifyTmp, vt.label), pinnedStd);
+        const vr = runTautc(bin, ["--std-dir", pinnedStd, "verify", "--ci", "--no-cache", "--json", project]);
         check(vr.status === 0, `§0 verify --ci failed on ${vt.label}:\n${vr.stdout}\n${vr.stderr}`);
-        const rep = JSON.parse(vr.stdout.trim()) as VerifyJson;
-        const sum = summarizeVerify(rep);
-        check(rep.allProved === true, `§0 ${vt.label} allProved must be true`);
+        const rep = JSON.parse(vr.stdout.trim()).report as VerifyJson;
+        const name = vt.file === outboxVerifyFile ? "Verify.Outbox" : vt.label;
+        const target = rep.modules.find((m) => m.module === name);
+        if (!target) throw new Error(`Missing verification report for ${name}`);
+        const sum = summarizeVerify({ allProved: target.allProved, modules: [target] });
+        check(target.allProved === true, `§0 ${vt.label} allProved must be true`);
         check(sum.bad.length === 0, `§0 ${vt.label} non-bare-Proved: ${JSON.stringify(sum.bad)}`);
         check(sum.fns >= vt.minFns && sum.vcs >= vt.minVcs, `§0 ${vt.label} expected >=${vt.minFns} fns & >=${vt.minVcs} VCs, got ${JSON.stringify(sum)}`);
         verifySummaries.push(`${vt.label}(${sum.fns} fns, ${sum.vcs} VCs)`);
@@ -318,7 +349,7 @@ async function main(): Promise<void> {
           "taut.toml": `[package]\nname = "g_${name}"\nversion = "0.1.0"\nedition = "2026"\n\n[dependencies]\ntaut-sql-pg = { path = "${relPg}", version = "0.1.0" }\n`,
           "src/G/Test.tt": src,
         });
-        const r = runTautc(bin, ["--std-dir", liveStd, "--allow-unpinned-std", "check", dir]);
+        const r = runTautc(bin, ["--std-dir", liveStd, "--allow-unpinned-std", "check", "--json", dir]);
         if (expectOk) {
           check(r.status === 0, `§0 guard '${name}' expected OK:\n${r.stdout}\n${r.stderr}`);
         } else {
@@ -329,50 +360,50 @@ async function main(): Promise<void> {
 
       checkGuard(
         "sql_async_blocked_in_client",
-        `module G.Test\nlevel L1\nrealm client\nimport Std.SqlAsync\npub fn x() -> Int = 1\n`,
+        `module G.Test\nrealm client\nimport Std.SqlAsync\npub fn x() -> Int = 1\n`,
         "Realm",
       );
       checkGuard(
         "live_pg_requires_host",
-        `module G.Test\nlevel L1\nrealm server\nimport Std.Sql\nimport Std.SqlAsync\nimport TautPg.Driver\npub fn bad() -> Int fails Std.Sql.SqlError uses { Async } =\n  TautPg.Driver.with_live_pg(adapter_name: "default", body: fn() => 1).await?\n`,
+        `module G.Test\nrealm server\nimport Std.Sql\nimport Std.SqlAsync\nimport TautPg.Driver\npub fn bad() -> Int fails Std.Sql.SqlError uses { Async } =\n  TautPg.Driver.with_live_pg(adapter_name: "default", body: fn() => 1).await?\n`,
         "MissingCapability",
       );
       checkGuard(
         "sql_async_execute_requires_write",
-        `module G.Test\nlevel L1\nrealm server\nimport Std.Sql\nimport Std.SqlAsync\npub fn bad() -> Int fails Std.Sql.SqlError uses { Std.SqlAsync.AsyncDb, Async } =\n  Std.SqlAsync.execute(q: Std.SqlAsync.write(sql: "DELETE FROM t", params: [])).await?\n`,
+        `module G.Test\nrealm server\nimport Std.Sql\nimport Std.SqlAsync\npub fn bad() -> Int fails Std.Sql.SqlError uses { Std.SqlAsync.AsyncDb, Async } =\n  Std.SqlAsync.execute(q: Std.SqlAsync.write(sql: "DELETE FROM t", params: [])).await?\n`,
         "MissingCapability",
       );
       checkGuard(
         "pool_and_outbox_allowed_in_client",
-        `module G.Test\nlevel L1\nrealm client\nimport Std.Pool\nimport Std.Outbox\npub fn ok() -> Int = Std.Outbox.next_event_seq(current_seq: 0) + Std.Pool.default_config().max_size\n`,
+        `module G.Test\nrealm client\nimport Std.Pool\nimport Std.Outbox\npub fn ok() -> Int = Std.Outbox.next_event_seq(current_seq: 0) + Std.Pool.default_config().max_size\n`,
         "",
         true,
       );
       checkGuard(
         "pool_cannot_escape_with_scope",
-        `module G.Test\nlevel L1\nrealm server\nimport Core.Outcome\nimport Std.Pool\npub fn leak() -> Std.Pool.Pool(Int) fails Std.Pool.PoolError uses { Async } = with_scope(fn(s) => {\n  let pool = Std.Pool.make(scope: s, config: Std.Pool.default_config(), open: fn() => {\n    let v: Outcome(Int, Text) = Ok(1)\n    v\n  }, validate: fn(_c) => true, destroy: fn(_c) => (),).await?\n  pool\n}).await\n`,
+        `module G.Test\nrealm server\nimport Core.Outcome\nimport Std.Pool\npub fn leak() -> Std.Pool.Pool(Int) fails Std.Pool.PoolError uses { Async } = with_scope(fn(s) => {\n  let pool = Std.Pool.make(scope: s, config: Std.Pool.default_config(), open: fn() => {\n    let v: Outcome(Int, Text) = Ok(1)\n    v\n  }, validate: fn(_c) => true, destroy: fn(_c) => (),).await?\n  pool\n}).await\n`,
         "ScopeEscapeForbidden",
       );
       checkGuard(
         "pool_cannot_escape_via_outer_ref",
-        `module G.Test\nlevel L1\nrealm server\nimport Core.Option\nimport Core.Outcome\nimport Std.Pool\npub fn leak_ref() -> Unit fails Std.Pool.PoolError uses { Async } = {\n  let slot: Ref(Core.Option.Option(Std.Pool.Pool(Int))) = Ref.new(Core.Option.Option.None)\n  with_scope(fn(s) => {\n    let pool = Std.Pool.make(scope: s, config: Std.Pool.default_config(), open: fn() => {\n      let v: Outcome(Int, Text) = Ok(1)\n      v\n    }, validate: fn(_c) => true, destroy: fn(_c) => (),).await?\n    Ref.set(slot, Core.Option.Option.Some(pool))\n  }).await\n}\n`,
+        `module G.Test\nrealm server\nimport Core.Option\nimport Core.Outcome\nimport Std.Pool\npub fn leak_ref() -> Unit fails Std.Pool.PoolError uses { Async } = {\n  let slot: Ref(Core.Option.Option(Std.Pool.Pool(Int))) = Ref.new(Core.Option.Option.None)\n  with_scope(fn(s) => {\n    let pool = Std.Pool.make(scope: s, config: Std.Pool.default_config(), open: fn() => {\n      let v: Outcome(Int, Text) = Ok(1)\n      v\n    }, validate: fn(_c) => true, destroy: fn(_c) => (),).await?\n    Ref.set(slot, Core.Option.Option.Some(pool))\n  }).await\n}\n`,
         "ScopeEscapeForbidden",
       );
       checkGuard(
         "pool_same_scope_borrow_allowed",
-        `module G.Test\nlevel L1\nrealm server\nimport Core.Outcome\nimport Std.Pool\npub fn ok_borrow() -> Int fails Std.Pool.PoolError uses { Async } = with_scope(fn(s) => {\n  let pool = Std.Pool.make(scope: s, config: Std.Pool.default_config(), open: fn() => {\n    let v: Outcome(Int, Text) = Ok(7)\n    v\n  }, validate: fn(_c) => true, destroy: fn(_c) => (),).await?\n  Std.Pool.with_resource(scope: s, pool: pool, use: fn(c) => c).await?\n}).await\n`,
+        `module G.Test\nrealm server\nimport Core.Outcome\nimport Std.Pool\npub fn ok_borrow() -> Int fails Std.Pool.PoolError uses { Async } = with_scope(fn(s) => {\n  let pool = Std.Pool.make(scope: s, config: Std.Pool.default_config(), open: fn() => {\n    let v: Outcome(Int, Text) = Ok(7)\n    v\n  }, validate: fn(_c) => true, destroy: fn(_c) => (),).await?\n  Std.Pool.with_resource(scope: s, pool: pool, use: fn(c) => c).await?\n}).await\n`,
         "",
         true,
       );
       // M3 Regression (Astra P0-1): opaque `Pool(a)` rejects direct construction and `.id` extraction
       checkGuard(
         "pool_opaque_rejects_type_forge",
-        `module G.Test\nlevel L1\nrealm server\nimport Core.Outcome\nimport Core.Text\nimport Std.Pool\npub fn forge_type() -> Int fails Std.Pool.PoolError uses { Async } = with_scope(fn(s) => {\n  let pool = Std.Pool.make(scope: s, config: Std.Pool.default_config(), open: fn() => {\n    let v: Outcome(Int, Text) = Ok(42)\n    v\n  }, validate: fn(_c) => true, destroy: fn(_c) => (),).await?\n  let as_text: Std.Pool.Pool(Text) = Std.Pool.Pool { id: pool.id, scope: s }\n  Std.Pool.with_resource(scope: s, pool: as_text, use: fn(t) => Text.utf16_len(t)).await?\n}).await\n`,
+        `module G.Test\nrealm server\nimport Core.Outcome\nimport Core.Text\nimport Std.Pool\npub fn forge_type() -> Int fails Std.Pool.PoolError uses { Async } = with_scope(fn(s) => {\n  let pool = Std.Pool.make(scope: s, config: Std.Pool.default_config(), open: fn() => {\n    let v: Outcome(Int, Text) = Ok(42)\n    v\n  }, validate: fn(_c) => true, destroy: fn(_c) => (),).await?\n  let as_text: Std.Pool.Pool(Text) = Std.Pool.Pool { id: pool.id, scope: s }\n  Std.Pool.with_resource(scope: s, pool: as_text, use: fn(t) => Text.utf16_len(t)).await?\n}).await\n`,
         "UnknownConstructor",
       );
       checkGuard(
         "pool_opaque_rejects_id_rebind",
-        `module G.Test\nlevel L1\nrealm server\nimport Core.Outcome\nimport Std.Pool\npub fn forge_id() -> Bool fails Std.Pool.PoolError uses { Async } = with_scope(fn(s) => {\n  let id = with_scope(fn(inner) => {\n    let pool = Std.Pool.make(scope: inner, config: Std.Pool.default_config(), open: fn() => {\n      let v: Outcome(Int, Text) = Ok(42)\n      v\n    }, validate: fn(_c) => true, destroy: fn(_c) => (),).await?\n    pool.id\n  }).await\n  let outside: Std.Pool.Pool(Int) = Std.Pool.Pool { id: id, scope: s }\n  Std.Pool.is_closed(pool: outside)\n}).await\n`,
+        `module G.Test\nrealm server\nimport Core.Outcome\nimport Std.Pool\npub fn forge_id() -> Bool fails Std.Pool.PoolError uses { Async } = with_scope(fn(s) => {\n  let id = with_scope(fn(inner) => {\n    let pool = Std.Pool.make(scope: inner, config: Std.Pool.default_config(), open: fn() => {\n      let v: Outcome(Int, Text) = Ok(42)\n      v\n    }, validate: fn(_c) => true, destroy: fn(_c) => (),).await?\n    pool.id\n  }).await\n  let outside: Std.Pool.Pool(Int) = Std.Pool.Pool { id: id, scope: s }\n  Std.Pool.is_closed(pool: outside)\n}).await\n`,
         "UnknownField",
       );
 
@@ -401,7 +432,6 @@ taut-sql-pg = { path = "${relPg}", version = "0.1.0" }
 taut-sql-check = { path = "${relChk}", version = "0.1.0" }
 `,
       "src/App/Harness.tt": `module App.Harness
-level L1
 realm server
 
 import Core.Array
@@ -997,6 +1027,36 @@ pub export fn test_pg_stream_bounds_and_idle(key: Text) -> Text
   }
 }
 
+pub export fn test_live_claim_fence(adapter_name: Text) -> Text
+  uses { Host, Write, Async }
+= try {
+  TautPg.Driver.with_live_pg(
+    adapter_name: adapter_name,
+    body: fn() => {
+      let cfg = Std.Outbox.default_config()
+      let first = Array.get(TautPg.Outbox.pg_claim_batch(worker_id: "same", now_ms: 1798540800000, cfg: cfg).await?, 0)
+      let next = Array.get(TautPg.Outbox.pg_claim_batch(worker_id: "same", now_ms: first.lease_until_ms, cfg: cfg).await?, 0)
+      let now = first.lease_until_ms + 1
+      let old_ack = TautPg.Outbox.pg_ack(id: first.id, worker_id: first.worker_id, fencing_token: first.fencing_token, now_ms: now).await?
+      let old_fail = TautPg.Outbox.pg_fail_or_dlq(id: first.id, worker_id: first.worker_id, fencing_token: first.fencing_token, error_msg: "late failure", now_ms: now, cfg: cfg).await?
+      let fresh = TautPg.Outbox.pg_ack(id: next.id, worker_id: next.worker_id, fencing_token: next.fencing_token, now_ms: now).await?
+      if next.id == first.id && next.fencing_token > first.fencing_token && old_ack == Std.Outbox.AckDecision.AckRejectedStaleLease && old_fail == Std.Outbox.FailureDecision.FailureIgnored && fresh == Std.Outbox.AckDecision.AckAccepted { "fenced" } else { "wrong result" }
+    },
+  ).await?
+} catch {
+  Std.Sql.SqlError.ReadOnlyViolation(m) => format_sql_err(Std.Sql.SqlError.ReadOnlyViolation(m)),
+  Std.Sql.SqlError.SyntaxError(m) => format_sql_err(Std.Sql.SqlError.SyntaxError(m)),
+  Std.Sql.SqlError.ConstraintViolation(m) => format_sql_err(Std.Sql.SqlError.ConstraintViolation(m)),
+  Std.Sql.SqlError.Decode(m) => format_sql_err(Std.Sql.SqlError.Decode(m)),
+  Std.Sql.SqlError.NotFound => format_sql_err(Std.Sql.SqlError.NotFound),
+  Std.Sql.SqlError.MultipleRows(n) => format_sql_err(Std.Sql.SqlError.MultipleRows(n)),
+  Std.Sql.SqlError.TransactionError(m) => format_sql_err(Std.Sql.SqlError.TransactionError(m)),
+  Std.Sql.SqlError.MigrationTampered(v, m) => format_sql_err(Std.Sql.SqlError.MigrationTampered(v, m)),
+  Std.Sql.SqlError.MigrationMissing(v, m) => format_sql_err(Std.Sql.SqlError.MigrationMissing(v, m)),
+  Std.Sql.SqlError.MigrationError(m) => format_sql_err(Std.Sql.SqlError.MigrationError(m)),
+  Std.Sql.SqlError.DriverError(m) => format_sql_err(Std.Sql.SqlError.DriverError(m)),
+}
+
 pub export fn test_live_pg_adapter(adapter_name: Text) -> Text
   uses { Host, Write, Async }
 = try {
@@ -1120,7 +1180,7 @@ fn outbox_sqlite_impl() -> Text
       -- 3b. Atomic multi-event tx (event_seq 0 with Some(trace_ctx), event_seq 1 with None)
       let (id0, id1) = try {
         Std.Sql.transaction(
-          body: fn(tx) => {
+          body: fn(tx) => {${rejectRetryLimits(false)}
             let _ = exec_or_abort(q: Std.Sql.write(sql: "INSERT INTO orders (id, amount) VALUES (?, ?)", params: [Std.Sql.SqlParam.Text("ord_1"), Std.Sql.SqlParam.Int(2500)]))?
             let k0 = Std.Outbox.OutboxKey { tenant: "t1", op_key: "op_1", event_type: "OrderCreated", event_seq: 0 }
             let e0 = enqueue_or_abort(tx: tx, key: k0, payload_json: "{\\"amount\\":2500}", trace_ctx: Core.Option.Option.Some("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"), max_retries: 3, now_ms: 1000)?
@@ -1180,7 +1240,7 @@ fn outbox_sqlite_impl() -> Text
         Std.Outbox.DedupDecision.AlreadyProcessed => false,
       }
       -- Stale ack from w1 after lease expiry (now_ms = +1500 > lease_until_ms = +1000) is REJECTED!
-      let stale_ack = TautPg.Outbox.sqlite_ack(id: id0, worker_id: "w1", now_ms: 1798540801500)?
+      let stale_ack = TautPg.Outbox.sqlite_ack(id: id0, worker_id: "w1", fencing_token: r0.fencing_token, now_ms: 1798540801500)?
       let stale_rej = match stale_ack {
         Std.Outbox.AckDecision.AckRejectedStaleLease => true,
         Std.Outbox.AckDecision.AckAccepted => false,
@@ -1194,26 +1254,26 @@ fn outbox_sqlite_impl() -> Text
         Std.Outbox.DedupDecision.AlreadyProcessed => true,
         Std.Outbox.DedupDecision.ProcessOnce => false,
       }
-      let ack_ok = match TautPg.Outbox.sqlite_ack(id: id0, worker_id: "w2", now_ms: 1798540801520)? {
+      let ack_ok = match TautPg.Outbox.sqlite_ack(id: id0, worker_id: "w2", fencing_token: Array.get(b_w2, 0).fencing_token, now_ms: 1798540801520)? {
         Std.Outbox.AckDecision.AckAccepted => true,
         Std.Outbox.AckDecision.AckRejectedStaleLease => false,
         Std.Outbox.AckDecision.AckRejectedWrongStatus => false,
       }
       -- Wrong-worker fencing on fail_or_dlq MUST ignore!
-      let wrong_worker_ign = match TautPg.Outbox.sqlite_fail_or_dlq(id: id1, worker_id: "w1", error_msg: "stale_w1", now_ms: 1798540801600, cfg: cfg)? {
+      let wrong_worker_ign = match TautPg.Outbox.sqlite_fail_or_dlq(id: id1, worker_id: "w1", fencing_token: r1.fencing_token, error_msg: "stale_w1", now_ms: 1798540801600, cfg: cfg)? {
         Std.Outbox.FailureDecision.FailureIgnored => true,
         Std.Outbox.FailureDecision.ScheduleRetry { .. } => false,
         Std.Outbox.FailureDecision.MoveToDlq { .. } => false,
       }
       -- 3e. Poison event r1 (max_retries = 3; attempt 1 crashed on w1, attempt 2 on w2 retries, attempt 3 moves to _taut_outbox_dlq!)
-      let f1 = TautPg.Outbox.sqlite_fail_or_dlq(id: id1, worker_id: "w2", error_msg: "transient_503", now_ms: 1798540801600, cfg: cfg)?
+      let f1 = TautPg.Outbox.sqlite_fail_or_dlq(id: id1, worker_id: "w2", fencing_token: Array.get(b_w2, 1).fencing_token, error_msg: "transient_503", now_ms: 1798540801600, cfg: cfg)?
       let f1_retry = match f1 {
         Std.Outbox.FailureDecision.ScheduleRetry { next_attempts, available_at_ms } => next_attempts == 2 && available_at_ms == 1798540801800,
         Std.Outbox.FailureDecision.MoveToDlq { .. } => false,
         Std.Outbox.FailureDecision.FailureIgnored => false,
       }
-      let _ = TautPg.Outbox.sqlite_claim_batch(worker_id: "w2", now_ms: 1798540801900, cfg: cfg)?
-      let f2 = TautPg.Outbox.sqlite_fail_or_dlq(id: id1, worker_id: "w2", error_msg: "poison_schema", now_ms: 1798540801950, cfg: cfg)?
+      let b_w3 = TautPg.Outbox.sqlite_claim_batch(worker_id: "w2", now_ms: 1798540801900, cfg: cfg)?
+      let f2 = TautPg.Outbox.sqlite_fail_or_dlq(id: id1, worker_id: "w2", fencing_token: Array.get(b_w3, 0).fencing_token, error_msg: "poison_schema", now_ms: 1798540801950, cfg: cfg)?
       let f2_dlq = match f2 {
         Std.Outbox.FailureDecision.MoveToDlq { final_attempts } => final_attempts == 3,
         Std.Outbox.FailureDecision.ScheduleRetry { .. } => false,
@@ -1287,7 +1347,7 @@ pub export fn test_outbox_sim_pg_crash_and_dedup(key: Text) -> Text
         let outbox_after_crash = Std.SqlAsync.one(q: Std.SqlAsync.read(sql: "SELECT COUNT(*) FROM _taut_outbox", params: []), row: Int.schema).await?
         -- Clean retry commits BOTH order + 3 outbox events atomically (id2 tests crash-loop DLQ!)
         let committed = Std.SqlAsync.transaction(
-          body: fn(tx) => {
+          body: fn(tx) => {${rejectRetryLimits(true)}
             let _ = Std.SqlAsync.tx_execute(tx: tx, q: Std.SqlAsync.write(sql: "INSERT INTO pg_orders (id, amount) VALUES (?, ?)", params: [Std.Sql.SqlParam.Text("pg_ok"), Std.Sql.SqlParam.Int(4200)])).await?
             let k0 = Std.Outbox.OutboxKey { tenant: "acme", op_key: "op_pg_1", event_type: "PaymentCaptured", event_seq: 0 }
             let k1 = Std.Outbox.OutboxKey { tenant: "acme", op_key: "op_pg_1", event_type: "ReceiptRequested", event_seq: 1 }
@@ -1337,22 +1397,27 @@ pub export fn test_outbox_sim_pg_crash_and_dedup(key: Text) -> Text
           Std.Outbox.DedupDecision.AlreadyProcessed => true,
           Std.Outbox.DedupDecision.ProcessOnce => false,
         }
-        let ack0 = match TautPg.Outbox.pg_ack(id: id0, worker_id: "pg_w2", now_ms: 1798540800620).await? {
+        let ack0 = match TautPg.Outbox.pg_ack(id: id0, worker_id: "pg_w2", fencing_token: Array.get(c_w2, 0).fencing_token, now_ms: 1798540800620).await? {
           Std.Outbox.AckDecision.AckAccepted => true,
           Std.Outbox.AckDecision.AckRejectedStaleLease => false,
           Std.Outbox.AckDecision.AckRejectedWrongStatus => false,
         }
         -- Wrong worker on pg_fail_or_dlq is fenced out (FailureIgnored)
-        let pg_wfence = match TautPg.Outbox.pg_fail_or_dlq(id: id1, worker_id: "pg_w1", error_msg: "wrong_worker", now_ms: 1798540800625, cfg: cfg).await? {
+        let pg_wfence = match TautPg.Outbox.pg_fail_or_dlq(id: id1, worker_id: "pg_w1", fencing_token: Array.get(c_w1, 1).fencing_token, error_msg: "wrong_worker", now_ms: 1798540800625, cfg: cfg).await? {
           Std.Outbox.FailureDecision.FailureIgnored => true,
           Std.Outbox.FailureDecision.ScheduleRetry { .. } => false,
           Std.Outbox.FailureDecision.MoveToDlq { .. } => false,
         }
         -- Poison id1 (max_retries = 3; attempt 1 crashed on w1, attempt 2 fails on w2 -> retry, attempt 3 fails -> DLQ!)
-        let _ = TautPg.Outbox.pg_fail_or_dlq(id: id1, worker_id: "pg_w2", error_msg: "err1", now_ms: 1798540800630, cfg: cfg).await?
+        let _ = TautPg.Outbox.pg_fail_or_dlq(id: id1, worker_id: "pg_w2", fencing_token: Array.get(c_w2, 1).fencing_token, error_msg: "err1", now_ms: 1798540800630, cfg: cfg).await?
         -- At +1200: id1 is claimed for attempt 3, AND crash-looping id2 (max_retries=2, already claimed 2x!) is automatically moved to DLQ on claim!
         let c_w3 = TautPg.Outbox.pg_claim_batch(worker_id: "pg_w2", now_ms: 1798540801200, cfg: cfg).await?
-        let dlq_res = match TautPg.Outbox.pg_fail_or_dlq(id: id1, worker_id: "pg_w2", error_msg: "err2_poison", now_ms: 1798540801210, cfg: cfg).await? {
+        let late_ack = TautPg.Outbox.pg_ack(id: id1, worker_id: "pg_w2", fencing_token: Array.get(c_w2, 1).fencing_token, now_ms: 1798540801201).await?
+        let late_fail = TautPg.Outbox.pg_fail_or_dlq(id: id1, worker_id: "pg_w2", fencing_token: Array.get(c_w2, 1).fencing_token, error_msg: "late", now_ms: 1798540801202, cfg: cfg).await?
+        if late_ack != Std.Outbox.AckDecision.AckRejectedStaleLease || late_fail != Std.Outbox.FailureDecision.FailureIgnored {
+          fail Std.Sql.SqlError.DriverError("stale PostgreSQL claim changed live row")
+        }
+        let dlq_res = match TautPg.Outbox.pg_fail_or_dlq(id: id1, worker_id: "pg_w2", fencing_token: Array.get(c_w3, 0).fencing_token, error_msg: "err2_poison", now_ms: 1798540801210, cfg: cfg).await? {
           Std.Outbox.FailureDecision.MoveToDlq { final_attempts } => final_attempts == 3,
           Std.Outbox.FailureDecision.ScheduleRetry { .. } => false,
           Std.Outbox.FailureDecision.FailureIgnored => false,
@@ -1440,7 +1505,7 @@ pub export fn test_sql_check_model() -> Int
       sim_pg_reset: (k: string) => void;
     };
     const poolRt = (await import(pathToFileURL(join(distDir, "_taut_pool.mjs")).href)) as {
-      pool_make: (...args: unknown[]) => Promise<{ err_code: number; id: number }>;
+      pool_make: (...args: unknown[]) => Promise<RawPoolCreate>;
       pool_with_resource: (...args: unknown[]) => Promise<unknown>;
       pool_stats: (id: number) => { opening: number; idle: number; leased: number; quarantined: number; waiters: number; total_borrows: number; total_timeouts: number };
       pool_close: (id: number) => Promise<void>;
@@ -1476,7 +1541,7 @@ pub export fn test_sql_check_model() -> Int
       check(r2 === "first=1|second=2|dest=2", `§1 idle_ttl_ms should evict conn #1 & open #2, got ${r2}`);
 
       // Direct uninterruptible-ctx + Opening-cap + Timeout/Interrupt/Defect quarantine proof on `_taut_pool.mjs`
-      let destroySawAborted = true;
+      const destroyAborts: boolean[] = [];
       let openingObserved = 0;
       const destroyedIds: number[] = [];
       await asyncRt.runAsync(async (rootCtx) => {
@@ -1493,7 +1558,7 @@ pub export fn test_sql_check_model() -> Int
           },
           async () => true,
           async (dctx: { aborted?: boolean }, cid: number) => {
-            destroySawAborted = Boolean(dctx?.aborted);
+            destroyAborts.push(Boolean(dctx?.aborted));
             destroyedIds.push(cid);
           },
         );
@@ -1544,7 +1609,7 @@ pub export fn test_sql_check_model() -> Int
           timeoutCaught = Boolean((e as { _tautTimeout?: number })?._tautTimeout);
         }
         check(timeoutCaught, "§1 mid-protocol Timeout propagated to caller");
-        check(destroySawAborted === false, "§1 destroy after Timeout ran on uninterruptible pool ctx (aborted===false)");
+        check(destroyAborts[0] === false, "§1 destroy after Timeout ran on uninterruptible pool ctx (aborted===false)");
         check(destroyedIds.includes(cancelledConnId), `§1 timed-out conn #${cancelledConnId} was quarantined & destroyed`);
         check(poolRt.pool_stats(created.id).quarantined === 1, "§1 Timeout incremented stats.quarantined to 1");
 
@@ -1559,7 +1624,6 @@ pub export fn test_sql_check_model() -> Int
 
         // Defect inside `use` -> quarantined & destroyed on unaborted pool ctx!
         let defectCaught = false;
-        destroySawAborted = true;
         try {
           await poolRt.pool_with_resource(
             rootCtx,
@@ -1575,7 +1639,7 @@ pub export fn test_sql_check_model() -> Int
           defectCaught = true;
         }
         check(defectCaught, "§1 Defect rethrown to caller");
-        check(destroySawAborted === false, "§1 destroy after Defect ran on uninterruptible pool ctx (aborted===false)");
+        check(destroyAborts[1] === false, "§1 destroy after Defect ran on uninterruptible pool ctx (aborted===false)");
         check(destroyedIds.length === 2, `§1 Timeout + Defect quarantined 2 connections total, got ${JSON.stringify(destroyedIds)}`);
         check(poolRt.pool_stats(created.id).quarantined === 2, "§1 Defect incremented stats.quarantined to 2");
         await poolRt.pool_close(created.id);
@@ -1765,7 +1829,7 @@ pub export fn test_sql_check_model() -> Int
         // M3 Regressions (Opus P1-A + Astra P1-PoolClose):
         // 1) Cooperative hung `open()` (`c.sleep(3600e3)` and `c.sleep(1500)`, min=0 and min=1) aborts immediately on acquire_timeout_ms!
         for (const [sleepMs, minSz] of [[1500, 0], [3600_000, 0], [3600_000, 1]] as const) {
-          let opSig: AbortSignal | null = null;
+          const opener: { signal?: AbortSignal } = {};
           const t0 = Date.now();
           const res = await rootCtx.withScope(async (s: any) => {
             const mk = await poolRt.pool_make(
@@ -1775,7 +1839,7 @@ pub export fn test_sql_check_model() -> Int
               0,
               50,
               async (oc: any) => {
-                opSig = oc.signal;
+                opener.signal = oc.signal;
                 await oc.sleep(sleepMs);
                 return { ok: true, value: 1 };
               },
@@ -1792,14 +1856,14 @@ pub export fn test_sql_check_model() -> Int
           });
           const dt = Date.now() - t0;
           check(
-            (res as { _poolFail?: number })?._poolFail === 2 && dt < 500 && opSig?.aborted === true,
-            `§1-M3 hung sleep(${sleepMs}) min=${minSz} must fail AcquireTimeout(2) & abort opener promptly (<500ms), dt=${dt}ms aborted=${String(opSig?.aborted)} res=${JSON.stringify(res)}`,
+            (res as { _poolFail?: number })?._poolFail === 2 && dt < 500 && opener.signal?.aborted === true,
+            `§1-M3 hung sleep(${sleepMs}) min=${minSz} must fail AcquireTimeout(2) & abort opener promptly (<500ms), dt=${dt}ms aborted=${String(opener.signal?.aborted)} res=${JSON.stringify(res)}`,
           );
         }
 
         // 2) Outer `timeout(100)` around scope MUST abort opener's signal promptly and never wedge scope!
         {
-          let sigOuter: AbortSignal | null = null;
+          const opener: { signal?: AbortSignal } = {};
           const t0 = Date.now();
           let caughtTimeout = false;
           try {
@@ -1812,7 +1876,7 @@ pub export fn test_sql_check_model() -> Int
                   0,
                   5000,
                   async (oc: any) => {
-                    sigOuter = oc.signal;
+                    opener.signal = oc.signal;
                     await oc.sleep(3600_000);
                     return { ok: true, value: 1 };
                   },
@@ -1832,8 +1896,8 @@ pub export fn test_sql_check_model() -> Int
           }
           const dt = Date.now() - t0;
           check(
-            caughtTimeout && dt < 500 && sigOuter?.aborted === true,
-            `§1-M3 outer timeout(100) must abort opener signal & settle promptly, caught=${String(caughtTimeout)} dt=${dt}ms aborted=${String(sigOuter?.aborted)}`,
+            caughtTimeout && dt < 500 && opener.signal?.aborted === true,
+            `§1-M3 outer timeout(100) must abort opener signal & settle promptly, caught=${String(caughtTimeout)} dt=${dt}ms aborted=${String(opener.signal?.aborted)}`,
           );
         }
 
@@ -2160,7 +2224,7 @@ pub export fn test_sql_check_model() -> Int
 
       // 2f. Pluggable `LivePg` adapter (`wrapNodePgPool`) with simulated `ECONNRESET` mid-COMMIT -> `CommitUnknown`!
       const liveLog: string[] = [];
-      let liveReleasedDestroyed = false;
+      const releases: boolean[] = [];
       const mockPgPool = {
         async connect() {
           return {
@@ -2177,7 +2241,7 @@ pub export fn test_sql_check_model() -> Int
               return { rows: [], rowCount: 1 };
             },
             release(destroyErr?: Error) {
-              if (destroyErr) liveReleasedDestroyed = true;
+              releases.push(Boolean(destroyErr));
             },
           };
         },
@@ -2186,7 +2250,7 @@ pub export fn test_sql_check_model() -> Int
       const rLive = String(unwrap(await harness.test_live_pg_adapter("mock_node_pg"), "§2 live pg adapter"));
       pgRt.unregisterPgAdapter("mock_node_pg");
       check(rLive === "row=42:from_live_pg|tx=CommitUnknown", `§2 LivePg adapter expected row=42:from_live_pg|tx=CommitUnknown, got ${rLive}`);
-      check(liveReleasedDestroyed === true, "§2 LivePg ECONNRESET mid-COMMIT must release(destroy=true)");
+      check(releases.includes(true), "§2 LivePg ECONNRESET mid-COMMIT must release(destroy=true)");
       check(liveLog.some((s) => s.includes("BEGIN TRANSACTION READ ONLY")), `§2 LivePg read must run BEGIN TRANSACTION READ ONLY, log=${JSON.stringify(liveLog)}`);
       check(liveLog.some((s) => s.includes("WHERE id = $1")), `§2 LivePg must rewrite ? -> $1, log=${JSON.stringify(liveLog)}`);
 
@@ -2329,19 +2393,19 @@ pub export fn test_sql_check_model() -> Int
         check(advLog.some((s) => s.includes("applied_at BIGINT NOT NULL")), "§2g P0-3 _taut_migrations uses applied_at BIGINT NOT NULL");
 
         // P2: wrapBunSql release(true) destroys/closes reserved connection
-        let bunClosed = false;
+        const bunConnection = { closed: false };
         const wrappedBun = pgRt.wrapBunSql({
           async reserve() {
             return {
               async unsafe() { return []; },
-              async close() { bunClosed = true; },
+              async close() { bunConnection.closed = true; },
               async release() {},
             };
           },
         });
         const bunCli = await wrappedBun.connect();
         await bunCli.release(true);
-        check(bunClosed === true, "§2g P2 wrapBunSql release(true) must close/destroy quarantined connection");
+        check(bunConnection.closed === true, "§2g P2 wrapBunSql release(true) must close/destroy quarantined connection");
 
         pgRt.pg_close_handle(liveH.handle_id);
         pgRt.unregisterPgAdapter("adv_live_pg");
@@ -2524,6 +2588,10 @@ pub export fn test_sql_check_model() -> Int
         const hasInitdb = spawnSync("which", ["initdb"], { encoding: "utf8" }).status === 0;
         const hasPgCtl = spawnSync("which", ["pg_ctl"], { encoding: "utf8" }).status === 0;
         const hasPsql = spawnSync("which", ["psql"], { encoding: "utf8" }).status === 0;
+        if (!(hasInitdb && hasPgCtl && hasPsql)) {
+          console.log("  SKIP real PostgreSQL (initdb, pg_ctl and psql required)");
+          check(process.env.TAUT_REQUIRE_POSTGRES !== "1", "required PostgreSQL runtime unavailable");
+        }
         if (hasInitdb && hasPgCtl && hasPsql) {
           const pgDataDir = mkTmp("taut_real_pg_");
           const pgSockDir = mkTmp("taut_real_pg_sock_");
@@ -2538,7 +2606,7 @@ pub export fn test_sql_check_model() -> Int
                 const outboxSrc = readFileSync(join(PKG_PG, "src/TautPg/Outbox.tt"), "utf8");
                 const pgMigBlock = outboxSrc.split("pub fn pg_migrations()")[1]?.split("\n\n")[0] ?? "";
                 const emittedDdls = [...pgMigBlock.matchAll(/sql:\s*"([^"]+)"/g)].map((m) => m[1]);
-                check(emittedDdls.length === 3, `§2h expected 3 emitted pg_migrations DDLs in TautPg/Outbox.tt, got ${emittedDdls.length}`);
+                check(emittedDdls.length === 4, `§2h expected 4 emitted pg_migrations DDLs in TautPg/Outbox.tt, got ${emittedDdls.length}`);
 
                 const realPgSql = [
                   "CREATE TABLE IF NOT EXISTS _taut_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, sha256 TEXT NOT NULL, applied_at BIGINT NOT NULL);",
@@ -2582,7 +2650,7 @@ pub export fn test_sql_check_model() -> Int
                   const rCom = await pgRt.pg_commit_tx(rH.handle_id, rTx.conn_id, rTx.tx_id);
                   check(rCom.status === 1 && rCom.err_code === 7, `§2h real psql commit after decode error must return status=1, got ${JSON.stringify(rCom)}`);
                   const rCnt = await psqlQuery("SELECT COUNT(*) FROM work");
-                  check(rCnt.rows[0]?.count === "0", `§2h real psql MUST have 0 persisted rows after decode-error rollback, got ${JSON.stringify(rCnt)}`);
+                  check(rCnt.rows.length === 1 && "count" in rCnt.rows[0] && rCnt.rows[0].count === "0", `§2h real psql MUST have 0 persisted rows after decode-error rollback, got ${JSON.stringify(rCnt)}`);
                   pgRt.pg_close_handle(rH.handle_id);
                   pgRt.unregisterPgAdapter("real_psql_p0_1");
                 } finally {
@@ -2630,6 +2698,9 @@ pub export fn test_sql_check_model() -> Int
                     );
                     check(bHuge.err_code === 4, `§2h real Bun.SQL unsafe BIGINT must return Decode(4), got ${JSON.stringify(bHuge)}`);
                     pgRt.pg_close_handle(bRealH.handle_id);
+                    const fenced = unwrap(await harness.test_live_claim_fence("real_bun_sql_pg"), "live pg claim");
+                    check(fenced === "fenced", "same-worker Postgres reclaim must fence old ack and failure: " + fenced);
+                    console.log("  Real PostgreSQL claim, expiry, reclaim and completion checked");
                     pgRt.unregisterPgAdapter("real_bun_sql_pg");
                   } finally {
                     await bunSql.close();

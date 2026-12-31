@@ -5,7 +5,7 @@
  * Dual-engine (Bun JSC & Node V8) end-to-end verification covering:
  *   §0. `tautc fmt --check examples/workshop-otel`, `tautc check examples/workshop-otel`
  *       (clean `[dependencies]` resolution for `taut-otel` & `taut-prom`),
- *       L3 Z3 proof check on `WorkshopOtel.Policy` (100% bare `Proved`),
+ *       Z3 proof check on `WorkshopOtel.Policy` (100% bare `Proved`),
  *       and compiled JS execution of `WorkshopOtel.App` verifying
  *       `Layer.decorate(SimSql, TracedDb)` + `Layer.decorate(SimLog, FilteredLog(Info))`
  *       + `Std.Metrics` static-label counters + `Std.Durable` finite transition counters
@@ -380,7 +380,7 @@ async function main(): Promise<void> {
   let compiledWorkshopOutDir = "";
 
   // ---------------------------------------------------------------------------
-  // §0. Taut Project Hygiene: `fmt --check`, `check`, L3 Z3 Proofs & Compiled JS
+  // §0. Taut Project Hygiene: `fmt --check`, `check`, Z3 Proofs & Compiled JS
   // ---------------------------------------------------------------------------
   {
     const fmtRes = runTautc(bin, stdCtx, ["fmt", "--check", EXAMPLE_DIR]);
@@ -395,7 +395,7 @@ async function main(): Promise<void> {
       `§0 tautc check examples/workshop-otel failed: ${chkRes.stdout}\n${chkRes.stderr}`,
     );
 
-    // Z3 verify L3 `WorkshopOtel.Policy` (+ transitive L3 `Otel.*`, `TautProm.Policy`)
+    // Z3 verify `WorkshopOtel.Policy` (+ transitive `Otel.*`, `TautProm.Policy`)
     const verArgs = stdCtx.allowUnpinned
       ? ["verify", "--no-cache", "--json", EXAMPLE_DIR]
       : ["verify", "--ci", "--no-cache", "--json", EXAMPLE_DIR];
@@ -403,10 +403,9 @@ async function main(): Promise<void> {
     let policyAllProved = false;
     let policyFnCount = 0;
     try {
-      const verJson = JSON.parse(verRes.stdout) as {
+      const verJson = JSON.parse(verRes.stdout).report as {
         modules?: Array<{
           module: string;
-          level: string;
           allProved: boolean;
           functions: Array<{ fnName: string; status: string }>;
         }>;
@@ -416,8 +415,8 @@ async function main(): Promise<void> {
       policyFnCount = polMod?.functions?.length ?? 0;
       const nonProved = (polMod?.functions ?? []).filter((f) => f.status !== "Proved");
       check(
-        policyAllProved && nonProved.length === 0 && policyFnCount >= 10,
-        `§0 WorkshopOtel.Policy L3 Z3 verification must be 100% Proved (got allProved=${policyAllProved}, count=${policyFnCount}, nonProved=${JSON.stringify(nonProved)})`,
+        verRes.status === 0 && policyAllProved && nonProved.length === 0 && policyFnCount >= 10,
+        `§0 WorkshopOtel.Policy Z3 verification must be 100% Proved (got allProved=${policyAllProved}, count=${policyFnCount}, nonProved=${JSON.stringify(nonProved)})`,
       );
     } catch (err) {
       check(false, `§0 verify JSON parse failed: ${String(err)} stdout=${verRes.stdout.slice(0, 300)}`);
@@ -526,6 +525,17 @@ async function main(): Promise<void> {
           parsedFromTaut.samples.some((s) => s.name === "machine_transitions_total" && s.labels.machine === "workshop_poll" && s.value === 1),
         `§0 Std.Metrics.snapshot() -> taut-prom rendering mismatch:\n${promFromTaut}`,
       );
+
+      const max = Number.MAX_SAFE_INTEGER;
+      const vote = appMod.run_decorated_vote_flow_with_state;
+      for (const [taut, z3, otel, revision] of [[max, 0, 0, 1], [1, max - 1, 0, 1], [0, 0, max, 1], [1, 1, 1, max], [-1, 0, 0, 1]]) {
+        const result = vote(0, taut, z3, otel, revision, false);
+        check(!result.ok && result.error.kind === "WorkshopOtel.App.WorkshopVoteError.InvalidCount",
+          `Invalid vote state must fail before the update: ${JSON.stringify(result)}`);
+      }
+      const last = vote(1, max - 2, 0, 1, max - 1, false);
+      check(last.ok && last.value.total_votes === max && last.value.revision === max,
+        "Last representable vote and revision must succeed");
     }
 
     // Zero npm deps check
@@ -533,7 +543,7 @@ async function main(): Promise<void> {
       !existsSync(join(EXAMPLE_DIR, "package.json")) && !existsSync(join(EXAMPLE_DIR, "node_modules")),
       "§0 examples/workshop-otel must have 0 npm deps (no package.json / node_modules)",
     );
-    console.log(`  [§0] fmt + check + L3 Z3 (${policyFnCount} fns Proved) + decorated Taut runtime (${ENGINE}): OK`);
+    console.log(`  [§0] fmt + check + Z3 (${policyFnCount} fns Proved) + decorated Taut runtime (${ENGINE}): OK`);
   }
 
   // ---------------------------------------------------------------------------
@@ -1024,7 +1034,7 @@ async function main(): Promise<void> {
       }
       check(failedBiz === 0, `§4a collector 503 must cause 0 failed business requests (got ${failedBiz})`);
       const rep = await srv503.shutdown();
-      check(rep.ok === true && rep.exitCode === 0, `§4a collector 503 shutdown must succeed with exitCode=0 (got ${JSON.stringify(rep)})`);
+      check(typeof rep !== "number" && rep.ok === true && rep.exitCode === 0, `§4a collector 503 shutdown must succeed with exitCode=0 (got ${JSON.stringify(rep)})`);
     } finally {
       await collector503.close();
     }
@@ -1045,7 +1055,7 @@ async function main(): Promise<void> {
       const g = await fetch(`${srvRefused.baseUrl}/api/poll`);
       check(v.status === 200 && g.status === 200, "§4b connection refused must cause 0 failed business requests");
       const rep = await srvRefused.shutdown();
-      check(rep.ok === true && rep.exitCode === 0, `§4b connection refused shutdown must exitCode=0 (got ${JSON.stringify(rep)})`);
+      check(typeof rep !== "number" && rep.ok === true && rep.exitCode === 0, `§4b connection refused shutdown must exitCode=0 (got ${JSON.stringify(rep)})`);
     }
 
     // 4c. Collector hung socket (never responds)
@@ -1067,7 +1077,7 @@ async function main(): Promise<void> {
       const t0 = Date.now();
       const rep = await srvHung.shutdown();
       const elapsed = Date.now() - t0;
-      check(rep.ok === true && rep.exitCode === 0, `§4c hung collector shutdown must swallow timeout cleanly with exitCode=0 (got ${JSON.stringify(rep)})`);
+      check(typeof rep !== "number" && rep.ok === true && rep.exitCode === 0, `§4c hung collector shutdown must swallow timeout cleanly with exitCode=0 (got ${JSON.stringify(rep)})`);
       check(elapsed < 4000, `§4c hung collector shutdown must bound flush timeout (took ${elapsed}ms)`);
     } finally {
       await collectorHung.close();
@@ -1166,7 +1176,7 @@ async function main(): Promise<void> {
       check(pRes.status === 200, `§5 GET /api/poll must return 200 (got ${pRes.status})`);
 
       const rep = await srv.shutdown();
-      check(rep.ok === true && rep.exitCode === 0, `§5 normal graceful shutdown must return exitCode=0 (got ${JSON.stringify(rep)})`);
+      check(typeof rep !== "number" && rep.ok === true && rep.exitCode === 0, `§5 normal graceful shutdown must return exitCode=0 (got ${JSON.stringify(rep)})`);
       check(
         srv.app.shutdownOrder.length === 2 &&
           srv.app.shutdownOrder[0] === "layer_teardown" &&
@@ -1294,11 +1304,15 @@ async function main(): Promise<void> {
       // SeparatePort accessed from public port -> 403; from dedicated scrapePort -> 200
       const mWrongPort = await fetch(`${srvSepPort.baseUrl}/metrics`);
       check(mWrongPort.status === 403, `§6 SeparatePort /metrics on public port must return 403 (got ${mWrongPort.status})`);
+      // The Workshop Node bridge adds the local listening port.
+      const scrapeContext: import("../../std/runtime/_taut_server.mjs").ExecutionContextLike & { localPort: number } = {
+        localPort: 19091,
+      };
       const mRightPort = await srvSepPort.app.fetch(
         new Request("http://127.0.0.1:19091/metrics", {
           headers: { accept: "application/openmetrics-text; version=1.0.0" },
         }),
-        { localPort: 19091 },
+        scrapeContext,
       );
       check(mRightPort.status === 200, `§6 SeparatePort /metrics on dedicated scrapePort must return 200 (got ${mRightPort.status})`);
       const sepParsed = parsePrometheusText(await mRightPort.text());

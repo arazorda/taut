@@ -38,7 +38,7 @@ pub fn is_retryable(_ err: FetchErr) -> Bool = match err {
 ```
 
 ## Parse, Don't Validate (`domain` + `opaque` + `Schema`)
-Encode invariants once in types so every API boundary, form, and L3 proof shares one rule:
+Encode invariants once in types so every API boundary, form, and proof shares one rule:
 ```taut
 pub domain Quantity = Int in 1..=10_000
 

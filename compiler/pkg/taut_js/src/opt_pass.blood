@@ -7,16 +7,16 @@ namespace taut_js
 
 pub struct JsOptConfig {
     pub enable_opt: bool,
-    pub erase_proved_checks: bool,
-    pub proved_fns: std.Set<str>,
+    // `Array.fold` invariants exist for the proof. Rechecking one on every step can make a linear
+    // loop quadratic, so only an explicit `--runtime-check-specs` asks for it.
+    pub loop_checks: bool,
 }
 
 @inline(never)
 pub fn JsOptConfig.none() -> JsOptConfig {
     JsOptConfig {
         enable_opt: false,
-        erase_proved_checks: false,
-        proved_fns: std.Set.new(),
+        loop_checks: true,
     }
 }
 
@@ -24,56 +24,8 @@ pub fn JsOptConfig.none() -> JsOptConfig {
 pub fn JsOptConfig.opt_only() -> JsOptConfig {
     JsOptConfig {
         enable_opt: true,
-        erase_proved_checks: false,
-        proved_fns: std.Set.new(),
+        loop_checks: true,
     }
-}
-
-@inline(never)
-pub fn JsOptConfig.duplicate(opt: JsOptConfig) -> JsOptConfig {
-    let copied: std.Set<str> = std.Set.new()
-    for nm in opt.proved_fns.items_view() {
-        copied.insert(nm.clone())
-    }
-    JsOptConfig {
-        enable_opt: opt.enable_opt,
-        erase_proved_checks: opt.erase_proved_checks,
-        proved_fns: copied,
-    }
-}
-
-@inline(never)
-pub fn JsOptConfig.is_fn_bare_proved(opt: JsOptConfig, mod_name: view str, fn_name: view str) -> bool {
-    if !opt.erase_proved_checks { return false }
-    let key: str = "${mod_name}.${fn_name}"
-    opt.proved_fns.contains(key)
-}
-
-@inline(never)
-pub fn JsOptConfig.mode_label(opt: JsOptConfig) -> str {
-    if opt.erase_proved_checks {
-        "verified-opt"
-    } else if opt.enable_opt {
-        "opt"
-    } else {
-        "none"
-    }
-}
-
-@inline(never)
-pub fn format_erased_proved_header(opt: JsOptConfig, erased_fns: [str]) -> str {
-    let b: std.bytes.Bytes = std.bytes.Bytes.new()
-    jw(mut b, "// taut-opt: mode=")
-    jw(mut b, opt.mode_label())
-    jw(mut b, " erased-proved=[")
-    let i: u64 = 0u64
-    while i < erased_fns.len() {
-        if i > 0u64 { jw(mut b, ", ") }
-        jw(mut b, erased_fns[i])
-        i = i + 1u64
-    }
-    jw(mut b, "]\n")
-    try { std.bytes.Bytes.into_str(move b)? } catch { _ => "" }
 }
 
 @inline(never)
@@ -84,52 +36,6 @@ pub fn opt_i53_bin_op(op: taut_syntax.BinOp) -> view str {
         taut_syntax.BinOp.Mul => " * ",
         taut_syntax.BinOp.Div => " / ",
         _ => " % ",
-    }
-}
-
-@inline(never)
-pub fn emit_erased_i53_bin(
-    mut out: std.bytes.Bytes,
-    op: taut_syntax.BinOp,
-    lhs: view str,
-    rhs: view str,
-) {
-    match op {
-        taut_syntax.BinOp.Add => jw(mut out, "(${lhs} + ${rhs})"),
-        taut_syntax.BinOp.Sub => jw(mut out, "(${lhs} - ${rhs})"),
-        taut_syntax.BinOp.Mul => jw(mut out, "((${lhs} * ${rhs}) + 0)"),
-        taut_syntax.BinOp.Div => jw(mut out, "(Math.trunc(${lhs} / ${rhs}) + 0)"),
-        _ => jw(mut out, "((${lhs} % ${rhs}) + 0)"),
-    }
-}
-
-@inline(never)
-pub fn emit_erased_i32_bin(
-    mut out: std.bytes.Bytes,
-    op: taut_syntax.BinOp,
-    lhs: view str,
-    rhs: view str,
-) {
-    match op {
-        taut_syntax.BinOp.Add => jw(mut out, "((${lhs} + ${rhs}) | 0)"),
-        taut_syntax.BinOp.Sub => jw(mut out, "((${lhs} - ${rhs}) | 0)"),
-        taut_syntax.BinOp.Mul => jw(mut out, "Math.imul(${lhs}, ${rhs})"),
-        taut_syntax.BinOp.Div => jw(mut out, "((${lhs} / ${rhs}) | 0)"),
-        _ => jw(mut out, "((${lhs} % ${rhs}) | 0)"),
-    }
-}
-
-@inline(never)
-pub fn emit_erased_d53_bin(
-    mut out: std.bytes.Bytes,
-    op: taut_syntax.BinOp,
-    lhs: view str,
-    rhs: view str,
-) {
-    match op {
-        taut_syntax.BinOp.Add => jw(mut out, "(${lhs} + ${rhs})"),
-        taut_syntax.BinOp.Sub => jw(mut out, "(${lhs} - ${rhs})"),
-        _ => jw(mut out, "((${lhs} * ${rhs}) + 0)"),
     }
 }
 
@@ -400,7 +306,6 @@ fn is_plain_prim_ty_ast(ast: taut_syntax.Ast, ty_id: u32) -> bool {
 
 @inline(never)
 fn is_safe_bounded_arith(ctx: JsEmitCtx, op: taut_syntax.BinOp, left: u32, right: u32) -> bool {
-    if ctx.erase_proved_active() { return true }
     let lt = unwrap_rep_ty(ctx.type_env, ctx.expr_ty(left))
     let rt = unwrap_rep_ty(ctx.type_env, ctx.expr_ty(right))
     if lt.raw == taut_typecheck.NO_TYPE || rt.raw == taut_typecheck.NO_TYPE {
@@ -575,8 +480,6 @@ fn is_fusion_certified_expr(ctx: JsEmitCtx, expr_id: u32, depth: u32) -> bool {
         taut_syntax.ExprKind.Unary { op, operand } => {
             if op is taut_syntax.UnOp.Not {
                 is_fusion_certified_expr(ctx, operand, depth + 1u32)
-            } else if ctx.erase_proved_active() {
-                is_fusion_certified_expr(ctx, operand, depth + 1u32)
             } else {
                 false
             }
@@ -594,8 +497,6 @@ fn is_fusion_certified_expr(ctx: JsEmitCtx, expr_id: u32, depth: u32) -> bool {
                 taut_syntax.BinOp.Add => is_safe_bounded_arith(ctx, op, left, right),
                 taut_syntax.BinOp.Sub => is_safe_bounded_arith(ctx, op, left, right),
                 taut_syntax.BinOp.Mul => is_safe_bounded_arith(ctx, op, left, right),
-                taut_syntax.BinOp.Div => ctx.erase_proved_active(),
-                taut_syntax.BinOp.Rem => ctx.erase_proved_active(),
                 _ => false,
             }
             ok_op
@@ -631,12 +532,10 @@ fn is_fusion_certified_expr(ctx: JsEmitCtx, expr_id: u32, depth: u32) -> bool {
             true
         }
         taut_syntax.ExprKind.StructLit { fields, spread, .. } => {
-            if !ctx.erase_proved_active() {
-                if spread != taut_syntax.NO_ID { return false }
-                let sty = ctx.expr_ty(expr_id)
-                if ty_may_trap_construct(ctx.type_env, sty, 0u32) {
-                    return false
-                }
+            if spread != taut_syntax.NO_ID { return false }
+            let sty = ctx.expr_ty(expr_id)
+            if ty_may_trap_construct(ctx.type_env, sty, 0u32) {
+                return false
             }
             if spread != taut_syntax.NO_ID && !is_fusion_certified_expr(ctx, spread, depth + 1u32) { return false }
             let i: u32 = 0u32
@@ -654,7 +553,7 @@ fn is_fusion_certified_expr(ctx: JsEmitCtx, expr_id: u32, depth: u32) -> bool {
             while i < stmts.len {
                 match ctx.ast.stmts[(stmts.start + i).to_u64()].kind {
                     taut_syntax.StmtKind.Let { ty, value, .. } => {
-                        if !ctx.erase_proved_active() && ty != taut_syntax.NO_ID {
+                        if ty != taut_syntax.NO_ID {
                             if !is_plain_prim_ty_ast(ctx.ast, ty)
                                 || ty_may_trap_construct(ctx.type_env, ctx.expr_ty(value), 0u32)
                             {
@@ -668,11 +567,6 @@ fn is_fusion_certified_expr(ctx: JsEmitCtx, expr_id: u32, depth: u32) -> bool {
                 i = i + 1u32
             }
             tail != taut_syntax.NO_ID && is_fusion_certified_expr(ctx, tail, depth + 1u32)
-        }
-        taut_syntax.ExprKind.Index { target, index } => {
-            ctx.erase_proved_active()
-                && is_fusion_certified_expr(ctx, target, depth + 1u32)
-                && is_fusion_certified_expr(ctx, index, depth + 1u32)
         }
         _ => false,
     }
@@ -1185,17 +1079,9 @@ pub fn try_emit_fused_array_pipeline(mut ctx: JsEmitCtx, root_expr_id: u32) -> b
                     if sum_kind == 2u8 {
                         jw(mut out, "${acc_t} += ${bjs}; ")
                     } else if sum_kind == 1u8 {
-                        if ctx.erase_proved_active() {
-                            jw(mut out, "${acc_t} = ${acc_t} + (${bjs}); ")
-                        } else {
-                            jw(mut out, "${acc_t} = _d53Add(${acc_t}, ${bjs}); ")
-                        }
+                        jw(mut out, "${acc_t} = _d53Add(${acc_t}, ${bjs}); ")
                     } else {
-                        if ctx.erase_proved_active() {
-                            jw(mut out, "${acc_t} = ${acc_t} + (${bjs}); ")
-                        } else {
-                            jw(mut out, "${acc_t} = _i53Add(${acc_t}, ${bjs}); ")
-                        }
+                        jw(mut out, "${acc_t} = _i53Add(${acc_t}, ${bjs}); ")
                     }
                 } else if term_kind == STAGE_COUNT_BY {
                     jw(mut out, "if (${bjs}) ${acc_t}++; ")
@@ -1300,17 +1186,9 @@ pub fn try_emit_inline_array_hof(
                     if sum_kind == 2u8 {
                         jw(mut out, "${acc_t} += ${bjs}; ")
                     } else if sum_kind == 1u8 {
-                        if ctx.erase_proved_active() {
-                            jw(mut out, "${acc_t} = ${acc_t} + (${bjs}); ")
-                        } else {
-                            jw(mut out, "${acc_t} = _d53Add(${acc_t}, ${bjs}); ")
-                        }
+                        jw(mut out, "${acc_t} = _d53Add(${acc_t}, ${bjs}); ")
                     } else {
-                        if ctx.erase_proved_active() {
-                            jw(mut out, "${acc_t} = ${acc_t} + (${bjs}); ")
-                        } else {
-                            jw(mut out, "${acc_t} = _i53Add(${acc_t}, ${bjs}); ")
-                        }
+                        jw(mut out, "${acc_t} = _i53Add(${acc_t}, ${bjs}); ")
                     }
                 } else if kind == STAGE_COUNT_BY {
                     jw(mut out, "if (${bjs}) ${acc_t}++; ")

@@ -201,7 +201,6 @@ async function main(): Promise<void> {
       customDep,
       "src/CustomDep/Bridge.tt",
       `module CustomDep.Bridge
-level L1
 realm server
 
 foreign npm "../custom_shim.mjs" as CustomRt
@@ -244,7 +243,6 @@ custom-dep = { path = "../custom-dep", version = "0.1.0" }
       appDir,
       "src/App/Tests.tt",
       `module App.Tests
-level L1
 realm server
 
 import Core.Array
@@ -376,7 +374,7 @@ test "Root package local relative foreign npm shim" = {
         `§1 tautc test --runtime ${rt} --json failed (status=${rJson.status}):\nstdout=${rJson.stdout}\nstderr=${rJson.stderr}`,
       );
       if (rJson.status === 0) {
-        const parsed = JSON.parse(rJson.stdout.trim()) as TestSuiteJson;
+        const parsed = JSON.parse(rJson.stdout.trim()).scenarios as TestSuiteJson;
         check(
           parsed.ok === true && parsed.total === 5 && parsed.passed === 5 && parsed.failed === 0,
           `§1 --runtime ${rt} expected 5/5 passed, got ${rJson.stdout}`,
@@ -448,7 +446,7 @@ test "Root package local relative foreign npm shim" = {
         `§2b --runtime ${rt} must fail after mutating helper.mjs (non-vacuous + no stale foreign cache), got status=0 out=${rFail.stdout}`,
       );
       if (rFail.stdout.trim().startsWith("{")) {
-        const jFail = JSON.parse(rFail.stdout.trim()) as TestSuiteJson;
+        const jFail = JSON.parse(rFail.stdout.trim()).scenarios as TestSuiteJson;
         check(
           jFail.ok === false && jFail.passed === 4 && jFail.failed === 1,
           `§2b --runtime ${rt} expected 4 passed / 1 failed after helper edit, got ${rFail.stdout}`,
@@ -487,7 +485,6 @@ test "Root package local relative foreign npm shim" = {
         missProj,
         "src/Miss.tt",
         `module Miss
-level L1
 realm server
 foreign npm "../ghost_test_shim.mjs" as Ghost
 @pure_foreign
@@ -509,7 +506,6 @@ test "calls missing shim" = Ghost.ping() == 1
         travProj,
         "src/Trav.tt",
         `module Trav
-level L1
 realm server
 foreign npm "../../escape_test_shim.mjs" as Esc
 @pure_foreign
@@ -531,10 +527,10 @@ test "calls traversal shim" = Esc.steal() == 1
       const colApp = join(colRoot, "app");
       writeProjFile(depA, "taut.toml", `[package]\nname = "dep-a"\nversion = "0.1.0"\n`);
       writeProjFile(depA, "runtime/dup_shim.mjs", `export const A = 1;\n`);
-      writeProjFile(depA, "src/DepA.tt", `module DepA\nlevel L1\nrealm server\npub fn a() -> Int = 1\n`);
+      writeProjFile(depA, "src/DepA.tt", `module DepA\nrealm server\npub fn a() -> Int = 1\n`);
       writeProjFile(depB, "taut.toml", `[package]\nname = "dep-b"\nversion = "0.1.0"\n`);
       writeProjFile(depB, "runtime/dup_shim.mjs", `export const B = 2;\n`);
-      writeProjFile(depB, "src/DepB.tt", `module DepB\nlevel L1\nrealm server\npub fn b() -> Int = 2\n`);
+      writeProjFile(depB, "src/DepB.tt", `module DepB\nrealm server\npub fn b() -> Int = 2\n`);
       writeProjFile(
         colApp,
         "taut.toml",
@@ -543,7 +539,7 @@ test "calls traversal shim" = Esc.steal() == 1
       writeProjFile(
         colApp,
         "src/Main.tt",
-        `module Main\nlevel L1\nrealm server\nimport DepA\nimport DepB\ntest "sum" = DepA.a() + DepB.b() == 3\n`,
+        `module Main\nrealm server\nimport DepA\nimport DepB\ntest "sum" = DepA.a() + DepB.b() == 3\n`,
       );
       const rCol = runCmd(bin, [...stdFlags, "test", "--runtime", "bun", "--no-cache", "--json", colApp]);
       check(
@@ -583,7 +579,7 @@ test "calls traversal shim" = Esc.steal() == 1
           `§4 spliit-taut tautc test --runtime ${rt} failed (status=${rSp.status}):\nstdout=${rSp.stdout}\nstderr=${rSp.stderr}`,
         );
         if (rSp.status === 0) {
-          const jSp = JSON.parse(rSp.stdout.trim()) as TestSuiteJson;
+          const jSp = JSON.parse(rSp.stdout.trim()).scenarios as TestSuiteJson;
           check(
             jSp.ok === true && jSp.failed === 0 && jSp.passed === declared && jSp.results.length === declared && jSp.results.every((x) => x.ok),
             `§4 spliit-taut --runtime ${rt} expected ${declared} passed & 0 failed, got passed=${jSp.passed} failed=${jSp.failed}`,

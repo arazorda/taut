@@ -249,12 +249,10 @@ async function main(): Promise<void> {
     {
       const { outDir } = buildJsProject(bin, {
         "src/PureLib.tt": `module PureLib
-level L1
 
 pub fn double(n: Int) -> Int = n * 2
 `,
         "src/StaticHero.tt": `module StaticHero
-level L1
 realm client
 
 import Core.Int
@@ -312,7 +310,6 @@ pub view hero_view(n: Int, ok: Bool) -> View(Never) content { Flow, Sectioning, 
     {
       const { outDir } = buildJsProject(bin, {
         "src/Badge.tt": `module Badge
-level L1
 realm client
 
 pub view status_badge(label: Text, urgent: Bool) -> View(Never) content { Flow, Phrasing } = {
@@ -322,7 +319,6 @@ pub view status_badge(label: Text, urgent: Bool) -> View(Never) content { Flow, 
 }
 `,
         "src/FullSsr.tt": `module FullSsr
-level L1
 realm client
 
 import Core.Int
@@ -576,7 +572,6 @@ pub view full_page(s: State) -> View(UiMsg) content { Flow, Sectioning, Heading,
     {
       const { dir, outDir } = buildJsProject(bin, {
         "src/RegionsApp.tt": `module RegionsApp
-level L1
 realm client
 
 import Core.Int
@@ -666,7 +661,6 @@ pub export app CounterApp {
 }
 `,
         "src/AuthPolicy.tt": `module AuthPolicy
-level L1
 realm shared
 
 pub error AuthErr = | Unauthorized
@@ -674,7 +668,6 @@ pub struct Customer { id: Text }
 pub auth CustomerAuth -> Customer fails AuthErr
 `,
         "src/Routes.tt": `module Routes
-level L1
 realm server
 
 import AuthPolicy
